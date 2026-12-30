@@ -58,6 +58,6 @@ dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c R
 `.github/workflows/build.yml` (`Build Driver Package and Control Panel`):
 
 - **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
-- **Concurrency**: Keyed by workflow and pull request number (or ref). Superseded in-progress `pull_request` runs are cancelled automatically; `push` runs on `master` are never cancelled.
+- **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
 - **Compilation**: NuGet restore, x64/ARM64 driver MSBuild builds, and `win-x64`/`win-arm64` WinUI 3 publishes run on every trigger.
 - **Packaging & Artifact Uploads**: Source tarball creation/upload (`source-code-<sha>`), driver CAB packaging (`makecab`), and build artifact upload (`result`) run only on `push` to `master` and `workflow_dispatch`.
