@@ -9,6 +9,11 @@
 //
 #define CONTROLPANEL_PIPE_NAME      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
 #define CONTROLPANEL_PIPE_BUFFER    64
+#define CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS   2000
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 //
 // Command bytes that a client may send.
@@ -148,41 +153,154 @@ AmtPtpMilliseconds(VOID)
     return (ULONGLONG)(counter.QuadPart / (frequency.QuadPart / 1000));
 }
 
+typedef enum _AMTP_PIPE_WAIT_RESULT {
+    AmtPtpPipeWaitCompleted = 0,
+    AmtPtpPipeWaitStopped,
+    AmtPtpPipeWaitTimedOut
+} AMTP_PIPE_WAIT_RESULT;
+
 //
-// Waits on either the overlapped I/O event or the stop event.
-// Returns TRUE if the I/O completed (caller must call GetOverlappedResult),
-// FALSE if stop was requested (caller must CancelIoEx + GetOverlappedResult).
+// Waits on either the overlapped I/O event or the stop event, with an optional timeout.
+// Returns AmtPtpPipeWaitCompleted if the I/O completed (caller must call GetOverlappedResult),
+// or cancels and reaps the pending I/O before returning AmtPtpPipeWaitStopped / AmtPtpPipeWaitTimedOut.
 //
 static
-BOOL
+AMTP_PIPE_WAIT_RESULT
 AmtPtpWaitForOverlappedIoOrStop(
-    _In_  HANDLE    hPipe,
+    _In_  HANDLE          hPipe,
     _In_  PDEVICE_CONTEXT devCtx,
-    _In_  LPOVERLAPPED pov
+    _In_  LPOVERLAPPED    pov,
+    _In_  DWORD           timeoutMs
 )
 {
     HANDLE waitHandles[2];
     DWORD  waitResult;
 
-    waitHandles[0] = pov->hEvent;
-    waitHandles[1] = devCtx->ControlPanelStopEvent;
+    //
+    // Place the stop event first so a simultaneous stop signal takes priority.
+    //
+    waitHandles[0] = devCtx->ControlPanelStopEvent;
+    waitHandles[1] = pov->hEvent;
 
-    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
 
     if (waitResult == WAIT_OBJECT_0 + 1) {
-        //
-        // Stop requested. Cancel the pending I/O and reap it so the
-        // OVERLAPPED is no longer in use before we return.
-        //
-        CancelIoEx(hPipe, pov);
-        {
-            DWORD dummy = 0;
-            GetOverlappedResult(hPipe, pov, &dummy, TRUE);
-        }
-        return FALSE;
+        return AmtPtpPipeWaitCompleted;
     }
 
-    return TRUE;
+    //
+    // Stop requested, timeout expired, or wait failed. Cancel the pending I/O
+    // and reap it so the OVERLAPPED is no longer in use before we return.
+    //
+    CancelIoEx(hPipe, pov);
+    {
+        DWORD dummy = 0;
+        GetOverlappedResult(hPipe, pov, &dummy, TRUE);
+    }
+
+    if (waitResult == WAIT_TIMEOUT) {
+        return AmtPtpPipeWaitTimedOut;
+    }
+
+    return AmtPtpPipeWaitStopped;
+}
+
+//
+// Waits for the remaining actuation gap or until stop is requested.
+// Returns TRUE if the gap elapsed normally, FALSE if stop was requested.
+//
+static
+BOOL
+AmtPtpWaitActuateGapOrStop(
+    _In_opt_ HANDLE          actuateTimer,
+    _In_     PDEVICE_CONTEXT devCtx,
+    _In_     ULONGLONG       waitMs
+)
+{
+    if (actuateTimer != NULL) {
+        LARGE_INTEGER dueTime;
+        dueTime.QuadPart = -(LONGLONG)(waitMs * 10000ULL);
+
+        if (SetWaitableTimer(actuateTimer, &dueTime, 0, NULL, NULL, FALSE)) {
+            HANDLE waitHandles[2];
+            DWORD  waitResult;
+
+            waitHandles[0] = devCtx->ControlPanelStopEvent;
+            waitHandles[1] = actuateTimer;
+
+            waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+            if (waitResult == WAIT_OBJECT_0 + 1) {
+                return TRUE;
+            }
+
+            CancelWaitableTimer(actuateTimer);
+            return FALSE;
+        }
+    }
+
+    return WaitForSingleObject(devCtx->ControlPanelStopEvent, (DWORD)waitMs) == WAIT_TIMEOUT;
+}
+
+static
+HANDLE
+AmtPtpCreateControlPanelPipe(
+    _In_     PDEVICE_CONTEXT       devCtx,
+    _In_opt_ LPSECURITY_ATTRIBUTES pipeSecurity
+)
+{
+    HANDLE hPipe = CreateNamedPipeW(
+        CONTROLPANEL_PIPE_NAME,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,   // <-- overlapped
+        // Message mode so a request is read as one message: the 1-byte commands
+        // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
+        // all complete their read as soon as that single write arrives. Byte mode
+        // would make the 4-byte read below block forever for the 1-byte commands.
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+        PIPE_UNLIMITED_INSTANCES,
+        CONTROLPANEL_PIPE_BUFFER,
+        CONTROLPANEL_PIPE_BUFFER,
+        0,
+        pipeSecurity
+    );
+
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! CreateNamedPipeW failed %lu", GetLastError());
+        return INVALID_HANDLE_VALUE;
+    }
+
+    //
+    // Publish the handle so the stop routine can CancelIoEx it.
+    // The worker remains the sole owner and will close it on exit or recreation.
+    //
+    InterlockedExchangePointer(
+        (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+        hPipe
+    );
+
+    return hPipe;
+}
+
+static
+VOID
+AmtPtpCloseControlPanelPipe(
+    _In_    PDEVICE_CONTEXT devCtx,
+    _Inout_ HANDLE*         phPipe
+)
+{
+    //
+    // Worker is the sole owner of *phPipe. Clear the published pointer
+    // and close it here so the stop routine never races with us.
+    //
+    InterlockedExchangePointer(
+        (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+        NULL
+    );
+
+    if (*phPipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(*phPipe);
+        *phPipe = INVALID_HANDLE_VALUE;
+    }
 }
 
 static
@@ -192,17 +310,20 @@ AmtPtpControlPanelPipeThread(
     _In_ LPVOID Context
 )
 {
-    PDEVICE_CONTEXT devCtx = (PDEVICE_CONTEXT)Context;
-    HANDLE          hPipe = INVALID_HANDLE_VALUE;
-    HANDLE          ioEvent = NULL;
-    OVERLAPPED      ov;
-    BOOL            connected;
-    UCHAR           request[4] = { 0 };
-    UCHAR           response[2] = { 0 };
-    DWORD           bytesRead = 0;
-    DWORD           bytesWritten = 0;
-    SECURITY_ATTRIBUTES pipeSecurity = { sizeof(SECURITY_ATTRIBUTES), NULL, FALSE };
-    ULONGLONG       lastActuate = 0;
+    PDEVICE_CONTEXT       devCtx = (PDEVICE_CONTEXT)Context;
+    HANDLE                hPipe = INVALID_HANDLE_VALUE;
+    HANDLE                ioEvent = NULL;
+    HANDLE                actuateTimer = NULL;
+    OVERLAPPED            ov;
+    BOOL                  connected;
+    BOOL                  stopRequested = FALSE;
+    UCHAR                 request[4] = { 0 };
+    UCHAR                 response[2] = { 0 };
+    DWORD                 bytesRead = 0;
+    DWORD                 bytesWritten = 0;
+    SECURITY_ATTRIBUTES   pipeSecurity = { sizeof(SECURITY_ATTRIBUTES), NULL, FALSE };
+    LPSECURITY_ATTRIBUTES pPipeSecurity = NULL;
+    ULONGLONG             lastActuate = 0;
 
     ioEvent = CreateEventW(NULL, TRUE /*manual reset*/, FALSE, NULL);
     if (ioEvent == NULL) {
@@ -210,6 +331,18 @@ AmtPtpControlPanelPipeThread(
             "%!FUNC! CreateEventW failed %lu", GetLastError());
         return 0;
     }
+
+    //
+    // High-resolution manual-reset timer for actuation throttling. If unavailable
+    // (older Windows builds), AmtPtpWaitActuateGapOrStop falls back to waiting on
+    // ControlPanelStopEvent with a timeout.
+    //
+    actuateTimer = CreateWaitableTimerExW(
+        NULL,
+        NULL,
+        CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_ALL_ACCESS
+    );
 
     // Non-admins may open the pipe only when the AllowNonAdminAccess setting is present
     // and non-zero. Otherwise leave the default DACL, which only lets administrators write.
@@ -220,42 +353,30 @@ AmtPtpControlPanelPipeThread(
                 "%!FUNC! ConvertStringSecurityDescriptorToSecurityDescriptorW failed %lu, using the default DACL", GetLastError());
             pipeSecurity.lpSecurityDescriptor = NULL;
         }
+        else {
+            pPipeSecurity = &pipeSecurity;
+        }
     }
 
-    while (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
+    if (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
+        hPipe = AmtPtpCreateControlPanelPipe(devCtx, pPipeSecurity);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            stopRequested = TRUE;
+        }
+    }
 
-        hPipe = CreateNamedPipeW(
-            CONTROLPANEL_PIPE_NAME,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,   // <-- overlapped
-            // Message mode so a request is read as one message: the 1-byte commands
-            // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
-            // all complete their read as soon as that single write arrives. Byte mode
-            // would make the 4-byte read below block forever for the 1-byte commands.
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            CONTROLPANEL_PIPE_BUFFER,
-            CONTROLPANEL_PIPE_BUFFER,
-            0,
-            pipeSecurity.lpSecurityDescriptor != NULL ? &pipeSecurity : NULL
-        );
+    while (!stopRequested &&
+           InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
 
         if (hPipe == INVALID_HANDLE_VALUE) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-                "%!FUNC! CreateNamedPipeW failed %lu", GetLastError());
-            break;
+            hPipe = AmtPtpCreateControlPanelPipe(devCtx, pPipeSecurity);
+            if (hPipe == INVALID_HANDLE_VALUE) {
+                break;
+            }
         }
 
         //
-        // Publish the handle so the stop routine can CancelIoEx it.
-        // The worker remains the sole owner and will close it in cleanup.
-        //
-        InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
-            hPipe
-        );
-
-        //
-        // Overlapped ConnectNamedPipe.
+        // Overlapped ConnectNamedPipe on the reused pipe instance.
         //
         RtlZeroMemory(&ov, sizeof(ov));
         ov.hEvent = ioEvent;
@@ -266,13 +387,32 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
+                AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                    hPipe, devCtx, &ov, INFINITE);
+
+                if (waitRes != AmtPtpPipeWaitCompleted) {
+                    stopRequested = TRUE;
+                    break;
                 }
+
                 {
                     DWORD dummy = 0;
                     if (!GetOverlappedResult(hPipe, &ov, &dummy, FALSE)) {
-                        goto cleanup_pipe;
+                        DWORD ovErr = GetLastError();
+
+                        if (ovErr == ERROR_NO_DATA || ovErr == ERROR_BROKEN_PIPE) {
+                            DisconnectNamedPipe(hPipe);
+                            continue;
+                        }
+                        if (ovErr == ERROR_OPERATION_ABORTED &&
+                            InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 0, 0) == 0) {
+                            break;
+                        }
+
+                        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+                            "%!FUNC! ConnectNamedPipe GetOverlappedResult failed %lu", ovErr);
+                        AmtPtpCloseControlPanelPipe(devCtx, &hPipe);
+                        continue;
                     }
                 }
                 connected = TRUE;
@@ -283,147 +423,194 @@ AmtPtpControlPanelPipeThread(
             else if (err == ERROR_NO_DATA) {
                 //
                 // Client connected and disconnected before ConnectNamedPipe.
-                // Treat as a completed connection so we can recycle.
+                // Disconnect and loop back to accept the next client on the same handle.
                 //
-                connected = TRUE;
+                DisconnectNamedPipe(hPipe);
+                continue;
             }
             else {
                 TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
                     "%!FUNC! ConnectNamedPipe failed %lu", err);
-                goto cleanup_pipe;
+                AmtPtpCloseControlPanelPipe(devCtx, &hPipe);
+                continue;
             }
         }
 
         if (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 0, 0) == 0) {
-            goto cleanup_pipe;
+            DisconnectNamedPipe(hPipe);
+            break;
         }
 
         //
-        // Overlapped read of one request message: the command byte and, for ACTUATE,
-        // its optional three strength bytes. Message mode completes the read as soon as
-        // the client's single write arrives, whether it is 1 byte (legacy commands) or
-        // 4 bytes (ACTUATE with an explicit strength).
+        // Serve one or more commands on the connected client handle until the client
+        // disconnects (ERROR_BROKEN_PIPE / zero bytes), an idle timeout expires, or
+        // ControlPanelStopEvent fires.
         //
-        RtlZeroMemory(&ov, sizeof(ov));
-        ov.hEvent = ioEvent;
-        ResetEvent(ioEvent);
+        while (!stopRequested &&
+               InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
 
-        if (!ReadFile(hPipe, request, sizeof(request), &bytesRead, &ov)) {
+            //
+            // Overlapped read of one request message: the command byte and, for ACTUATE,
+            // its optional three strength bytes. Message mode completes the read as soon as
+            // the client's single write arrives, whether it is 1 byte (legacy commands) or
+            // 4 bytes (ACTUATE with an explicit strength).
+            //
+            RtlZeroMemory(&ov, sizeof(ov));
+            ov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+            bytesRead = 0;
+
+            if (!ReadFile(hPipe, request, sizeof(request), &bytesRead, &ov)) {
+                DWORD err = GetLastError();
+
+                if (err == ERROR_IO_PENDING) {
+                    AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                        hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS);
+
+                    if (waitRes == AmtPtpPipeWaitStopped) {
+                        stopRequested = TRUE;
+                        break;
+                    }
+                    if (waitRes == AmtPtpPipeWaitTimedOut) {
+                        break;
+                    }
+
+                    if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
+                        break;
+                    }
+                }
+                else {
+                    break;
+                }
+            }
+
+            if (bytesRead < 1) {
+                break;
+            }
+
+            //
+            // Dispatch the command.
+            //
+            switch (request[0]) {
+            case CONTROLPANEL_CMD_RELOAD_SETTINGS:
+            {
+                ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
+                ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
+                NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+
+                if (NT_SUCCESS(st)) {
+                    devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                }
+
+                response[0] = NT_SUCCESS(st)
+                    ? CONTROLPANEL_STATUS_OK
+                    : CONTROLPANEL_STATUS_FAIL;
+                response[1] = 0;
+                break;
+            }
+            case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
+            {
+                UCHAR    level = 0;
+                NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
+
+                response[0] = NT_SUCCESS(st)
+                    ? CONTROLPANEL_STATUS_OK
+                    : CONTROLPANEL_STATUS_FAIL;
+                response[1] = level;
+                break;
+            }
+            case CONTROLPANEL_CMD_ACTUATE:
+            {
+                // One request at a time is served, so the gap needs no lock.
+                ULONG     feedback = (bytesRead == 4)
+                    ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
+                    : ReadSettingValue(L"FeedbackClick", 0x08081E);
+                ULONGLONG now = AmtPtpMilliseconds();
+                NTSTATUS  st;
+
+                if (lastActuate != 0 && now >= lastActuate) {
+                    ULONGLONG elapsed = now - lastActuate;
+
+                    if (elapsed < ACTUATE_MIN_GAP_MS) {
+                        if (!AmtPtpWaitActuateGapOrStop(
+                                actuateTimer,
+                                devCtx,
+                                ACTUATE_MIN_GAP_MS - elapsed)) {
+                            stopRequested = TRUE;
+                            break;
+                        }
+                    }
+                }
+                lastActuate = AmtPtpMilliseconds();
+                st = AmtPtpActuate(devCtx, feedback);
+
+                response[0] = NT_SUCCESS(st)
+                    ? CONTROLPANEL_STATUS_OK
+                    : CONTROLPANEL_STATUS_FAIL;
+                response[1] = 0;
+                break;
+            }
+            default:
+                response[0] = CONTROLPANEL_STATUS_UNKNOWN;
+                response[1] = 0;
+                break;
+            }
+
+            if (stopRequested) {
+                break;
+            }
+
+            //
+            // Overlapped write of the two response bytes. Do not call synchronous
+            // FlushFileBuffers; looping back to overlapped ReadFile keeps the response
+            // buffered until the client reads and closes or sends another command, while
+            // remaining interruptible by ControlPanelStopEvent and the idle timeout.
+            //
+            RtlZeroMemory(&ov, sizeof(ov));
+            ov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+            bytesWritten = 0;
+
+            if (!WriteFile(hPipe, response, sizeof(response), &bytesWritten, &ov)) {
+                DWORD err = GetLastError();
+
+                if (err == ERROR_IO_PENDING) {
+                    AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                        hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS);
+
+                    if (waitRes == AmtPtpPipeWaitStopped) {
+                        stopRequested = TRUE;
+                        break;
+                    }
+                    if (waitRes == AmtPtpPipeWaitTimedOut) {
+                        break;
+                    }
+
+                    if (!GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE)) {
+                        break;
+                    }
+                }
+                else {
+                    break;
+                }
+            }
+        }
+
+        if (!DisconnectNamedPipe(hPipe)) {
             DWORD err = GetLastError();
-
-            if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
-                }
-                if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
-                    goto cleanup_pipe;
-                }
-            }
-            else {
-                goto cleanup_pipe;
+            if (err != ERROR_PIPE_NOT_CONNECTED) {
+                TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+                    "%!FUNC! DisconnectNamedPipe failed %lu", err);
+                AmtPtpCloseControlPanelPipe(devCtx, &hPipe);
             }
         }
-
-        if (bytesRead < 1) {
-            goto cleanup_pipe;
-        }
-
-        //
-        // Dispatch the command.
-        //
-        switch (request[0]) {
-        case CONTROLPANEL_CMD_RELOAD_SETTINGS:
-        {
-            ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-            ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-            NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
-
-            if (NT_SUCCESS(st)) {
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
-            }
-
-            response[0] = NT_SUCCESS(st)
-                ? CONTROLPANEL_STATUS_OK
-                : CONTROLPANEL_STATUS_FAIL;
-            response[1] = 0;
-            break;
-        }
-        case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
-        {
-            UCHAR    level = 0;
-            NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
-
-            response[0] = NT_SUCCESS(st)
-                ? CONTROLPANEL_STATUS_OK
-                : CONTROLPANEL_STATUS_FAIL;
-            response[1] = level;
-            break;
-        }
-        case CONTROLPANEL_CMD_ACTUATE:
-        {
-            // One request at a time is served, so the gap needs no lock.
-            ULONG       feedback = (bytesRead == 4)
-                ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
-                : ReadSettingValue(L"FeedbackClick", 0x08081E);
-            ULONGLONG   elapsed = AmtPtpMilliseconds() - lastActuate;
-            NTSTATUS    st;
-
-            if (elapsed < ACTUATE_MIN_GAP_MS) {
-                Sleep((DWORD)(ACTUATE_MIN_GAP_MS - elapsed));
-            }
-            lastActuate = AmtPtpMilliseconds();
-            st = AmtPtpActuate(devCtx, feedback);
-
-            response[0] = NT_SUCCESS(st)
-                ? CONTROLPANEL_STATUS_OK
-                : CONTROLPANEL_STATUS_FAIL;
-            response[1] = 0;
-            break;
-        }
-        default:
-            response[0] = CONTROLPANEL_STATUS_UNKNOWN;
-            response[1] = 0;
-            break;
-        }
-
-        //
-        // Overlapped write of the two response bytes.
-        //
-        RtlZeroMemory(&ov, sizeof(ov));
-        ov.hEvent = ioEvent;
-        ResetEvent(ioEvent);
-
-        if (!WriteFile(hPipe, response, sizeof(response), &bytesWritten, &ov)) {
-            DWORD err = GetLastError();
-
-            if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
-                }
-                GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE);
-            }
-            // else: best-effort; fall through to disconnect
-        }
-
-        FlushFileBuffers(hPipe);
-        DisconnectNamedPipe(hPipe);
-
-cleanup_pipe:
-        //
-        // Worker is the sole owner of hPipe. Clear the published pointer
-        // and close it here so the stop routine never races with us.
-        //
-        InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
-            NULL
-        );
-
-        if (hPipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(hPipe);
-        }
-        hPipe = INVALID_HANDLE_VALUE;
     }
 
+    AmtPtpCloseControlPanelPipe(devCtx, &hPipe);
+
+    if (actuateTimer != NULL) {
+        CloseHandle(actuateTimer);
+    }
     CloseHandle(ioEvent);
     if (pipeSecurity.lpSecurityDescriptor != NULL) {
         LocalFree(pipeSecurity.lpSecurityDescriptor);
