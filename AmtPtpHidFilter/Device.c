@@ -14,6 +14,7 @@ PtpFilterEvtDeviceContextCleanup(
 {
 	WDFDRIVER driver;
 	PDRIVER_CONTEXT driverContext;
+	WDFDEVICE controlDevice = NULL;
 	
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Cleanup");
@@ -23,9 +24,17 @@ PtpFilterEvtDeviceContextCleanup(
 	// delete the control device
 	driver = WdfDeviceGetDriver((WDFDEVICE)DeviceObject);
 	driverContext = PtpFilterDriverGetContext(driver);
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
 	if (driverContext->CDFirstDevice == (WDFDEVICE)DeviceObject) {
-		PtpFilterDeleteControlDevice((WDFOBJECT)driver);
+		controlDevice = driverContext->ControlDevice;
+		driverContext->ControlDevice = NULL;
 		driverContext->CDFirstDevice = NULL;
+	}
+	WdfWaitLockRelease(driverContext->HapticLock);
+
+	if (controlDevice != NULL) {
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Control Device");
+		WdfObjectDelete(controlDevice);
 	}
 }
 
@@ -142,6 +151,7 @@ PtpFilterCreateDevice(
 	// Create the control device. Only the Control Panel talks to it, so a failure here
 	// is not fatal: the trackpad must keep working without the settings interface.
 	driverContext = PtpFilterDriverGetContext(Driver);
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
 	if (driverContext->CDFirstDevice == NULL && driverContext->ControlDevice == NULL) {
 		status = PtpFilterCreateControlDevice(Driver);
 		if (!NT_SUCCESS(status)) {
@@ -152,6 +162,7 @@ PtpFilterCreateDevice(
 			driverContext->CDFirstDevice = device;
 		}
 	}
+	WdfWaitLockRelease(driverContext->HapticLock);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);

@@ -81,13 +81,15 @@ PtpFilterEvtIoDeviceControl(
     switch (IoControlCode)
     {
     case IOCTL_PTPFILTER_RELOAD_SETTINGS:
-		if (driverContext->CDFirstDevice == NULL) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! CDFirstDevice == NULL");
-			status = STATUS_INVALID_DEVICE_STATE;
-		} else {
-			PtpFilterReadSettings(driverContext);
-			PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
-		}
+        PtpFilterReadSettings(driverContext);
+        WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+        if (driverContext->HapticTrackpad != NULL) {
+            status = PtpFilterSetHapticFeedback(driverContext->HapticTrackpad, driverContext->FeedbackClick, driverContext->FeedbackRelease);
+        } else {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
+            status = STATUS_DEVICE_NOT_CONNECTED;
+        }
+        WdfWaitLockRelease(driverContext->HapticLock);
         break;
 		
     case IOCTL_PTPFILTER_GET_BATTERY:
@@ -277,11 +279,16 @@ PtpFilterDeleteControlDevice(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext((WDFDRIVER)Context);
+    WDFDEVICE controlDevice;
 
-    if (driverContext->ControlDevice != NULL) {
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    controlDevice = driverContext->ControlDevice;
+    driverContext->ControlDevice = NULL;
+    WdfWaitLockRelease(driverContext->HapticLock);
+
+    if (controlDevice != NULL) {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Control Device");
-        WdfObjectDelete(driverContext->ControlDevice);
-        driverContext->ControlDevice = NULL;
+        WdfObjectDelete(controlDevice);
     }
 }
 
