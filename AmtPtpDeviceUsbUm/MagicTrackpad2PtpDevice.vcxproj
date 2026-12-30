@@ -47,6 +47,7 @@
     <ClInclude Include="include\DeviceFamily\Wellspring6.h" />
     <ClInclude Include="include\DeviceFamily\Wellspring7A.h" />
     <ClInclude Include="include\DeviceFamily\Wellspring8.h" />
+    <ClInclude Include="include\DeviceFamily\WellspringCommon.h" />
     <ClInclude Include="include\Driver.h" />
     <ClInclude Include="include\Hid.h" />
     <ClInclude Include="include\ModernTrace.h" />
