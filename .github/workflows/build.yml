@@ -81,6 +81,7 @@ jobs:
           mv disk1/*.cab result/
 
       - name: Generate SHA-256 Checksums
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         shell: bash
         run: |
           set -euo pipefail
@@ -101,6 +102,7 @@ jobs:
   release:
     name: Verify Artifacts and Attest Build Provenance
     needs: build
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     permissions:
       contents: read
       id-token: write
