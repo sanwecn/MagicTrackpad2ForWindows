@@ -338,11 +338,10 @@ AmtPtpControlPanelPipeThread(
             ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
             NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
 
-            if (NT_SUCCESS(st)) {
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
-                if (ReadSettingValue(L"ThreeFingerDrag", 0) == 0) {
-                    AmtPtpResetThreeFingerDrag(devCtx);
-                }
+            devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+            if (ReadSettingValue(L"ThreeFingerDrag", 0) == 0) {
+                devCtx->ThreeFingerDrag = FALSE;
+                AmtPtpResetThreeFingerDrag(devCtx);
             }
 
             response[0] = NT_SUCCESS(st)

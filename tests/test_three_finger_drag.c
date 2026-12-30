@@ -228,13 +228,20 @@ TestLiftDelayAndTimerRelease(void)
     assert(act.TimerAction == TFD_TIMER_START);
     assert(act.TimerDelayMs == 200);
 
-    // Timer fires at +300ms -> releases button cleanly
+    // Timer fires at +300ms -> transitions to IDLE and marks pending release until delivered
     assert(TfdOnTimeout(&state, 430, &act, &scanTime) == TFD_TRUE);
     assert(state.Phase == TFD_STATE_IDLE);
+    assert(TfdHasPendingRelease(&state) == TFD_TRUE);
     assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
     assert(act.Report.IsButtonClicked == 0);
     assert(act.Report.ContactCount == 0);
     assert(scanTime == 1310);
+
+    // Driver consumes pending release once a HID read request is retrieved
+    scanTime = 0;
+    assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
+    assert(scanTime == 1310);
+    assert(TfdHasPendingRelease(&state) == TFD_FALSE);
 }
 
 static void
@@ -462,6 +469,433 @@ TestDisableMidDrag(void)
     assert(act.ReportAction == TFD_ACTION_PASSTHROUGH);
 }
 
+// Simulated driver queue + report log mirroring both AmtPtpHidFilter (HidReadQueue)
+// and AmtPtpDeviceUsbUm (InputQueue).
+typedef struct _SIM_REPORT {
+    TFD_U16 ScanTime;
+    TFD_U8  IsButtonClicked;
+    TFD_U8  ContactCount;
+    TFD_U16 FirstX;
+    TFD_U16 FirstY;
+    TFD_U8  FirstTip;
+} SIM_REPORT;
+
+typedef struct _SIM_DRIVER {
+    TFD_STATE  State;
+    int        QueuedReads;
+    int        FailNextComplete;
+    int        DeliveredCount;
+    SIM_REPORT Delivered[32];
+} SIM_DRIVER;
+
+static void
+SimInit(SIM_DRIVER* drv)
+{
+    memset(drv, 0, sizeof(*drv));
+    TfdInit(&drv->State);
+}
+
+static TFD_BOOL
+SimCompleteButtonUp(SIM_DRIVER* drv, TFD_U16 scanTime)
+{
+    SIM_REPORT* r;
+    if (drv->FailNextComplete) {
+        drv->FailNextComplete = 0;
+        return TFD_FALSE;
+    }
+    assert(drv->DeliveredCount < 32);
+    r = &drv->Delivered[drv->DeliveredCount++];
+    memset(r, 0, sizeof(*r));
+    r->ScanTime = scanTime;
+    r->IsButtonClicked = 0;
+    r->ContactCount = 0;
+    return TFD_TRUE;
+}
+
+static void
+SimTryDeliverPendingRelease(SIM_DRIVER* drv)
+{
+    TFD_U16 scanTime = 0;
+    TFD_BOOL haveRequest = TFD_FALSE;
+
+    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
+        drv->QueuedReads--;
+        TfdConsumePendingRelease(&drv->State, &scanTime);
+        haveRequest = TFD_TRUE;
+    }
+
+    if (haveRequest) {
+        if (!SimCompleteButtonUp(drv, scanTime)) {
+            TfdRequeuePendingRelease(&drv->State, scanTime);
+        }
+    }
+}
+
+static void
+SimEnqueueHidRead(SIM_DRIVER* drv)
+{
+    drv->QueuedReads++;
+    SimTryDeliverPendingRelease(drv);
+}
+
+static void
+SimTimerFire(SIM_DRIVER* drv, TFD_U64 nowMs)
+{
+    TFD_ACTION act;
+    TFD_U16 scanTime = 0;
+    TFD_BOOL haveRequest = TFD_FALSE;
+
+    TfdOnTimeout(&drv->State, nowMs, &act, &scanTime);
+    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
+        drv->QueuedReads--;
+        TfdConsumePendingRelease(&drv->State, &scanTime);
+        haveRequest = TFD_TRUE;
+    }
+
+    if (haveRequest) {
+        if (!SimCompleteButtonUp(drv, scanTime)) {
+            TfdRequeuePendingRelease(&drv->State, scanTime);
+        }
+    }
+}
+
+static void
+SimReset(SIM_DRIVER* drv)
+{
+    TFD_U16 scanTime = 0;
+    TFD_BOOL haveRequest = TFD_FALSE;
+
+    TfdReset(&drv->State, &scanTime);
+    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
+        drv->QueuedReads--;
+        TfdConsumePendingRelease(&drv->State, &scanTime);
+        haveRequest = TFD_TRUE;
+    }
+
+    if (haveRequest) {
+        if (!SimCompleteButtonUp(drv, scanTime)) {
+            TfdRequeuePendingRelease(&drv->State, scanTime);
+        }
+    }
+}
+
+static TFD_BOOL
+SimHardwareFrame(SIM_DRIVER* drv, const TFD_CONFIG* cfg, const TFD_INPUT_FRAME* frame)
+{
+    TFD_ACTION act;
+    SIM_REPORT* r;
+
+    // Mirror driver: drain any pending release before taking a read for new contacts.
+    SimTryDeliverPendingRelease(drv);
+
+    if (drv->QueuedReads <= 0) {
+        return TFD_FALSE;
+    }
+    drv->QueuedReads--;
+
+    TfdProcessFrame(&drv->State, cfg, frame, &act);
+
+    assert(drv->DeliveredCount < 32);
+    r = &drv->Delivered[drv->DeliveredCount++];
+    memset(r, 0, sizeof(*r));
+    r->ScanTime = frame->ScanTime;
+
+    if (act.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+        r->IsButtonClicked = act.Report.IsButtonClicked;
+        r->ContactCount = act.Report.ContactCount;
+        if (act.Report.ContactCount > 0) {
+            r->FirstX = act.Report.Contact.X;
+            r->FirstY = act.Report.Contact.Y;
+            r->FirstTip = act.Report.Contact.TipSwitch;
+        }
+    } else {
+        r->IsButtonClicked = frame->PhysicalButton;
+        r->ContactCount = frame->ContactCount;
+        if (frame->ContactCount > 0) {
+            r->FirstX = frame->Contacts[0].X;
+            r->FirstY = frame->Contacts[0].Y;
+            r->FirstTip = frame->Contacts[0].TipSwitch;
+        }
+    }
+    return TFD_TRUE;
+}
+
+static void
+SimStartActiveDrag(SIM_DRIVER* drv, const TFD_CONFIG* cfg)
+{
+    TFD_INPUT_FRAME f;
+
+    SimEnqueueHidRead(drv);
+    f = MakeFrame(100, 1000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    assert(SimHardwareFrame(drv, cfg, &f) == TFD_TRUE);
+    assert(drv->State.Phase == TFD_STATE_ARMED);
+
+    SimEnqueueHidRead(drv);
+    f.NowMs = 110;
+    f.ScanTime = 1100;
+    f.Contacts[0].X += 100;
+    f.Contacts[1].X += 100;
+    f.Contacts[2].X += 100;
+    assert(SimHardwareFrame(drv, cfg, &f) == TFD_TRUE);
+    assert(drv->State.Phase == TFD_STATE_DRAGGING);
+    assert(drv->Delivered[drv->DeliveredCount - 1].IsButtonClicked == 1);
+}
+
+static void
+TestTimeoutWithNoQueuedRead(void)
+{
+    SIM_DRIVER drv;
+    TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+    TFD_INPUT_FRAME f;
+    int beforeCount;
+
+    SimInit(&drv);
+    SimStartActiveDrag(&drv, &cfg);
+
+    // Lift all 3 fingers -> LIFT_DELAY with button held down
+    SimEnqueueHidRead(&drv);
+    f = MakeFrame(130, 1300, 0, 0);
+    assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+    assert(drv.State.Phase == TFD_STATE_LIFT_DELAY);
+    assert(drv.Delivered[drv.DeliveredCount - 1].IsButtonClicked == 1);
+    assert(drv.QueuedReads == 0);
+
+    // Timer expires while HidReadQueue / InputQueue is empty!
+    beforeCount = drv.DeliveredCount;
+    SimTimerFire(&drv, 430);
+    assert(drv.State.Phase == TFD_STATE_IDLE);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+    assert(drv.DeliveredCount == beforeCount);
+
+    // Simulate a failed completion on the first read -> pending release must be requeued
+    drv.FailNextComplete = 1;
+    SimEnqueueHidRead(&drv);
+    assert(drv.QueuedReads == 0);
+    assert(drv.DeliveredCount == beforeCount);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+
+    // Next HID read arrives (with NO new hardware touch report) -> delivers button-up immediately!
+    SimEnqueueHidRead(&drv);
+    assert(drv.QueuedReads == 0);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+    assert(drv.DeliveredCount == beforeCount + 1);
+    assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+    assert(drv.Delivered[beforeCount].ContactCount == 0);
+    assert(drv.Delivered[beforeCount].ScanTime == 1310);
+}
+
+static void
+TestPendingReleaseOrderedAgainstNewContacts(void)
+{
+    // Subtest A: 2 queued reads when a new 1-finger contact arrives ->
+    // pending button-up is delivered first, then the new contact second.
+    {
+        SIM_DRIVER drv;
+        TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+
+        SimInit(&drv);
+        SimStartActiveDrag(&drv, &cfg);
+
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(130, 1300, 0, 0);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.State.Phase == TFD_STATE_LIFT_DELAY);
+
+        // Expire timer with empty queue
+        SimTimerFire(&drv, 430);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+
+        // Place 2 reads directly in queue and deliver a new 1-finger contact
+        beforeCount = drv.DeliveredCount;
+        drv.QueuedReads = 2;
+        f = MakeFrame(440, 4400, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2500, 1800, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 2);
+        // Report 0: clean button-up release
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ScanTime == 1310);
+        // Report 1: new 1-finger contact ordered strictly after the release
+        assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstTip == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstX == 2500);
+        assert(drv.Delivered[beforeCount + 1].FirstY == 1800);
+    }
+
+    // Subtest B: Racing new 3-finger contact or physical click entering TfdProcessFrame
+    // while PendingRelease is still set -> release is emitted first, never overtaken.
+    {
+        TFD_STATE state;
+        TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+        TFD_INPUT_FRAME f;
+        TFD_ACTION act;
+        TFD_U16 scanTime = 0;
+
+        TfdInit(&state);
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        f.NowMs = 110;
+        f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        f = MakeFrame(120, 1200, 0, 0);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(TfdOnTimeout(&state, 420, &act, &scanTime) == TFD_TRUE);
+        assert(TfdHasPendingRelease(&state) == TFD_TRUE);
+
+        // New 3-finger touch arrives directly in TfdProcessFrame before pending release consumed
+        f = MakeFrame(430, 4300, 0, 3);
+        f.Contacts[0] = MakeContact(4, 2000, 2000, 1, 1);
+        f.Contacts[1] = MakeContact(5, 2200, 2000, 1, 1);
+        f.Contacts[2] = MakeContact(6, 2400, 2000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        assert(state.Phase == TFD_STATE_IDLE);
+        assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+        assert(act.Report.IsButtonClicked == 0);
+        assert(act.Report.ContactCount == 0);
+
+        // Next 3-finger frame arms cleanly
+        f.NowMs = 440;
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_ARMED);
+
+        // Also test physical button press while PendingRelease is set
+        state.Phase = TFD_STATE_IDLE;
+        TfdRequeuePendingRelease(&state, 4410);
+        assert(TfdHasPendingRelease(&state) == TFD_TRUE);
+        f = MakeFrame(450, 4500, 1, 1);
+        f.Contacts[0] = MakeContact(7, 3000, 3000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+        assert(act.Report.IsButtonClicked == 0);
+        assert(act.Report.ContactCount == 0);
+    }
+}
+
+static void
+TestReconnectDuringActiveDrag(void)
+{
+    SIM_DRIVER drv;
+    TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+    TFD_INPUT_FRAME f;
+    int beforeCount;
+
+    SimInit(&drv);
+    SimStartActiveDrag(&drv, &cfg);
+    assert(drv.QueuedReads == 0);
+
+    // Disconnect / D0Exit during active drag with NO queued HID read
+    beforeCount = drv.DeliveredCount;
+    SimReset(&drv);
+    assert(drv.State.Phase == TFD_STATE_IDLE);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+    assert(drv.DeliveredCount == beforeCount);
+
+    // A second reset before reconnect must NOT drop the undelivered release
+    SimReset(&drv);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+    assert(drv.DeliveredCount == beforeCount);
+
+    // Reconnect: HIDCLASS queues the first read -> clean button-up delivered immediately!
+    SimEnqueueHidRead(&drv);
+    assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+    assert(drv.DeliveredCount == beforeCount + 1);
+    assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+    assert(drv.Delivered[beforeCount].ContactCount == 0);
+
+    // Subsequent single-finger contact after reconnect passes through normally
+    SimEnqueueHidRead(&drv);
+    f = MakeFrame(500, 5000, 0, 1);
+    f.Contacts[0] = MakeContact(2, 3000, 2000, 1, 1);
+    assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+    assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
+    assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+    assert(drv.Delivered[beforeCount + 1].FirstX == 3000);
+}
+
+static void
+TestDisableDuringActiveDragNoQueuedRead(void)
+{
+    // Subtest A: Disable via Control Panel reload (reset) with empty queue ->
+    // next HID read immediately delivers button-up even without a touch report.
+    {
+        SIM_DRIVER drv;
+        TFD_CONFIG cfgOn = MakeConfig(TFD_TRUE, 300);
+        int beforeCount;
+
+        SimInit(&drv);
+        SimStartActiveDrag(&drv, &cfgOn);
+        assert(drv.QueuedReads == 0);
+
+        beforeCount = drv.DeliveredCount;
+        SimReset(&drv);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Next HID read arrives -> delivers button-up immediately
+        SimEnqueueHidRead(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+    }
+
+    // Subtest B: Disable via reload with empty queue, then hardware frame arrives
+    // directly into TfdProcessFrame with Enabled == FALSE -> pending button-up is
+    // still emitted before passthrough resumes on the next frame.
+    {
+        TFD_STATE state;
+        TFD_CONFIG cfgOn = MakeConfig(TFD_TRUE, 300);
+        TFD_CONFIG cfgOff = MakeConfig(TFD_FALSE, 300);
+        TFD_INPUT_FRAME f;
+        TFD_ACTION act;
+        TFD_U16 scanTime = 0;
+
+        TfdInit(&state);
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        TfdProcessFrame(&state, &cfgOn, &f, &act);
+        f.NowMs = 110;
+        f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+        TfdProcessFrame(&state, &cfgOn, &f, &act);
+        assert(state.Phase == TFD_STATE_DRAGGING);
+
+        // Control Panel disables and resets while queue is empty
+        assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+        assert(TfdHasPendingRelease(&state) == TFD_TRUE);
+
+        // Next hardware frame arrives with Enabled == FALSE and 1 finger down
+        f = MakeFrame(120, 1200, 0, 1);
+        f.Contacts[0] = MakeContact(8, 2200, 1500, 1, 1);
+        TfdProcessFrame(&state, &cfgOff, &f, &act);
+        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+        assert(act.Report.IsButtonClicked == 0);
+        assert(act.Report.ContactCount == 0);
+
+        // Following frame passes through normally
+        f.NowMs = 130;
+        TfdProcessFrame(&state, &cfgOff, &f, &act);
+        assert(act.ReportAction == TFD_ACTION_PASSTHROUGH);
+    }
+}
+
 int
 main(void)
 {
@@ -473,6 +907,10 @@ main(void)
     TestImmediateReleaseTriggers();
     TestZeroDelayAndReset();
     TestDisableMidDrag();
+    TestTimeoutWithNoQueuedRead();
+    TestPendingReleaseOrderedAgainstNewContacts();
+    TestReconnectDuringActiveDrag();
+    TestDisableDuringActiveDragNoQueuedRead();
     printf("All three-finger drag state machine tests passed!\n");
     return 0;
 }

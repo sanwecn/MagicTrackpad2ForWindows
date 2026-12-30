@@ -132,6 +132,8 @@ typedef struct _TFD_STATE {
     TFD_U8             RetouchFingerCount;
     TFD_U32            ActiveReleaseDelayMs;
     TFD_U16            LastScanTime;
+    TFD_BOOL           PendingRelease;
+    TFD_U16            PendingReleaseScanTime;
     TFD_U8             PrevFingerCount;
     TFD_TRACKED_FINGER PrevFingers[TFD_MAX_CONTACTS];
 } TFD_STATE;
@@ -181,9 +183,50 @@ TfdInit(
     State->Phase = TFD_STATE_IDLE;
 }
 
-// Resets the state machine to IDLE (e.g., on D0Exit, disconnect, or malformed
-// input recovery). Returns TFD_TRUE if a synthetic left button was held down
-// and the caller should emit a clean button-up report.
+// Returns TFD_TRUE if a synthetic button-up release is pending delivery to HIDCLASS.
+TFD_INLINE TFD_BOOL
+TfdHasPendingRelease(
+    const TFD_STATE* State
+)
+{
+    return State->PendingRelease ? TFD_TRUE : TFD_FALSE;
+}
+
+// Consumes a pending synthetic button-up release once the caller has acquired a
+// HID read request to complete. Returns TFD_TRUE if a release was pending.
+TFD_INLINE TFD_BOOL
+TfdConsumePendingRelease(
+    TFD_STATE* State,
+    TFD_U16* OutScanTime
+)
+{
+    if (!State->PendingRelease) {
+        return TFD_FALSE;
+    }
+    State->PendingRelease = TFD_FALSE;
+    if (OutScanTime != 0) {
+        *OutScanTime = State->PendingReleaseScanTime;
+    }
+    return TFD_TRUE;
+}
+
+// Restores a pending release if completing the retrieved HID read request failed.
+TFD_INLINE void
+TfdRequeuePendingRelease(
+    TFD_STATE* State,
+    TFD_U16 ScanTime
+)
+{
+    if (State->Phase == TFD_STATE_IDLE) {
+        State->PendingRelease = TFD_TRUE;
+        State->PendingReleaseScanTime = ScanTime;
+    }
+}
+
+// Resets the state machine to IDLE (e.g., on D0Exit, disconnect, disable, or
+// malformed input recovery). If a synthetic left button was held down (or a
+// release was already pending), marks PendingRelease = TFD_TRUE so the release
+// is kept until a HID read request is available to deliver it.
 TFD_INLINE TFD_BOOL
 TfdReset(
     TFD_STATE* State,
@@ -192,13 +235,20 @@ TfdReset(
 {
     TFD_BOOL needButtonUp = (State->Phase == TFD_STATE_DRAGGING ||
                              State->Phase == TFD_STATE_LIFT_DELAY ||
-                             State->Phase == TFD_STATE_RETOUCH_PENDING)
+                             State->Phase == TFD_STATE_RETOUCH_PENDING ||
+                             State->PendingRelease)
                             ? TFD_TRUE : TFD_FALSE;
-    TFD_U16 scanTime = (TFD_U16)(State->LastScanTime + 10U);
+    TFD_U16 scanTime = State->PendingRelease
+                       ? State->PendingReleaseScanTime
+                       : (TFD_U16)(State->LastScanTime + 10U);
 
     TfdZeroMemory(State, (TFD_U32)sizeof(*State));
     State->Phase = TFD_STATE_IDLE;
     State->LastScanTime = scanTime;
+    if (needButtonUp) {
+        State->PendingRelease = TFD_TRUE;
+        State->PendingReleaseScanTime = scanTime;
+    }
 
     if (OutScanTime != 0) {
         *OutScanTime = scanTime;
@@ -320,6 +370,17 @@ TfdProcessFrame(
 
     State->LastScanTime = Input->ScanTime;
     releaseDelayMs = TfdClampReleaseDelay(Config->ReleaseDelayMs);
+
+    // If a button-up release is still pending delivery (e.g., timer expired or
+    // device reset/disabled while no HID read was queued), deliver it first so
+    // it is strictly ordered ahead of any new contacts or passthrough frames.
+    if (State->PendingRelease) {
+        State->PendingRelease = TFD_FALSE;
+        State->Phase = TFD_STATE_IDLE;
+        State->PrevFingerCount = 0;
+        TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+        return;
+    }
 
     // If feature is disabled, cleanly release any active drag and pass through.
     if (!Config->Enabled) {
@@ -606,8 +667,10 @@ TfdOnTimeout(
     State->Phase = TFD_STATE_IDLE;
     State->PrevFingerCount = 0;
     State->LastScanTime = (TFD_U16)(State->LastScanTime + 10U);
+    State->PendingRelease = TFD_TRUE;
+    State->PendingReleaseScanTime = State->LastScanTime;
     if (OutScanTime != 0) {
-        *OutScanTime = State->LastScanTime;
+        *OutScanTime = State->PendingReleaseScanTime;
     }
     TfdFillButtonUpAction(Action, TFD_TIMER_NONE);
     return TFD_TRUE;

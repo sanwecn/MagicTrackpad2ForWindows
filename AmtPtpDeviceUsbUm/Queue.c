@@ -287,6 +287,10 @@ AmtPtpDispatchReadReportRequests(
 		);
 	}
 
+	// If a synthetic three-finger drag button-up could not be delivered earlier
+	// because InputQueue was empty, deliver it immediately on this read.
+	AmtPtpTryDeliverPendingRelease(devContext);
+
 	if (NULL != Pending) {
 		*Pending = TRUE;
 	}

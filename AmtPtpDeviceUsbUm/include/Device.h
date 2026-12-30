@@ -199,6 +199,12 @@ AmtPtpResetThreeFingerDrag(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpTryDeliverPendingRelease(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
 ///
 /// HID sections
 ///
