@@ -53,7 +53,13 @@ namespace AmtPtpControlPanel.WinUI3
             // Strip +buildmetadata if present.
             int plusIndex = text.IndexOf('+');
             if (plusIndex >= 0)
+            {
+                string buildMeta = text.Substring(plusIndex + 1);
+                if (string.IsNullOrWhiteSpace(buildMeta))
+                    return false;
+
                 text = text.Substring(0, plusIndex);
+            }
 
             string? preRelease = null;
             int dashIndex = text.IndexOf('-');
@@ -61,7 +67,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 preRelease = text.Substring(dashIndex + 1);
                 text = text.Substring(0, dashIndex);
-                if (string.IsNullOrWhiteSpace(preRelease))
+                if (!IsValidPreRelease(preRelease))
                     return false;
             }
 
@@ -88,6 +94,33 @@ namespace AmtPtpControlPanel.WinUI3
         private static bool TryParseNonNegativeInt(string part, out int value)
         {
             return int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value >= 0;
+        }
+
+        private static bool IsValidPreRelease(string preRelease)
+        {
+            if (string.IsNullOrEmpty(preRelease))
+                return false;
+
+            string[] identifiers = preRelease.Split('.');
+            foreach (string id in identifiers)
+            {
+                if (string.IsNullOrEmpty(id))
+                    return false;
+
+                foreach (char ch in id)
+                {
+                    bool isAsciiLetterOrDigit =
+                        (ch >= '0' && ch <= '9') ||
+                        (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= 'a' && ch <= 'z') ||
+                        ch == '-';
+
+                    if (!isAsciiLetterOrDigit)
+                        return false;
+                }
+            }
+
+            return true;
         }
 
         public int CompareTo(SemVer other)
@@ -288,6 +321,7 @@ namespace AmtPtpControlPanel.WinUI3
         UpdateAvailable,
         Dismissed,
         DevBuildSkipped,
+        UnknownCurrentVersion,
         RateLimited,
         NetworkError,
         ParseError
@@ -322,8 +356,16 @@ namespace AmtPtpControlPanel.WinUI3
     /// </summary>
     public sealed class UpdateService
     {
+        public const string ExpectedRepositoryOwner = "vitoplantamura";
+        public const string ExpectedRepositoryName = "MagicTrackpad2ForWindows";
+
         public const string LatestReleaseApiUrl =
-            "https://api.github.com/repos/vitoplantamura/MagicTrackpad2ForWindows/releases/latest";
+            "https://api.github.com/repos/" + ExpectedRepositoryOwner + "/" + ExpectedRepositoryName + "/releases/latest";
+
+        private const string ExpectedReleasesPath =
+            "/" + ExpectedRepositoryOwner + "/" + ExpectedRepositoryName + "/releases";
+
+        private const string ExpectedReleasePathPrefix = ExpectedReleasesPath + "/";
 
         public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(5);
 
@@ -398,11 +440,17 @@ namespace AmtPtpControlPanel.WinUI3
             bool isStartupCheck,
             CancellationToken cancellationToken = default)
         {
-            bool hasCurrentSemVer = SemVer.TryParse(_currentVersion, out SemVer currentSemVer);
+            if (!SemVer.TryParse(_currentVersion, out SemVer currentSemVer))
+            {
+                return new UpdateCheckResult(
+                    UpdateCheckStatus.UnknownCurrentVersion,
+                    _currentVersion,
+                    errorMessage: $"Current version '{_currentVersion}' could not be parsed.");
+            }
 
             // Skip background update alerts for local 0.0.0-dev builds unless the user
             // explicitly clicks "Check for updates".
-            if (isStartupCheck && hasCurrentSemVer && currentSemVer.IsDevBuild)
+            if (isStartupCheck && currentSemVer.IsDevBuild)
             {
                 return new UpdateCheckResult(UpdateCheckStatus.DevBuildSkipped, _currentVersion);
             }
@@ -478,7 +526,7 @@ namespace AmtPtpControlPanel.WinUI3
                         errorMessage: "Release payload is missing a valid tag_name or html_url.");
                 }
 
-                bool isNewer = !hasCurrentSemVer || latest.Version > currentSemVer;
+                bool isNewer = latest.Version > currentSemVer;
                 if (!isNewer)
                 {
                     return new UpdateCheckResult(
@@ -563,8 +611,31 @@ namespace AmtPtpControlPanel.WinUI3
             if (string.IsNullOrWhiteSpace(url))
                 return false;
 
-            return Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) &&
-                   string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+            string trimmed = url.Trim();
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri))
+                return false;
+
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            if (!uri.IsDefaultPort || !string.IsNullOrEmpty(uri.UserInfo))
+                return false;
+
+            string unescapedUrl = Uri.UnescapeDataString(trimmed);
+            if (unescapedUrl.Contains("..", StringComparison.Ordinal) || unescapedUrl.Contains('\\'))
+                return false;
+
+            string path = uri.AbsolutePath;
+            if (string.Equals(path, ExpectedReleasesPath, StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (!path.StartsWith(ExpectedReleasePathPrefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            return true;
         }
 
         /// <summary>

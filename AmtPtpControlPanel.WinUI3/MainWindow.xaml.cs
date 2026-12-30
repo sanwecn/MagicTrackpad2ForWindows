@@ -488,6 +488,8 @@ namespace AmtPtpControlPanel.WinUI3
                         result.LatestRelease.TagName),
                 UpdateCheckStatus.UpToDate =>
                     T("About.UpToDate", "You're up to date."),
+                UpdateCheckStatus.UnknownCurrentVersion =>
+                    T("About.UnknownCurrentVersion", "Could not determine the current version."),
                 UpdateCheckStatus.RateLimited =>
                     T("About.ErrorRateLimited", "GitHub rate limit reached. Please try again later."),
                 _ =>

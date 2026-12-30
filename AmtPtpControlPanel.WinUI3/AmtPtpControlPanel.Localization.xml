@@ -68,6 +68,7 @@
     <String id="About.DownloadUpdate">Download update</String>
     <String id="About.ErrorOffline">Could not check for updates. Check your internet connection.</String>
     <String id="About.ErrorRateLimited">GitHub rate limit reached. Please try again later.</String>
+    <String id="About.UnknownCurrentVersion">Could not determine the current version.</String>
   </Language>
 
   <Language id="it">
@@ -138,6 +139,7 @@
     <String id="About.DownloadUpdate">Scarica aggiornamento</String>
     <String id="About.ErrorOffline">Impossibile controllare gli aggiornamenti. Verifica la connessione a Internet.</String>
     <String id="About.ErrorRateLimited">Limite di richieste GitHub raggiunto. Riprova più tardi.</String>
+    <String id="About.UnknownCurrentVersion">Impossibile determinare la versione corrente.</String>
   </Language>
 
   <Language id="es">
@@ -208,6 +210,7 @@
     <String id="About.DownloadUpdate">Descargar actualización</String>
     <String id="About.ErrorOffline">No se pudieron buscar actualizaciones. Comprueba tu conexión a Internet.</String>
     <String id="About.ErrorRateLimited">Se alcanzó el límite de solicitudes de GitHub. Inténtalo de nuevo más tarde.</String>
+    <String id="About.UnknownCurrentVersion">No se pudo determinar la versión actual.</String>
   </Language>
 
   <Language id="fr">
@@ -278,6 +281,7 @@
     <String id="About.DownloadUpdate">Télécharger la mise à jour</String>
     <String id="About.ErrorOffline">Impossible de rechercher les mises à jour. Vérifiez votre connexion Internet.</String>
     <String id="About.ErrorRateLimited">Limite de requêtes GitHub atteinte. Veuillez réessayer plus tard.</String>
+    <String id="About.UnknownCurrentVersion">Impossible de déterminer la version actuelle.</String>
   </Language>
 
   <Language id="de">
@@ -348,6 +352,7 @@
     <String id="About.DownloadUpdate">Update herunterladen</String>
     <String id="About.ErrorOffline">Suche nach Updates fehlgeschlagen. Prüfen Sie Ihre Internetverbindung.</String>
     <String id="About.ErrorRateLimited">GitHub-Anfragelimit erreicht. Bitte versuchen Sie es später erneut.</String>
+    <String id="About.UnknownCurrentVersion">Die aktuelle Version konnte nicht ermittelt werden.</String>
   </Language>
 
   <Language id="pt">
@@ -418,6 +423,7 @@
     <String id="About.DownloadUpdate">Baixar atualização</String>
     <String id="About.ErrorOffline">Não foi possível verificar atualizações. Verifique sua conexão com a Internet.</String>
     <String id="About.ErrorRateLimited">Limite de solicitações do GitHub atingido. Tente novamente mais tarde.</String>
+    <String id="About.UnknownCurrentVersion">Não foi possível determinar a versão atual.</String>
   </Language>
 
   <Language id="ru">
@@ -488,6 +494,7 @@
     <String id="About.DownloadUpdate">Скачать обновление</String>
     <String id="About.ErrorOffline">Не удалось проверить обновления. Проверьте подключение к Интернету.</String>
     <String id="About.ErrorRateLimited">Превышен лимит запросов GitHub. Попробуйте позже.</String>
+    <String id="About.UnknownCurrentVersion">Не удалось определить текущую версию.</String>
   </Language>
 
   <Language id="zh">
@@ -558,6 +565,7 @@
     <String id="About.DownloadUpdate">下载更新</String>
     <String id="About.ErrorOffline">无法检查更新。请检查您的网络连接。</String>
     <String id="About.ErrorRateLimited">已达到 GitHub 请求速率限制，请稍后再试。</String>
+    <String id="About.UnknownCurrentVersion">无法确定当前版本。</String>
   </Language>
 
   <Language id="ja">
@@ -628,6 +636,7 @@
     <String id="About.DownloadUpdate">更新をダウンロード</String>
     <String id="About.ErrorOffline">更新を確認できませんでした。インターネット接続を確認してください。</String>
     <String id="About.ErrorRateLimited">GitHub のレート制限に達しました。しばらくしてから再試行してください。</String>
+    <String id="About.UnknownCurrentVersion">現在のバージョンを判別できませんでした。</String>
   </Language>
 
   <Language id="ko">
@@ -698,5 +707,6 @@
     <String id="About.DownloadUpdate">업데이트 다운로드</String>
     <String id="About.ErrorOffline">업데이트를 확인할 수 없습니다. 인터넷 연결을 확인하세요.</String>
     <String id="About.ErrorRateLimited">GitHub 요청 한도에 도달했습니다. 나중에 다시 시도하세요.</String>
+    <String id="About.UnknownCurrentVersion">현재 버전을 확인할 수 없습니다.</String>
   </Language>
 </Localization>

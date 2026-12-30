@@ -76,8 +76,12 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         [InlineData("")]
         [InlineData("   ")]
         [InlineData("v2")]
+        [InlineData("vv2.3.0")]
         [InlineData("not-a-version")]
         [InlineData("1.2.3-")]
+        [InlineData("1.2.3+")]
+        [InlineData("1.2.3-beta..1")]
+        [InlineData("1.2.3-beta 1")]
         [InlineData("1.2.3.4.5")]
         public void SemVer_TryParse_RejectsInvalidTags(string input)
         {
@@ -124,14 +128,88 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
         [Theory]
         [InlineData("""{"tag_name":"v2.3.1","html_url":"javascript:alert(1)"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"http://example.com/release"}""")]
-        [InlineData("""{"tag_name":"invalid","html_url":"https://github.com/org/repo/releases/tag/v1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"http://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://evil.example.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/other-owner/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/OtherRepo/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/issues/1"}""")]
+        [InlineData("""{"tag_name":"invalid","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
         [InlineData("""{"tag_name":"v2.3.1"}""")]
         [InlineData("{not valid json")]
         public void TryParseReleaseJson_RejectsMalformedOrUnsafePayloads(string payload)
         {
             Assert.False(UpdateService.TryParseReleaseJson(payload, out ReleaseInfo? release));
             Assert.Null(release);
+        }
+
+        [Theory]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/latest")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases")]
+        public void IsSafeReleaseUrl_AcceptsExpectedGitHubRepositoryReleaseLinks(string url)
+        {
+            Assert.True(UpdateService.IsSafeReleaseUrl(url));
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   ")]
+        [InlineData("http://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://evil.example.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com.evil.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/other/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/OtherRepo/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows-fork/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/issues/1")]
+        [InlineData("https://github.com:8443/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://user:pass@github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/../../../other/repo")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/%2e%2e/other")]
+        public void IsSafeReleaseUrl_RejectsOffRepositoryAndUnsafeLinks(string? url)
+        {
+            Assert.False(UpdateService.IsSafeReleaseUrl(url));
+        }
+
+        [Theory]
+        [InlineData("not-a-version", true)]
+        [InlineData("not-a-version", false)]
+        [InlineData("1.2.3-beta..1", false)]
+        [InlineData("v2", true)]
+        public async Task CheckForUpdatesAsync_MalformedCurrentVersion_ReportsUnknownCurrentVersion(
+            string malformedCurrentVersion,
+            bool isStartupCheck)
+        {
+            StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(JsonResponse(
+                    HttpStatusCode.OK,
+                    """{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")));
+
+            using HttpClient client = new HttpClient(handler);
+            UpdateService service = new UpdateService(client, new InMemoryPreferences(), currentVersionOverride: malformedCurrentVersion);
+
+            UpdateCheckResult result = await service.CheckForUpdatesAsync(isStartupCheck);
+            Assert.Equal(UpdateCheckStatus.UnknownCurrentVersion, result.Status);
+            Assert.Equal(malformedCurrentVersion, result.CurrentVersion);
+            Assert.Null(result.LatestRelease);
+            Assert.False(string.IsNullOrWhiteSpace(result.ErrorMessage));
+            Assert.Equal(0, handler.CallCount);
+        }
+
+        [Fact]
+        public async Task CheckForUpdatesAsync_OffRepositoryReleaseUrl_ReturnsParseError()
+        {
+            StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(JsonResponse(
+                    HttpStatusCode.OK,
+                    """{"tag_name":"v2.3.1","html_url":"https://evil.example.com/releases/tag/v2.3.1"}""")));
+
+            using HttpClient client = new HttpClient(handler);
+            UpdateService service = new UpdateService(client, new InMemoryPreferences(), currentVersionOverride: "2.2.0");
+
+            UpdateCheckResult result = await service.CheckForUpdatesAsync(isStartupCheck: false);
+            Assert.Equal(UpdateCheckStatus.ParseError, result.Status);
+            Assert.Null(result.LatestRelease);
         }
 
         [Fact]
@@ -258,7 +336,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "About.UpdateBannerMessage",
                 "About.DownloadUpdate",
                 "About.ErrorOffline",
-                "About.ErrorRateLimited"
+                "About.ErrorRateLimited",
+                "About.UnknownCurrentVersion"
             };
 
             foreach (XElement lang in languages)
