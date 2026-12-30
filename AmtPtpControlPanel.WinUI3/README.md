@@ -74,6 +74,5 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 
 ## Notes
 
-- The original WinForms project is left untouched in `../AmtPtpControlPanel`.
 - Translations are embedded; to change them, edit
   `AmtPtpControlPanel.Localization.xml` and rebuild.

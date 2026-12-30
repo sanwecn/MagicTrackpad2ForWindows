@@ -7,7 +7,8 @@ echo   https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-w
 echo IMPORTANT: SDK and WDK are downloaded automatically with NuGet. However the "Windows Driver Kit"
 echo individual component is still required. To restore NuGet packages, please run this command:
 echo   NuGet.exe restore ..\AmtPtpHidFilter\packages.config -PackagesDirectory ..\packages\
-echo Also please make sure that the ".NET desktop development" workload is selected during install.
+echo Also please make sure that the ".NET desktop development" workload and the .NET 8 SDK are
+echo installed (required for publishing AmtPtpControlPanel.WinUI3).
 echo Then start this bat file from "x64 Native Tools Command Prompt for VS 2022".
 echo ------------------------------------------------------------------------------------------------
 
@@ -30,7 +31,10 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 msbuild ..\AmtPtpHidFilter\AmtPtpHidFilter.vcxproj /p:Configuration=Release /p:Platform=x64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-msbuild ..\AmtPtpControlPanel\AmtPtpControlPanel.csproj /p:Configuration=Release /p:Platform=AnyCPU
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 rmdir result /S /Q
@@ -39,7 +43,10 @@ mkdir result\AMD64
 mkdir result\ARM64
 copy AmtPtpDevice_AMD64.inf result\AMD64\AmtPtpDevice.inf
 copy AmtPtpDevice_ARM64.inf result\ARM64\AmtPtpDevice.inf
-copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-x64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-amd64.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-arm64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-arm64.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll result\ARM64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.sys result\AMD64
@@ -51,7 +58,10 @@ copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbU
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.pdb result\pdb\AMD64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release\AmtPtpHidFilter.pdb result\pdb\ARM64
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.exe
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-amd64.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-arm64.exe
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDeviceUsbUm.dll
