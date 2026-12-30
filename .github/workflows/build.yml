@@ -51,10 +51,28 @@ jobs:
           echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_x64.cab\n.Set DestinationDir=AMD64\nbuild\\AmtPtpDevice_AMD64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.pdb\n' > x64.ddf
           echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_arm64.cab\n.Set DestinationDir=ARM64\nbuild\\AmtPtpDevice_ARM64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.pdb\n' > arm64.ddf
           makecab -f x64.ddf && makecab -f arm64.ddf
-          mkdir result
+          mkdir -p result build/result/AMD64 build/result/ARM64
           cp AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-amd64.exe
           cp AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-arm64.exe
+          cp AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe build/result/AmtPtpControlPanel.WinUI3-amd64.exe
+          cp AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe build/result/AmtPtpControlPanel.WinUI3-arm64.exe
+          cp build/AmtPtpDevice_AMD64.inf build/result/AMD64/AmtPtpDevice.inf
+          cp AmtPtpDeviceUsbUm/build/AmtPtpDeviceUsbUm/x64/Release/AmtPtpDeviceUsbUm.dll build/result/AMD64/
+          cp AmtPtpHidFilter/build/AmtPtpHidFilter/x64/Release/AmtPtpHidFilter.sys build/result/AMD64/
+          cp build/AmtPtpDevice_ARM64.inf build/result/ARM64/AmtPtpDevice.inf
+          cp AmtPtpDeviceUsbUm/build/AmtPtpDeviceUsbUm/ARM64/Release/AmtPtpDeviceUsbUm.dll build/result/ARM64/
+          cp AmtPtpHidFilter/build/AmtPtpHidFilter/ARM64/Release/AmtPtpHidFilter.sys build/result/ARM64/
           mv disk1/*.cab result/
+
+      - name: Build Unified Installer
+        shell: bash
+        run: |
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ ! -f "$ISCC" ]; then
+            choco install innosetup -y
+          fi
+          (cd build && "$ISCC" /DSourceDir=result /DOutputDir=result /DOutputBaseFilename=MagicTrackpad2ForWindows-Setup MagicTrackpad2ForWindows.iss)
+          cp build/result/MagicTrackpad2ForWindows-Setup.exe result/
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4

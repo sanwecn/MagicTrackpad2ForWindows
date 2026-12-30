@@ -7,7 +7,8 @@ echo   https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-w
 echo IMPORTANT: SDK and WDK are downloaded automatically with NuGet. However the "Windows Driver Kit"
 echo individual component is still required. To restore NuGet packages, please run this command:
 echo   NuGet.exe restore ..\AmtPtpHidFilter\packages.config -PackagesDirectory ..\packages\
-echo Also please make sure that the ".NET desktop development" workload is selected during install.
+echo Also please make sure that the ".NET desktop development" workload, .NET 8 SDK, and
+echo Inno Setup 6 are installed.
 echo Then start this bat file from "x64 Native Tools Command Prompt for VS 2022".
 echo ------------------------------------------------------------------------------------------------
 
@@ -15,7 +16,11 @@ set /p "inf2catPath=Please enter the full path to the inf2cat.exe file (defaults
 if "%inf2catPath%"=="" set "inf2catPath=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x86\inf2cat.exe"
 if not exist "%inf2catPath%" exit /b 1
 
-set /p "sha1TpCp=Please enter the SHA1 Thumbprint for signing the Control Panel exe: "
+set /p "isccPath=Please enter the full path to the Inno Setup ISCC.exe file (defaults to C:\Program Files (x86)\Inno Setup 6\ISCC.exe): "
+if "%isccPath%"=="" set "isccPath=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+if not exist "%isccPath%" exit /b 1
+
+set /p "sha1TpCp=Please enter the SHA1 Thumbprint for signing the Control Panel and installer: "
 set /p "sha1TpDr=Please enter the SHA1 Thumbprint for signing the drivers: "
 
 msbuild ..\AmtPtpDeviceUsbUm\MagicTrackpad2PtpDevice.vcxproj /p:Configuration=Release /p:Platform=ARM64
@@ -30,16 +35,20 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 msbuild ..\AmtPtpHidFilter\AmtPtpHidFilter.vcxproj /p:Configuration=Release /p:Platform=x64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-msbuild ..\AmtPtpControlPanel\AmtPtpControlPanel.csproj /p:Configuration=Release /p:Platform=AnyCPU
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-rmdir result /S /Q
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+if exist result rmdir result /S /Q
 mkdir result
 mkdir result\AMD64
 mkdir result\ARM64
 copy AmtPtpDevice_AMD64.inf result\AMD64\AmtPtpDevice.inf
 copy AmtPtpDevice_ARM64.inf result\ARM64\AmtPtpDevice.inf
-copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-x64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-amd64.exe
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-arm64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-arm64.exe
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll result\ARM64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.sys result\AMD64
@@ -51,7 +60,10 @@ copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbU
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.pdb result\pdb\AMD64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release\AmtPtpHidFilter.pdb result\pdb\ARM64
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.exe
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-amd64.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-arm64.exe
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDeviceUsbUm.dll
@@ -76,6 +88,12 @@ signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com 
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\ARM64\AmtPtpDevice.cat
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+"%isccPath%" /DSourceDir=result /DOutputDir=result /DOutputBaseFilename=MagicTrackpad2ForWindows-Setup MagicTrackpad2ForWindows.iss
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\MagicTrackpad2ForWindows-Setup.exe
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo ---------

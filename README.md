@@ -14,17 +14,26 @@ The previous version of this project used a hack to install itself in the Driver
 
 ## Installation on Windows 11
 
-0) Uninstall any previous versions of this driver, imbushuo or `official 2021 Apple driver`. Personally I use [DriverStore Explorer](https://github.com/lostindark/DriverStoreExplorer) for that, alternatively you can use Windows Device Manager. Also, **it's especially important to uninstall `Magic Utilities` and `Trackpad++`** before continuing with the installation!
+1) Download and run the unified installer (`MagicTrackpad2ForWindows-Setup.exe`) from the [Releases](https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases) of this repo.
 
-1) Select your architecture (AMD64 or ARM64) and download the corresponding zip file from the [Releases](https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases) of this repo and unzip it.
+The installer automatically:
+- Detects your Windows version and CPU architecture (AMD64 or ARM64).
+- Checks for conflicting software (**Magic Utilities** and **Trackpad++**) and prompts you to uninstall them first.
+- Removes older `AmtPtpDevice`, imbushuo, or Apple trackpad driver entries from the Windows DriverStore before installing the new driver.
+- Installs the signed driver and the WinUI 3 Control Panel into `Program Files\MagicTrackpad2ForWindows` and creates a **Start Menu** shortcut.
+- Preserves and syncs your custom trackpad settings across driver upgrades automatically so USB and Bluetooth stay in sync without reopening the app.
 
-2) Right-click on the INF file and click "Install".
+2) Open **Magic Trackpad 2 Control Panel** from the Windows **Start Menu** (you can also pin it to Start or the Taskbar) to customize haptic feedback, palm rejection, and pointer precision.
+
+### Uninstalling
+
+Open **Windows Settings → Apps → Installed apps**, select **Magic Trackpad 2 for Windows**, and click **Uninstall**. This removes the WinUI 3 Control Panel files and Start Menu shortcut, and gives you the option to also remove the driver package from the Windows DriverStore.
 
 ### Note about Windows 10
 
-Windows 10 AMD64 is supported through a self-signed driver package.
+Windows 10 AMD64 is supported through the self-signed Windows 10 installer (`MagicTrackpad2ForWindows-Win10-AMD64-Setup.exe`). During setup on Windows 10 AMD64, the installer explains the self-signed driver requirement and asks for your explicit approval before adding `MagicTrackpad2ForWindows.cer` to `LocalMachine\TrustedPublisher` and `LocalMachine\Root`.
 
-Windows 10 ARM64 is not supported.
+Windows 10 ARM64 is not supported; the installer detects this at startup and exits without making any changes to your system.
 
 ## Credits
 
