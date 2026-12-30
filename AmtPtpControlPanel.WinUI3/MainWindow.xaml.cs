@@ -17,6 +17,7 @@ namespace AmtPtpControlPanel.WinUI3
     {
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
+        private bool _showingGitHubDialog;
         private bool _loadingSettings;
         private bool _showingResetDialog;
         private int _appliedAllowNonAdminAccess;
@@ -497,7 +498,7 @@ namespace AmtPtpControlPanel.WinUI3
             DispatcherQueue.TryEnqueue(RestyleNavIcons);
         }
 
-        private void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
+        private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
             if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
             {
@@ -505,11 +506,26 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
             }
 
-            if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem))
+            if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 
+            _showingGitHubDialog = true;
             try
             {
+                ContentDialog dialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = T("Message.OpenGitHubTitle", "Open project webpage"),
+                    Content = T("Message.OpenGitHubMessage", "This will open the project's GitHub page in your web browser."),
+                    PrimaryButtonText = T("Message.OK", "OK"),
+                    CloseButtonText = T("Message.Cancel", "Cancel"),
+                    DefaultButton = ContentDialogButton.Primary
+                };
+
+                ContentDialogResult result = await dialog.ShowAsync();
+                if (result != ContentDialogResult.Primary)
+                    return;
+
                 Process.Start(new ProcessStartInfo("https://github.com/vitoplantamura/MagicTrackpad2ForWindows")
                 {
                     UseShellExecute = true
@@ -518,6 +534,10 @@ namespace AmtPtpControlPanel.WinUI3
             catch
             {
                 // Opening the browser is best-effort only.
+            }
+            finally
+            {
+                _showingGitHubDialog = false;
             }
         }
 

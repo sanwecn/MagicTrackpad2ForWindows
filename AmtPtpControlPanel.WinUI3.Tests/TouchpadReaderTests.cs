@@ -27,6 +27,8 @@ static class TouchpadReaderTests
             VerifyFrameReuseAndZeroAllocations();
             VerifyOutOfBoundsDataIndexIgnored();
 
+            _passed += SettingsUiLogicTests.RunAll();
+
             Console.WriteLine($"ALL {_passed} TESTS PASSED.");
             return 0;
         }

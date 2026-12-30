@@ -40,6 +40,8 @@
     <String id="ctlLanguage">UI language</String>
     <String id="ctlLanguageDesc">Changes take effect immediately and are saved automatically.</String>
     <String id="Link.GitHub">Project on GitHub</String>
+    <String id="Message.OpenGitHubTitle">Open project webpage</String>
+    <String id="Message.OpenGitHubMessage">This will open the project's GitHub page in your web browser.</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Cancel</String>
     <String id="Message.Error">Error</String>
@@ -118,6 +120,8 @@
     <String id="ctlLanguage">Lingua interfaccia</String>
     <String id="ctlLanguageDesc">Le modifiche hanno effetto immediato e vengono salvate automaticamente.</String>
     <String id="Link.GitHub">Progetto su GitHub</String>
+    <String id="Message.OpenGitHubTitle">Apri la pagina web del progetto</String>
+    <String id="Message.OpenGitHubMessage">Verrà aperta nel browser la pagina GitHub del progetto.</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Annulla</String>
     <String id="Message.Error">Errore</String>
@@ -196,6 +200,8 @@
     <String id="ctlLanguage">Idioma de la interfaz</String>
     <String id="ctlLanguageDesc">Los cambios surten efecto de inmediato y se guardan automáticamente.</String>
     <String id="Link.GitHub">Proyecto en GitHub</String>
+    <String id="Message.OpenGitHubTitle">Abrir la página web del proyecto</String>
+    <String id="Message.OpenGitHubMessage">Se abrirá la página de GitHub del proyecto en el navegador.</String>
     <String id="Message.OK">Aceptar</String>
     <String id="Message.Cancel">Cancelar</String>
     <String id="Message.Error">Error</String>
@@ -274,6 +280,8 @@
     <String id="ctlLanguage">Langue de l'interface</String>
     <String id="ctlLanguageDesc">Les modifications prennent effet immédiatement et sont enregistrées automatiquement.</String>
     <String id="Link.GitHub">Projet sur GitHub</String>
+    <String id="Message.OpenGitHubTitle">Ouvrir la page web du projet</String>
+    <String id="Message.OpenGitHubMessage">La page GitHub du projet va s'ouvrir dans votre navigateur.</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Annuler</String>
     <String id="Message.Error">Erreur</String>
@@ -352,6 +360,8 @@
     <String id="ctlLanguage">Oberflächensprache</String>
     <String id="ctlLanguageDesc">Änderungen werden sofort wirksam und automatisch gespeichert.</String>
     <String id="Link.GitHub">Projekt auf GitHub</String>
+    <String id="Message.OpenGitHubTitle">Projekt-Webseite öffnen</String>
+    <String id="Message.OpenGitHubMessage">Die GitHub-Seite des Projekts wird in Ihrem Browser geöffnet.</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Abbrechen</String>
     <String id="Message.Error">Fehler</String>
@@ -430,6 +440,8 @@
     <String id="ctlLanguage">Idioma da interface</String>
     <String id="ctlLanguageDesc">As alterações entram em vigor imediatamente e são salvas automaticamente.</String>
     <String id="Link.GitHub">Projeto no GitHub</String>
+    <String id="Message.OpenGitHubTitle">Abrir página web do projeto</String>
+    <String id="Message.OpenGitHubMessage">A página do projeto no GitHub será aberta no navegador.</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Cancelar</String>
     <String id="Message.Error">Erro</String>
@@ -508,6 +520,8 @@
     <String id="ctlLanguage">Язык интерфейса</String>
     <String id="ctlLanguageDesc">Изменения вступают в силу немедленно и сохраняются автоматически.</String>
     <String id="Link.GitHub">Проект на GitHub</String>
+    <String id="Message.OpenGitHubTitle">Открыть веб-страницу проекта</String>
+    <String id="Message.OpenGitHubMessage">Страница проекта на GitHub откроется в браузере.</String>
     <String id="Message.OK">ОК</String>
     <String id="Message.Cancel">Отмена</String>
     <String id="Message.Error">Ошибка</String>
@@ -586,6 +600,8 @@
     <String id="ctlLanguage">界面语言</String>
     <String id="ctlLanguageDesc">更改会立即生效并自动保存。</String>
     <String id="Link.GitHub">GitHub 上的项目</String>
+    <String id="Message.OpenGitHubTitle">打开项目网页</String>
+    <String id="Message.OpenGitHubMessage">将在浏览器中打开项目的 GitHub 页面。</String>
     <String id="Message.OK">确定</String>
     <String id="Message.Cancel">取消</String>
     <String id="Message.Error">错误</String>
@@ -664,6 +680,8 @@
     <String id="ctlLanguage">UI の言語</String>
     <String id="ctlLanguageDesc">変更はすぐに反映され、自動的に保存されます。</String>
     <String id="Link.GitHub">GitHub のプロジェクト</String>
+    <String id="Message.OpenGitHubTitle">プロジェクトの Web ページを開く</String>
+    <String id="Message.OpenGitHubMessage">ブラウザーでプロジェクトの GitHub ページを開きます。</String>
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">キャンセル</String>
     <String id="Message.Error">エラー</String>
@@ -742,6 +760,8 @@
     <String id="ctlLanguage">UI 언어</String>
     <String id="ctlLanguageDesc">변경 사항이 즉시 적용되며 자동으로 저장됩니다.</String>
     <String id="Link.GitHub">GitHub 프로젝트</String>
+    <String id="Message.OpenGitHubTitle">프로젝트 웹 페이지 열기</String>
+    <String id="Message.OpenGitHubMessage">브라우저에서 프로젝트의 GitHub 페이지를 엽니다.</String>
     <String id="Message.OK">확인</String>
     <String id="Message.Cancel">취소</String>
     <String id="Message.Error">오류</String>
