@@ -45,19 +45,30 @@ namespace AmtPtpControlPanel.WinUI3
     }
 
     /// <summary>
-    /// Strictly validates hardware IDs and instance IDs against Apple Magic Trackpad 2
-    /// identifiers (VID_05AC or VID_004C with PID_0265) so unrelated devices are never touched.
+    /// Strictly validates hardware IDs and instance IDs against the exact supported Apple Magic Trackpad 2
+    /// interface and HID collection IDs from AmtPtpDevice_AMD64.inf / AmtPtpDevice_ARM64.inf
+    /// (Lightning PID 0265 and USB-C PID 0324) so composite siblings and unrelated devices are never touched.
     /// </summary>
     public static class PnpHardwareIdMatcher
     {
-        // Matches USB format (VID_05AC, VID_004C) and Bluetooth HID format (VID&0001004C, VID&0002004C).
-        private static readonly Regex AppleVidRegex = new Regex(
-            @"VID(?:_|&(?:[0-9A-F]{4})?)(?:05AC|004C)(?![0-9A-F])",
+        public static readonly IReadOnlyList<string> SupportedHardwareIds = new[]
+        {
+            @"USB\VID_05AC&PID_0265&MI_01",
+            @"USB\VID_05AC&PID_0324&MI_01",
+            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01",
+            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01"
+        };
+
+        // Exact supported USB Precision Touchpad interface (MI_01) for Lightning (0265) and USB-C (0324).
+        // Accepts optional &REV_xxxx revision segment and optional \<instance> suffix on PnP instance IDs.
+        private static readonly Regex SupportedUsbInterfaceRegex = new Regex(
+            @"^USB\\VID_05AC&PID_(?:0265|0324)(?:&REV_[0-9A-F]{4})?&MI_01(?:\\[^\\]+)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        // Strictly matches Magic Trackpad 2 PID 0265 (PID_0265 or PID&0265).
-        private static readonly Regex MagicTrackpad2PidRegex = new Regex(
-            @"PID(?:_|&)0265(?![0-9A-F])",
+        // Exact supported Bluetooth HID filter collection (Col01) for Lightning (0265) and USB-C (0324).
+        // Excludes Col02 (AmtPtpHidFilter_NullDevice), BTHENUM parent nodes, and unrelated HID devices.
+        private static readonly Regex SupportedBtCollectionRegex = new Regex(
+            @"^HID\\\{00001124-0000-1000-8000-00805F9B34FB\}_VID&0001004C_PID&(?:0265|0324)(?:&REV_[0-9A-F]{4})?&COL01(?:\\[^\\]+)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static bool IsVerifiedMagicTrackpad2(string? instanceId, IEnumerable<string>? hardwareIds)
@@ -82,7 +93,9 @@ namespace AmtPtpControlPanel.WinUI3
             if (string.IsNullOrWhiteSpace(id))
                 return false;
 
-            return AppleVidRegex.IsMatch(id) && MagicTrackpad2PidRegex.IsMatch(id);
+            string trimmed = id.Trim();
+            return SupportedUsbInterfaceRegex.IsMatch(trimmed) ||
+                   SupportedBtCollectionRegex.IsMatch(trimmed);
         }
 
         public static string InferTransport(string? instanceId, IEnumerable<string>? hardwareIds)
@@ -96,15 +109,22 @@ namespace AmtPtpControlPanel.WinUI3
                 if (string.IsNullOrWhiteSpace(id))
                     continue;
 
-                if (id.Contains("004C", StringComparison.OrdinalIgnoreCase) ||
-                    id.StartsWith("BTHENUM\\", StringComparison.OrdinalIgnoreCase) ||
-                    id.Contains("{00001124-0000-1000-8000-00805F9B34FB}", StringComparison.OrdinalIgnoreCase))
+                string trimmed = id.Trim();
+                if (SupportedBtCollectionRegex.IsMatch(trimmed))
+                    return "Bluetooth";
+
+                if (SupportedUsbInterfaceRegex.IsMatch(trimmed))
+                    return "USB";
+
+                if (trimmed.Contains("004C", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("BTHENUM\\", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.Contains("{00001124-0000-1000-8000-00805F9B34FB}", StringComparison.OrdinalIgnoreCase))
                 {
                     return "Bluetooth";
                 }
 
-                if (id.Contains("05AC", StringComparison.OrdinalIgnoreCase) ||
-                    id.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
+                if (trimmed.Contains("05AC", StringComparison.OrdinalIgnoreCase) ||
+                    trimmed.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase))
                 {
                     return "USB";
                 }
@@ -114,44 +134,48 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         /// <summary>
-        /// Selects the minimal set of present, verified Magic Trackpad 2 device instances to restart
-        /// (preferring USB parent nodes over child HID nodes and skipping Col02 null devices when Col01 is present).
+        /// Selects the deduplicated set of present, exact-function Magic Trackpad 2 device instances
+        /// (USB MI_01 and Bluetooth Col01 for PID 0265 and PID 0324) eligible for restart.
         /// </summary>
         public static IReadOnlyList<PnpDeviceInfo> SelectRestartTargets(IEnumerable<PnpDeviceInfo> devices)
         {
-            List<PnpDeviceInfo> verifiedPresent = devices
-                .Where(d => d.IsPresent && IsVerifiedMagicTrackpad2(d.InstanceId, d.HardwareIds))
-                .ToList();
-
-            bool hasUsbParent = verifiedPresent.Any(d =>
-                d.InstanceId.StartsWith("USB\\", StringComparison.OrdinalIgnoreCase));
-
-            bool hasBtCol01 = verifiedPresent.Any(d =>
-                string.Equals(d.Transport, "Bluetooth", StringComparison.OrdinalIgnoreCase) &&
-                d.InstanceId.Contains("COL01", StringComparison.OrdinalIgnoreCase));
-
             List<PnpDeviceInfo> targets = new List<PnpDeviceInfo>();
-            foreach (PnpDeviceInfo device in verifiedPresent)
-            {
-                if (hasUsbParent &&
-                    string.Equals(device.Transport, "USB", StringComparison.OrdinalIgnoreCase) &&
-                    device.InstanceId.StartsWith("HID\\", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+            HashSet<string> seenInstanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                if (hasBtCol01 &&
-                    string.Equals(device.Transport, "Bluetooth", StringComparison.OrdinalIgnoreCase) &&
-                    device.InstanceId.Contains("COL02", StringComparison.OrdinalIgnoreCase) &&
-                    string.IsNullOrEmpty(device.Service))
-                {
+            foreach (PnpDeviceInfo device in devices)
+            {
+                if (!device.IsPresent)
                     continue;
-                }
+
+                if (!IsVerifiedMagicTrackpad2(device.InstanceId, device.HardwareIds))
+                    continue;
+
+                if (!string.IsNullOrWhiteSpace(device.InstanceId) && !seenInstanceIds.Add(device.InstanceId))
+                    continue;
 
                 targets.Add(device);
             }
 
             return targets;
+        }
+
+        public static string FormatRestartTargetLine(PnpDeviceInfo target)
+        {
+            string name = string.IsNullOrWhiteSpace(target.FriendlyName)
+                ? "Apple Magic Trackpad 2"
+                : target.FriendlyName;
+            string serviceSuffix = string.IsNullOrWhiteSpace(target.Service)
+                ? ""
+                : $" ({target.Service})";
+            return $"• [{target.Transport}] {name}{serviceSuffix}\n  {target.InstanceId}";
+        }
+
+        public static string FormatRestartTargetsPreview(IReadOnlyList<PnpDeviceInfo> targets)
+        {
+            if (targets.Count == 0)
+                return "";
+
+            return string.Join("\n", targets.Select(FormatRestartTargetLine));
         }
     }
 
@@ -319,12 +343,28 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             IReadOnlyList<PnpDeviceInfo> devices = await EnumerateTrackpadDevicesAsync(cancellationToken);
-            IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(devices);
+            return await RestartTrackpadDriversAsync(devices, timeout, restartExecutor: null, cancellationToken);
+        }
+
+        public static async Task<PnpRestartResult> RestartTrackpadDriversAsync(
+            IReadOnlyList<PnpDeviceInfo> candidateDevices,
+            TimeSpan timeout,
+            Func<PnpDeviceInfo, PnpDeviceRestartOutcome>? restartExecutor = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (restartExecutor == null && !OperatingSystem.IsWindows())
+            {
+                return new PnpRestartResult();
+            }
+
+            IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(candidateDevices);
 
             if (targets.Count == 0)
             {
                 return new PnpRestartResult();
             }
+
+            Func<PnpDeviceInfo, PnpDeviceRestartOutcome> executor = restartExecutor ?? RestartSingleDevice;
 
             using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeout);
@@ -361,7 +401,7 @@ namespace AmtPtpControlPanel.WinUI3
                     continue;
                 }
 
-                Task<PnpDeviceRestartOutcome> restartTask = Task.Run(() => RestartSingleDevice(target));
+                Task<PnpDeviceRestartOutcome> restartTask = Task.Run(() => executor(target));
                 Task delayTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
                 Task completed = await Task.WhenAny(restartTask, delayTask);
 
@@ -455,8 +495,9 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                // Fast pre-filter: only inspect devices whose instance ID mentions PID 0265 or Apple VID.
+                // Fast pre-filter: only inspect devices whose instance ID mentions supported PIDs (0265/0324) or Apple VID.
                 if (!instanceId.Contains("0265", StringComparison.OrdinalIgnoreCase) &&
+                    !instanceId.Contains("0324", StringComparison.OrdinalIgnoreCase) &&
                     !instanceId.Contains("05AC", StringComparison.OrdinalIgnoreCase) &&
                     !instanceId.Contains("004C", StringComparison.OrdinalIgnoreCase))
                 {

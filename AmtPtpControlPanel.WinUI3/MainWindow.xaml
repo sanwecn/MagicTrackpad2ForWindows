@@ -633,8 +633,31 @@
                                             x:Name="DiagnosticsRecoveryDescription"
                                             Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                             Style="{StaticResource BodyTextBlockStyle}"
-                                            Text="Restart matched Apple Magic Trackpad 2 USB and Bluetooth PnP driver instances (VID_05AC / VID_004C, PID_0265) and re-check trackpad connectivity."
+                                            Text="Restart matched Apple Magic Trackpad 2 USB (MI_01) and Bluetooth (Col01) PnP driver instances (PID_0265 / PID_0324) and re-check trackpad connectivity."
                                             TextWrapping="Wrap" />
+
+                                        <Border
+                                            x:Name="RestartTargetsContainer"
+                                            Padding="12"
+                                            CornerRadius="6"
+                                            BorderThickness="1"
+                                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                            Background="{ThemeResource LayerFillColorDefaultBrush}">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock
+                                                    x:Name="RestartTargetsTitle"
+                                                    FontWeight="SemiBold"
+                                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                                    Text="Target device(s) to restart:" />
+                                                <TextBlock
+                                                    x:Name="RestartTargetsPreviewText"
+                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                                    Text="No present supported Magic Trackpad 2 target detected."
+                                                    TextWrapping="Wrap"
+                                                    IsTextSelectionEnabled="True" />
+                                            </StackPanel>
+                                        </Border>
 
                                         <StackPanel Orientation="Horizontal" Spacing="12">
                                             <Button

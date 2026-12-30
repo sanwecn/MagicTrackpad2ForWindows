@@ -286,7 +286,8 @@ namespace AmtPtpControlPanel.WinUI3
             RefreshDiagnosticsButton.Content = T("Diagnostics.Refresh", "Refresh");
             DiagnosticsNoDevicesText.Text = T("Diagnostics.NoDevices", "No Apple Magic Trackpad 2 PnP device instances were detected.");
             DiagnosticsRecoveryTitle.Text = T("Diagnostics.RecoveryTitle", "Driver Recovery");
-            DiagnosticsRecoveryDescription.Text = T("Diagnostics.RecoveryDescription", "Restart matched Apple Magic Trackpad 2 USB and Bluetooth PnP driver instances (VID_05AC / VID_004C, PID_0265) and re-check trackpad connectivity.");
+            DiagnosticsRecoveryDescription.Text = T("Diagnostics.RecoveryDescription", "Restart matched Apple Magic Trackpad 2 USB (MI_01) and Bluetooth (Col01) PnP driver instances (PID_0265 / PID_0324) and re-check trackpad connectivity.");
+            RestartTargetsTitle.Text = T("Diagnostics.RestartTargetsTitle", "Target device(s) to restart:");
             RestartDriverButton.Content = T("Diagnostics.RestartDriver", "Restart Trackpad Driver");
             DiagnosticsExportTitle.Text = T("Diagnostics.ExportTitle", "Diagnostic Logs and Support");
             DiagnosticsExportDescription.Text = T("Diagnostics.ExportDescription", "Export a redacted diagnostic ZIP (device status, driver versions, settings, System event excerpts, and setupapi.dev.log excerpts) or copy a plain-text summary for GitHub issues.");
@@ -736,6 +737,7 @@ namespace AmtPtpControlPanel.WinUI3
         private void RenderDiagnosticsDevices(IReadOnlyList<PnpDeviceInfo> devices)
         {
             DiagnosticsDeviceListPanel.Children.Clear();
+            RenderRestartTargetsPreview(devices);
 
             if (devices.Count == 0)
             {
@@ -812,6 +814,18 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        private void RenderRestartTargetsPreview(IReadOnlyList<PnpDeviceInfo> devices)
+        {
+            IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(devices);
+            if (targets.Count == 0)
+            {
+                RestartTargetsPreviewText.Text = T("Diagnostics.RestartTargetsNone", "No present supported Magic Trackpad 2 target detected.");
+                return;
+            }
+
+            RestartTargetsPreviewText.Text = PnpHardwareIdMatcher.FormatRestartTargetsPreview(targets);
+        }
+
         private static T? TryGetResource<T>(string key) where T : class
         {
             if (Application.Current?.Resources != null &&
@@ -839,9 +853,59 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Starting PnP driver restart...");
+                IReadOnlyList<PnpDeviceInfo> currentDevices = await PnpDeviceService.EnumerateTrackpadDevicesAsync();
+                _lastPnpDevices = currentDevices;
+                RenderDiagnosticsDevices(_lastPnpDevices);
 
-                PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(DriverRestartTimeout);
+                IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(currentDevices);
+                if (targets.Count == 0)
+                {
+                    string msg = T("Diagnostics.RestartNoTargets", "No present Apple Magic Trackpad 2 PnP devices found to restart.");
+                    RestartDriverStatusText.Text = msg;
+                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                    return;
+                }
+
+                string targetsPreview = PnpHardwareIdMatcher.FormatRestartTargetsPreview(targets);
+                ContentDialog confirmDialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = T("Diagnostics.RestartConfirmTitle", "Restart Trackpad Driver"),
+                    Content = new TextBlock
+                    {
+                        Text = string.Format(
+                            T("Diagnostics.RestartConfirmMessage", "The following matched Magic Trackpad 2 driver instance(s) will be restarted:\n\n{0}\n\nContinue?"),
+                            targetsPreview),
+                        TextWrapping = TextWrapping.Wrap,
+                        IsTextSelectionEnabled = true
+                    },
+                    PrimaryButtonText = T("Diagnostics.RestartConfirmAction", "Restart"),
+                    CloseButtonText = T("Message.Cancel", "Cancel"),
+                    DefaultButton = ContentDialogButton.Close
+                };
+
+                RestartDriverProgressRing.IsActive = false;
+                RestartDriverProgressRing.Visibility = Visibility.Collapsed;
+
+                ContentDialogResult confirmResult = await confirmDialog.ShowAsync();
+                if (confirmResult != ContentDialogResult.Primary)
+                {
+                    RestartDriverStatusText.Visibility = Visibility.Collapsed;
+                    return;
+                }
+
+                RestartDriverProgressRing.IsActive = true;
+                RestartDriverProgressRing.Visibility = Visibility.Visible;
+                RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
+                RestartDriverStatusText.Visibility = Visibility.Visible;
+
+                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Starting PnP driver restart for {targets.Count} target(s)...");
+                foreach (PnpDeviceInfo target in targets)
+                {
+                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Target: [{target.Transport}] {target.InstanceId}");
+                }
+
+                PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(targets, DriverRestartTimeout);
 
                 if (result.MatchedCount == 0)
                 {

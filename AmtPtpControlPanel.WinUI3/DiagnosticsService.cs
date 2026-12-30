@@ -105,7 +105,9 @@ namespace AmtPtpControlPanel.WinUI3
             "VID&0002004C",
             "VID_004C",
             "PID_0265",
-            "PID&0265"
+            "PID&0265",
+            "PID_0324",
+            "PID&0324"
         };
 
         public static string ExtractFromFile(string path = DefaultSetupApiLogPath)
