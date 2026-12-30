@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DefineConstants>$(DefineConstants);SETTINGS_SERVICE_NO_WIN32_REGISTRY</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\AmtPtpControlPanel.WinUI3\SettingsService.cs" Link="SettingsService.cs" />
+    <Compile Include="..\AmtPtpControlPanel.WinUI3\DeviceInterop.cs" Link="DeviceInterop.cs" />
+  </ItemGroup>
+
+</Project>

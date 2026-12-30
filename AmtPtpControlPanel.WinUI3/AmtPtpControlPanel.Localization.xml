@@ -36,10 +36,21 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Cancel</String>
     <String id="Message.Error">Error</String>
+    <String id="Message.Warning">Warning</String>
     <String id="Message.NoDevice">No Magic Trackpad 2 connected via USB or Bluetooth found.</String>
     <String id="Message.PressureInvalid">Pressure must be greater than or equal to 0.</String>
     <String id="Message.SizeInvalid">Size must be greater than or equal to 0.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
+    <String id="Message.RegistryReadError">Error reading settings from the registry. Default values may be shown:
+{0}</String>
+    <String id="Message.RegistrySyncError">Error synchronizing USB and Bluetooth settings:
+{0}</String>
+    <String id="Message.SettingsConflict">USB and Bluetooth settings differ for: {0}. USB values are currently shown; click Apply to write the same settings to both drivers.</String>
+    <String id="Message.ApplyAfterLoadError">Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?</String>
+    <String id="Message.ReloadError">Failed to reload settings on the connected trackpad:
+{0}</String>
+    <String id="Message.ReloadAfterSaveError">Settings were saved, but reloading them on the connected trackpad failed:
+{0}</String>
     <String id="Battery.LastUpdated">Battery ({0}) --- LAST UPDATED: {1}</String>
     <String id="Section.LiveView">Live view</String>
     <String id="LiveView.Hint">Touch the trackpad</String>

@@ -336,13 +336,15 @@ AmtPtpControlPanelPipeThread(
         {
             ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
             ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-            NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+            NTSTATUS st;
 
-            if (NT_SUCCESS(st)) {
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
-            }
+            // Always reload non-haptic settings on the next input report, even if
+            // haptic feedback is unsupported or the haptic transfer fails.
+            devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
 
-            response[0] = NT_SUCCESS(st)
+            st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+
+            response[0] = (NT_SUCCESS(st) || st == STATUS_NOT_SUPPORTED)
                 ? CONTROLPANEL_STATUS_OK
                 : CONTROLPANEL_STATUS_FAIL;
             response[1] = 0;

@@ -1,4 +1,8 @@
+using System;
+using System.Collections.Generic;
+#if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
 using Microsoft.Win32;
+#endif
 
 namespace AmtPtpControlPanel.WinUI3
 {
@@ -21,21 +25,123 @@ namespace AmtPtpControlPanel.WinUI3
         public int AllowNonAdminAccess = 0;
     }
 
+    public sealed class SettingsLoadResult
+    {
+        public TrackpadSettings Settings { get; }
+        public IReadOnlyList<string> ConflictingKeys { get; }
+        public IReadOnlyList<string> Errors { get; }
+
+        public bool HasConflicts => ConflictingKeys.Count > 0;
+        public bool HasErrors => Errors.Count > 0;
+
+        public SettingsLoadResult(
+            TrackpadSettings settings,
+            IReadOnlyList<string> conflictingKeys,
+            IReadOnlyList<string> errors)
+        {
+            Settings = settings;
+            ConflictingKeys = conflictingKeys;
+            Errors = errors;
+        }
+    }
+
+    public sealed class SettingsSyncResult
+    {
+        public bool Changed { get; }
+        public IReadOnlyList<string> ConflictingKeys { get; }
+        public IReadOnlyList<string> Errors { get; }
+
+        public bool HasConflicts => ConflictingKeys.Count > 0;
+        public bool HasErrors => Errors.Count > 0;
+
+        public SettingsSyncResult(
+            bool changed,
+            IReadOnlyList<string> conflictingKeys,
+            IReadOnlyList<string> errors)
+        {
+            Changed = changed;
+            ConflictingKeys = conflictingKeys;
+            Errors = errors;
+        }
+    }
+
+    public interface ISettingsRegistryKey : IDisposable
+    {
+        object? GetValue(string name);
+        void SetValue(string name, int value);
+        void DeleteValue(string name);
+        ISettingsRegistryKey? OpenSubKey(string name, bool writable);
+        ISettingsRegistryKey CreateSubKey(string name, bool writable);
+        void DeleteSubKey(string name);
+    }
+
+    public interface ISettingsRegistry
+    {
+        ISettingsRegistryKey? OpenSubKey(string name, bool writable);
+    }
+
+#if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
+    internal sealed class WindowsSettingsRegistryKey : ISettingsRegistryKey
+    {
+        private readonly RegistryKey _key;
+
+        public WindowsSettingsRegistryKey(RegistryKey key)
+        {
+            _key = key;
+        }
+
+        public object? GetValue(string name) => _key.GetValue(name);
+
+        public void SetValue(string name, int value) => _key.SetValue(name, value);
+
+        public void DeleteValue(string name) => _key.DeleteValue(name, throwOnMissingValue: false);
+
+        public ISettingsRegistryKey? OpenSubKey(string name, bool writable)
+        {
+            RegistryKey? subKey = _key.OpenSubKey(name, writable);
+            return subKey != null ? new WindowsSettingsRegistryKey(subKey) : null;
+        }
+
+        public ISettingsRegistryKey CreateSubKey(string name, bool writable)
+        {
+            return new WindowsSettingsRegistryKey(_key.CreateSubKey(name, writable));
+        }
+
+        public void DeleteSubKey(string name) => _key.DeleteSubKey(name, throwOnMissingSubKey: false);
+
+        public void Dispose() => _key.Dispose();
+    }
+
+    internal sealed class WindowsSettingsRegistry : ISettingsRegistry
+    {
+        public static readonly WindowsSettingsRegistry LocalMachine = new WindowsSettingsRegistry();
+
+        public ISettingsRegistryKey? OpenSubKey(string name, bool writable)
+        {
+            RegistryKey? key = Registry.LocalMachine.OpenSubKey(name, writable);
+            return key != null ? new WindowsSettingsRegistryKey(key) : null;
+        }
+    }
+#endif
+
     public static class SettingsService
     {
-        private const string UmdfParametersPath =
-            @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\AmtPtpDeviceUsbUm\Parameters";
+        internal const string UmdfServiceName = "AmtPtpDeviceUsbUm";
+        internal const string FilterServiceName = "AmtPtpHidFilter";
 
-        private const string FilterParametersPath =
-            @"SYSTEM\CurrentControlSet\Services\AmtPtpHidFilter\Parameters";
-
-        private const string WudfServicesBase =
+        internal const string WudfServicesBase =
             @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services";
 
-        private const string SystemServicesBase =
+        internal const string SystemServicesBase =
             @"SYSTEM\CurrentControlSet\Services";
 
-        private static readonly string[] ValueNames =
+        internal const string UmdfParametersPath =
+            WudfServicesBase + @"\" + UmdfServiceName + @"\Parameters";
+
+        internal const string FilterParametersPath =
+            SystemServicesBase + @"\" + FilterServiceName + @"\Parameters";
+
+        internal static readonly string[] ValueNames =
         {
             "ButtonDisabled",
             "FeedbackClick",
@@ -49,135 +155,303 @@ namespace AmtPtpControlPanel.WinUI3
             "AllowNonAdminAccess",
         };
 
-        public static TrackpadSettings Load()
+#if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
+        public static SettingsLoadResult Load() => Load(WindowsSettingsRegistry.LocalMachine);
+
+        public static void Save(TrackpadSettings s) => Save(s, WindowsSettingsRegistry.LocalMachine);
+
+        public static SettingsSyncResult SyncMissingValues() => SyncMissingValues(WindowsSettingsRegistry.LocalMachine);
+#endif
+
+        public static SettingsLoadResult Load(ISettingsRegistry registry)
         {
             TrackpadSettings s = new TrackpadSettings();
+            List<string> conflictingKeys = new List<string>();
+            List<string> errors = new List<string>();
 
-            try
+            ISettingsRegistryKey? usb = TryOpenSubKey(registry, UmdfParametersPath, false, "USB", errors);
+            ISettingsRegistryKey? bt = TryOpenSubKey(registry, FilterParametersPath, false, "Bluetooth", errors);
+
+            using (usb)
+            using (bt)
             {
-                // The USB driver's key is read first, as before. Installing or updating the
-                // driver package recreates that key empty while the Bluetooth filter's key
-                // survives, so a value missing from it is taken from the Bluetooth key.
-                using (RegistryKey? usb = Registry.LocalMachine.OpenSubKey(UmdfParametersPath))
-                using (RegistryKey? bt = Registry.LocalMachine.OpenSubKey(FilterParametersPath))
+                int Get(string name, int fallback)
                 {
-                    int Get(string name, int fallback) => GetInt32(usb, name) ?? GetInt32(bt, name) ?? fallback;
+                    int? usbValue = TryGetInt32(usb, name, "USB", errors);
+                    int? btValue = TryGetInt32(bt, name, "Bluetooth", errors);
 
-                    s.ButtonDisabled = Get("ButtonDisabled", s.ButtonDisabled);
-                    s.FeedbackClick = Get("FeedbackClick", s.FeedbackClick);
-                    s.FeedbackRelease = Get("FeedbackRelease", s.FeedbackRelease);
-                    s.StopPressure = Get("StopPressure", s.StopPressure);
-                    s.StopSize = Get("StopSize", s.StopSize);
-                    s.IgnoreButtonFinger = Get("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    s.IgnoreNearFingers = Get("IgnoreNearFingers", s.IgnoreNearFingers);
-                    s.PalmRejection = Get("PalmRejection", s.PalmRejection);
-                    s.InvertMovement = Get("InvertMovement", s.InvertMovement);
-                    s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    if (usbValue.HasValue && btValue.HasValue && usbValue.Value != btValue.Value)
+                        conflictingKeys.Add(name);
+
+                    // The USB driver's key is preferred when both exist, while any value
+                    // missing from it is taken from the Bluetooth key.
+                    return usbValue ?? btValue ?? fallback;
                 }
-            }
-            catch
-            {
-                // Fall back to defaults if the driver parameters cannot be read.
+
+                s.ButtonDisabled = Get("ButtonDisabled", s.ButtonDisabled);
+                s.FeedbackClick = Get("FeedbackClick", s.FeedbackClick);
+                s.FeedbackRelease = Get("FeedbackRelease", s.FeedbackRelease);
+                s.StopPressure = Get("StopPressure", s.StopPressure);
+                s.StopSize = Get("StopSize", s.StopSize);
+                s.IgnoreButtonFinger = Get("IgnoreButtonFinger", s.IgnoreButtonFinger);
+                s.IgnoreNearFingers = Get("IgnoreNearFingers", s.IgnoreNearFingers);
+                s.PalmRejection = Get("PalmRejection", s.PalmRejection);
+                s.InvertMovement = Get("InvertMovement", s.InvertMovement);
+                s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
             }
 
-            return s;
+            return new SettingsLoadResult(s, conflictingKeys, errors);
         }
 
-        public static void Save(TrackpadSettings s)
+        public static void Save(TrackpadSettings s, ISettingsRegistry registry)
         {
-            Save(WudfServicesBase, "AmtPtpDeviceUsbUm", s);
-            Save(SystemServicesBase, "AmtPtpHidFilter", s);
+            using ISettingsRegistryKey? wudfServices = registry.OpenSubKey(WudfServicesBase, true);
+            using ISettingsRegistryKey? usbService = wudfServices?.OpenSubKey(UmdfServiceName, true);
+
+            using ISettingsRegistryKey? systemServices = registry.OpenSubKey(SystemServicesBase, true);
+            using ISettingsRegistryKey? btService = systemServices?.OpenSubKey(FilterServiceName, true);
+
+            if (usbService == null && btService == null)
+            {
+                throw new InvalidOperationException(
+                    "Neither the USB nor the Bluetooth trackpad driver service is installed.");
+            }
+
+            if (usbService != null && btService != null)
+            {
+                ParametersSnapshot usbSnapshot = CaptureSnapshot(usbService);
+                try
+                {
+                    WriteSettings(usbService, s);
+                }
+                catch
+                {
+                    RestoreSnapshot(usbService, usbSnapshot);
+                    throw;
+                }
+
+                ParametersSnapshot btSnapshot = CaptureSnapshot(btService);
+                try
+                {
+                    WriteSettings(btService, s);
+                }
+                catch
+                {
+                    RestoreSnapshot(btService, btSnapshot);
+                    RestoreSnapshot(usbService, usbSnapshot);
+                    throw;
+                }
+            }
+            else
+            {
+                ISettingsRegistryKey target = usbService ?? btService!;
+                ParametersSnapshot snapshot = CaptureSnapshot(target);
+                try
+                {
+                    WriteSettings(target, s);
+                }
+                catch
+                {
+                    RestoreSnapshot(target, snapshot);
+                    throw;
+                }
+            }
         }
 
         /// <summary>
         /// Copies every value that exists in only one of the two drivers' Parameters keys
         /// into the other one, so that USB and Bluetooth use the same settings again after
         /// a driver install has emptied the USB key. Values present in both keys are left
-        /// alone. Returns true if anything was written, so the caller can ask the drivers
-        /// to reload their settings.
+        /// alone and any differing values are reported in <see cref="SettingsSyncResult.ConflictingKeys"/>.
         /// </summary>
-        public static bool SyncMissingValues()
+        public static SettingsSyncResult SyncMissingValues(ISettingsRegistry registry)
         {
             bool changed = false;
+            List<string> conflictingKeys = new List<string>();
+            List<string> errors = new List<string>();
 
-            try
+            ISettingsRegistryKey? usb = TryOpenParametersForWriting(
+                registry, WudfServicesBase + @"\" + UmdfServiceName, "USB", errors);
+            ISettingsRegistryKey? bt = TryOpenParametersForWriting(
+                registry, SystemServicesBase + @"\" + FilterServiceName, "Bluetooth", errors);
+
+            using (usb)
+            using (bt)
             {
-                using (RegistryKey? usb = OpenParametersForWriting(WudfServicesBase + @"\AmtPtpDeviceUsbUm"))
-                using (RegistryKey? bt = OpenParametersForWriting(SystemServicesBase + @"\AmtPtpHidFilter"))
+                // Nothing to sync unless both drivers are installed.
+                if (usb == null || bt == null)
+                    return new SettingsSyncResult(false, conflictingKeys, errors);
+
+                foreach (string name in ValueNames)
                 {
-                    // Nothing to sync unless both drivers are installed.
-                    if (usb == null || bt == null)
-                        return false;
+                    int? usbValue = TryGetInt32(usb, name, "USB", errors);
+                    int? btValue = TryGetInt32(bt, name, "Bluetooth", errors);
 
-                    foreach (string name in ValueNames)
+                    if (usbValue == null && btValue != null)
                     {
-                        int? usbValue = GetInt32(usb, name);
-                        int? btValue = GetInt32(bt, name);
-
-                        if (usbValue == null && btValue != null)
-                        {
-                            usb.SetValue(name, btValue.Value);
+                        if (TrySetInt32(usb, name, btValue.Value, "USB", errors))
                             changed = true;
-                        }
-                        else if (btValue == null && usbValue != null)
-                        {
-                            bt.SetValue(name, usbValue.Value);
+                    }
+                    else if (btValue == null && usbValue != null)
+                    {
+                        if (TrySetInt32(bt, name, usbValue.Value, "Bluetooth", errors))
                             changed = true;
-                        }
+                    }
+                    else if (usbValue != null && btValue != null && usbValue.Value != btValue.Value)
+                    {
+                        conflictingKeys.Add(name);
                     }
                 }
             }
-            catch
-            {
-                // Best effort: pressing Apply writes both keys anyway.
-            }
 
-            return changed;
+            return new SettingsSyncResult(changed, conflictingKeys, errors);
         }
 
-        private static RegistryKey? OpenParametersForWriting(string serviceKeyPath)
-        {
-            using (RegistryKey? service = Registry.LocalMachine.OpenSubKey(serviceKeyPath, true))
-            {
-                return service?.CreateSubKey("Parameters", true);
-            }
-        }
-
-        private static int? GetInt32(RegistryKey? key, string name)
+        private static ISettingsRegistryKey? TryOpenSubKey(
+            ISettingsRegistry registry,
+            string path,
+            bool writable,
+            string driverLabel,
+            List<string> errors)
         {
             try
             {
-                if (key?.GetValue(name) is int i)
+                return registry.OpenSubKey(path, writable);
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{driverLabel} ({path}): {ex.Message}");
+                return null;
+            }
+        }
+
+        private static ISettingsRegistryKey? TryOpenParametersForWriting(
+            ISettingsRegistry registry,
+            string serviceKeyPath,
+            string driverLabel,
+            List<string> errors)
+        {
+            try
+            {
+                using ISettingsRegistryKey? service = registry.OpenSubKey(serviceKeyPath, true);
+                return service?.CreateSubKey("Parameters", true);
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{driverLabel} ({serviceKeyPath}): {ex.Message}");
+                return null;
+            }
+        }
+
+        private static int? TryGetInt32(
+            ISettingsRegistryKey? key,
+            string name,
+            string driverLabel,
+            List<string> errors)
+        {
+            if (key == null)
+                return null;
+
+            try
+            {
+                if (key.GetValue(name) is int i)
                     return i;
             }
-            catch
+            catch (Exception ex)
             {
+                errors.Add($"{driverLabel}\\{name}: {ex.Message}");
             }
 
             return null;
         }
 
-        private static void Save(string baseKeyPath, string serviceName, TrackpadSettings s)
+        private static bool TrySetInt32(
+            ISettingsRegistryKey key,
+            string name,
+            int value,
+            string driverLabel,
+            List<string> errors)
         {
-            using (RegistryKey? services = Registry.LocalMachine.OpenSubKey(baseKeyPath, true))
+            try
             {
-                if (services == null)
-                    throw new System.Exception($"Unable to open registry key '{baseKeyPath}' for writing.");
+                key.SetValue(name, value);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"{driverLabel}\\{name}: {ex.Message}");
+                return false;
+            }
+        }
 
-                using (RegistryKey device = services.CreateSubKey(serviceName, true))
-                using (RegistryKey parameters = device.CreateSubKey("Parameters", true))
+        private static void WriteSettings(ISettingsRegistryKey serviceKey, TrackpadSettings s)
+        {
+            using ISettingsRegistryKey parameters = serviceKey.CreateSubKey("Parameters", true);
+            parameters.SetValue("ButtonDisabled", s.ButtonDisabled);
+            parameters.SetValue("FeedbackClick", s.FeedbackClick);
+            parameters.SetValue("FeedbackRelease", s.FeedbackRelease);
+            parameters.SetValue("StopPressure", s.StopPressure);
+            parameters.SetValue("StopSize", s.StopSize);
+            parameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
+            parameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
+            parameters.SetValue("PalmRejection", s.PalmRejection);
+            parameters.SetValue("InvertMovement", s.InvertMovement);
+            parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+        }
+
+        private sealed class ParametersSnapshot
+        {
+            public bool Existed { get; }
+            public Dictionary<string, int?>? Values { get; }
+
+            public ParametersSnapshot(bool existed, Dictionary<string, int?>? values)
+            {
+                Existed = existed;
+                Values = values;
+            }
+        }
+
+        private static ParametersSnapshot CaptureSnapshot(ISettingsRegistryKey serviceKey)
+        {
+            using ISettingsRegistryKey? existing = serviceKey.OpenSubKey("Parameters", false);
+            if (existing == null)
+                return new ParametersSnapshot(existed: false, values: null);
+
+            Dictionary<string, int?> values = new Dictionary<string, int?>(ValueNames.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (string name in ValueNames)
+            {
+                object? raw = existing.GetValue(name);
+                values[name] = raw is int i ? i : null;
+            }
+
+            return new ParametersSnapshot(existed: true, values: values);
+        }
+
+        private static void RestoreSnapshot(ISettingsRegistryKey serviceKey, ParametersSnapshot snapshot)
+        {
+            try
+            {
+                if (!snapshot.Existed)
                 {
-                    parameters.SetValue("ButtonDisabled", s.ButtonDisabled);
-                    parameters.SetValue("FeedbackClick", s.FeedbackClick);
-                    parameters.SetValue("FeedbackRelease", s.FeedbackRelease);
-                    parameters.SetValue("StopPressure", s.StopPressure);
-                    parameters.SetValue("StopSize", s.StopSize);
-                    parameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    parameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
-                    parameters.SetValue("PalmRejection", s.PalmRejection);
-                    parameters.SetValue("InvertMovement", s.InvertMovement);
-                    parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    serviceKey.DeleteSubKey("Parameters");
+                    return;
                 }
+
+                using ISettingsRegistryKey? parameters = serviceKey.OpenSubKey("Parameters", true);
+                if (parameters == null || snapshot.Values == null)
+                    return;
+
+                foreach (KeyValuePair<string, int?> entry in snapshot.Values)
+                {
+                    if (entry.Value.HasValue)
+                        parameters.SetValue(entry.Key, entry.Value.Value);
+                    else
+                        parameters.DeleteValue(entry.Key);
+                }
+            }
+            catch
+            {
+                // Best-effort rollback: never mask the original write exception.
             }
         }
     }

@@ -1,0 +1,549 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using AmtPtpControlPanel.WinUI3;
+
+namespace AmtPtpControlPanel.WinUI3.Tests
+{
+    internal sealed class InMemoryRegistryNode
+    {
+        public string Path { get; }
+        public Dictionary<string, int> Values { get; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, InMemoryRegistryNode> Children { get; } = new Dictionary<string, InMemoryRegistryNode>(StringComparer.OrdinalIgnoreCase);
+
+        public InMemoryRegistryNode(string path)
+        {
+            Path = path;
+        }
+    }
+
+    internal sealed class InMemoryRegistry : ISettingsRegistry
+    {
+        private readonly InMemoryRegistryNode _root = new InMemoryRegistryNode("");
+
+        public Func<string, bool, Exception?>? OnOpenSubKey { get; set; }
+        public Func<string, string, Exception?>? OnGetValue { get; set; }
+        public Func<string, string, int, Exception?>? OnSetValue { get; set; }
+
+        public InMemoryRegistryNode EnsurePath(string path)
+        {
+            InMemoryRegistryNode current = _root;
+            string acc = "";
+            foreach (string segment in SplitPath(path))
+            {
+                acc = acc.Length == 0 ? segment : acc + @"\" + segment;
+                if (!current.Children.TryGetValue(segment, out InMemoryRegistryNode? next))
+                {
+                    next = new InMemoryRegistryNode(acc);
+                    current.Children[segment] = next;
+                }
+                current = next;
+            }
+            return current;
+        }
+
+        public InMemoryRegistryNode? FindPath(string path)
+        {
+            InMemoryRegistryNode current = _root;
+            foreach (string segment in SplitPath(path))
+            {
+                if (!current.Children.TryGetValue(segment, out InMemoryRegistryNode? next))
+                    return null;
+                current = next;
+            }
+            return current;
+        }
+
+        public bool PathExists(string path) => FindPath(path) != null;
+
+        public ISettingsRegistryKey? OpenSubKey(string name, bool writable)
+        {
+            Exception? ex = OnOpenSubKey?.Invoke(name, writable);
+            if (ex != null)
+                throw ex;
+
+            InMemoryRegistryNode? node = FindPath(name);
+            return node != null ? new InMemoryRegistryKey(this, node) : null;
+        }
+
+        internal static string[] SplitPath(string path) =>
+            path.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries);
+
+        private sealed class InMemoryRegistryKey : ISettingsRegistryKey
+        {
+            private readonly InMemoryRegistry _registry;
+            private readonly InMemoryRegistryNode _node;
+
+            public InMemoryRegistryKey(InMemoryRegistry registry, InMemoryRegistryNode node)
+            {
+                _registry = registry;
+                _node = node;
+            }
+
+            public object? GetValue(string name)
+            {
+                Exception? ex = _registry.OnGetValue?.Invoke(_node.Path, name);
+                if (ex != null)
+                    throw ex;
+
+                return _node.Values.TryGetValue(name, out int value) ? value : null;
+            }
+
+            public void SetValue(string name, int value)
+            {
+                Exception? ex = _registry.OnSetValue?.Invoke(_node.Path, name, value);
+                if (ex != null)
+                    throw ex;
+
+                _node.Values[name] = value;
+            }
+
+            public void DeleteValue(string name)
+            {
+                _node.Values.Remove(name);
+            }
+
+            public ISettingsRegistryKey? OpenSubKey(string name, bool writable)
+            {
+                string fullPath = _node.Path.Length == 0 ? name : _node.Path + @"\" + name;
+                Exception? ex = _registry.OnOpenSubKey?.Invoke(fullPath, writable);
+                if (ex != null)
+                    throw ex;
+
+                InMemoryRegistryNode current = _node;
+                foreach (string segment in SplitPath(name))
+                {
+                    if (!current.Children.TryGetValue(segment, out InMemoryRegistryNode? next))
+                        return null;
+                    current = next;
+                }
+
+                return new InMemoryRegistryKey(_registry, current);
+            }
+
+            public ISettingsRegistryKey CreateSubKey(string name, bool writable)
+            {
+                InMemoryRegistryNode current = _node;
+                string acc = _node.Path;
+                foreach (string segment in SplitPath(name))
+                {
+                    acc = acc.Length == 0 ? segment : acc + @"\" + segment;
+                    if (!current.Children.TryGetValue(segment, out InMemoryRegistryNode? next))
+                    {
+                        next = new InMemoryRegistryNode(acc);
+                        current.Children[segment] = next;
+                    }
+                    current = next;
+                }
+
+                return new InMemoryRegistryKey(_registry, current);
+            }
+
+            public void DeleteSubKey(string name)
+            {
+                _node.Children.Remove(name);
+            }
+
+            public void Dispose()
+            {
+            }
+        }
+    }
+
+    internal static class Program
+    {
+        private static int _passed;
+        private static int _failed;
+
+        private static int Main()
+        {
+            Run("Load_ReadsUsbFallsBackToBtAndDefaults", Load_ReadsUsbFallsBackToBtAndDefaults);
+            Run("Load_ReportsConflictingUsbAndBluetoothValues", Load_ReportsConflictingUsbAndBluetoothValues);
+            Run("Load_ReportsKeyOpenAndValueReadErrors", Load_ReportsKeyOpenAndValueReadErrors);
+            Run("SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting", SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting);
+            Run("SyncMissingValues_SkipsWhenOnlyOneDriverInstalled", SyncMissingValues_SkipsWhenOnlyOneDriverInstalled);
+            Run("SyncMissingValues_ReportsErrors", SyncMissingValues_ReportsErrors);
+            Run("Save_UsbOnlyDoesNotCreateBluetoothServiceKey", Save_UsbOnlyDoesNotCreateBluetoothServiceKey);
+            Run("Save_BluetoothOnlyDoesNotCreateUsbServiceKey", Save_BluetoothOnlyDoesNotCreateUsbServiceKey);
+            Run("Save_NeitherDriverInstalledThrowsWithoutCreatingKeys", Save_NeitherDriverInstalledThrowsWithoutCreatingKeys);
+            Run("Save_BothDriversWritesBothKeys", Save_BothDriversWritesBothKeys);
+            Run("Save_SecondWriteFailureRollsBackExistingFirstDriverValues", Save_SecondWriteFailureRollsBackExistingFirstDriverValues);
+            Run("Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey", Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey);
+            Run("Save_FirstWritePartialFailureRollsBackFirstDriver", Save_FirstWritePartialFailureRollsBackFirstDriver);
+            Run("UsbDevice_ClassifiesAbsentVsFailureCorrectly", UsbDevice_ClassifiesAbsentVsFailureCorrectly);
+            Run("BtDevice_ClassifiesAbsentVsFailureCorrectly", BtDevice_ClassifiesAbsentVsFailureCorrectly);
+
+            Console.WriteLine();
+            Console.WriteLine($"Total: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
+            return _failed == 0 ? 0 : 1;
+        }
+
+        private static void Run(string name, Action test)
+        {
+            try
+            {
+                test();
+                _passed++;
+                Console.WriteLine($"[PASS] {name}");
+            }
+            catch (Exception ex)
+            {
+                _failed++;
+                Console.WriteLine($"[FAIL] {name}: {ex.Message}");
+            }
+        }
+
+        private static void Assert(bool condition, string message)
+        {
+            if (!condition)
+                throw new Exception(message);
+        }
+
+        private static void AssertEqual<T>(T expected, T actual, string message)
+        {
+            if (!EqualityComparer<T>.Default.Equals(expected, actual))
+                throw new Exception($"{message} (expected: {expected}, actual: {actual})");
+        }
+
+        private static void Load_ReadsUsbFallsBackToBtAndDefaults()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
+
+            usb.Values["PalmRejection"] = 1;
+            bt.Values["InvertMovement"] = 1;
+
+            SettingsLoadResult result = SettingsService.Load(reg);
+
+            Assert(!result.HasErrors, "Expected no load errors.");
+            Assert(!result.HasConflicts, "Expected no conflicts.");
+            AssertEqual(1, result.Settings.PalmRejection, "Expected USB PalmRejection.");
+            AssertEqual(1, result.Settings.InvertMovement, "Expected BT fallback InvertMovement.");
+            AssertEqual(0x08081E, result.Settings.FeedbackClick, "Expected default FeedbackClick.");
+        }
+
+        private static void Load_ReportsConflictingUsbAndBluetoothValues()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
+
+            usb.Values["FeedbackClick"] = 0x060617;
+            bt.Values["FeedbackClick"] = 0x08081E;
+            usb.Values["PalmRejection"] = 0;
+            bt.Values["PalmRejection"] = 1;
+            usb.Values["InvertMovement"] = 1;
+            bt.Values["InvertMovement"] = 1;
+
+            SettingsLoadResult result = SettingsService.Load(reg);
+
+            Assert(!result.HasErrors, "Expected no load errors.");
+            Assert(result.HasConflicts, "Expected conflicts.");
+            AssertEqual(2, result.ConflictingKeys.Count, "Expected exactly 2 conflicting keys.");
+            Assert(result.ConflictingKeys.Contains("FeedbackClick"), "Expected FeedbackClick conflict.");
+            Assert(result.ConflictingKeys.Contains("PalmRejection"), "Expected PalmRejection conflict.");
+            AssertEqual(0x060617, result.Settings.FeedbackClick, "Expected USB value to be loaded.");
+            AssertEqual(0, result.Settings.PalmRejection, "Expected USB value to be loaded.");
+        }
+
+        private static void Load_ReportsKeyOpenAndValueReadErrors()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
+            bt.Values["PalmRejection"] = 1;
+
+            reg.OnOpenSubKey = (path, writable) =>
+                string.Equals(path, SettingsService.UmdfParametersPath, StringComparison.OrdinalIgnoreCase)
+                    ? new UnauthorizedAccessException("USB key denied")
+                    : null;
+
+            reg.OnGetValue = (path, name) =>
+                string.Equals(name, "InvertMovement", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Corrupt value")
+                    : null;
+
+            SettingsLoadResult result = SettingsService.Load(reg);
+
+            Assert(result.HasErrors, "Expected load errors.");
+            AssertEqual(2, result.Errors.Count, "Expected 2 errors (USB open + BT value read).");
+            Assert(result.Errors.Any(e => e.Contains("USB key denied")), "Expected USB open error.");
+            Assert(result.Errors.Any(e => e.Contains("Corrupt value")), "Expected value read error.");
+            AssertEqual(1, result.Settings.PalmRejection, "Expected readable BT value to still load.");
+        }
+
+        private static void SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
+
+            usb.Values["InvertMovement"] = 1;
+            bt.Values["AllowNonAdminAccess"] = 1;
+            usb.Values["PalmRejection"] = 0;
+            bt.Values["PalmRejection"] = 1;
+
+            SettingsSyncResult result = SettingsService.SyncMissingValues(reg);
+
+            Assert(result.Changed, "Expected sync to report changes.");
+            Assert(!result.HasErrors, "Expected no sync errors.");
+            Assert(result.HasConflicts, "Expected conflict on PalmRejection.");
+            AssertEqual(1, result.ConflictingKeys.Count, "Expected 1 conflicting key.");
+            AssertEqual("PalmRejection", result.ConflictingKeys[0], "Expected PalmRejection conflict.");
+            AssertEqual(1, bt.Values["InvertMovement"], "Expected InvertMovement copied to BT.");
+            AssertEqual(1, usb.Values["AllowNonAdminAccess"], "Expected AllowNonAdminAccess copied to USB.");
+            AssertEqual(0, usb.Values["PalmRejection"], "Expected USB PalmRejection untouched.");
+            AssertEqual(1, bt.Values["PalmRejection"], "Expected BT PalmRejection untouched.");
+        }
+
+        private static void SyncMissingValues_SkipsWhenOnlyOneDriverInstalled()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            usb.Values["PalmRejection"] = 1;
+
+            SettingsSyncResult result = SettingsService.SyncMissingValues(reg);
+
+            Assert(!result.Changed, "Expected no sync changes when BT driver is absent.");
+            Assert(!result.HasConflicts, "Expected no conflicts.");
+            Assert(!result.HasErrors, "Expected no errors.");
+            Assert(!reg.PathExists(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName),
+                "Expected BT service key not to be created.");
+        }
+
+        private static void SyncMissingValues_ReportsErrors()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.UmdfParametersPath);
+            reg.EnsurePath(SettingsService.FilterParametersPath).Values["PalmRejection"] = 1;
+
+            reg.OnSetValue = (path, name, value) =>
+                string.Equals(path, SettingsService.UmdfParametersPath, StringComparison.OrdinalIgnoreCase)
+                    ? new UnauthorizedAccessException("Write denied")
+                    : null;
+
+            SettingsSyncResult result = SettingsService.SyncMissingValues(reg);
+
+            Assert(!result.Changed, "Expected Changed=false when write fails.");
+            Assert(result.HasErrors, "Expected sync error.");
+            Assert(result.Errors.Any(e => e.Contains("Write denied")), "Expected write denied error.");
+        }
+
+        private static void Save_UsbOnlyDoesNotCreateBluetoothServiceKey()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
+            reg.EnsurePath(SettingsService.SystemServicesBase);
+
+            TrackpadSettings settings = new TrackpadSettings { PalmRejection = 1, InvertMovement = 1 };
+            SettingsService.Save(settings, reg);
+
+            InMemoryRegistryNode? usbParams = reg.FindPath(SettingsService.UmdfParametersPath);
+            Assert(usbParams != null, "Expected USB Parameters key to be created.");
+            AssertEqual(1, usbParams!.Values["PalmRejection"], "Expected USB PalmRejection saved.");
+            AssertEqual(1, usbParams.Values["InvertMovement"], "Expected USB InvertMovement saved.");
+            Assert(!reg.PathExists(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName),
+                "Expected Bluetooth service key NOT to be created.");
+        }
+
+        private static void Save_BluetoothOnlyDoesNotCreateUsbServiceKey()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase);
+            reg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
+
+            TrackpadSettings settings = new TrackpadSettings { ButtonDisabled = 1 };
+            SettingsService.Save(settings, reg);
+
+            InMemoryRegistryNode? btParams = reg.FindPath(SettingsService.FilterParametersPath);
+            Assert(btParams != null, "Expected BT Parameters key to be created.");
+            AssertEqual(1, btParams!.Values["ButtonDisabled"], "Expected BT ButtonDisabled saved.");
+            Assert(!reg.PathExists(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName),
+                "Expected USB service key NOT to be created.");
+        }
+
+        private static void Save_NeitherDriverInstalledThrowsWithoutCreatingKeys()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase);
+            reg.EnsurePath(SettingsService.SystemServicesBase);
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(new TrackpadSettings(), reg);
+            }
+            catch (InvalidOperationException)
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected InvalidOperationException when neither driver is installed.");
+            Assert(!reg.PathExists(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName),
+                "Expected no USB service key created.");
+            Assert(!reg.PathExists(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName),
+                "Expected no BT service key created.");
+        }
+
+        private static void Save_BothDriversWritesBothKeys()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
+            reg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
+
+            TrackpadSettings settings = new TrackpadSettings
+            {
+                FeedbackClick = 0x040415,
+                FeedbackRelease = 0x000010,
+                PalmRejection = 1,
+                AllowNonAdminAccess = 1
+            };
+            SettingsService.Save(settings, reg);
+
+            InMemoryRegistryNode? usbParams = reg.FindPath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode? btParams = reg.FindPath(SettingsService.FilterParametersPath);
+            Assert(usbParams != null && btParams != null, "Expected both Parameters keys created.");
+            AssertEqual(0x040415, usbParams!.Values["FeedbackClick"], "USB FeedbackClick mismatch.");
+            AssertEqual(0x040415, btParams!.Values["FeedbackClick"], "BT FeedbackClick mismatch.");
+            AssertEqual(1, usbParams.Values["AllowNonAdminAccess"], "USB AllowNonAdminAccess mismatch.");
+            AssertEqual(1, btParams.Values["AllowNonAdminAccess"], "BT AllowNonAdminAccess mismatch.");
+        }
+
+        private static void Save_SecondWriteFailureRollsBackExistingFirstDriverValues()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode btParams = reg.EnsurePath(SettingsService.FilterParametersPath);
+
+            usbParams.Values["PalmRejection"] = 1;
+            usbParams.Values["FeedbackClick"] = 0x060617;
+            // InvertMovement intentionally absent before Save.
+            btParams.Values["PalmRejection"] = 1;
+
+            reg.OnSetValue = (path, name, value) =>
+                string.Equals(path, SettingsService.FilterParametersPath, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(name, "PalmRejection", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Simulated BT write failure")
+                    : null;
+
+            TrackpadSettings updated = new TrackpadSettings
+            {
+                PalmRejection = 0,
+                FeedbackClick = 0x040415,
+                InvertMovement = 1
+            };
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(updated, reg);
+            }
+            catch (IOException ex) when (ex.Message.Contains("Simulated BT write failure"))
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected IOException from second driver write.");
+            AssertEqual(1, usbParams.Values["PalmRejection"], "Expected USB PalmRejection rolled back.");
+            AssertEqual(0x060617, usbParams.Values["FeedbackClick"], "Expected USB FeedbackClick rolled back.");
+            Assert(!usbParams.Values.ContainsKey("InvertMovement"), "Expected newly added USB InvertMovement removed on rollback.");
+            AssertEqual(1, btParams.Values["PalmRejection"], "Expected BT PalmRejection rolled back.");
+            Assert(!btParams.Values.ContainsKey("ButtonDisabled"), "Expected partial BT ButtonDisabled removed on rollback.");
+        }
+
+        private static void Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
+            reg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
+
+            reg.OnSetValue = (path, name, value) =>
+                string.Equals(path, SettingsService.FilterParametersPath, StringComparison.OrdinalIgnoreCase)
+                    ? new UnauthorizedAccessException("BT denied")
+                    : null;
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(new TrackpadSettings { PalmRejection = 1 }, reg);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected UnauthorizedAccessException from BT write.");
+            Assert(!reg.PathExists(SettingsService.UmdfParametersPath),
+                "Expected newly created USB Parameters subkey to be deleted on rollback.");
+            Assert(!reg.PathExists(SettingsService.FilterParametersPath),
+                "Expected newly created BT Parameters subkey to be deleted on rollback.");
+        }
+
+        private static void Save_FirstWritePartialFailureRollsBackFirstDriver()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            usbParams.Values["ButtonDisabled"] = 1;
+
+            reg.OnSetValue = (path, name, value) =>
+                string.Equals(name, "PalmRejection", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Mid-write failure")
+                    : null;
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 0, PalmRejection = 1 }, reg);
+            }
+            catch (IOException)
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected IOException on mid-write failure.");
+            AssertEqual(1, usbParams.Values["ButtonDisabled"], "Expected USB ButtonDisabled restored.");
+            Assert(!usbParams.Values.ContainsKey("FeedbackClick"), "Expected newly written USB FeedbackClick removed.");
+        }
+
+        private static void UsbDevice_ClassifiesAbsentVsFailureCorrectly()
+        {
+            Assert(UsbDevice.ClassifyConnectException(new TimeoutException()).IsAbsent,
+                "Timeout connecting to USB pipe should be NotConnected.");
+            Assert(UsbDevice.ClassifyConnectException(new FileNotFoundException()).IsAbsent,
+                "Missing USB pipe should be NotConnected.");
+            Assert(UsbDevice.ClassifyConnectException(new UnauthorizedAccessException("Denied")).IsFailure,
+                "Access denied on USB pipe should be Failed.");
+
+            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusOk).Succeeded,
+                "StatusOk should be Succeeded.");
+            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusFail).IsFailure,
+                "StatusFail should be Failed.");
+            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusUnknown).IsFailure,
+                "StatusUnknown should be Failed.");
+            Assert(UsbDevice.ClassifyResponseStatus(0x7F).IsFailure,
+                "Unexpected status byte should be Failed.");
+        }
+
+        private static void BtDevice_ClassifiesAbsentVsFailureCorrectly()
+        {
+            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_FILE_NOT_FOUND).IsAbsent,
+                "ERROR_FILE_NOT_FOUND should be NotConnected.");
+            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_PATH_NOT_FOUND).IsAbsent,
+                "ERROR_PATH_NOT_FOUND should be NotConnected.");
+            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_DEV_NOT_EXIST).IsAbsent,
+                "ERROR_DEV_NOT_EXIST should be NotConnected.");
+            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_DEVICE_NOT_CONNECTED).IsAbsent,
+                "ERROR_DEVICE_NOT_CONNECTED on open should be NotConnected.");
+            Assert(BtDevice.ClassifyOpenError(5 /* ERROR_ACCESS_DENIED */).IsFailure,
+                "ERROR_ACCESS_DENIED on open should be Failed.");
+
+            Assert(BtDevice.ClassifyIoctlError(BtDevice.ERROR_DEVICE_NOT_CONNECTED).IsAbsent,
+                "ERROR_DEVICE_NOT_CONNECTED on IOCTL should be NotConnected.");
+            Assert(BtDevice.ClassifyIoctlError(31 /* ERROR_GEN_FAILURE */).IsFailure,
+                "ERROR_GEN_FAILURE on IOCTL should be Failed.");
+            Assert(BtDevice.ClassifyIoctlError(121 /* ERROR_SEM_TIMEOUT */).IsFailure,
+                "ERROR_SEM_TIMEOUT on IOCTL should be Failed.");
+        }
+    }
+}

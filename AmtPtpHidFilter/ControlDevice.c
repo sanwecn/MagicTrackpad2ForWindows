@@ -86,7 +86,7 @@ PtpFilterEvtIoDeviceControl(
 			status = STATUS_INVALID_DEVICE_STATE;
 		} else {
 			PtpFilterReadSettings(driverContext);
-			PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
+			status = PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
 		}
         break;
 		
