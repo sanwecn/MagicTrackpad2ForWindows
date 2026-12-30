@@ -97,7 +97,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	NTSTATUS        status;
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
+		TRACE_LEVEL_VERBOSE,
 		TRACE_DRIVER,
 		"%!FUNC! Entry"
 	);
@@ -204,7 +204,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	}
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
+		TRACE_LEVEL_VERBOSE,
 		TRACE_DRIVER,
 		"%!FUNC! Exit"
 	);
@@ -424,12 +424,11 @@ AmtPtpServiceTouchInputInterruptType5(
 	WDFMEMORY  RequestMemory;
 	PTP_REPORT_MT2 PtpReport;
 
-	const struct TRACKPAD_FINGER_TYPE5* f;
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
 	const struct TRACKPAD_COMBINED_REPORT_TYPE5* full_report;
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION, 
+		TRACE_LEVEL_VERBOSE, 
 		TRACE_DRIVER, 
 		"%!FUNC! Entry"
 	);
@@ -443,7 +442,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.IsButtonClicked = 0;
 
 	UINT timestamp;
-	size_t raw_n, i = 0;
+	size_t raw_n;
 
 	Status = WdfIoQueueRetrieveNextRequest(
 		DeviceContext->InputQueue,
@@ -544,10 +543,10 @@ AmtPtpServiceTouchInputInterruptType5(
 		);
 #endif
 
-		for (i = 0; i < PtpReport.ContactCount; i++) {
-			f = &mt_report->Fingers[i];
+#ifdef INPUT_CONTENT_TRACE
+		for (size_t i = 0; i < PtpReport.ContactCount; i++) {
+			const struct TRACKPAD_FINGER_TYPE5* f = &mt_report->Fingers[i];
 
-//#ifdef INPUT_CONTENT_TRACE
 			TraceEvents(
 				TRACE_LEVEL_INFORMATION,
 				TRACE_INPUT,
@@ -565,8 +564,8 @@ AmtPtpServiceTouchInputInterruptType5(
 				f->Pressure,
 				f->Size
 			);
-//#endif
 		}
+#endif
 	}
 
 	DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
@@ -603,7 +602,7 @@ AmtPtpServiceTouchInputInterruptType5(
 
 exit:
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION, 
+		TRACE_LEVEL_VERBOSE, 
 		TRACE_DRIVER, 
 		"%!FUNC! Exit"
 	);
