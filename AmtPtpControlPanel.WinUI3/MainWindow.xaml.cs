@@ -13,9 +13,13 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private readonly bool _isAdmin;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _btBatteryAccessDenied;
+        private string? _applyStatusKey;
+        private string? _applyStatusFallback;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -23,6 +27,10 @@ namespace AmtPtpControlPanel.WinUI3
         public MainWindow()
         {
             InitializeComponent();
+
+            _isAdmin = ElevationHelper.IsRunningAsAdministrator();
+            ApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
+            StandardUserInfoBar.IsOpen = !_isAdmin;
 
             NavView.SelectedItem = NavMainItem;
 
@@ -79,8 +87,8 @@ namespace AmtPtpControlPanel.WinUI3
 
             // Installing or updating the driver empties the USB driver's settings, so it
             // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
+            // anything missing across and let the drivers pick it up when running elevated.
+            if (_isAdmin && SettingsService.SyncMissingValues())
             {
                 UsbDevice.ReloadSettings();
                 BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
@@ -256,10 +264,19 @@ namespace AmtPtpControlPanel.WinUI3
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
 
+            StandardUserInfoBar.Message = T(
+                "Elevation.StandardUserBanner",
+                "Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval.");
+            if (_applyStatusKey != null && _applyStatusFallback != null)
+                ApplyStatusInfoBar.Message = T(_applyStatusKey, _applyStatusFallback);
+
             BatteryTitle.Text = _batteryLevel is uint level
                 ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
                 : T("Section.Battery", "Battery");
-            BatteryStatusText.Text = FormatBatteryStatus();
+            UpdateBatteryStatusDisplay();
+            BluetoothBatteryNoticeText.Text = T(
+                "Battery.BluetoothAdminNotice",
+                "Bluetooth battery status is available in Windows Settings or when running as administrator");
             UpdateBatteryButton.Content = T("ctlBatteryUpdate", "Update Battery");
 
             NavMainItem.Content = T("Section.Main", "Main");
@@ -277,7 +294,7 @@ namespace AmtPtpControlPanel.WinUI3
             LiveView.ApplyLocalization();
 
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
-            ApplyButton.Content = T("ctlApply", "Apply");
+            ApplyButtonText.Text = T("ctlApply", "Apply");
         }
 
         private void LoadSettings()
@@ -481,16 +498,69 @@ namespace AmtPtpControlPanel.WinUI3
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
         }
 
+        private void ApplyStatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+        {
+            _applyStatusKey = null;
+            _applyStatusFallback = null;
+        }
+
+        private void ShowApplyStatusNotice(string key, string fallback, InfoBarSeverity severity)
+        {
+            _applyStatusKey = key;
+            _applyStatusFallback = fallback;
+            ApplyStatusInfoBar.Severity = severity;
+            ApplyStatusInfoBar.Message = T(key, fallback);
+            ApplyStatusInfoBar.IsOpen = true;
+        }
+
+        private void ClearApplyStatusNotice()
+        {
+            _applyStatusKey = null;
+            _applyStatusFallback = null;
+            ApplyStatusInfoBar.IsOpen = false;
+        }
+
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
             ApplyButton.IsEnabled = false;
             try
             {
-                if (await SaveSettingsAsync())
+                TrackpadSettings? settings = await TryBuildSettingsAsync();
+                if (settings == null)
+                    return;
+
+                if (_isAdmin)
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                    UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    if (await SaveSettingsInProcessAsync(settings))
+                    {
+                        UsbDevice.ReloadSettings();
+                        BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                        ClearApplyStatusNotice();
+                        UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    }
+                }
+                else
+                {
+                    ElevatedApplyStatus result = await ElevationHelper.ApplySettingsElevatedAsync(settings);
+                    switch (result)
+                    {
+                        case ElevatedApplyStatus.Succeeded:
+                            ClearApplyStatusNotice();
+                            UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                            break;
+                        case ElevatedApplyStatus.Cancelled:
+                            ShowApplyStatusNotice(
+                                "Elevation.ApplyCancelled",
+                                "Administrator approval was canceled. Your changes were not applied.",
+                                InfoBarSeverity.Informational);
+                            break;
+                        default:
+                            ShowApplyStatusNotice(
+                                "Elevation.ApplyFailed",
+                                "Failed to apply driver settings with administrator privileges.",
+                                InfoBarSeverity.Error);
+                            break;
+                    }
                 }
             }
             finally
@@ -522,14 +592,29 @@ namespace AmtPtpControlPanel.WinUI3
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
             uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
+            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level, out bool btAccessDenied))
+            {
+                _btBatteryAccessDenied = false;
+                BluetoothBatteryNoticeText.Visibility = Visibility.Collapsed;
                 ShowBattery("Bluetooth", level);
+            }
             else if (UsbDevice.GetBattery(out level))
+            {
+                _btBatteryAccessDenied = btAccessDenied;
+                BluetoothBatteryNoticeText.Visibility = _btBatteryAccessDenied ? Visibility.Visible : Visibility.Collapsed;
                 ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+            }
+            else
+            {
+                _btBatteryAccessDenied = btAccessDenied;
+                BluetoothBatteryNoticeText.Visibility = _btBatteryAccessDenied ? Visibility.Visible : Visibility.Collapsed;
+                if (showErrorOnFailure && !_btBatteryAccessDenied)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+                }
+            }
         }
 
         private void ShowBattery(string source, uint level)
@@ -548,7 +633,14 @@ namespace AmtPtpControlPanel.WinUI3
             _batteryLastUpdated = DateTime.Now;
 
             BatteryTitle.Text = string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level);
-            BatteryStatusText.Text = FormatBatteryStatus();
+            UpdateBatteryStatusDisplay();
+        }
+
+        private void UpdateBatteryStatusDisplay()
+        {
+            string status = FormatBatteryStatus();
+            BatteryStatusText.Text = status;
+            BatteryStatusText.Visibility = string.IsNullOrEmpty(status) ? Visibility.Collapsed : Visibility.Visible;
         }
 
         private string FormatBatteryStatus()
@@ -562,7 +654,7 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<bool> SaveSettingsAsync()
+        private async Task<TrackpadSettings?> TryBuildSettingsAsync()
         {
             TrackpadSettings s = new TrackpadSettings();
 
@@ -607,7 +699,7 @@ namespace AmtPtpControlPanel.WinUI3
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
                         T("Message.PressureInvalid", "Pressure must be greater than or equal to 0."));
-                    return false;
+                    return null;
                 }
             }
             else
@@ -619,7 +711,7 @@ namespace AmtPtpControlPanel.WinUI3
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
                         T("Message.SizeInvalid", "Size must be greater than or equal to 0."));
-                    return false;
+                    return null;
                 }
             }
 
@@ -629,6 +721,11 @@ namespace AmtPtpControlPanel.WinUI3
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
+            return s;
+        }
+
+        private async Task<bool> SaveSettingsInProcessAsync(TrackpadSettings s)
+        {
             try
             {
                 SettingsService.Save(s);

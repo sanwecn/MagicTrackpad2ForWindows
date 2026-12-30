@@ -1,3 +1,4 @@
+using System;
 using Microsoft.UI.Xaml;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -14,6 +15,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         protected override void OnLaunched(LaunchActivatedEventArgs args)
         {
+            if (ElevationHelper.TryRunElevatedApplyFromArgs(Environment.GetCommandLineArgs(), out int exitCode))
+            {
+                Environment.Exit(exitCode);
+                return;
+            }
+
             var window = new MainWindow();
 
             // Set the size before activation so the window does not visibly

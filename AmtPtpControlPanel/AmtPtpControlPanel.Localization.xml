@@ -32,6 +32,8 @@
     <String id="Message.OpenDeviceFailed">Failed to open device. Error: {0}</String>
     <String id="Message.DeviceIoControlFailed">DeviceIoControl failed. Error: {0}</String>
     <String id="Battery.LastUpdated">Battery ({0}): --- LAST UPDATED: {1}</String>
+    <String id="Elevation.ApplyCancelled">Administrator approval was canceled. Your changes were not applied.</String>
+    <String id="Elevation.ApplyFailed">Failed to apply driver settings with administrator privileges.</String>
   </Language>
   <Language id="it">
     <String id="Main">Pannello di controllo Magic Trackpad 2</String>
@@ -65,5 +67,7 @@
     <String id="Message.OpenDeviceFailed">Impossibile aprire il dispositivo. Errore: {0}</String>
     <String id="Message.DeviceIoControlFailed">DeviceIoControl non riuscito. Errore: {0}</String>
     <String id="Battery.LastUpdated">Batteria ({0}): --- ULTIMO AGGIORNAMENTO: {1}</String>
+    <String id="Elevation.ApplyCancelled">L'approvazione dell'amministratore è stata annullata. Le modifiche non sono state applicate.</String>
+    <String id="Elevation.ApplyFailed">Impossibile applicare le impostazioni del driver con i privilegi di amministratore.</String>
   </Language>
 </Localization>

@@ -135,19 +135,27 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
+        private const int ERROR_ACCESS_DENIED = 5;
+
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return ExecuteIoctl(code, out _, false, out _);
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            return ExecuteIoctl(code, out result, true, out _);
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        public static bool SendIoctl(uint code, out uint result, out bool accessDenied)
+        {
+            return ExecuteIoctl(code, out result, true, out accessDenied);
+        }
+
+        private static bool ExecuteIoctl(uint code, out uint result, bool expectData, out bool accessDenied)
         {
             result = 0;
+            accessDenied = false;
             SafeFileHandle? hDevice = null;
             IntPtr pOutBuffer = IntPtr.Zero;
 
@@ -163,7 +171,10 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
+                {
+                    accessDenied = Marshal.GetLastWin32Error() == ERROR_ACCESS_DENIED;
                     return false;
+                }
 
                 uint outBufferSize = 0;
                 if (expectData)
