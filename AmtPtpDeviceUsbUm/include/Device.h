@@ -8,6 +8,18 @@ typedef struct _PTP_REPORT_AUX {
 	UCHAR		TipSwitch;
 } PTP_REPORT_AUX, * PPTP_REPORT_AUX;
 
+typedef struct _PTP_SETTINGS {
+	BOOL                        ButtonDisabled;
+	ULONG                       StopPressure;
+	ULONG                       StopSize;
+	BOOL                        IgnoreButtonFinger;
+	BOOL                        IgnoreNearFingers;
+	BOOL                        PalmRejection;
+	BOOL                        InvertMovement;
+	ULONG                       FeedbackClick;
+	ULONG                       FeedbackRelease;
+} PTP_SETTINGS, *PPTP_SETTINGS;
+
 // Device context struct
 typedef struct _DEVICE_CONTEXT
 {
@@ -33,17 +45,10 @@ typedef struct _DEVICE_CONTEXT
 	LARGE_INTEGER				PerfCounter;
 
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
-	BOOL						PrevPtpReportAuxInited;
+	volatile LONG               PrevPtpReportAuxInited;
 	UCHAR                       PrevIsButtonClicked;
-	BOOL                        ButtonDisabled;
-	ULONG                       StopPressure;
-	ULONG                       StopSize;
-	BOOL                        IgnoreButtonFinger;
-	BOOL                        IgnoreNearFingers;
-	BOOL                        PalmRejection;
-	BOOL                        InvertMovement;
-	ULONG                       FeedbackClick;
-	ULONG                       FeedbackRelease;
+	SRWLOCK                     SettingsLock;
+	PTP_SETTINGS                Settings;
 
 	//
 	// Battery-level named-pipe server
@@ -143,6 +148,13 @@ _IRQL_requires_(PASSIVE_LEVEL)
 VOID
 AmtPtpLoadSettings(
 	_Inout_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpGetSettings(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ PPTP_SETTINGS Settings
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

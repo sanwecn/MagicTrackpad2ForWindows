@@ -465,6 +465,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	WDFREQUEST Request;
 	WDFMEMORY  RequestMemory;
 	PTP_REPORT_MT2 PtpReport;
+	PTP_SETTINGS settings;
 
 	const struct TRACKPAD_FINGER_TYPE5* f;
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
@@ -523,14 +524,15 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
 
-	if (!DeviceContext->PrevPtpReportAuxInited)
+	if (InterlockedCompareExchange(&DeviceContext->PrevPtpReportAuxInited, 1, 0) == 0)
 	{
-		DeviceContext->PrevPtpReportAuxInited = TRUE;
 		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
 	}
 
-	if (DeviceContext->ButtonDisabled)
+	AmtPtpGetSettings(DeviceContext, &settings);
+
+	if (settings.ButtonDisabled)
 		PtpReport.IsButtonClicked = 0;
 
 	// Type 5 finger report
@@ -587,7 +589,7 @@ AmtPtpServiceTouchInputInterruptType5(
 
 			// Optional movement inversion: when the trackpad is used upside-down (USB-C port
 			// facing the opposite way), mirror X and Y so the reported movement follows the finger.
-			if (DeviceContext->InvertMovement) {
+			if (settings.InvertMovement) {
 				x = (DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min) - x;
 				y = (DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min) - y;
 				if (x < 0) x = 0;
@@ -600,7 +602,7 @@ AmtPtpServiceTouchInputInterruptType5(
 			// 0x4 = Contact/Valid
 			// I've gotten 0x6 if I press on the trackpad and then keep my finger close
 			// Note: These values come from my MBP9,2. These also are valid on my MT2
-			PtpReport.Contacts[i].TipSwitch = DeviceContext->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5);
+			PtpReport.Contacts[i].TipSwitch = settings.IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5);
 
 			// The Microsoft spec says reject any input larger than 25mm. This is not ideal
 			// for Magic Trackpad 2 - so we raised the threshold a bit higher.
@@ -611,7 +613,7 @@ AmtPtpServiceTouchInputInterruptType5(
 			// 1 = thumb, 2 = index, etc etc
 			// 6 = palm on MT2, 7 = palm on my MBP9,2 (why are these different?)
 			// BOOL valid_finger = f->Finger != 6;
-			PtpReport.Contacts[i].Confidence = DeviceContext->PalmRejection == FALSE ? TRUE : f->Finger != 6; // valid_size && valid_finger;
+			PtpReport.Contacts[i].Confidence = settings.PalmRejection == FALSE ? TRUE : f->Finger != 6; // valid_size && valid_finger;
 
 #define UINT32_SET_MSB(v) ((UINT32)v | ((UINT32)1 << 31))
 
@@ -619,9 +621,9 @@ AmtPtpServiceTouchInputInterruptType5(
 			if (
 				DeviceContext->PrevPtpReportAux1.Id != UINT32_SET_MSB(f->Id) &&
 				DeviceContext->PrevPtpReportAux2.Id != UINT32_SET_MSB(f->Id) &&
-				(DeviceContext->IgnoreButtonFinger == FALSE ? TRUE : (!DeviceContext->PrevIsButtonClicked || !PtpReport.IsButtonClicked)) &&
-				(DeviceContext->StopPressure == 0xffffffff ? TRUE : f->Pressure > DeviceContext->StopPressure) &&
-				(DeviceContext->StopSize == 0xffffffff ? TRUE : f->Size > DeviceContext->StopSize)
+				(settings.IgnoreButtonFinger == FALSE ? TRUE : (!DeviceContext->PrevIsButtonClicked || !PtpReport.IsButtonClicked)) &&
+				(settings.StopPressure == 0xffffffff ? TRUE : f->Pressure > settings.StopPressure) &&
+				(settings.StopSize == 0xffffffff ? TRUE : f->Size > settings.StopSize)
 			)
 			{
 				PPTP_REPORT_AUX contact;

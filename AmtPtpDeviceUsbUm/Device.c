@@ -78,6 +78,7 @@ AmtPtpCreateDevice(
 	// run under framework verifier mode.
 	//
 	deviceContext = DeviceGetContext(device);
+	InitializeSRWLock(&deviceContext->SettingsLock);
 
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
@@ -472,6 +473,7 @@ AmtPtpLoadSettings(
 {
 	WDFKEY					key = NULL;
 	NTSTATUS				status;
+	PTP_SETTINGS			settings;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
@@ -496,26 +498,42 @@ AmtPtpLoadSettings(
 		);
 	}
 
-	DeviceContext->ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", 0) ? TRUE : FALSE;
-	DeviceContext->StopPressure = ReadSettingValueFromKey(key, L"StopPressure", 0xffffffff);
-	DeviceContext->StopSize = ReadSettingValueFromKey(key, L"StopSize", 0xffffffff);
-	DeviceContext->IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	DeviceContext->IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	DeviceContext->PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", 0) ? TRUE : FALSE;
-	DeviceContext->InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", 0) ? TRUE : FALSE;
-	DeviceContext->FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", 0x08081E);
-	DeviceContext->FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", 0x020218);
+	settings.ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", 0) ? TRUE : FALSE;
+	settings.StopPressure = ReadSettingValueFromKey(key, L"StopPressure", 0xffffffff);
+	settings.StopSize = ReadSettingValueFromKey(key, L"StopSize", 0xffffffff);
+	settings.IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
+	settings.IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", 1) ? TRUE : FALSE;
+	settings.PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", 0) ? TRUE : FALSE;
+	settings.InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", 0) ? TRUE : FALSE;
+	settings.FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", 0x08081E);
+	settings.FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", 0x020218);
 
 	if (key != NULL)
 	{
 		WdfRegistryClose(key);
 	}
 
+	AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+	DeviceContext->Settings = settings;
+	ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
+
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,
 		"%!FUNC! Exit"
 	);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpGetSettings(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ PPTP_SETTINGS Settings
+)
+{
+	AcquireSRWLockShared(&DeviceContext->SettingsLock);
+	*Settings = DeviceContext->Settings;
+	ReleaseSRWLockShared(&DeviceContext->SettingsLock);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -543,7 +561,10 @@ AmtPtpSetWellspringMode(
 	// Other families have no haptics, so skip the transfers.
 	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
 	{
-		AmtPtpSetHapticFeedback(DeviceContext, DeviceContext->FeedbackClick, DeviceContext->FeedbackRelease);
+		PTP_SETTINGS settings;
+
+		AmtPtpGetSettings(DeviceContext, &settings);
+		AmtPtpSetHapticFeedback(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
 	}
 
 	// Type 3 does not need a mode switch.
