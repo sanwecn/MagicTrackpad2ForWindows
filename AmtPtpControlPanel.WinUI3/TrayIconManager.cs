@@ -27,10 +27,6 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint NIF_ICON = 0x00000002;
         private const uint NIF_TIP = 0x00000004;
 
-        private const uint IMAGE_ICON = 1;
-        private const uint LR_LOADFROMFILE = 0x00000010;
-        private const uint LR_DEFAULTSIZE = 0x00000040;
-
         private const uint MF_STRING = 0x00000000;
         private const uint MF_SEPARATOR = 0x00000800;
         private const uint TPM_RIGHTBUTTON = 0x0002;
@@ -56,15 +52,11 @@ namespace AmtPtpControlPanel.WinUI3
         public event Action? ExitRequested;
         public event Action? SystemResumed;
 
-        public TrayIconManager(IntPtr hwnd, string? iconPath)
+        public TrayIconManager(IntPtr hwnd, IntPtr hIcon)
         {
             _hwnd = hwnd;
+            _hIcon = hIcon;
             _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
-
-            if (!string.IsNullOrEmpty(iconPath))
-            {
-                _hIcon = LoadImageW(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-            }
 
             _subclassProc = WndProc;
             if (!SetWindowSubclass(_hwnd, _subclassProc, SubclassId, UIntPtr.Zero))
@@ -220,11 +212,8 @@ namespace AmtPtpControlPanel.WinUI3
                 _subclassProc = null;
             }
 
-            if (_hIcon != IntPtr.Zero)
-            {
-                DestroyIcon(_hIcon);
-                _hIcon = IntPtr.Zero;
-            }
+            // _hIcon is a shared icon handle (LR_SHARED) owned by the module; do not call DestroyIcon.
+            _hIcon = IntPtr.Zero;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -270,18 +259,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         private static extern uint RegisterWindowMessageW(string lpString);
-
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr LoadImageW(
-            IntPtr hInst,
-            string lpszName,
-            uint uType,
-            int cxDesired,
-            int cyDesired,
-            uint fuLoad);
-
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr hIcon);
 
         [DllImport("user32.dll")]
         private static extern IntPtr CreatePopupMenu();

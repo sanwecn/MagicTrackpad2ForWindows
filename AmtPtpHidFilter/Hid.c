@@ -279,13 +279,12 @@ PtpFilterSetHidFeatures(
 )
 {
 	NTSTATUS status = STATUS_SUCCESS;
-	PDEVICE_CONTEXT deviceContext;
-
 	PHID_XFER_PACKET hidPacket;
 	WDF_REQUEST_PARAMETERS requestParameters;
 
+	UNREFERENCED_PARAMETER(Device);
+
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Entry");
-	deviceContext = PtpFilterGetContext(Device);
 
 	WDF_REQUEST_PARAMETERS_INIT(&requestParameters);
 	WdfRequestGetParameters(Request, &requestParameters);
@@ -314,14 +313,11 @@ PtpFilterSetHidFeatures(
 		case PTP_COLLECTION_MOUSE:
 		{
 			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_REPORTMODE requested Mouse Input");
-			deviceContext->PtpInputOn = FALSE;
 			break;
 		}
 		case PTP_COLLECTION_WINDOWS:
 		{
-
 			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_REPORTMODE requested Windows PTP Input");
-			deviceContext->PtpInputOn = TRUE;
 			break;
 		}
 		}
@@ -334,8 +330,6 @@ PtpFilterSetHidFeatures(
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_FUNCSWITCH is requested");
 
 		PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT InputSelection = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT)hidPacket->reportBuffer;
-		deviceContext->PtpReportButton = InputSelection->ButtonReport;
-		deviceContext->PtpReportTouch = InputSelection->SurfaceReport;
 
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_FUNCSWITCH requested Button = %d, Surface = %d",
 			InputSelection->ButtonReport, InputSelection->SurfaceReport);

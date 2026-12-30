@@ -1,7 +1,6 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,7 +22,7 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly BatteryAlertTracker _batteryAlertTracker = new BatteryAlertTracker();
 
         private IntPtr _hwnd;
-        private string? _iconPath;
+        private IntPtr _hIcon;
         private TrayIconManager? _trayIcon;
         private BatteryNotificationService? _notifications;
         private DispatcherQueueTimer? _batteryPollTimer;
@@ -73,20 +72,24 @@ namespace AmtPtpControlPanel.WinUI3
 
             // Use the Magic Trackpad icon for the window (Alt+Tab, Task View,
             // taskbar, and system tray) instead of the default generated WinUI icon.
-            // The .ico is embedded so it also works in single-file deployments.
+            // Load it directly from the executable's embedded Win32 icon resource so
+            // we never write to %TEMP%.
             try
             {
-                string iconPath = Path.Combine(Path.GetTempPath(), "AmtPtpControlPanel.WinUI3.Icon1.ico");
-                using (Stream? stream = typeof(MainWindow).Assembly.GetManifestResourceStream("AmtPtpControlPanel.WinUI3.Icon1.ico"))
+                IntPtr hModule = GetModuleHandleW(null);
+                if (hModule != IntPtr.Zero)
                 {
-                    if (stream != null)
+                    IntPtr hIcon = LoadImageW(
+                        hModule,
+                        IDI_APPLICATION,
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE | LR_SHARED);
+                    if (hIcon != IntPtr.Zero)
                     {
-                        using (FileStream file = File.Create(iconPath))
-                        {
-                            stream.CopyTo(file);
-                        }
-                        _iconPath = iconPath;
-                        AppWindow.SetIcon(iconPath);
+                        _hIcon = hIcon;
+                        AppWindow.SetIcon(Win32Interop.GetIconIdFromIcon(hIcon));
                     }
                 }
             }
@@ -108,7 +111,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             _companionInitialized = true;
 
-            _trayIcon = new TrayIconManager(_hwnd, _iconPath);
+            _trayIcon = new TrayIconManager(_hwnd, _hIcon);
             _trayIcon.OpenRequested += () => DispatcherQueue.TryEnqueue(ShowAndActivate);
             _trayIcon.RefreshBatteryRequested += () => DispatcherQueue.TryEnqueue(() => _ = UpdateBatteryAsync(showErrorOnFailure: false));
             _trayIcon.ExitRequested += () => DispatcherQueue.TryEnqueue(ExitApplication);
@@ -1011,6 +1014,23 @@ namespace AmtPtpControlPanel.WinUI3
 
             await dialog.ShowAsync();
         }
+
+        private const uint IMAGE_ICON = 1;
+        private const uint LR_DEFAULTSIZE = 0x00000040;
+        private const uint LR_SHARED = 0x00008000;
+        private static readonly IntPtr IDI_APPLICATION = new IntPtr(32512);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr LoadImageW(
+            IntPtr hInst,
+            IntPtr lpszName,
+            uint uType,
+            int cxDesired,
+            int cyDesired,
+            uint fuLoad);
 
         [DllImport("user32.dll")]
         private static extern bool IsIconic(IntPtr hWnd);
