@@ -128,7 +128,6 @@ AmtPtpEvtDevicePrepareHardware(
 	NTSTATUS								status;
 	PDEVICE_CONTEXT							pDeviceContext;
 	ULONG									waitWakeEnable;
-	WDF_USB_DEVICE_CREATE_CONFIG			usbConfig;
 	WDF_USB_DEVICE_INFORMATION				deviceInfo;
 
 	waitWakeEnable = FALSE;
@@ -147,14 +146,7 @@ AmtPtpEvtDevicePrepareHardware(
 	pDeviceContext = DeviceGetContext(Device);
 
 	if (pDeviceContext->UsbDevice == NULL) {
-		WDF_USB_DEVICE_CREATE_CONFIG_INIT(
-			&usbConfig,
-			USBD_CLIENT_CONTRACT_VERSION_602
-		);
-
-		status = WdfUsbTargetDeviceCreateWithParameters(
-			Device,
-			&usbConfig,
+		status = WdfUsbTargetDeviceCreate(Device,
 			WDF_NO_OBJECT_ATTRIBUTES,
 			&pDeviceContext->UsbDevice
 		);
@@ -163,7 +155,7 @@ AmtPtpEvtDevicePrepareHardware(
 			TraceEvents(
 				TRACE_LEVEL_ERROR, 
 				TRACE_DRIVER,
-				"%!FUNC! WdfUsbTargetDeviceCreateWithParameters failed with Status code %!STATUS!", 
+				"%!FUNC! WdfUsbTargetDeviceCreate failed with Status code %!STATUS!", 
 				status
 			);
 			return status;
