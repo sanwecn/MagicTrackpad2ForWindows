@@ -278,6 +278,7 @@
 
                 <!-- Lift finger behavior -->
                 <Expander
+                    x:Name="LiftFingerExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="False">
@@ -474,14 +475,21 @@
                             <StackPanel Spacing="12">
                                 <local:TrackpadLiveView x:Name="LiveView" />
 
-                                <TextBlock
+                                <InfoBar
                                     x:Name="LiveViewStopWarning"
+                                    MaxWidth="680"
                                     HorizontalAlignment="Center"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    TextAlignment="Center"
-                                    TextWrapping="Wrap"
-                                    Visibility="Collapsed" />
+                                    IsClosable="False"
+                                    IsOpen="False"
+                                    Severity="Warning"
+                                    Visibility="Collapsed">
+                                    <InfoBar.ActionButton>
+                                        <Button
+                                            x:Name="LiveViewChangeSettingButton"
+                                            Click="LiveViewChangeSettingButton_Click"
+                                            Content="Change setting" />
+                                    </InfoBar.ActionButton>
+                                </InfoBar>
 
                                 <StackPanel
                                     HorizontalAlignment="Center"

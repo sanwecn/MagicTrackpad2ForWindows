@@ -45,6 +45,7 @@ namespace AmtPtpControlPanel.WinUI3
         public double SurfaceWidthMm;
         public double SurfaceHeightMm;
         public bool ButtonDown;
+        public bool IsMagicTrackpad;
         public List<TouchContact> Contacts = new List<TouchContact>();
     }
 
@@ -56,13 +57,20 @@ namespace AmtPtpControlPanel.WinUI3
     public sealed class TouchpadReader : IDisposable
     {
         public event Action<TouchFrame>? FrameReceived;
+        public event Action<bool>? ConnectionChanged;
+        public event Action<string>? ErrorOccurred;
 
+        private const uint WM_INPUT_DEVICE_CHANGE = 0x00FE;
         private const uint WM_INPUT = 0x00FF;
+        private const uint GIDC_ARRIVAL = 1;
+        private const uint GIDC_REMOVAL = 2;
         private const uint RID_INPUT = 0x10000003;
         private const uint RIM_TYPEHID = 2;
         private const uint RIDI_PREPARSEDDATA = 0x20000005;
+        private const uint RIDI_DEVICEINFO = 0x2000000B;
         private const uint RIDEV_REMOVE = 0x00000001;
         private const uint RIDEV_INPUTSINK = 0x00000100;
+        private const uint RIDEV_DEVNOTIFY = 0x00002000;
         private const int HIDP_STATUS_SUCCESS = 0x00110000;
         private const int HidP_Input = 0;
 
@@ -87,6 +95,14 @@ namespace AmtPtpControlPanel.WinUI3
         private const ushort VendorOrientation = 0x05;
         private const ushort VendorFingerType = 0x06;
 
+        // Apple Magic Trackpad 2 USB and Bluetooth HID vendor/product IDs.
+        private const uint AppleUsbVendorId = 0x05AC;
+        private const uint AppleBtVendorId = 0x004C;
+        private const uint MagicTrackpad2ProductId = 0x0265;
+        private const uint MagicTrackpad2UsbCProductId = 0x0324;
+
+        private const long ErrorThrottleMs = 2000;
+
         private static readonly UIntPtr SubclassId = (UIntPtr)0x4D543250; // "MT2P"
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
@@ -95,19 +111,31 @@ namespace AmtPtpControlPanel.WinUI3
         private IntPtr _hwnd;
         private IntPtr _buffer;
         private int _bufferSize;
-        private TouchFrame? _pendingFrame;
-        private int _pendingContacts;
+        private long _lastErrorReportTick = long.MinValue;
+        private int _runtimeErrorCount;
 
         public bool IsRunning => _hwnd != IntPtr.Zero;
+        public bool HasConnectedTouchpad { get; private set; }
+        public bool HasMagicTrackpad { get; private set; }
+        public int LastErrorCode { get; private set; }
+        public string? LastErrorMessage { get; private set; }
+        public int RuntimeErrorCount => _runtimeErrorCount;
 
         public bool Start(IntPtr hwnd)
         {
             if (IsRunning)
                 return true;
 
+            LastErrorCode = 0;
+            LastErrorMessage = null;
+            _lastErrorReportTick = long.MinValue;
+            _runtimeErrorCount = 0;
+
             _subclassProc = WndProc;
             if (!SetWindowSubclass(hwnd, _subclassProc, SubclassId, UIntPtr.Zero))
             {
+                LastErrorCode = Marshal.GetLastWin32Error();
+                LastErrorMessage = FormatWin32Error(LastErrorCode);
                 _subclassProc = null;
                 return false;
             }
@@ -118,19 +146,22 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     usUsagePage = PageDigitizer,
                     usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_INPUTSINK,
+                    dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
                     hwndTarget = hwnd,
                 },
             };
 
             if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
             {
+                LastErrorCode = Marshal.GetLastWin32Error();
+                LastErrorMessage = FormatWin32Error(LastErrorCode);
                 RemoveWindowSubclass(hwnd, _subclassProc, SubclassId);
                 _subclassProc = null;
                 return false;
             }
 
             _hwnd = hwnd;
+            RefreshConnectedDevices();
             return true;
         }
 
@@ -155,20 +186,15 @@ namespace AmtPtpControlPanel.WinUI3
                 RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
 
             _hwnd = IntPtr.Zero;
-            _pendingFrame = null;
-            _pendingContacts = 0;
+            ClearDevices();
+            HasConnectedTouchpad = false;
+            HasMagicTrackpad = false;
         }
 
         public void Dispose()
         {
             Stop();
-
-            foreach (DeviceInfo? device in _devices.Values)
-            {
-                if (device != null)
-                    Marshal.FreeHGlobal(device.PreparsedData);
-            }
-            _devices.Clear();
+            ClearDevices();
 
             if (_buffer != IntPtr.Zero)
             {
@@ -188,14 +214,41 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     HandleRawInput(lParam);
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Never let a malformed report take down the window procedure.
+                    ReportRuntimeError(ex);
+                }
+            }
+            else if (uMsg == WM_INPUT_DEVICE_CHANGE)
+            {
+                try
+                {
+                    HandleDeviceChange((uint)wParam, lParam);
+                }
+                catch (Exception ex)
+                {
+                    ReportRuntimeError(ex);
                 }
             }
 
             // WM_INPUT must still reach DefWindowProc so the system can clean up.
             return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        }
+
+        private void HandleDeviceChange(uint changeType, IntPtr hDevice)
+        {
+            if (changeType == GIDC_REMOVAL)
+            {
+                EvictDevice(hDevice);
+                UpdateConnectionState(notify: true);
+            }
+            else if (changeType == GIDC_ARRIVAL)
+            {
+                EvictDevice(hDevice);
+                GetDevice(hDevice);
+                UpdateConnectionState(notify: true);
+            }
         }
 
         private void HandleRawInput(IntPtr hRawInput)
@@ -220,8 +273,17 @@ namespace AmtPtpControlPanel.WinUI3
             if (header.dwType != RIM_TYPEHID)
                 return;
 
+            bool isNewHandle = !_devices.ContainsKey(header.hDevice);
             DeviceInfo? device = GetDevice(header.hDevice);
+            if (isNewHandle)
+                UpdateConnectionState(notify: true);
+
             if (device == null)
+                return;
+
+            // When a Magic Trackpad 2 is active, ignore other Precision Touchpads (such as
+            // a laptop's built-in touchpad) so they neither corrupt frames nor resize the pad.
+            if (HasMagicTrackpad && !device.IsMagicTrackpad)
                 return;
 
             // RAWHID follows the header: dwSizeHid, dwCount, then dwCount reports.
@@ -238,24 +300,25 @@ namespace AmtPtpControlPanel.WinUI3
             // In hybrid reporting the first report of a frame carries the total contact
             // count and the following ones carry 0, with the rest of the contacts.
             uint contactCount = GetValue(device, PageDigitizer, 0, UsageContactCount, report, length) ?? 0;
-            if (contactCount > 0 || _pendingFrame == null)
+            if (contactCount > 0 || device.PendingFrame == null)
             {
-                _pendingFrame = new TouchFrame
+                device.PendingFrame = new TouchFrame
                 {
                     SurfaceWidthMm = device.SurfaceWidthMm,
                     SurfaceHeightMm = device.SurfaceHeightMm,
                     ButtonDown = HasUsage(device, PageButton, 0, 1, report, length),
+                    IsMagicTrackpad = device.IsMagicTrackpad,
                 };
-                _pendingContacts = (int)contactCount;
+                device.PendingContacts = (int)contactCount;
             }
 
-            TouchFrame frame = _pendingFrame;
+            TouchFrame frame = device.PendingFrame;
 
             foreach (ushort link in device.FingerCollections)
             {
-                if (_pendingContacts <= 0)
+                if (device.PendingContacts <= 0)
                     break;
-                _pendingContacts--;
+                device.PendingContacts--;
 
                 uint x = GetValue(device, PageGenericDesktop, link, UsageX, report, length) ?? 0;
                 uint y = GetValue(device, PageGenericDesktop, link, UsageY, report, length) ?? 0;
@@ -292,9 +355,9 @@ namespace AmtPtpControlPanel.WinUI3
                 frame.Contacts.Add(c);
             }
 
-            if (_pendingContacts <= 0)
+            if (device.PendingContacts <= 0)
             {
-                _pendingFrame = null;
+                device.PendingFrame = null;
                 FrameReceived?.Invoke(frame);
             }
         }
@@ -337,6 +400,109 @@ namespace AmtPtpControlPanel.WinUI3
                 else if (_usages[i] == UsageConfidence)
                     confidence = true;
             }
+        }
+
+        private void ClearDevices()
+        {
+            foreach (DeviceInfo? device in _devices.Values)
+            {
+                FreeDevice(device);
+            }
+            _devices.Clear();
+        }
+
+        private void EvictDevice(IntPtr hDevice)
+        {
+            if (_devices.TryGetValue(hDevice, out DeviceInfo? device))
+            {
+                FreeDevice(device);
+                _devices.Remove(hDevice);
+            }
+        }
+
+        private static void FreeDevice(DeviceInfo? device)
+        {
+            if (device != null && device.PreparsedData != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(device.PreparsedData);
+                device.PreparsedData = IntPtr.Zero;
+            }
+        }
+
+        private void RefreshConnectedDevices()
+        {
+            uint count = 0;
+            uint itemSize = (uint)Marshal.SizeOf<RAWINPUTDEVICELIST>();
+            if (GetRawInputDeviceList(IntPtr.Zero, ref count, itemSize) == uint.MaxValue || count == 0)
+            {
+                UpdateConnectionState(notify: false);
+                return;
+            }
+
+            IntPtr listPtr = Marshal.AllocHGlobal((int)(count * itemSize));
+            try
+            {
+                uint retrieved = GetRawInputDeviceList(listPtr, ref count, itemSize);
+                if (retrieved != uint.MaxValue)
+                {
+                    for (uint i = 0; i < retrieved; i++)
+                    {
+                        RAWINPUTDEVICELIST entry = Marshal.PtrToStructure<RAWINPUTDEVICELIST>(listPtr + (int)(i * itemSize));
+                        if (entry.dwType == RIM_TYPEHID)
+                            GetDevice(entry.hDevice);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(listPtr);
+            }
+
+            UpdateConnectionState(notify: false);
+        }
+
+        private void UpdateConnectionState(bool notify)
+        {
+            bool hasTouchpad = false;
+            bool hasMagicTrackpad = false;
+
+            foreach (DeviceInfo? device in _devices.Values)
+            {
+                if (device == null)
+                    continue;
+
+                hasTouchpad = true;
+                if (device.IsMagicTrackpad)
+                    hasMagicTrackpad = true;
+            }
+
+            bool changed = hasTouchpad != HasConnectedTouchpad || hasMagicTrackpad != HasMagicTrackpad;
+            HasConnectedTouchpad = hasTouchpad;
+            HasMagicTrackpad = hasMagicTrackpad;
+
+            if (notify && changed)
+                ConnectionChanged?.Invoke(hasTouchpad);
+        }
+
+        private void ReportRuntimeError(Exception ex)
+        {
+            _runtimeErrorCount++;
+            LastErrorMessage = ex.Message;
+
+            long now = Environment.TickCount64;
+            if (_lastErrorReportTick == long.MinValue || now - _lastErrorReportTick >= ErrorThrottleMs)
+            {
+                _lastErrorReportTick = now;
+                ErrorOccurred?.Invoke(ex.Message);
+            }
+        }
+
+        private static string FormatWin32Error(int errorCode)
+        {
+            if (errorCode == 0)
+                return "";
+
+            return new System.ComponentModel.Win32Exception(errorCode).Message;
         }
 
         private DeviceInfo? GetDevice(IntPtr hDevice)
@@ -411,6 +577,8 @@ namespace AmtPtpControlPanel.WinUI3
 
                 device.FingerCollections.Sort();
 
+                device.IsMagicTrackpad = device.HasVendorExtras || IsMagicTrackpadDevice(hDevice);
+
                 // Size of the surface; when the descriptor has no physical size, keep
                 // the aspect ratio of the logical ranges.
                 device.SurfaceWidthMm = device.X.SizeMm ?? 100.0;
@@ -430,6 +598,35 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        private static bool IsMagicTrackpadDevice(IntPtr hDevice)
+        {
+            uint infoSize = (uint)Marshal.SizeOf<RID_DEVICE_INFO>();
+            IntPtr infoPtr = Marshal.AllocHGlobal((int)infoSize);
+            try
+            {
+                Marshal.WriteInt32(infoPtr, (int)infoSize); // cbSize
+                if (GetRawInputDeviceInfo(hDevice, RIDI_DEVICEINFO, infoPtr, ref infoSize) == uint.MaxValue)
+                    return false;
+
+                RID_DEVICE_INFO info = Marshal.PtrToStructure<RID_DEVICE_INFO>(infoPtr);
+                if (info.dwType != RIM_TYPEHID)
+                    return false;
+
+                return IsMagicTrackpad2Id(info.hid.dwVendorId, info.hid.dwProductId);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(infoPtr);
+            }
+        }
+
+        internal static bool IsMagicTrackpad2Id(uint vendorId, uint productId)
+        {
+            bool appleVendor = vendorId == AppleUsbVendorId || vendorId == AppleBtVendorId;
+            bool mt2Product = productId == MagicTrackpad2ProductId || productId == MagicTrackpad2UsbCProductId;
+            return appleVendor && mt2Product;
+        }
+
         private sealed class DeviceInfo
         {
             public IntPtr PreparsedData;
@@ -438,9 +635,12 @@ namespace AmtPtpControlPanel.WinUI3
             public Axis Y;
             public bool HasPressure;
             public bool HasVendorExtras;
+            public bool IsMagicTrackpad;
             public double SurfaceWidthMm;
             public double SurfaceHeightMm;
             public double ContactMmPerUnit;
+            public TouchFrame? PendingFrame;
+            public int PendingContacts;
         }
 
         private struct Axis
@@ -499,6 +699,34 @@ namespace AmtPtpControlPanel.WinUI3
             public uint dwSize;
             public IntPtr hDevice;
             public IntPtr wParam;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICELIST
+        {
+            public IntPtr hDevice;
+            public uint dwType;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RID_DEVICE_INFO_HID
+        {
+            public uint dwVendorId;
+            public uint dwProductId;
+            public uint dwVersionNumber;
+            public ushort usUsagePage;
+            public ushort usUsage;
+        }
+
+        [StructLayout(LayoutKind.Explicit, Size = 32)]
+        private struct RID_DEVICE_INFO
+        {
+            [FieldOffset(0)]
+            public uint cbSize;
+            [FieldOffset(4)]
+            public uint dwType;
+            [FieldOffset(8)]
+            public RID_DEVICE_INFO_HID hid;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -574,7 +802,10 @@ namespace AmtPtpControlPanel.WinUI3
         [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
         private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
-        [DllImport("comctl32.dll")]
+        [DllImport("user32.dll")]
+        private static extern uint GetRawInputDeviceList(IntPtr pRawInputDeviceList, ref uint puiNumDevices, uint cbSize);
+
+        [DllImport("comctl32.dll", SetLastError = true)]
         private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
         [DllImport("comctl32.dll")]

@@ -67,6 +67,8 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
+            VisibilityChanged += (s, e) => UpdateLiveViewActiveState();
+            AppWindow.Changed += AppWindow_Changed;
             Closed += (s, e) => LiveView.Shutdown();
         }
 
@@ -270,10 +272,11 @@ namespace AmtPtpControlPanel.WinUI3
             PadColorBlack.Content = T("LiveView.PadBlack", "Black");
             ShowHoverCheckBox.Content = T("LiveView.ShowHover", "Show fingers hovering over the surface");
             ShowDetailsCheckBox.Content = T("LiveView.ShowDetails", "Show touch details");
-            LiveViewStopWarning.Text = string.Format(
+            LiveViewStopWarning.Message = string.Format(
                 T("LiveView.StopWarning", "Fingers may look stuck as they lift, because \"{0}\" is not set to \"{1}\"."),
                 T("groupBox3", "When you lift your finger from the trackpad"),
                 T("ctlStopDoNothing", "Do nothing"));
+            LiveViewChangeSettingButton.Content = T("LiveView.ChangeSetting", "Change setting");
             LiveView.ApplyLocalization();
 
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
@@ -350,7 +353,50 @@ namespace AmtPtpControlPanel.WinUI3
         // still while it lifts, so the live view shows it stuck in place for a moment.
         private void UpdateLiveViewStopWarning(bool pointerStopEnabled)
         {
+            LiveViewStopWarning.IsOpen = pointerStopEnabled;
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private void LiveViewChangeSettingButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavView.SelectedItem = NavMainItem;
+            LiftFingerExpander.IsExpanded = true;
+            DispatcherQueue.TryEnqueue(() => LiftFingerExpander.StartBringIntoView());
+        }
+
+        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (args.DidVisibilityChange || args.DidPresenterChange)
+                UpdateLiveViewActiveState();
+        }
+
+        private bool IsWindowMinimizedOrHidden()
+        {
+            if (!Visible)
+                return true;
+
+            if (AppWindow != null)
+            {
+                if (!AppWindow.IsVisible)
+                    return true;
+
+                if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                    presenter.State == OverlappedPresenterState.Minimized)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void UpdateLiveViewActiveState()
+        {
+            bool shouldRun = ReferenceEquals(NavView.SelectedItem, NavLiveViewItem) && !IsWindowMinimizedOrHidden();
+            if (shouldRun)
+                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            else
+                LiveView.Stop();
         }
 
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -359,14 +405,14 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 MainPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
-                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
-                LiveView.Stop();
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
+
+            UpdateLiveViewActiveState();
 
             // Selection visual states can reapply PathIcon's fill; restore the outline.
             DispatcherQueue.TryEnqueue(RestyleNavIcons);

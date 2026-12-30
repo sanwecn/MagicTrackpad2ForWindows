@@ -42,12 +42,25 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly Border _highlight = new Border();
         private readonly Canvas _touchLayer = new Canvas();
         private readonly Border _clickGlow = new Border();
+        private readonly StackPanel _statusOverlay = new StackPanel();
         private readonly TextBlock _hint = new TextBlock();
+        private readonly TextBlock _errorDetail = new TextBlock();
+        private readonly Button _retryButton = new Button();
+        private readonly StackPanel _legend = new StackPanel();
+        private readonly Ellipse _fingerLegendDot = new Ellipse();
+        private readonly Ellipse _palmLegendDot = new Ellipse();
+        private readonly Ellipse _hoverLegendDot = new Ellipse();
+        private readonly Ellipse _clickLegendDot = new Ellipse();
+        private readonly TextBlock _fingerLegendText = new TextBlock();
+        private readonly TextBlock _palmLegendText = new TextBlock();
+        private readonly TextBlock _hoverLegendText = new TextBlock();
+        private readonly TextBlock _clickLegendText = new TextBlock();
         private readonly TextBlock _details = new TextBlock();
         private readonly Dictionary<int, Spot> _spots = new Dictionary<int, Spot>();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly CompositionRoundedRectangleGeometry _clipGeometry;
 
+        private IntPtr _hwnd;
         private double _surfaceWidthMm = 160.0;
         private double _surfaceHeightMm = 114.9;
         private double _padWidth;
@@ -59,12 +72,17 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _buttonDown;
         private bool _rendering;
         private bool _readError;
+        private bool _disconnected;
+        private int _startErrorCode;
+        private string? _startErrorMessage;
+        private string? _runtimeError;
         private bool _darkPad;
         private bool _showDetails;
         private Color _fingerColor;
 
         public TrackpadLiveView()
         {
+            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -82,11 +100,38 @@ namespace AmtPtpControlPanel.WinUI3
                 _stage.Children.Add(_shadowLayers[i]);
             }
 
+            _hint.HorizontalAlignment = HorizontalAlignment.Center;
+            _hint.TextAlignment = TextAlignment.Center;
+            _hint.TextWrapping = TextWrapping.Wrap;
+            _hint.FontSize = 15;
+            _hint.IsHitTestVisible = false;
+
+            _errorDetail.HorizontalAlignment = HorizontalAlignment.Center;
+            _errorDetail.TextAlignment = TextAlignment.Center;
+            _errorDetail.TextWrapping = TextWrapping.Wrap;
+            _errorDetail.FontSize = 12;
+            _errorDetail.Visibility = Visibility.Collapsed;
+            _errorDetail.IsHitTestVisible = false;
+
+            _retryButton.HorizontalAlignment = HorizontalAlignment.Center;
+            _retryButton.Margin = new Thickness(0, 4, 0, 0);
+            _retryButton.Visibility = Visibility.Collapsed;
+            _retryButton.Click += (s, e) => Retry();
+
+            _statusOverlay.HorizontalAlignment = HorizontalAlignment.Center;
+            _statusOverlay.VerticalAlignment = VerticalAlignment.Center;
+            _statusOverlay.Spacing = 6;
+            _statusOverlay.Padding = new Thickness(24, 16, 24, 16);
+            _statusOverlay.MaxWidth = 420;
+            _statusOverlay.Children.Add(_hint);
+            _statusOverlay.Children.Add(_errorDetail);
+            _statusOverlay.Children.Add(_retryButton);
+
             Grid surface = new Grid();
             surface.Children.Add(_highlight);
             surface.Children.Add(_touchLayer);
             surface.Children.Add(_clickGlow);
-            surface.Children.Add(_hint);
+            surface.Children.Add(_statusOverlay);
 
             _pad.HorizontalAlignment = HorizontalAlignment.Center;
             _pad.VerticalAlignment = VerticalAlignment.Center;
@@ -101,10 +146,16 @@ namespace AmtPtpControlPanel.WinUI3
             _clickGlow.BorderThickness = new Thickness(2);
             _clickGlow.Opacity = 0;
 
-            _hint.HorizontalAlignment = HorizontalAlignment.Center;
-            _hint.VerticalAlignment = VerticalAlignment.Center;
-            _hint.FontSize = 15;
-            _hint.IsHitTestVisible = false;
+            _legend.Orientation = Orientation.Horizontal;
+            _legend.HorizontalAlignment = HorizontalAlignment.Center;
+            _legend.Spacing = 20;
+            _legend.Margin = new Thickness(0, 0, 0, 4);
+            _legend.Children.Add(CreateLegendItem(_fingerLegendDot, _fingerLegendText));
+            _legend.Children.Add(CreateLegendItem(_palmLegendDot, _palmLegendText));
+            _legend.Children.Add(CreateLegendItem(_hoverLegendDot, _hoverLegendText));
+            _legend.Children.Add(CreateLegendItem(_clickLegendDot, _clickLegendText));
+            _hoverLegendDot.StrokeThickness = 1;
+            _clickLegendDot.StrokeThickness = 2;
 
             _details.Visibility = Visibility.Collapsed;
             _details.HorizontalAlignment = HorizontalAlignment.Center;
@@ -114,8 +165,10 @@ namespace AmtPtpControlPanel.WinUI3
             _details.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
 
             SetRow(_stage, 0);
-            SetRow(_details, 1);
+            SetRow(_legend, 1);
+            SetRow(_details, 2);
             Children.Add(_stage);
+            Children.Add(_legend);
             Children.Add(_details);
 
             // Keep the spots inside the rounded corners of the pad.
@@ -125,11 +178,34 @@ namespace AmtPtpControlPanel.WinUI3
             touchVisual.Clip = compositor.CreateGeometricClip(_clipGeometry);
 
             _reader.FrameReceived += OnFrame;
+            _reader.ConnectionChanged += OnConnectionChanged;
+            _reader.ErrorOccurred += OnReaderError;
             SizeChanged += (s, e) => UpdatePadSize();
             ActualThemeChanged += (s, e) => ApplyPadStyle();
 
             ApplyPadStyle();
             ApplyLocalization();
+        }
+
+        private static StackPanel CreateLegendItem(Ellipse indicator, TextBlock label)
+        {
+            indicator.Width = 10;
+            indicator.Height = 10;
+            indicator.VerticalAlignment = VerticalAlignment.Center;
+
+            label.FontSize = 12;
+            label.VerticalAlignment = VerticalAlignment.Center;
+            label.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+
+            StackPanel item = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            item.Children.Add(indicator);
+            item.Children.Add(label);
+            return item;
         }
 
         /// <summary>Show fingers that hover just above the surface, faintly.</summary>
@@ -164,34 +240,41 @@ namespace AmtPtpControlPanel.WinUI3
 
         public void Start(IntPtr hwnd)
         {
-            _readError = !_reader.Start(hwnd);
-            ApplyLocalization();
+            _hwnd = hwnd;
 
-            if (!_rendering)
-            {
-                _lastTick = Now;
-                CompositionTarget.Rendering += OnRendering;
-                _rendering = true;
-            }
+            if (_reader.IsRunning && !_readError && _runtimeError == null)
+                return;
+
+            StopRendering();
+
+            bool started = _reader.Start(hwnd);
+            _readError = !started;
+            _startErrorCode = _readError ? _reader.LastErrorCode : 0;
+            _startErrorMessage = _readError ? _reader.LastErrorMessage : null;
+            _runtimeError = null;
+            _disconnected = started && !_reader.HasConnectedTouchpad;
+            _statusOverlay.Opacity = 1;
+
+            ApplyLocalization();
+        }
+
+        public void Retry()
+        {
+            if (_hwnd == IntPtr.Zero)
+                return;
+
+            _reader.Stop();
+            ClearVisualState();
+            _readError = false;
+            _runtimeError = null;
+            Start(_hwnd);
         }
 
         public void Stop()
         {
             _reader.Stop();
-
-            if (_rendering)
-            {
-                CompositionTarget.Rendering -= OnRendering;
-                _rendering = false;
-            }
-
-            _touchLayer.Children.Clear();
-            _spots.Clear();
-            _buttonDown = false;
-            _click = 0;
-            _clickGlow.Opacity = 0;
-            _hint.Opacity = 1;
-            _details.Text = "";
+            StopRendering();
+            ClearVisualState();
         }
 
         public void Shutdown()
@@ -200,15 +283,118 @@ namespace AmtPtpControlPanel.WinUI3
             _reader.Dispose();
         }
 
+        private void EnsureRendering()
+        {
+            if (_rendering || _readError)
+                return;
+
+            _lastTick = Now;
+            CompositionTarget.Rendering += OnRendering;
+            _rendering = true;
+        }
+
+        private void StopRendering()
+        {
+            if (!_rendering)
+                return;
+
+            CompositionTarget.Rendering -= OnRendering;
+            _rendering = false;
+        }
+
+        private void ClearVisualState()
+        {
+            _touchLayer.Children.Clear();
+            _spots.Clear();
+            _buttonDown = false;
+            _click = 0;
+            _clickGlow.Opacity = 0;
+            _statusOverlay.Opacity = 1;
+            _details.Text = "";
+        }
+
+        private void OnConnectionChanged(bool connected)
+        {
+            _disconnected = !connected;
+            if (_disconnected)
+            {
+                StopRendering();
+                ClearVisualState();
+            }
+
+            ApplyLocalization();
+        }
+
+        private void OnReaderError(string message)
+        {
+            _runtimeError = message;
+            ApplyLocalization();
+        }
+
         public void ApplyLocalization()
         {
-            _hint.Text = _readError
-                ? T("LiveView.Error", "Could not read the trackpad.")
-                : T("LiveView.Hint", "Touch the trackpad");
+            _fingerLegendText.Text = T("LiveView.Finger", "Finger");
+            _palmLegendText.Text = T("LiveView.Palm", "Palm");
+            _hoverLegendText.Text = T("LiveView.LegendHover", "Hover");
+            _clickLegendText.Text = T("LiveView.LegendClick", "Click");
+            _retryButton.Content = T("LiveView.Retry", "Retry");
+
+            if (_readError)
+            {
+                _hint.Text = T("LiveView.Error", "Could not read the trackpad.");
+                _errorDetail.Text = FormatStartErrorDetail();
+                _errorDetail.Visibility = string.IsNullOrEmpty(_errorDetail.Text)
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
+                _retryButton.Visibility = Visibility.Visible;
+            }
+            else if (_disconnected)
+            {
+                _hint.Text = T("LiveView.NoDevice", "No trackpad connected.");
+                _errorDetail.Text = "";
+                _errorDetail.Visibility = Visibility.Collapsed;
+                _retryButton.Visibility = Visibility.Visible;
+            }
+            else if (!string.IsNullOrEmpty(_runtimeError))
+            {
+                _hint.Text = T("LiveView.Error", "Could not read the trackpad.");
+                _errorDetail.Text = _runtimeError;
+                _errorDetail.Visibility = Visibility.Visible;
+                _retryButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                _hint.Text = T("LiveView.Hint", "Touch the trackpad");
+                _errorDetail.Text = "";
+                _errorDetail.Visibility = Visibility.Collapsed;
+                _retryButton.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private string FormatStartErrorDetail()
+        {
+            if (_startErrorCode == 0)
+                return _startErrorMessage ?? "";
+
+            string codeText = string.Format(
+                CultureInfo.CurrentCulture,
+                T("LiveView.ErrorDetail", "Error code: {0}"),
+                _startErrorCode);
+
+            return string.IsNullOrWhiteSpace(_startErrorMessage)
+                ? codeText
+                : string.Format(CultureInfo.CurrentCulture, "{0} ({1})", _startErrorMessage, codeText);
         }
 
         private void OnFrame(TouchFrame frame)
         {
+            if (_disconnected || _runtimeError != null)
+            {
+                _disconnected = false;
+                _runtimeError = null;
+                ApplyLocalization();
+            }
+
             _lastFrame = Now;
             _buttonDown = frame.ButtonDown;
 
@@ -251,6 +437,9 @@ namespace AmtPtpControlPanel.WinUI3
                 if (spot.Number == 0 && IsShown(spot))
                     spot.Number = NextFreeNumber();
             }
+
+            if (frame.Contacts.Count > 0 || frame.ButtonDown || _spots.Count > 0 || _click >= 0.005 || _statusOverlay.Opacity < 0.995)
+                EnsureRendering();
         }
 
         private bool IsShown(Spot spot) => spot.Seen && (spot.Target.Tip || ShowHover);
@@ -365,13 +554,23 @@ namespace AmtPtpControlPanel.WinUI3
             _click += (clickTarget - _click) * (1 - Math.Exp(-dt * (clickTarget > _click ? 30 : 6)));
             _clickGlow.Opacity = _click;
 
-            double hintTarget = anyVisible ? 0 : 1;
-            _hint.Opacity += (hintTarget - _hint.Opacity) * (1 - Math.Exp(-dt * 8));
+            double statusTarget = anyVisible && !_readError && !_disconnected && _runtimeError == null ? 0 : 1;
+            _statusOverlay.Opacity += (statusTarget - _statusOverlay.Opacity) * (1 - Math.Exp(-dt * 8));
 
             if (_showDetails && now - _lastDetails > 0.1)
             {
                 _lastDetails = now;
                 UpdateDetails(stale);
+            }
+
+            if (_spots.Count == 0 && clickTarget == 0 && _click < 0.005 && Math.Abs(_statusOverlay.Opacity - statusTarget) < 0.005)
+            {
+                _click = 0;
+                _clickGlow.Opacity = 0;
+                _statusOverlay.Opacity = statusTarget;
+                if (_showDetails)
+                    UpdateDetails(stale: true);
+                StopRendering();
             }
         }
 
@@ -472,6 +671,7 @@ namespace AmtPtpControlPanel.WinUI3
             };
 
             _hint.Foreground = new SolidColorBrush(dark ? Color.FromArgb(0x80, 255, 255, 255) : Color.FromArgb(0x66, 0, 0, 0));
+            _errorDetail.Foreground = new SolidColorBrush(dark ? Color.FromArgb(0x99, 255, 255, 255) : Color.FromArgb(0x80, 0, 0, 0));
 
             byte shadowAlpha = ActualTheme == ElementTheme.Dark ? (byte)14 : (byte)5;
             foreach (Border layer in _shadowLayers)
@@ -480,6 +680,13 @@ namespace AmtPtpControlPanel.WinUI3
             _fingerColor = dark ? FingerColorOnBlack : FingerColorOnWhite;
             _clickGlow.BorderBrush = new SolidColorBrush(WithAlpha(_fingerColor, 0.55));
             _clickGlow.Background = new SolidColorBrush(WithAlpha(_fingerColor, dark ? 0.12 : 0.07));
+
+            _fingerLegendDot.Fill = new SolidColorBrush(_fingerColor);
+            _palmLegendDot.Fill = new SolidColorBrush(PalmColor);
+            _hoverLegendDot.Fill = new SolidColorBrush(WithAlpha(_fingerColor, 0.3));
+            _hoverLegendDot.Stroke = new SolidColorBrush(WithAlpha(_fingerColor, 0.55));
+            _clickLegendDot.Fill = null;
+            _clickLegendDot.Stroke = new SolidColorBrush(_fingerColor);
 
             foreach (Spot spot in _spots.Values)
                 spot.Palm = null; // recolor on the next frame
