@@ -95,12 +95,30 @@
                     <!-- Main pane -->
                     <Grid x:Name="MainPane" Visibility="Visible">
                         <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
+                        <!-- Status banners -->
+                        <StackPanel Grid.Row="0" Padding="32,0,32,0" Spacing="8">
+                            <InfoBar
+                                x:Name="StatusInfoBar"
+                                Closed="InfoBar_Closed"
+                                IsClosable="True"
+                                IsOpen="False"
+                                Visibility="Collapsed" />
+                            <InfoBar
+                                x:Name="RestartRequiredInfoBar"
+                                Closed="InfoBar_Closed"
+                                IsClosable="True"
+                                IsOpen="False"
+                                Severity="Warning"
+                                Visibility="Collapsed" />
+                        </StackPanel>
+
                         <!-- Settings -->
-                        <ScrollViewer Grid.Row="0" Padding="32,8,32,16">
+                        <ScrollViewer Grid.Row="1" Padding="32,8,32,16">
                             <StackPanel Spacing="8">
 
                 <!-- Battery -->
@@ -154,11 +172,11 @@
                     </StackPanel>
                 </Border>
 
-                <!-- macOS click options -->
+                <!-- Click feedback options -->
                 <Expander
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
-                    IsExpanded="False">
+                    IsExpanded="True">
                         <Expander.Header>
                             <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
                                 <Border Style="{StaticResource SettingsIconTileStyle}">
@@ -178,7 +196,7 @@
                                     Margin="0"
                                     Style="{StaticResource CardTitleStyle}"
                                     VerticalAlignment="Center"
-                                    Text="MacOS click options" />
+                                    Text="Click feedback" />
                             </StackPanel>
                         </Expander.Header>
                         <StackPanel Spacing="12">
@@ -236,33 +254,6 @@
 
                             <CheckBox x:Name="SilentClicking" Content="Silent clicking" VerticalAlignment="Center" />
                         </StackPanel>
-                    </StackPanel>
-                    </Expander>
-
-                <!-- Non-macOS click options -->
-                <Expander
-                    HorizontalAlignment="Stretch"
-                    HorizontalContentAlignment="Stretch"
-                    IsExpanded="False">
-                        <Expander.Header>
-                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
-                                <Border Style="{StaticResource SettingsIconTileStyle}">
-                                    <FontIcon
-                                        Glyph="&#xE90F;"
-                                        FontFamily="Segoe MDL2 Assets"
-                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                                </Border>
-                                <TextBlock
-                                    x:Name="ClickFeedbackOtherTitle"
-                                    Margin="0"
-                                    Style="{StaticResource CardTitleStyle}"
-                                    VerticalAlignment="Center"
-                                    Text="Click options not available in macOS" />
-                            </StackPanel>
-                        </Expander.Header>
-                        <StackPanel Spacing="12">
 
                         <RadioButton
                             x:Name="DisableFeedback"
@@ -273,6 +264,12 @@
                             x:Name="MaximumFeedback"
                             Content="Maximum haptic feedback (very clicky and loud!)"
                             Checked="ClickOptions_Checked" />
+
+                        <Button
+                            x:Name="TestClickButton"
+                            HorizontalAlignment="Left"
+                            Click="TestClickButton_Click"
+                            Content="Test click" />
                     </StackPanel>
                     </Expander>
 
@@ -446,22 +443,29 @@
                         </ScrollViewer>
 
                         <!-- Footer actions -->
-                        <Grid Grid.Row="1" Padding="32,8,32,24" ColumnSpacing="12">
+                        <Grid Grid.Row="2" Padding="32,8,32,24" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
                             <Button
+                                x:Name="ResetDefaultsButton"
+                                Grid.Column="0"
+                                Click="ResetDefaultsButton_Click"
+                                Content="Reset to Defaults" />
+
+                            <Button
                                 x:Name="TouchpadSettingsButton"
-                                Grid.Column="1"
+                                Grid.Column="2"
                                 Click="TouchpadSettingsButton_Click"
                                 Content="Windows Touchpad Settings" />
 
                             <Button
                                 x:Name="ApplyButton"
-                                Grid.Column="2"
+                                Grid.Column="3"
                                 Click="ApplyButton_Click"
                                 Content="Apply"
                                 Style="{StaticResource AccentButtonStyle}" />

@@ -15,6 +15,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private const byte CmdReloadSettings = 0x00;
         private const byte CmdGetBattery = 0x01;
+        private const byte CmdActuate = 0x02;
 
         private const byte StatusOk = 0x00;
         private const byte StatusFail = 0xFF;
@@ -22,12 +23,49 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool ReloadSettings()
         {
-            return Send(CmdReloadSettings) == null;
+            return ReloadSettings(out _, out _);
+        }
+
+        public static bool ReloadSettings(out string? error)
+        {
+            return ReloadSettings(out error, out _);
+        }
+
+        public static bool ReloadSettings(out string? error, out bool driverFailed)
+        {
+            object? r = Send(new[] { CmdReloadSettings }, out driverFailed);
+            error = r as string;
+            return r == null;
+        }
+
+        public static bool Actuate(uint strength)
+        {
+            return Actuate(strength, out _, out _);
+        }
+
+        public static bool Actuate(uint strength, out string? error)
+        {
+            return Actuate(strength, out error, out _);
+        }
+
+        public static bool Actuate(uint strength, out string? error, out bool driverFailed)
+        {
+            byte[] request =
+            {
+                CmdActuate,
+                (byte)(strength & 0xFF),
+                (byte)((strength >> 8) & 0xFF),
+                (byte)((strength >> 16) & 0xFF)
+            };
+
+            object? r = Send(request, out driverFailed);
+            error = r as string;
+            return r == null;
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(CmdGetBattery);
+            object? r = Send(new[] { CmdGetBattery }, out _);
             if (r is uint value)
             {
                 result = value;
@@ -38,16 +76,17 @@ namespace AmtPtpControlPanel.WinUI3
             return false;
         }
 
-        private static object? Send(byte cmd)
+        private static object? Send(byte[] request, out bool driverFailed)
         {
+            driverFailed = false;
             try
             {
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
                 {
                     pipe.Connect(250);
 
-                    // Send command byte.
-                    pipe.WriteByte(cmd);
+                    // Send full request message in a single write (pipe is message-mode).
+                    pipe.Write(request, 0, request.Length);
                     pipe.Flush();
 
                     // Read 2-byte response [status][payload].
@@ -67,12 +106,15 @@ namespace AmtPtpControlPanel.WinUI3
                     switch (status)
                     {
                         case StatusOk:
-                            return cmd == CmdGetBattery ? (object)(uint)payload : null;
+                            return request[0] == CmdGetBattery ? (object)(uint)payload : null;
                         case StatusFail:
+                            driverFailed = true;
                             return "Driver reported failure.";
                         case StatusUnknown:
+                            driverFailed = true;
                             return "Driver reported unknown command.";
                         default:
+                            driverFailed = true;
                             return $"Unexpected status 0x{status:X2}.";
                     }
                 }
@@ -96,6 +138,7 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
+        private const uint FILE_WRITE_ACCESS = 0x0002;
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -107,6 +150,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static readonly uint IOCTL_GET_BATTERY =
             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+        public static readonly uint IOCTL_ACTUATE =
+            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS);
 
         private const uint GENERIC_READ = 0x80000000;
         private const uint GENERIC_WRITE = 0x40000000;
@@ -137,18 +183,24 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return ExecuteIoctl(code, null, out _, false);
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            return ExecuteIoctl(code, null, out result, true);
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        public static bool Actuate(uint strength)
+        {
+            return ExecuteIoctl(IOCTL_ACTUATE, strength, out _, false);
+        }
+
+        private static bool ExecuteIoctl(uint code, uint? input, out uint result, bool expectData)
         {
             result = 0;
             SafeFileHandle? hDevice = null;
+            IntPtr pInBuffer = IntPtr.Zero;
             IntPtr pOutBuffer = IntPtr.Zero;
 
             try
@@ -165,6 +217,14 @@ namespace AmtPtpControlPanel.WinUI3
                 if (hDevice.IsInvalid)
                     return false;
 
+                uint inBufferSize = 0;
+                if (input.HasValue)
+                {
+                    inBufferSize = sizeof(uint);
+                    pInBuffer = Marshal.AllocHGlobal((int)inBufferSize);
+                    Marshal.WriteInt32(pInBuffer, unchecked((int)input.Value));
+                }
+
                 uint outBufferSize = 0;
                 if (expectData)
                 {
@@ -175,8 +235,8 @@ namespace AmtPtpControlPanel.WinUI3
                 bool success = DeviceIoControl(
                     hDevice,
                     code,
-                    IntPtr.Zero,
-                    0,
+                    pInBuffer,
+                    inBufferSize,
                     pOutBuffer,
                     outBufferSize,
                     out _,
@@ -189,6 +249,9 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
+                if (pInBuffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(pInBuffer);
+
                 if (pOutBuffer != IntPtr.Zero)
                     Marshal.FreeHGlobal(pOutBuffer);
 
