@@ -65,7 +65,7 @@ Published executables are written to:
 
 ## CI Workflow Overview (`.github/workflows/build.yml`)
 
-- Triggered via `workflow_dispatch` on `windows-2022`.
-- Runs three parallel jobs (`source-tarball`, `build-drivers`, `build-control-panel`) with `fail-fast: false` on both matrices.
-- Caches native NuGet packages (`packages/`) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed on `**/*.csproj`.
-- Uploads per-target artifacts: `source-code-<sha>`, `drivers-x64`, `drivers-arm64`, `control-panel-amd64`, and `control-panel-arm64`.
+- Triggered via `workflow_dispatch` on `windows-2022` (with a lightweight `ubuntu-latest` aggregation job).
+- Runs three parallel build jobs (`source-tarball`, `build-drivers`, `build-control-panel`) with `fail-fast: false` on both matrices, followed by a `package-result` aggregation job (`needs: [build-drivers, build-control-panel]`).
+- Caches native NuGet packages (`packages/`) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full commit SHAs.
+- Uploads per-target artifacts (`source-code-<sha>`, `drivers-x64`, `drivers-arm64`, `control-panel-amd64`, `control-panel-arm64`) and aggregates the four build outputs into the combined `result` artifact (`drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`).

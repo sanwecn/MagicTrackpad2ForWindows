@@ -56,7 +56,7 @@ jobs:
 
       - name: Cache NuGet Packages
         id: cache-nuget
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ${{ github.workspace }}\packages
           key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.config') }}
@@ -106,11 +106,12 @@ jobs:
 
       - name: Cache .NET NuGet Packages
         id: cache-dotnet
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-dotnet-${{ hashFiles('**/*.csproj') }}
+          key: ${{ runner.os }}-dotnet-${{ matrix.publish_profile }}-${{ hashFiles('**/*.csproj') }}
           restore-keys: |
+            ${{ runner.os }}-dotnet-${{ matrix.publish_profile }}-
             ${{ runner.os }}-dotnet-
 
       - name: Publish Control Panel
@@ -125,3 +126,46 @@ jobs:
         with:
           name: ${{ matrix.artifact_name }}
           path: result/AmtPtpControlPanel.WinUI3-${{ matrix.output_arch }}.exe
+
+  package-result:
+    name: Package Result Archive
+    runs-on: ubuntu-latest
+    needs: [build-drivers, build-control-panel]
+    steps:
+      - name: Download x64 Driver Package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: drivers-x64
+          path: result
+
+      - name: Download ARM64 Driver Package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: drivers-arm64
+          path: result
+
+      - name: Download amd64 Control Panel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: control-panel-amd64
+          path: result
+
+      - name: Download arm64 Control Panel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: control-panel-arm64
+          path: result
+
+      - name: Verify Result Contents
+        run: |
+          for f in drivers_x64.cab drivers_arm64.cab AmtPtpControlPanel.WinUI3-amd64.exe AmtPtpControlPanel.WinUI3-arm64.exe; do
+            test -f "result/$f"
+          done
+          ls -la result/
+
+      - name: Upload Combined Result Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: result
+          path: result/
+          if-no-files-found: error
