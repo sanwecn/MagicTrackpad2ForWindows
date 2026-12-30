@@ -139,13 +139,35 @@ PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext
 )
 {
-	DriverContext->ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-	DriverContext->StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
-	DriverContext->StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
-	DriverContext->IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	DriverContext->IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	DriverContext->PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-	DriverContext->InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-	DriverContext->FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
-	DriverContext->FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
+	BOOLEAN buttonDisabled;
+	ULONG stopPressure;
+	ULONG stopSize;
+	BOOLEAN ignoreButtonFinger;
+	BOOLEAN ignoreNearFingers;
+	BOOLEAN palmRejection;
+	BOOLEAN invertMovement;
+	ULONG feedbackClick;
+	ULONG feedbackRelease;
+
+	buttonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
+	stopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
+	stopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
+	ignoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
+	ignoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
+	palmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
+	invertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+	feedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
+	feedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
+
+	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
+	DriverContext->ButtonDisabled = buttonDisabled;
+	DriverContext->StopPressure = stopPressure;
+	DriverContext->StopSize = stopSize;
+	DriverContext->IgnoreButtonFinger = ignoreButtonFinger;
+	DriverContext->IgnoreNearFingers = ignoreNearFingers;
+	DriverContext->PalmRejection = palmRejection;
+	DriverContext->InvertMovement = invertMovement;
+	DriverContext->FeedbackClick = feedbackClick;
+	DriverContext->FeedbackRelease = feedbackRelease;
+	WdfWaitLockRelease(DriverContext->HapticLock);
 }
