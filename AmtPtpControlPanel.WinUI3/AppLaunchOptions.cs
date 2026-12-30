@@ -12,15 +12,12 @@ namespace AmtPtpControlPanel.WinUI3
     public sealed class AppLaunchOptions
     {
         public AppLaunchMode Mode { get; init; } = AppLaunchMode.Normal;
-        public bool StartMinimized { get; init; }
         public string? PayloadPath { get; init; }
 
         public static AppLaunchOptions Parse(string[]? args)
         {
             if (args == null || args.Length == 0)
                 return new AppLaunchOptions();
-
-            bool startMinimized = false;
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -42,18 +39,11 @@ namespace AmtPtpControlPanel.WinUI3
                         Mode = AppLaunchMode.ElevatedSync,
                     };
                 }
-
-                if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(arg, "/minimized", StringComparison.OrdinalIgnoreCase))
-                {
-                    startMinimized = true;
-                }
             }
 
             return new AppLaunchOptions
             {
                 Mode = AppLaunchMode.Normal,
-                StartMinimized = startMinimized,
             };
         }
     }
