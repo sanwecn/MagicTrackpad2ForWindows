@@ -22,9 +22,9 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _showingGitHubDialog;
         private bool _isLoadingSettings = true;
         private bool _isClosed;
-        private bool _macOSPreviewDisconnected;
-        private bool _maximumPreviewDisconnected;
-        private int _previewRequestId;
+        private HapticActuationStatus _macOSPreviewStatus = HapticActuationStatus.Succeeded;
+        private HapticActuationStatus _maximumPreviewStatus = HapticActuationStatus.Succeeded;
+        private readonly HapticPreviewController _previewController;
         private readonly DispatcherQueueTimer _previewDebounceTimer;
         private uint? _batteryLevel;
         private string? _batterySource;
@@ -33,6 +33,10 @@ namespace AmtPtpControlPanel.WinUI3
         public MainWindow()
         {
             InitializeComponent();
+
+            _previewController = new HapticPreviewController(
+                TrackpadHaptics.ActuateWithStatusAsync,
+                OnHapticPreviewCompleted);
 
             _previewDebounceTimer = DispatcherQueue.CreateTimer();
             _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(PreviewDebounceMs);
@@ -86,6 +90,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 _isClosed = true;
                 _previewDebounceTimer.Stop();
+                _previewController.Dispose();
                 LiveView.Shutdown();
             };
         }
@@ -488,6 +493,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             UpdateClickPreviewControls();
             _previewDebounceTimer.Stop();
+            _previewController.CancelPending();
             ClearPreviewStatus();
         }
 
@@ -514,84 +520,100 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void ScheduleDebouncedPreview()
         {
-            if (_isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
+            if (_isClosed || _isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
                 return;
 
             _previewDebounceTimer.Stop();
             _previewDebounceTimer.Start();
         }
 
-        private async void PreviewDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
+        private void PreviewDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
         {
-            if (_isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
+            if (_isClosed || _isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
                 return;
 
-            await TriggerHapticPreviewAsync(forMaximumOption: false);
+            TriggerHapticPreview(forMaximumOption: false);
         }
 
-        private async void MacOSTestClickButton_Click(object sender, RoutedEventArgs e)
+        private void MacOSTestClickButton_Click(object sender, RoutedEventArgs e)
         {
-            if (MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
-                return;
-
-            _previewDebounceTimer.Stop();
-            await TriggerHapticPreviewAsync(forMaximumOption: false);
-        }
-
-        private async void MaximumTestClickButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (MaximumFeedback.IsChecked != true || DisableFeedback.IsChecked == true)
+            if (_isClosed || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
                 return;
 
             _previewDebounceTimer.Stop();
-            await TriggerHapticPreviewAsync(forMaximumOption: true);
+            TriggerHapticPreview(forMaximumOption: false);
         }
 
-        private async Task TriggerHapticPreviewAsync(bool forMaximumOption)
+        private void MaximumTestClickButton_Click(object sender, RoutedEventArgs e)
         {
-            if (DisableFeedback.IsChecked == true)
+            if (_isClosed || MaximumFeedback.IsChecked != true || DisableFeedback.IsChecked == true)
+                return;
+
+            _previewDebounceTimer.Stop();
+            TriggerHapticPreview(forMaximumOption: true);
+        }
+
+        private void TriggerHapticPreview(bool forMaximumOption)
+        {
+            if (_isClosed || DisableFeedback.IsChecked == true)
                 return;
 
             int feedbackClick = GetSelectedFeedbackClick();
             if (feedbackClick == 0)
                 return;
 
-            int requestId = ++_previewRequestId;
-            bool actuated = await TrackpadHaptics.ActuateAsync((uint)feedbackClick);
+            _previewController.Enqueue((uint)feedbackClick, forMaximumOption);
+        }
 
-            if (_isClosed || requestId != _previewRequestId)
-                return;
-
-            if (forMaximumOption)
+        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status)
+        {
+            DispatcherQueue.TryEnqueue(() =>
             {
-                _macOSPreviewDisconnected = false;
-                _maximumPreviewDisconnected = !actuated;
-            }
-            else
-            {
-                _maximumPreviewDisconnected = false;
-                _macOSPreviewDisconnected = !actuated;
-            }
+                if (_isClosed)
+                    return;
 
-            UpdatePreviewStatusTexts();
+                if (forMaximumOption)
+                {
+                    _macOSPreviewStatus = HapticActuationStatus.Succeeded;
+                    _maximumPreviewStatus = status;
+                }
+                else
+                {
+                    _maximumPreviewStatus = HapticActuationStatus.Succeeded;
+                    _macOSPreviewStatus = status;
+                }
+
+                UpdatePreviewStatusTexts();
+            });
         }
 
         private void ClearPreviewStatus()
         {
-            _macOSPreviewDisconnected = false;
-            _maximumPreviewDisconnected = false;
+            _macOSPreviewStatus = HapticActuationStatus.Succeeded;
+            _maximumPreviewStatus = HapticActuationStatus.Succeeded;
             UpdatePreviewStatusTexts();
         }
 
         private void UpdatePreviewStatusTexts()
         {
-            string noDeviceText = T("Preview.NoDevice", "No connected Magic Trackpad 2 found to preview click.");
+            string macText = FormatPreviewStatus(_macOSPreviewStatus);
+            MacOSPreviewStatusText.Text = macText;
+            MacOSPreviewStatusText.Visibility = string.IsNullOrEmpty(macText) ? Visibility.Collapsed : Visibility.Visible;
 
-            MacOSPreviewStatusText.Text = _macOSPreviewDisconnected ? noDeviceText : "";
-            MacOSPreviewStatusText.Visibility = _macOSPreviewDisconnected ? Visibility.Visible : Visibility.Collapsed;
+            string maxText = FormatPreviewStatus(_maximumPreviewStatus);
+            MaximumPreviewStatusText.Text = maxText;
+            MaximumPreviewStatusText.Visibility = string.IsNullOrEmpty(maxText) ? Visibility.Collapsed : Visibility.Visible;
+        }
 
-            MaximumPreviewStatusText.Text = _maximumPreviewDisconnected ? noDeviceText : "";
-            MaximumPreviewStatusText.Visibility = _maximumPreviewDisconnected ? Visibility.Visible : Visibility.Collapsed;
+        private static string FormatPreviewStatus(HapticActuationStatus status)
+        {
+            return status switch
+            {
+                HapticActuationStatus.NoDevice => T("Preview.NoDevice", "No connected Magic Trackpad 2 found to preview click."),
+                HapticActuationStatus.AccessDenied => T("Preview.AccessDenied", "Access to the trackpad driver was denied. Run as administrator or enable non-admin access."),
+                HapticActuationStatus.Failed => T("Preview.Failed", "Could not send haptic preview to the trackpad."),
+                _ => ""
+            };
         }
 
         private int GetSelectedFeedbackClick()

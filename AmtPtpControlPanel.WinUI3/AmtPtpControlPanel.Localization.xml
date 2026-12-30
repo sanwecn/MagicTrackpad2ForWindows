@@ -14,6 +14,8 @@
     <String id="Preview.LiveHint">Changes preview on your trackpad immediately. Click Apply to save.</String>
     <String id="Preview.SafetyCapNote">Preview strength is capped for hardware safety.</String>
     <String id="Preview.NoDevice">No connected Magic Trackpad 2 found to preview click.</String>
+    <String id="Preview.AccessDenied">Access to the trackpad driver was denied. Run as administrator or enable non-admin access.</String>
+    <String id="Preview.Failed">Could not send haptic preview to the trackpad.</String>
     <String id="Section.ClickFeedbackOther">Click options not available in macOS</String>
     <String id="ctlDisableFeedback">Disable haptic feedback and force touch button completely</String>
     <String id="ctlMaximumFeedback">Maximum haptic feedback (very clicky and loud!)</String>
@@ -74,6 +76,8 @@
     <String id="Preview.LiveHint">Le modifiche vengono riprodotte subito sul trackpad. Fai clic su Applica per salvare.</String>
     <String id="Preview.SafetyCapNote">L'intensità dell'anteprima è limitata per la sicurezza dell'hardware.</String>
     <String id="Preview.NoDevice">Nessun Magic Trackpad 2 connesso trovato per l'anteprima del clic.</String>
+    <String id="Preview.AccessDenied">Accesso negato al driver del trackpad. Esegui come amministratore o abilita l'accesso non amministratore.</String>
+    <String id="Preview.Failed">Impossibile inviare l'anteprima aptica al trackpad.</String>
     <String id="Section.ClickFeedbackOther">Opzioni clic non disponibili in macOS</String>
     <String id="ctlDisableFeedback">Disattiva completamente feedback aptico e pulsante Force Touch</String>
     <String id="ctlMaximumFeedback">Feedback aptico massimo (clic molto marcato e rumoroso!)</String>
@@ -134,6 +138,8 @@
     <String id="Preview.LiveHint">Los cambios se previsualizan de inmediato en el trackpad. Haz clic en Aplicar para guardar.</String>
     <String id="Preview.SafetyCapNote">La intensidad de la vista previa está limitada por seguridad del hardware.</String>
     <String id="Preview.NoDevice">No se encontró ningún Magic Trackpad 2 conectado para probar el clic.</String>
+    <String id="Preview.AccessDenied">Se denegó el acceso al controlador del trackpad. Ejecútalo como administrador o habilita el acceso sin privilegios de administrador.</String>
+    <String id="Preview.Failed">No se pudo enviar la vista previa háptica al trackpad.</String>
     <String id="Section.ClickFeedbackOther">Opciones de clic no disponibles en macOS</String>
     <String id="ctlDisableFeedback">Desactivar por completo la respuesta háptica y el botón Force Touch</String>
     <String id="ctlMaximumFeedback">Respuesta háptica máxima (¡clic muy marcado y ruidoso!)</String>
@@ -194,6 +200,8 @@
     <String id="Preview.LiveHint">Les modifications sont immédiatement testées sur votre trackpad. Cliquez sur Appliquer pour enregistrer.</String>
     <String id="Preview.SafetyCapNote">L'intensité de l'aperçu est limitée pour la sécurité du matériel.</String>
     <String id="Preview.NoDevice">Aucun Magic Trackpad 2 connecté trouvé pour tester le clic.</String>
+    <String id="Preview.AccessDenied">Accès refusé au pilote du trackpad. Exécutez en tant qu'administrateur ou activez l'accès non-administrateur.</String>
+    <String id="Preview.Failed">Impossible d'envoyer l'aperçu haptique au trackpad.</String>
     <String id="Section.ClickFeedbackOther">Options de clic non disponibles dans macOS</String>
     <String id="ctlDisableFeedback">Désactiver complètement le retour haptique et le bouton Force Touch</String>
     <String id="ctlMaximumFeedback">Retour haptique maximal (clic très marqué et bruyant !)</String>
@@ -254,6 +262,8 @@
     <String id="Preview.LiveHint">Änderungen werden sofort auf dem Trackpad getestet. Klicken Sie zum Speichern auf Übernehmen.</String>
     <String id="Preview.SafetyCapNote">Die Vorschaustärke ist zur Hardwaresicherheit begrenzt.</String>
     <String id="Preview.NoDevice">Kein verbundenes Magic Trackpad 2 für die Klickvorschau gefunden.</String>
+    <String id="Preview.AccessDenied">Zugriff auf den Trackpad-Treiber verweigert. Als Administrator ausführen oder Nicht-Administrator-Zugriff aktivieren.</String>
+    <String id="Preview.Failed">Haptische Vorschau konnte nicht an das Trackpad gesendet werden.</String>
     <String id="Section.ClickFeedbackOther">Klickoptionen, die in macOS nicht verfügbar sind</String>
     <String id="ctlDisableFeedback">Haptisches Feedback und Force-Touch-Taste vollständig deaktivieren</String>
     <String id="ctlMaximumFeedback">Maximales haptisches Feedback (sehr klickend und laut!)</String>
@@ -314,6 +324,8 @@
     <String id="Preview.LiveHint">As alterações são testadas imediatamente no trackpad. Clique em Aplicar para salvar.</String>
     <String id="Preview.SafetyCapNote">A intensidade da pré-visualização é limitada para segurança do hardware.</String>
     <String id="Preview.NoDevice">Nenhum Magic Trackpad 2 conectado encontrado para testar o clique.</String>
+    <String id="Preview.AccessDenied">Acesso negado ao driver do trackpad. Execute como administrador ou habilite o acesso para não administradores.</String>
+    <String id="Preview.Failed">Não foi possível enviar a prévia tátil para o trackpad.</String>
     <String id="Section.ClickFeedbackOther">Opções de clique não disponíveis no macOS</String>
     <String id="ctlDisableFeedback">Desativar completamente o feedback tátil e o botão Force Touch</String>
     <String id="ctlMaximumFeedback">Feedback tátil máximo (clique bem marcado e barulhento!)</String>
@@ -374,6 +386,8 @@
     <String id="Preview.LiveHint">Изменения сразу ощущаются на трекпаде. Нажмите «Применить», чтобы сохранить.</String>
     <String id="Preview.SafetyCapNote">Сила предпросмотра ограничена для безопасности оборудования.</String>
     <String id="Preview.NoDevice">Подключённый Magic Trackpad 2 для проверки нажатия не найден.</String>
+    <String id="Preview.AccessDenied">Отказано в доступе к драйверу трекпада. Запустите от имени администратора или включите доступ без прав администратора.</String>
+    <String id="Preview.Failed">Не удалось отправить тактильный отклик на трекпад.</String>
     <String id="Section.ClickFeedbackOther">Параметры нажатия, недоступные в macOS</String>
     <String id="ctlDisableFeedback">Полностью отключить тактильный отклик и кнопку Force Touch</String>
     <String id="ctlMaximumFeedback">Максимальный тактильный отклик (очень громкий и щёлкающий!)</String>
@@ -434,6 +448,8 @@
     <String id="Preview.LiveHint">更改会立即在触控板上预览。点击“应用”以保存。</String>
     <String id="Preview.SafetyCapNote">为保护硬件安全，预览强度已设置上限。</String>
     <String id="Preview.NoDevice">未找到已连接的 Magic Trackpad 2，无法预览点按。</String>
+    <String id="Preview.AccessDenied">访问触控板驱动程序被拒绝。请以管理员身份运行或启用非管理员访问权限。</String>
+    <String id="Preview.Failed">无法向触控板发送触觉反馈预览。</String>
     <String id="Section.ClickFeedbackOther">macOS 中不可用的点按选项</String>
     <String id="ctlDisableFeedback">完全禁用触觉反馈和 Force Touch 按钮</String>
     <String id="ctlMaximumFeedback">最大触觉反馈（点按感很强且声音很大！）</String>
@@ -494,6 +510,8 @@
     <String id="Preview.LiveHint">変更はトラックパッド上で即座にプレビューされます。保存するには「適用」をクリックしてください。</String>
     <String id="Preview.SafetyCapNote">ハードウェア保護のため、プレビューの強さには上限があります。</String>
     <String id="Preview.NoDevice">クリックをプレビューできる接続済みの Magic Trackpad 2 が見つかりません。</String>
+    <String id="Preview.AccessDenied">トラックパッドドライバーへのアクセスが拒否されました。管理者として実行するか、非管理者アクセスを有効にしてください。</String>
+    <String id="Preview.Failed">トラックパッドに触覚プレビューを送信できませんでした。</String>
     <String id="Section.ClickFeedbackOther">macOS では利用できないクリックオプション</String>
     <String id="ctlDisableFeedback">触覚フィードバックと Force Touch ボタンを完全に無効にする</String>
     <String id="ctlMaximumFeedback">最大の触覚フィードバック（非常にカチカチしてうるさい！）</String>
@@ -554,6 +572,8 @@
     <String id="Preview.LiveHint">변경 사항이 트랙패드에서 즉시 미리보기됩니다. 저장하려면 적용을 클릭하세요.</String>
     <String id="Preview.SafetyCapNote">하드웨어 안전을 위해 미리보기 강도가 제한됩니다.</String>
     <String id="Preview.NoDevice">클릭을 미리볼 수 있는 연결된 Magic Trackpad 2를 찾을 수 없습니다.</String>
+    <String id="Preview.AccessDenied">트랙패드 드라이버에 대한 액세스가 거부되었습니다. 관리자 권한으로 실행하거나 비관리자 액세스를 활성화하세요.</String>
+    <String id="Preview.Failed">트랙패드로 햅틱 미리보기를 보낼 수 없습니다.</String>
     <String id="Section.ClickFeedbackOther">macOS에서 사용할 수 없는 클릭 옵션</String>
     <String id="ctlDisableFeedback">햅틱 피드백 및 Force Touch 버튼 완전히 비활성화</String>
     <String id="ctlMaximumFeedback">최대 햅틱 피드백(매우 딸깍거리고 시끄러움!)</String>

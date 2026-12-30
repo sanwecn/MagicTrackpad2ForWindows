@@ -2,11 +2,20 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum HapticActuationStatus
+    {
+        Succeeded,
+        NoDevice,
+        AccessDenied,
+        Failed
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
@@ -22,15 +31,19 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
 
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+        private const int ErrorAccessDenied = 5;
+
         public static bool ReloadSettings()
         {
-            return Send(CmdReloadSettings) == null;
+            return SendWithStatus(new[] { CmdReloadSettings }, CancellationToken.None, out _) == HapticActuationStatus.Succeeded;
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(CmdGetBattery);
-            if (r is uint value)
+            if (SendWithStatus(new[] { CmdGetBattery }, CancellationToken.None, out uint? payload) == HapticActuationStatus.Succeeded &&
+                payload is uint value)
             {
                 result = value;
                 return true;
@@ -42,7 +55,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool Actuate(uint feedbackClick)
         {
-            return Send(BuildActuateRequest(feedbackClick)) == null;
+            return ActuateWithStatus(feedbackClick, CancellationToken.None) == HapticActuationStatus.Succeeded;
+        }
+
+        public static HapticActuationStatus ActuateWithStatus(uint feedbackClick, CancellationToken cancellationToken = default)
+        {
+            return SendWithStatus(BuildActuateRequest(feedbackClick), cancellationToken, out _);
         }
 
         internal static byte[] BuildActuateRequest(uint feedbackClick)
@@ -56,18 +74,40 @@ namespace AmtPtpControlPanel.WinUI3
             };
         }
 
-        private static object? Send(byte cmd)
+        internal static HapticActuationStatus ClassifyPipeException(Exception ex)
         {
-            return Send(new[] { cmd });
+            if (ex is UnauthorizedAccessException)
+                return HapticActuationStatus.AccessDenied;
+
+            if (ex is TimeoutException || ex is FileNotFoundException)
+                return HapticActuationStatus.NoDevice;
+
+            if (ex is IOException && ((ex.HResult & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000)))
+            {
+                int win32Error = ex.HResult & 0xFFFF;
+                if (win32Error == ErrorAccessDenied)
+                    return HapticActuationStatus.AccessDenied;
+
+                if (win32Error == ErrorFileNotFound || win32Error == ErrorPathNotFound)
+                    return HapticActuationStatus.NoDevice;
+            }
+
+            return HapticActuationStatus.Failed;
         }
 
-        private static object? Send(byte[] request)
+        private static HapticActuationStatus SendWithStatus(byte[] request, CancellationToken cancellationToken, out uint? batteryPayload)
         {
+            batteryPayload = null;
+            cancellationToken.ThrowIfCancellationRequested();
+
             try
             {
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
                 {
-                    pipe.Connect(250);
+                    if (cancellationToken.CanBeCanceled)
+                        pipe.ConnectAsync(250, cancellationToken).GetAwaiter().GetResult();
+                    else
+                        pipe.Connect(250);
 
                     // Send the request as a single message write (1 byte for legacy commands,
                     // 4 bytes for ACTUATE with explicit little-endian 3-byte strength).
@@ -81,33 +121,30 @@ namespace AmtPtpControlPanel.WinUI3
                     {
                         int n = pipe.Read(response, read, response.Length - read);
                         if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
+                            return HapticActuationStatus.Failed;
                         read += n;
                     }
 
                     byte status = response[0];
                     byte payload = response[1];
 
-                    switch (status)
+                    if (status == StatusOk)
                     {
-                        case StatusOk:
-                            return request[0] == CmdGetBattery ? (object)(uint)payload : null;
-                        case StatusFail:
-                            return "Driver reported failure.";
-                        case StatusUnknown:
-                            return "Driver reported unknown command.";
-                        default:
-                            return $"Unexpected status 0x{status:X2}.";
+                        if (request[0] == CmdGetBattery)
+                            batteryPayload = payload;
+                        return HapticActuationStatus.Succeeded;
                     }
+
+                    return HapticActuationStatus.Failed;
                 }
             }
-            catch (TimeoutException)
+            catch (OperationCanceledException)
             {
-                return "Timed out waiting for driver pipe.";
+                throw;
             }
             catch (Exception ex)
             {
-                return $"Error: {ex.Message}";
+                return ClassifyPipeException(ex);
             }
         }
     }
@@ -121,6 +158,12 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
         private const uint FILE_WRITE_ACCESS = 0x0002;
+
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+        private const int ErrorAccessDenied = 5;
+        private const int ErrorNotReady = 21;
+        private const int ErrorDeviceNotConnected = 1167;
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -165,27 +208,46 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, 0, false, out _, false);
+            return ExecuteIoctl(code, 0, false, out _, false, out _);
         }
 
         public static bool SendIoctl(uint code, uint input)
         {
-            return ExecuteIoctl(code, input, true, out _, false);
+            return ExecuteIoctl(code, input, true, out _, false, out _);
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, 0, false, out result, true);
+            return ExecuteIoctl(code, 0, false, out result, true, out _);
         }
 
         public static bool Actuate(uint feedbackClick)
         {
-            return SendIoctl(IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu);
+            return ActuateWithStatus(feedbackClick) == HapticActuationStatus.Succeeded;
         }
 
-        private static bool ExecuteIoctl(uint code, uint input, bool hasInput, out uint result, bool expectData)
+        public static HapticActuationStatus ActuateWithStatus(uint feedbackClick)
+        {
+            if (ExecuteIoctl(IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu, true, out _, false, out int win32Error))
+                return HapticActuationStatus.Succeeded;
+
+            return ClassifyWin32Error(win32Error);
+        }
+
+        internal static HapticActuationStatus ClassifyWin32Error(int win32Error)
+        {
+            return win32Error switch
+            {
+                ErrorAccessDenied => HapticActuationStatus.AccessDenied,
+                ErrorFileNotFound or ErrorPathNotFound or ErrorNotReady or ErrorDeviceNotConnected => HapticActuationStatus.NoDevice,
+                _ => HapticActuationStatus.Failed
+            };
+        }
+
+        private static bool ExecuteIoctl(uint code, uint input, bool hasInput, out uint result, bool expectData, out int win32Error)
         {
             result = 0;
+            win32Error = 0;
             SafeFileHandle? hDevice = null;
             IntPtr pInBuffer = IntPtr.Zero;
             IntPtr pOutBuffer = IntPtr.Zero;
@@ -202,7 +264,10 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
                     return false;
+                }
 
                 uint inBufferSize = 0;
                 if (hasInput)
@@ -229,10 +294,16 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
+                if (!success)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                if (expectData)
                     result = (uint)Marshal.ReadInt32(pOutBuffer);
 
-                return success;
+                return true;
             }
             finally
             {
@@ -259,10 +330,49 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool Actuate(uint feedbackClick)
         {
-            if (BtDevice.Actuate(feedbackClick))
-                return true;
+            return ActuateWithStatus(feedbackClick) == HapticActuationStatus.Succeeded;
+        }
 
-            return UsbDevice.Actuate(feedbackClick);
+        public static Task<HapticActuationStatus> ActuateWithStatusAsync(
+            uint feedbackClick,
+            CancellationToken cancellationToken = default)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return Task.FromCanceled<HapticActuationStatus>(cancellationToken);
+
+            return Task.Run(() => ActuateWithStatus(feedbackClick, cancellationToken), cancellationToken);
+        }
+
+        public static HapticActuationStatus ActuateWithStatus(
+            uint feedbackClick,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            HapticActuationStatus btStatus = BtDevice.ActuateWithStatus(feedbackClick);
+            if (btStatus == HapticActuationStatus.Succeeded)
+                return HapticActuationStatus.Succeeded;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            HapticActuationStatus usbStatus = UsbDevice.ActuateWithStatus(feedbackClick, cancellationToken);
+            return CombineStatuses(btStatus, usbStatus);
+        }
+
+        internal static HapticActuationStatus CombineStatuses(
+            HapticActuationStatus btStatus,
+            HapticActuationStatus usbStatus)
+        {
+            if (btStatus == HapticActuationStatus.Succeeded || usbStatus == HapticActuationStatus.Succeeded)
+                return HapticActuationStatus.Succeeded;
+
+            if (btStatus == HapticActuationStatus.AccessDenied || usbStatus == HapticActuationStatus.AccessDenied)
+                return HapticActuationStatus.AccessDenied;
+
+            if (btStatus == HapticActuationStatus.Failed || usbStatus == HapticActuationStatus.Failed)
+                return HapticActuationStatus.Failed;
+
+            return HapticActuationStatus.NoDevice;
         }
     }
 }
