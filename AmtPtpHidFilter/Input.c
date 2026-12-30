@@ -510,10 +510,13 @@ PtpFilterInputRequestCompletionCallback(
 	InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
 	responseLength = WdfRequestGetInformation(Request);
-    if (!NT_SUCCESS(Params->IoStatus.Status) || responseLength > REPORT_BUFFER_SIZE) {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", Params->IoStatus.Status, responseLength);
-        responseLength = 0;
-    }
+	if (!NT_SUCCESS(Params->IoStatus.Status) || responseLength > REPORT_BUFFER_SIZE) {
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", Params->IoStatus.Status, responseLength);
+		if (InterlockedExchange8((volatile CHAR*)&deviceContext->DeviceConfigured, FALSE) != FALSE) {
+			WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+		}
+		goto cleanup;
+	}
 	responseBuffer = WdfMemoryGetBuffer(Params->Parameters.Ioctl.Output.Buffer, NULL);
 
 	// Pre-flight check 0: Right now we only have Magic Trackpad 2 (BT and USB)
