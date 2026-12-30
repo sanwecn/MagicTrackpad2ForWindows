@@ -55,6 +55,14 @@ DriverEntry(
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfWaitLockCreate (ActuateLock) failed %!STATUS!", status);
         return status;
     }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = driver;
+    status = WdfWaitLockCreate(&attributes, &PtpFilterDriverGetContext(driver)->SettingsLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfWaitLockCreate (SettingsLock) failed %!STATUS!", status);
+        return status;
+    }
 	
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Driver Initialized");
     return STATUS_SUCCESS;

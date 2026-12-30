@@ -345,6 +345,10 @@ PtpFilterSelfManagedIoSuspend(
 
     deviceContext = PtpFilterGetContext(Device);
     (void)PtpBatterySuspend(Device);
+    // Unpublish HapticTrackpad and bump HapticGeneration before purging so any queued
+    // actuation waiting on ActuateLock sees the generation change and does not fire
+    // after a subsequent restart.
+    PtpFilterHapticTrackpadStopped(Device);
     if (deviceContext->HapticIoTarget != NULL) {
         WdfIoTargetPurge(deviceContext->HapticIoTarget, WdfIoTargetPurgeIo);
     }
@@ -399,6 +403,7 @@ PtpFilterSelfManagedIoRestart(
     if (deviceContext->HapticIoTarget != NULL) {
         (void)WdfIoTargetStart(deviceContext->HapticIoTarget);
     }
+    PtpFilterHapticTrackpadStarted(Device);
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
