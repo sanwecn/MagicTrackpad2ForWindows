@@ -63,7 +63,7 @@ jobs:
             if ! msbuild.exe "$proj" -p:Configuration=Release -p:Platform="$plat" > "$logfile" 2>&1; then
               FAILED=1
               local summary
-              summary=$(grep -i -E "error|apivalidator|aitstatic|failed|violation|not supported" "$logfile" | head -n 30 | tr '\r\n' ' | ' | cut -c1-1500)
+              summary=$(tail -n 25 "$logfile" | tr '\r\n' ' | ' | cut -c1-1500)
               echo "::error title=${label}::${summary}"
             else
               local av
