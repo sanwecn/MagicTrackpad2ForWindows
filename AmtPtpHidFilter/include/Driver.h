@@ -25,7 +25,7 @@ typedef struct _DRIVER_CONTEXT {
 	WDFDEVICE HapticDevice;
 	LONG HapticHandles;           // open file objects on HapticDevice
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
-	WDFDEVICE HapticTrackpad;     // started trackpad that IOCTL_PTPFILTER_ACTUATE sends to
+	WDFDEVICE HapticTrackpad;     // started trackpad used by control/haptic IOCTLs
 	ULONGLONG LastActuateTime;    // KeQueryInterruptTime() of the last actuation
 	
 	BOOLEAN ButtonDisabled;

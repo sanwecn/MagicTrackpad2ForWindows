@@ -81,13 +81,15 @@ PtpFilterEvtIoDeviceControl(
     switch (IoControlCode)
     {
     case IOCTL_PTPFILTER_RELOAD_SETTINGS:
-		if (driverContext->CDFirstDevice == NULL) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! CDFirstDevice == NULL");
-			status = STATUS_INVALID_DEVICE_STATE;
+		WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+		if (driverContext->HapticTrackpad == NULL) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
+			status = STATUS_DEVICE_NOT_CONNECTED;
 		} else {
 			PtpFilterReadSettings(driverContext);
-			status = PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
+			status = PtpFilterSetHapticFeedback(driverContext->HapticTrackpad, driverContext->FeedbackClick, driverContext->FeedbackRelease);
 		}
+		WdfWaitLockRelease(driverContext->HapticLock);
         break;
 		
     case IOCTL_PTPFILTER_GET_BATTERY:

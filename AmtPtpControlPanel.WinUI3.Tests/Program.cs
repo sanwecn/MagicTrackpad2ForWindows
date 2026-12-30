@@ -81,6 +81,10 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 _node = node;
             }
 
+            public int ValueCount => _node.Values.Count;
+
+            public int SubKeyCount => _node.Children.Count;
+
             public object? GetValue(string name)
             {
                 Exception? ex = _registry.OnGetValue?.Invoke(_node.Path, name);
@@ -171,6 +175,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Run("Save_SecondWriteFailureRollsBackExistingFirstDriverValues", Save_SecondWriteFailureRollsBackExistingFirstDriverValues);
             Run("Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey", Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey);
             Run("Save_FirstWritePartialFailureRollsBackFirstDriver", Save_FirstWritePartialFailureRollsBackFirstDriver);
+            Run("Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey", Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey);
+            Run("Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite", Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite);
             Run("UsbDevice_ClassifiesAbsentVsFailureCorrectly", UsbDevice_ClassifiesAbsentVsFailureCorrectly);
             Run("BtDevice_ClassifiesAbsentVsFailureCorrectly", BtDevice_ClassifiesAbsentVsFailureCorrectly);
 
@@ -504,6 +510,86 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(threw, "Expected IOException on mid-write failure.");
             AssertEqual(1, usbParams.Values["ButtonDisabled"], "Expected USB ButtonDisabled restored.");
             Assert(!usbParams.Values.ContainsKey("FeedbackClick"), "Expected newly written USB FeedbackClick removed.");
+        }
+
+        private static void Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
+            reg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
+
+            reg.OnSetValue = (path, name, value) =>
+            {
+                if (string.Equals(path, SettingsService.FilterParametersPath, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(name, "FeedbackClick", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Simulate a concurrent writer creating unrelated values in both newly created Parameters keys
+                    // before the second driver's write fails.
+                    reg.FindPath(SettingsService.UmdfParametersPath)!.Values["ConcurrentUsbValue"] = 123;
+                    reg.FindPath(SettingsService.FilterParametersPath)!.Values["ConcurrentBtValue"] = 456;
+                    return new IOException("Simulated BT failure after concurrent write");
+                }
+
+                return null;
+            };
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 1, PalmRejection = 1 }, reg);
+            }
+            catch (IOException ex) when (ex.Message.Contains("Simulated BT failure after concurrent write"))
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected IOException from BT write.");
+
+            InMemoryRegistryNode? usbParams = reg.FindPath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode? btParams = reg.FindPath(SettingsService.FilterParametersPath);
+            Assert(usbParams != null, "Expected non-empty USB Parameters key to be preserved.");
+            Assert(btParams != null, "Expected non-empty BT Parameters key to be preserved.");
+            AssertEqual(1, usbParams!.Values.Count, "Expected only the concurrent USB value to remain.");
+            AssertEqual(123, usbParams.Values["ConcurrentUsbValue"], "Expected concurrent USB value preserved.");
+            AssertEqual(1, btParams!.Values.Count, "Expected only the concurrent BT value to remain.");
+            AssertEqual(456, btParams.Values["ConcurrentBtValue"], "Expected concurrent BT value preserved.");
+        }
+
+        private static void Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            usbParams.Values["ButtonDisabled"] = 1;
+            usbParams.Values["UnrelatedSetting"] = 99;
+
+            reg.OnSetValue = (path, name, value) =>
+            {
+                if (string.Equals(name, "FeedbackRelease", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Simulate a concurrent writer updating PalmRejection (which this transaction has not written yet)
+                    // right before this transaction fails on FeedbackRelease.
+                    usbParams.Values["PalmRejection"] = 1;
+                    return new IOException("Mid-write failure");
+                }
+
+                return null;
+            };
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 0, FeedbackClick = 0x040415, PalmRejection = 0 }, reg);
+            }
+            catch (IOException)
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected IOException on mid-write failure.");
+            AssertEqual(1, usbParams.Values["ButtonDisabled"], "Expected USB ButtonDisabled restored.");
+            Assert(!usbParams.Values.ContainsKey("FeedbackClick"), "Expected newly written FeedbackClick removed.");
+            AssertEqual(1, usbParams.Values["PalmRejection"], "Expected untouched concurrent PalmRejection write preserved.");
+            AssertEqual(99, usbParams.Values["UnrelatedSetting"], "Expected unrelated setting preserved.");
         }
 
         private static void UsbDevice_ClassifiesAbsentVsFailureCorrectly()

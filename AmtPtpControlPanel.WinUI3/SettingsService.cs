@@ -67,6 +67,8 @@ namespace AmtPtpControlPanel.WinUI3
 
     public interface ISettingsRegistryKey : IDisposable
     {
+        int ValueCount { get; }
+        int SubKeyCount { get; }
         object? GetValue(string name);
         void SetValue(string name, int value);
         void DeleteValue(string name);
@@ -89,6 +91,10 @@ namespace AmtPtpControlPanel.WinUI3
         {
             _key = key;
         }
+
+        public int ValueCount => _key.ValueCount;
+
+        public int SubKeyCount => _key.SubKeyCount;
 
         public object? GetValue(string name) => _key.GetValue(name);
 
@@ -219,40 +225,40 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (usbService != null && btService != null)
             {
-                ParametersSnapshot usbSnapshot = CaptureSnapshot(usbService);
+                ParametersWriteTransaction usbTransaction = new ParametersWriteTransaction();
                 try
                 {
-                    WriteSettings(usbService, s);
+                    WriteSettings(usbService, s, usbTransaction);
                 }
                 catch
                 {
-                    RestoreSnapshot(usbService, usbSnapshot);
+                    RollbackTransaction(usbService, usbTransaction);
                     throw;
                 }
 
-                ParametersSnapshot btSnapshot = CaptureSnapshot(btService);
+                ParametersWriteTransaction btTransaction = new ParametersWriteTransaction();
                 try
                 {
-                    WriteSettings(btService, s);
+                    WriteSettings(btService, s, btTransaction);
                 }
                 catch
                 {
-                    RestoreSnapshot(btService, btSnapshot);
-                    RestoreSnapshot(usbService, usbSnapshot);
+                    RollbackTransaction(btService, btTransaction);
+                    RollbackTransaction(usbService, usbTransaction);
                     throw;
                 }
             }
             else
             {
                 ISettingsRegistryKey target = usbService ?? btService!;
-                ParametersSnapshot snapshot = CaptureSnapshot(target);
+                ParametersWriteTransaction transaction = new ParametersWriteTransaction();
                 try
                 {
-                    WriteSettings(target, s);
+                    WriteSettings(target, s, transaction);
                 }
                 catch
                 {
-                    RestoreSnapshot(target, snapshot);
+                    RollbackTransaction(target, transaction);
                     throw;
                 }
             }
@@ -384,70 +390,85 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private static void WriteSettings(ISettingsRegistryKey serviceKey, TrackpadSettings s)
+        private sealed class ParametersWriteTransaction
         {
-            using ISettingsRegistryKey parameters = serviceKey.CreateSubKey("Parameters", true);
-            parameters.SetValue("ButtonDisabled", s.ButtonDisabled);
-            parameters.SetValue("FeedbackClick", s.FeedbackClick);
-            parameters.SetValue("FeedbackRelease", s.FeedbackRelease);
-            parameters.SetValue("StopPressure", s.StopPressure);
-            parameters.SetValue("StopSize", s.StopSize);
-            parameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
-            parameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
-            parameters.SetValue("PalmRejection", s.PalmRejection);
-            parameters.SetValue("InvertMovement", s.InvertMovement);
-            parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+            public bool CreatedKey { get; set; }
+            public List<KeyValuePair<string, int?>> ChangedValues { get; } = new List<KeyValuePair<string, int?>>(ValueNames.Length);
         }
 
-        private sealed class ParametersSnapshot
+        private static void WriteSettings(
+            ISettingsRegistryKey serviceKey,
+            TrackpadSettings s,
+            ParametersWriteTransaction transaction)
         {
-            public bool Existed { get; }
-            public Dictionary<string, int?>? Values { get; }
-
-            public ParametersSnapshot(bool existed, Dictionary<string, int?>? values)
+            ISettingsRegistryKey? parameters = serviceKey.OpenSubKey("Parameters", true);
+            if (parameters == null)
             {
-                Existed = existed;
-                Values = values;
+                parameters = serviceKey.CreateSubKey("Parameters", true);
+                transaction.CreatedKey = true;
+            }
+
+            using (parameters)
+            {
+                WriteSettingValue(parameters, "ButtonDisabled", s.ButtonDisabled, transaction);
+                WriteSettingValue(parameters, "FeedbackClick", s.FeedbackClick, transaction);
+                WriteSettingValue(parameters, "FeedbackRelease", s.FeedbackRelease, transaction);
+                WriteSettingValue(parameters, "StopPressure", s.StopPressure, transaction);
+                WriteSettingValue(parameters, "StopSize", s.StopSize, transaction);
+                WriteSettingValue(parameters, "IgnoreButtonFinger", s.IgnoreButtonFinger, transaction);
+                WriteSettingValue(parameters, "IgnoreNearFingers", s.IgnoreNearFingers, transaction);
+                WriteSettingValue(parameters, "PalmRejection", s.PalmRejection, transaction);
+                WriteSettingValue(parameters, "InvertMovement", s.InvertMovement, transaction);
+                WriteSettingValue(parameters, "AllowNonAdminAccess", s.AllowNonAdminAccess, transaction);
             }
         }
 
-        private static ParametersSnapshot CaptureSnapshot(ISettingsRegistryKey serviceKey)
+        private static void WriteSettingValue(
+            ISettingsRegistryKey parameters,
+            string name,
+            int value,
+            ParametersWriteTransaction transaction)
         {
-            using ISettingsRegistryKey? existing = serviceKey.OpenSubKey("Parameters", false);
-            if (existing == null)
-                return new ParametersSnapshot(existed: false, values: null);
+            object? raw = parameters.GetValue(name);
+            int? prior = raw is int i ? i : null;
 
-            Dictionary<string, int?> values = new Dictionary<string, int?>(ValueNames.Length, StringComparer.OrdinalIgnoreCase);
-            foreach (string name in ValueNames)
-            {
-                object? raw = existing.GetValue(name);
-                values[name] = raw is int i ? i : null;
-            }
+            parameters.SetValue(name, value);
 
-            return new ParametersSnapshot(existed: true, values: values);
+            if (!prior.HasValue || prior.Value != value)
+                transaction.ChangedValues.Add(new KeyValuePair<string, int?>(name, prior));
         }
 
-        private static void RestoreSnapshot(ISettingsRegistryKey serviceKey, ParametersSnapshot snapshot)
+        private static void RollbackTransaction(
+            ISettingsRegistryKey serviceKey,
+            ParametersWriteTransaction transaction)
         {
             try
             {
-                if (!snapshot.Existed)
+                if (!transaction.CreatedKey && transaction.ChangedValues.Count == 0)
+                    return;
+
+                bool shouldDeleteKey = false;
+                using (ISettingsRegistryKey? parameters = serviceKey.OpenSubKey("Parameters", true))
                 {
+                    if (parameters == null)
+                        return;
+
+                    for (int i = transaction.ChangedValues.Count - 1; i >= 0; i--)
+                    {
+                        KeyValuePair<string, int?> entry = transaction.ChangedValues[i];
+                        if (entry.Value.HasValue)
+                            parameters.SetValue(entry.Key, entry.Value.Value);
+                        else
+                            parameters.DeleteValue(entry.Key);
+                    }
+
+                    shouldDeleteKey = transaction.CreatedKey &&
+                                      parameters.ValueCount == 0 &&
+                                      parameters.SubKeyCount == 0;
+                }
+
+                if (shouldDeleteKey)
                     serviceKey.DeleteSubKey("Parameters");
-                    return;
-                }
-
-                using ISettingsRegistryKey? parameters = serviceKey.OpenSubKey("Parameters", true);
-                if (parameters == null || snapshot.Values == null)
-                    return;
-
-                foreach (KeyValuePair<string, int?> entry in snapshot.Values)
-                {
-                    if (entry.Value.HasValue)
-                        parameters.SetValue(entry.Key, entry.Value.Value);
-                    else
-                        parameters.DeleteValue(entry.Key);
-                }
             }
             catch
             {
