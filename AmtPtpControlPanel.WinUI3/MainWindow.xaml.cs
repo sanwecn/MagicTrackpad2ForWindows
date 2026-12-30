@@ -18,8 +18,7 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
         private bool _btBatteryAccessDenied;
-        private string? _applyStatusKey;
-        private string? _applyStatusFallback;
+        private ApplyFeedback? _applyFeedback;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -267,8 +266,8 @@ namespace AmtPtpControlPanel.WinUI3
             StandardUserInfoBar.Message = T(
                 "Elevation.StandardUserBanner",
                 "Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval.");
-            if (_applyStatusKey != null && _applyStatusFallback != null)
-                ApplyStatusInfoBar.Message = T(_applyStatusKey, _applyStatusFallback);
+            if (_applyFeedback is ApplyFeedback feedback)
+                ApplyStatusInfoBar.Message = feedback.FormatMessage(T);
 
             BatteryTitle.Text = _batteryLevel is uint level
                 ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
@@ -500,23 +499,37 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void ApplyStatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
         {
-            _applyStatusKey = null;
-            _applyStatusFallback = null;
+            _applyFeedback = null;
         }
 
-        private void ShowApplyStatusNotice(string key, string fallback, InfoBarSeverity severity)
+        private void HandleApplyResult(ApplyResult result)
         {
-            _applyStatusKey = key;
-            _applyStatusFallback = fallback;
-            ApplyStatusInfoBar.Severity = severity;
-            ApplyStatusInfoBar.Message = T(key, fallback);
-            ApplyStatusInfoBar.IsOpen = true;
+            ApplyFeedback feedback = ElevationHelper.BuildApplyFeedback(result);
+
+            if (feedback.NoticeKind == ApplyNoticeKind.None)
+            {
+                ClearApplyStatusNotice();
+            }
+            else
+            {
+                _applyFeedback = feedback;
+                ApplyStatusInfoBar.Severity = feedback.NoticeKind switch
+                {
+                    ApplyNoticeKind.Warning => InfoBarSeverity.Warning,
+                    ApplyNoticeKind.Error => InfoBarSeverity.Error,
+                    _ => InfoBarSeverity.Informational
+                };
+                ApplyStatusInfoBar.Message = feedback.FormatMessage(T);
+                ApplyStatusInfoBar.IsOpen = true;
+            }
+
+            if (feedback.ShouldUpdateLiveViewStopWarning)
+                UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
         }
 
         private void ClearApplyStatusNotice()
         {
-            _applyStatusKey = null;
-            _applyStatusFallback = null;
+            _applyFeedback = null;
             ApplyStatusInfoBar.IsOpen = false;
         }
 
@@ -531,36 +544,22 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (_isAdmin)
                 {
-                    if (await SaveSettingsInProcessAsync(settings))
+                    ApplyResult result = ElevationHelper.ApplySettingsInProcess(settings);
+                    if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
                     {
-                        UsbDevice.ReloadSettings();
-                        BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                        ClearApplyStatusNotice();
-                        UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                        await ShowErrorAsync(
+                            T("Message.Error", "Error"),
+                            string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage));
+                    }
+                    else
+                    {
+                        HandleApplyResult(result);
                     }
                 }
                 else
                 {
-                    ElevatedApplyStatus result = await ElevationHelper.ApplySettingsElevatedAsync(settings);
-                    switch (result)
-                    {
-                        case ElevatedApplyStatus.Succeeded:
-                            ClearApplyStatusNotice();
-                            UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
-                            break;
-                        case ElevatedApplyStatus.Cancelled:
-                            ShowApplyStatusNotice(
-                                "Elevation.ApplyCancelled",
-                                "Administrator approval was canceled. Your changes were not applied.",
-                                InfoBarSeverity.Informational);
-                            break;
-                        default:
-                            ShowApplyStatusNotice(
-                                "Elevation.ApplyFailed",
-                                "Failed to apply driver settings with administrator privileges.",
-                                InfoBarSeverity.Error);
-                            break;
-                    }
+                    ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(settings);
+                    HandleApplyResult(result);
                 }
             }
             finally
@@ -722,22 +721,6 @@ namespace AmtPtpControlPanel.WinUI3
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
             return s;
-        }
-
-        private async Task<bool> SaveSettingsInProcessAsync(TrackpadSettings s)
-        {
-            try
-            {
-                SettingsService.Save(s);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
-                return false;
-            }
         }
 
         private static bool TryReadInt(NumberBox box, out int value)

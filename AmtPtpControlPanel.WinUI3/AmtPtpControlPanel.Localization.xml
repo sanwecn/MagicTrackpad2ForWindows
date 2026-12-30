@@ -45,6 +45,7 @@
     <String id="Elevation.StandardUserBanner">Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval.</String>
     <String id="Elevation.ApplyCancelled">Administrator approval was canceled. Your changes were not applied.</String>
     <String id="Elevation.ApplyFailed">Failed to apply driver settings with administrator privileges.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.</String>
     <String id="Section.LiveView">Live view</String>
     <String id="LiveView.Hint">Touch the trackpad</String>
     <String id="LiveView.Error">Could not read the trackpad.</String>
@@ -105,6 +106,7 @@
     <String id="Elevation.StandardUserBanner">In esecuzione in modalità utente standard. La vista in tempo reale e le preferenze dell'interfaccia funzionano subito. Il salvataggio delle impostazioni del driver richiederà l'approvazione dell'amministratore.</String>
     <String id="Elevation.ApplyCancelled">L'approvazione dell'amministratore è stata annullata. Le modifiche non sono state applicate.</String>
     <String id="Elevation.ApplyFailed">Impossibile applicare le impostazioni del driver con i privilegi di amministratore.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">Le impostazioni sono state salvate, ma il ricaricamento immediato non è riuscito per {0}. Ricollega il trackpad o riavvia per applicarle.</String>
     <String id="Section.LiveView">Vista in tempo reale</String>
     <String id="LiveView.Hint">Tocca il trackpad</String>
     <String id="LiveView.Error">Impossibile leggere il trackpad.</String>
@@ -165,6 +167,7 @@
     <String id="Elevation.StandardUserBanner">Ejecutando en modo de usuario estándar. La vista en vivo y las preferencias de interfaz funcionan ahora. Guardar la configuración del controlador solicitará aprobación de administrador.</String>
     <String id="Elevation.ApplyCancelled">Se canceló la aprobación de administrador. No se aplicaron los cambios.</String>
     <String id="Elevation.ApplyFailed">No se pudo aplicar la configuración del controlador con privilegios de administrador.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">La configuración se guardó, pero la recarga en vivo falló para {0}. Reconecta el trackpad o reinicia para aplicarla.</String>
     <String id="Section.LiveView">Vista en vivo</String>
     <String id="LiveView.Hint">Toca el trackpad</String>
     <String id="LiveView.Error">No se pudo leer el trackpad.</String>
@@ -225,6 +228,7 @@
     <String id="Elevation.StandardUserBanner">Exécution en mode utilisateur standard. La vue en direct et les préférences d'interface fonctionnent dès maintenant. L'enregistrement des paramètres du pilote demandera l'approbation d'un administrateur.</String>
     <String id="Elevation.ApplyCancelled">L'approbation d'administrateur a été annulée. Vos modifications n'ont pas été appliquées.</String>
     <String id="Elevation.ApplyFailed">Échec de l'application des paramètres du pilote avec les privilèges d'administrateur.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">Les paramètres ont été enregistrés, mais le rechargement en direct a échoué pour {0}. Reconnectez votre trackpad ou redémarrez pour les appliquer.</String>
     <String id="Section.LiveView">Vue en direct</String>
     <String id="LiveView.Hint">Touchez le trackpad</String>
     <String id="LiveView.Error">Impossible de lire le trackpad.</String>
@@ -285,6 +289,7 @@
     <String id="Elevation.StandardUserBanner">Wird im Standardbenutzermodus ausgeführt. Live-Ansicht und Oberflächeneinstellungen funktionieren sofort. Beim Speichern von Treibereinstellungen wird eine Administratorgenehmigung angefordert.</String>
     <String id="Elevation.ApplyCancelled">Die Administratorgenehmigung wurde abgebrochen. Ihre Änderungen wurden nicht übernommen.</String>
     <String id="Elevation.ApplyFailed">Die Treibereinstellungen konnten nicht mit Administratorrechten übernommen werden.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">Die Einstellungen wurden gespeichert, aber das sofortige Neuladen ist für {0} fehlgeschlagen. Verbinden Sie das Trackpad erneut oder starten Sie neu, um sie anzuwenden.</String>
     <String id="Section.LiveView">Live-Ansicht</String>
     <String id="LiveView.Hint">Berühren Sie das Trackpad</String>
     <String id="LiveView.Error">Das Trackpad konnte nicht gelesen werden.</String>
@@ -345,6 +350,7 @@
     <String id="Elevation.StandardUserBanner">Executando no modo de usuário padrão. A visualização ao vivo e as preferências de interface funcionam agora. Salvar as configurações do driver solicitará aprovação de administrador.</String>
     <String id="Elevation.ApplyCancelled">A aprovação de administrador foi cancelada. Suas alterações não foram aplicadas.</String>
     <String id="Elevation.ApplyFailed">Falha ao aplicar as configurações do driver com privilégios de administrador.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">As configurações foram salvas, mas a recarga imediata falhou para {0}. Reconecte o trackpad ou reinicie para aplicá-las.</String>
     <String id="Section.LiveView">Visualização ao vivo</String>
     <String id="LiveView.Hint">Toque no trackpad</String>
     <String id="LiveView.Error">Não foi possível ler o trackpad.</String>
@@ -405,6 +411,7 @@
     <String id="Elevation.StandardUserBanner">Запущено в режиме обычного пользователя. Просмотр в реальном времени и настройки интерфейса работают сразу. Сохранение настроек драйвера запросит подтверждение администратора.</String>
     <String id="Elevation.ApplyCancelled">Подтверждение администратора отменено. Ваши изменения не были применены.</String>
     <String id="Elevation.ApplyFailed">Не удалось применить настройки драйвера с правами администратора.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">Настройки сохранены, но немедленная перезагрузка для {0} не удалась. Переподключите трекпад или перезагрузите компьютер, чтобы применить их.</String>
     <String id="Section.LiveView">Просмотр в реальном времени</String>
     <String id="LiveView.Hint">Коснитесь трекпада</String>
     <String id="LiveView.Error">Не удалось прочитать данные трекпада.</String>
@@ -465,6 +472,7 @@
     <String id="Elevation.StandardUserBanner">当前以标准用户模式运行。实时视图和界面偏好设置可立即使用。保存驱动程序设置时将请求管理员批准。</String>
     <String id="Elevation.ApplyCancelled">已取消管理员批准。您的更改未应用。</String>
     <String id="Elevation.ApplyFailed">无法使用管理员权限应用驱动程序设置。</String>
+    <String id="Elevation.ApplyPartialReloadFailed">设置已保存，但 {0} 的实时重载失败。请重新连接触控板或重启以使设置生效。</String>
     <String id="Section.LiveView">实时视图</String>
     <String id="LiveView.Hint">触摸触控板</String>
     <String id="LiveView.Error">无法读取触控板。</String>
@@ -525,6 +533,7 @@
     <String id="Elevation.StandardUserBanner">標準ユーザーモードで実行中です。ライブビューと UI 設定はそのまま利用できます。ドライバー設定を保存するときに管理者の承認を求めます。</String>
     <String id="Elevation.ApplyCancelled">管理者の承認がキャンセルされました。変更は適用されませんでした。</String>
     <String id="Elevation.ApplyFailed">管理者権限でドライバー設定を適用できませんでした。</String>
+    <String id="Elevation.ApplyPartialReloadFailed">設定は保存されましたが、{0} のライブ再読み込みに失敗しました。トラックパッドを再接続するか再起動して適用してください。</String>
     <String id="Section.LiveView">ライブビュー</String>
     <String id="LiveView.Hint">トラックパッドに触れてください</String>
     <String id="LiveView.Error">トラックパッドを読み取れませんでした。</String>
@@ -585,6 +594,7 @@
     <String id="Elevation.StandardUserBanner">표준 사용자 모드로 실행 중입니다. 실시간 보기와 UI 기본 설정은 바로 사용할 수 있습니다. 드라이버 설정을 저장할 때 관리자 승인을 요청합니다.</String>
     <String id="Elevation.ApplyCancelled">관리자 승인이 취소되었습니다. 변경 사항이 적용되지 않았습니다.</String>
     <String id="Elevation.ApplyFailed">관리자 권한으로 드라이버 설정을 적용하지 못했습니다.</String>
+    <String id="Elevation.ApplyPartialReloadFailed">설정은 저장되었지만 {0}의 실시간 다시 로드에 실패했습니다. 트랙패드를 다시 연결하거나 다시 시작하여 적용하세요.</String>
     <String id="Section.LiveView">실시간 보기</String>
     <String id="LiveView.Hint">트랙패드를 터치하세요</String>
     <String id="LiveView.Error">트랙패드를 읽을 수 없습니다.</String>

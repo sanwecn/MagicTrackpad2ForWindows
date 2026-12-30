@@ -7,11 +7,116 @@ using System.Threading.Tasks;
 
 namespace AmtPtpControlPanel.WinUI3
 {
-    public enum ElevatedApplyStatus
+    public enum ApplyOutcome
     {
         Succeeded,
+        PartialSuccess,
         Cancelled,
         Failed
+    }
+
+    public sealed class ApplyResult
+    {
+        public ApplyOutcome Outcome { get; }
+        public bool SettingsSaved { get; }
+        public TransportReloadResult Usb { get; }
+        public TransportReloadResult Bluetooth { get; }
+        public string? ErrorMessage { get; }
+
+        public ApplyResult(
+            ApplyOutcome outcome,
+            bool settingsSaved,
+            TransportReloadResult usb,
+            TransportReloadResult bluetooth,
+            string? errorMessage = null)
+        {
+            Outcome = outcome;
+            SettingsSaved = settingsSaved;
+            Usb = usb;
+            Bluetooth = bluetooth;
+            ErrorMessage = errorMessage;
+        }
+
+        public string GetFailedTransportsDisplay()
+        {
+            bool usbFailed = Usb.Status == TransportReloadStatus.Failed;
+            bool btFailed = Bluetooth.Status == TransportReloadStatus.Failed;
+
+            if (usbFailed && btFailed)
+                return "USB, Bluetooth";
+            if (usbFailed)
+                return "USB";
+            if (btFailed)
+                return "Bluetooth";
+            return "";
+        }
+
+        public static ApplyResult FromReloadResults(TransportReloadResult usb, TransportReloadResult bluetooth)
+        {
+            bool anyFailed = usb.Status == TransportReloadStatus.Failed
+                || bluetooth.Status == TransportReloadStatus.Failed;
+
+            return new ApplyResult(
+                anyFailed ? ApplyOutcome.PartialSuccess : ApplyOutcome.Succeeded,
+                settingsSaved: true,
+                usb,
+                bluetooth);
+        }
+
+        public static ApplyResult Cancelled() =>
+            new ApplyResult(
+                ApplyOutcome.Cancelled,
+                settingsSaved: false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted());
+
+        public static ApplyResult Failed(string? errorMessage = null) =>
+            new ApplyResult(
+                ApplyOutcome.Failed,
+                settingsSaved: false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted(),
+                errorMessage);
+    }
+
+    internal enum ApplyNoticeKind
+    {
+        None,
+        Informational,
+        Warning,
+        Error
+    }
+
+    internal readonly struct ApplyFeedback
+    {
+        public ApplyNoticeKind NoticeKind { get; }
+        public string? LocalizationKey { get; }
+        public string? FallbackTemplate { get; }
+        public string? FormatArg { get; }
+        public bool ShouldUpdateLiveViewStopWarning { get; }
+
+        public ApplyFeedback(
+            ApplyNoticeKind noticeKind,
+            string? localizationKey,
+            string? fallbackTemplate,
+            string? formatArg,
+            bool shouldUpdateLiveViewStopWarning)
+        {
+            NoticeKind = noticeKind;
+            LocalizationKey = localizationKey;
+            FallbackTemplate = fallbackTemplate;
+            FormatArg = formatArg;
+            ShouldUpdateLiveViewStopWarning = shouldUpdateLiveViewStopWarning;
+        }
+
+        public string FormatMessage(Func<string, string, string> localize)
+        {
+            if (LocalizationKey == null || FallbackTemplate == null)
+                return "";
+
+            string template = localize(LocalizationKey, FallbackTemplate);
+            return FormatArg != null ? string.Format(template, FormatArg) : template;
+        }
     }
 
     public static class ElevationHelper
@@ -21,6 +126,11 @@ namespace AmtPtpControlPanel.WinUI3
         private const string TempFilePrefix = "AmtPtpControlPanel-";
         private const string TempFileExtension = ".settings";
         private const long MaxPayloadBytes = 4096;
+
+        internal const int ExitCodeInvalidPayload = 1;
+        internal const int ExitCodeNotElevated = 2;
+        internal const int ExitCodeSaveFailed = 3;
+        internal const int ExitCodeSavedMask = 0x100;
 
         public static bool IsRunningAsAdministrator()
         {
@@ -39,7 +149,8 @@ namespace AmtPtpControlPanel.WinUI3
         /// <summary>
         /// Checks whether the process was launched in internal elevated apply mode.
         /// If so, reads and immediately deletes the temporary settings file, validates
-        /// the settings, writes both HKLM keys, reloads both drivers, and sets exitCode.
+        /// the settings, writes both HKLM keys, reloads both drivers, and sets exitCode
+        /// with structured per-transport reload results.
         /// </summary>
         public static bool TryRunElevatedApplyFromArgs(string[] args, out int exitCode)
         {
@@ -50,21 +161,48 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (string.IsNullOrWhiteSpace(payloadPath))
             {
-                exitCode = 1;
+                exitCode = ExitCodeInvalidPayload;
                 return true;
             }
 
             exitCode = RunElevatedApply(
                 payloadPath,
                 IsRunningAsAdministrator,
-                settings =>
-                {
-                    SettingsService.Save(settings);
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                });
+                ApplySettingsInProcess);
 
             return true;
+        }
+
+        public static ApplyResult ApplySettingsInProcess(TrackpadSettings settings)
+        {
+            return ApplySettingsInProcess(
+                settings,
+                SettingsService.Save,
+                UsbDevice.ReloadSettingsWithResult,
+                BtDevice.ReloadSettingsWithResult);
+        }
+
+        internal static ApplyResult ApplySettingsInProcess(
+            TrackpadSettings settings,
+            Action<TrackpadSettings> saveAction,
+            Func<TransportReloadResult> reloadUsb,
+            Func<TransportReloadResult> reloadBluetooth)
+        {
+            if (!SettingsService.TryValidate(settings, out string? validationError))
+                return ApplyResult.Failed(validationError ?? "Invalid trackpad settings.");
+
+            try
+            {
+                saveAction(settings);
+            }
+            catch (Exception ex)
+            {
+                return ApplyResult.Failed(ex.Message);
+            }
+
+            TransportReloadResult usbResult = reloadUsb();
+            TransportReloadResult btResult = reloadBluetooth();
+            return ApplyResult.FromReloadResults(usbResult, btResult);
         }
 
         internal static bool TryExtractApplyPayloadPath(string[] args, out string? payloadPath)
@@ -89,49 +227,117 @@ namespace AmtPtpControlPanel.WinUI3
         internal static int RunElevatedApply(
             string payloadPath,
             Func<bool> isAdministrator,
-            Action<TrackpadSettings> applyAction)
+            Func<TrackpadSettings, ApplyResult> applyFunc)
         {
             if (!IsAllowedTempPayloadPath(payloadPath, out string? normalizedPath) || normalizedPath == null)
-                return 1;
+                return ExitCodeInvalidPayload;
 
             string? content = ReadAndDeletePayload(normalizedPath);
             if (content == null)
-                return 1;
+                return ExitCodeInvalidPayload;
 
             if (!SettingsService.TryDeserialize(content, out TrackpadSettings? settings, out _) || settings == null)
-                return 1;
+                return ExitCodeInvalidPayload;
 
             if (!isAdministrator())
-                return 2;
+                return ExitCodeNotElevated;
 
             try
             {
-                applyAction(settings);
-                return 0;
+                ApplyResult result = applyFunc(settings);
+                return EncodeExitCode(result);
             }
             catch
             {
-                return 3;
+                return ExitCodeSaveFailed;
             }
         }
 
-        public static async Task<ElevatedApplyStatus> ApplySettingsElevatedAsync(TrackpadSettings settings)
+        internal static int EncodeExitCode(ApplyResult result)
         {
-            if (!SettingsService.TryValidate(settings, out _))
-                return ElevatedApplyStatus.Failed;
+            if (result == null || !result.SettingsSaved)
+                return ExitCodeSaveFailed;
 
+            int usbBits = ((int)result.Usb.Status) & 0x03;
+            int btBits = ((int)result.Bluetooth.Status) & 0x03;
+            return ExitCodeSavedMask | (usbBits << 2) | btBits;
+        }
+
+        internal static ApplyResult DecodeExitCode(int exitCode)
+        {
+            if (exitCode == 0)
+            {
+                return ApplyResult.FromReloadResults(
+                    TransportReloadResult.Succeeded(),
+                    TransportReloadResult.Succeeded());
+            }
+
+            if ((exitCode & ~0x0F) == ExitCodeSavedMask)
+            {
+                TransportReloadStatus usbStatus = (TransportReloadStatus)((exitCode >> 2) & 0x03);
+                TransportReloadStatus btStatus = (TransportReloadStatus)(exitCode & 0x03);
+
+                if (usbStatus != TransportReloadStatus.NotAttempted &&
+                    btStatus != TransportReloadStatus.NotAttempted)
+                {
+                    return ApplyResult.FromReloadResults(
+                        new TransportReloadResult(usbStatus),
+                        new TransportReloadResult(btStatus));
+                }
+            }
+
+            return ApplyResult.Failed($"Elevated apply failed with exit code {exitCode}.");
+        }
+
+        internal static ApplyFeedback BuildApplyFeedback(ApplyResult result)
+        {
+            switch (result.Outcome)
+            {
+                case ApplyOutcome.Succeeded:
+                    return new ApplyFeedback(
+                        ApplyNoticeKind.None,
+                        null,
+                        null,
+                        null,
+                        shouldUpdateLiveViewStopWarning: true);
+
+                case ApplyOutcome.PartialSuccess:
+                    return new ApplyFeedback(
+                        ApplyNoticeKind.Warning,
+                        "Elevation.ApplyPartialReloadFailed",
+                        "Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.",
+                        result.GetFailedTransportsDisplay(),
+                        shouldUpdateLiveViewStopWarning: true);
+
+                case ApplyOutcome.Cancelled:
+                    return new ApplyFeedback(
+                        ApplyNoticeKind.Informational,
+                        "Elevation.ApplyCancelled",
+                        "Administrator approval was canceled. Your changes were not applied.",
+                        null,
+                        shouldUpdateLiveViewStopWarning: false);
+
+                default:
+                    return new ApplyFeedback(
+                        ApplyNoticeKind.Error,
+                        "Elevation.ApplyFailed",
+                        "Failed to apply driver settings with administrator privileges.",
+                        null,
+                        shouldUpdateLiveViewStopWarning: false);
+            }
+        }
+
+        public static Task<ApplyResult> ApplySettingsElevatedAsync(TrackpadSettings settings)
+        {
             string? exePath = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(exePath))
                 exePath = Process.GetCurrentProcess().MainModule?.FileName;
 
             if (string.IsNullOrWhiteSpace(exePath))
-                return ElevatedApplyStatus.Failed;
+                return Task.FromResult(ApplyResult.Failed("Unable to determine executable path."));
 
-            string tempFilePath = CreateTempPayloadPath();
-            try
+            return ApplySettingsElevatedAsync(settings, async tempFilePath =>
             {
-                File.WriteAllText(tempFilePath, SettingsService.Serialize(settings));
-
                 ProcessStartInfo startInfo = new ProcessStartInfo
                 {
                     FileName = exePath,
@@ -142,20 +348,34 @@ namespace AmtPtpControlPanel.WinUI3
 
                 using Process? process = Process.Start(startInfo);
                 if (process == null)
-                    return ElevatedApplyStatus.Failed;
+                    return ExitCodeSaveFailed;
 
                 await process.WaitForExitAsync();
-                return process.ExitCode == 0
-                    ? ElevatedApplyStatus.Succeeded
-                    : ElevatedApplyStatus.Failed;
+                return process.ExitCode;
+            });
+        }
+
+        internal static async Task<ApplyResult> ApplySettingsElevatedAsync(
+            TrackpadSettings settings,
+            Func<string, Task<int>> runElevatedProcess)
+        {
+            if (!SettingsService.TryValidate(settings, out string? error))
+                return ApplyResult.Failed(error ?? "Invalid trackpad settings.");
+
+            string tempFilePath = CreateTempPayloadPath();
+            try
+            {
+                File.WriteAllText(tempFilePath, SettingsService.Serialize(settings));
+                int exitCode = await runElevatedProcess(tempFilePath);
+                return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
             {
-                return ElevatedApplyStatus.Cancelled;
+                return ApplyResult.Cancelled();
             }
-            catch
+            catch (Exception ex)
             {
-                return ElevatedApplyStatus.Failed;
+                return ApplyResult.Failed(ex.Message);
             }
             finally
             {

@@ -57,33 +57,48 @@ namespace AmtPtpControlPanel
 
                 if (_isAdmin)
                 {
-                    if (SaveSettingsInProcess(settings))
-                    {
-                        UsbDevice.ReloadSettings();
-                        BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                    }
-                }
-                else
-                {
-                    ElevatedApplyStatus status = ElevatedApplyHelper.ApplyElevated(settings);
-                    if (status == ElevatedApplyStatus.Cancelled)
+                    WinFormsApplyResult result = ElevatedApplyHelper.ApplyInProcess(settings);
+                    if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
                     {
                         MessageBox.Show(
-                            LocalizationManager.GetString("Elevation.ApplyCancelled", "Administrator approval was canceled. Your changes were not applied."),
-                            LocalizationManager.GetString("Main", "Magic Trackpad 2 Control Panel"),
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Information);
-                    }
-                    else if (status == ElevatedApplyStatus.Failed)
-                    {
-                        MessageBox.Show(
-                            LocalizationManager.GetString("Elevation.ApplyFailed", "Failed to apply driver settings with administrator privileges."),
+                            string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage),
                             LocalizationManager.GetString("Message.Error", "Error"),
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Error);
                     }
+                    else
+                    {
+                        ShowApplyFeedback(result);
+                    }
+                }
+                else
+                {
+                    WinFormsApplyResult result = ElevatedApplyHelper.ApplyElevated(settings);
+                    ShowApplyFeedback(result);
                 }
             }
+        }
+
+        private static void ShowApplyFeedback(WinFormsApplyResult result)
+        {
+            WinFormsApplyFeedback feedback = ElevatedApplyHelper.BuildApplyFeedback(result);
+            if (feedback.DialogKind == WinFormsApplyDialogKind.None)
+                return;
+
+            string message = feedback.FormatMessage(LocalizationManager.GetString);
+            string title = feedback.DialogKind == WinFormsApplyDialogKind.Information
+                ? LocalizationManager.GetString("Main", "Magic Trackpad 2 Control Panel")
+                : feedback.DialogKind == WinFormsApplyDialogKind.Warning
+                    ? LocalizationManager.GetString("Main", "Magic Trackpad 2 Control Panel")
+                    : LocalizationManager.GetString("Message.Error", "Error");
+
+            MessageBoxIcon icon = feedback.DialogKind == WinFormsApplyDialogKind.Information
+                ? MessageBoxIcon.Information
+                : feedback.DialogKind == WinFormsApplyDialogKind.Warning
+                    ? MessageBoxIcon.Warning
+                    : MessageBoxIcon.Error;
+
+            MessageBox.Show(message, title, MessageBoxButtons.OK, icon);
         }
 
         private void ctlClickOptions_CheckedChanged(object sender, EventArgs e)
@@ -332,24 +347,47 @@ namespace AmtPtpControlPanel
             settings.PalmRejection = palmRejection;
             return true;
         }
+    }
 
-        private bool SaveSettingsInProcess(WinFormsTrackpadSettings settings)
+    internal enum TransportReloadStatus
+    {
+        NotAttempted = 0,
+        Succeeded = 1,
+        NotPresent = 2,
+        Failed = 3
+    }
+
+    internal readonly struct TransportReloadResult
+    {
+        public TransportReloadStatus Status { get; }
+        public int? ErrorCode { get; }
+        public string Detail { get; }
+
+        public TransportReloadResult(TransportReloadStatus status, int? errorCode = null, string detail = null)
         {
-            try
-            {
-                ElevatedApplyHelper.SaveToRegistry(settings);
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(
-                    string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex),
-                    LocalizationManager.GetString("Message.Error", "Error"),
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-                return false;
-            }
+            Status = status;
+            ErrorCode = errorCode;
+            Detail = detail;
+        }
 
-            return true;
+        public static TransportReloadResult NotAttempted()
+        {
+            return new TransportReloadResult(TransportReloadStatus.NotAttempted);
+        }
+
+        public static TransportReloadResult Succeeded()
+        {
+            return new TransportReloadResult(TransportReloadStatus.Succeeded);
+        }
+
+        public static TransportReloadResult NotPresent(string detail = null, int? errorCode = null)
+        {
+            return new TransportReloadResult(TransportReloadStatus.NotPresent, errorCode, detail);
+        }
+
+        public static TransportReloadResult Failed(string detail = null, int? errorCode = null)
+        {
+            return new TransportReloadResult(TransportReloadStatus.Failed, errorCode, detail);
         }
     }
 
@@ -365,11 +403,117 @@ namespace AmtPtpControlPanel
         public int PalmRejection = 1;
     }
 
-    internal enum ElevatedApplyStatus
+    internal enum ApplyOutcome
     {
         Succeeded,
+        PartialSuccess,
         Cancelled,
         Failed
+    }
+
+    internal sealed class WinFormsApplyResult
+    {
+        public ApplyOutcome Outcome { get; }
+        public bool SettingsSaved { get; }
+        public TransportReloadResult Usb { get; }
+        public TransportReloadResult Bluetooth { get; }
+        public string ErrorMessage { get; }
+
+        public WinFormsApplyResult(
+            ApplyOutcome outcome,
+            bool settingsSaved,
+            TransportReloadResult usb,
+            TransportReloadResult bluetooth,
+            string errorMessage = null)
+        {
+            Outcome = outcome;
+            SettingsSaved = settingsSaved;
+            Usb = usb;
+            Bluetooth = bluetooth;
+            ErrorMessage = errorMessage;
+        }
+
+        public string GetFailedTransportsDisplay()
+        {
+            bool usbFailed = Usb.Status == TransportReloadStatus.Failed;
+            bool btFailed = Bluetooth.Status == TransportReloadStatus.Failed;
+
+            if (usbFailed && btFailed)
+                return "USB, Bluetooth";
+            if (usbFailed)
+                return "USB";
+            if (btFailed)
+                return "Bluetooth";
+            return "";
+        }
+
+        public static WinFormsApplyResult FromReloadResults(TransportReloadResult usb, TransportReloadResult bluetooth)
+        {
+            bool anyFailed = usb.Status == TransportReloadStatus.Failed
+                || bluetooth.Status == TransportReloadStatus.Failed;
+
+            return new WinFormsApplyResult(
+                anyFailed ? ApplyOutcome.PartialSuccess : ApplyOutcome.Succeeded,
+                true,
+                usb,
+                bluetooth);
+        }
+
+        public static WinFormsApplyResult Cancelled()
+        {
+            return new WinFormsApplyResult(
+                ApplyOutcome.Cancelled,
+                false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted());
+        }
+
+        public static WinFormsApplyResult Failed(string errorMessage = null)
+        {
+            return new WinFormsApplyResult(
+                ApplyOutcome.Failed,
+                false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted(),
+                errorMessage);
+        }
+    }
+
+    internal enum WinFormsApplyDialogKind
+    {
+        None,
+        Information,
+        Warning,
+        Error
+    }
+
+    internal readonly struct WinFormsApplyFeedback
+    {
+        public WinFormsApplyDialogKind DialogKind { get; }
+        public string LocalizationKey { get; }
+        public string FallbackTemplate { get; }
+        public string FormatArg { get; }
+
+        public WinFormsApplyFeedback(
+            WinFormsApplyDialogKind dialogKind,
+            string localizationKey,
+            string fallbackTemplate,
+            string formatArg)
+        {
+            DialogKind = dialogKind;
+            LocalizationKey = localizationKey;
+            FallbackTemplate = fallbackTemplate;
+            FormatArg = formatArg;
+        }
+
+        public string FormatMessage(Func<string, string, string> localize)
+        {
+            if (LocalizationKey == null || FallbackTemplate == null)
+                return "";
+
+            string template = localize(LocalizationKey, FallbackTemplate);
+            return FormatArg != null ? string.Format(template, FormatArg) : template;
+        }
     }
 
     internal static class ElevatedApplyHelper
@@ -379,6 +523,11 @@ namespace AmtPtpControlPanel
         private const string TempFilePrefix = "AmtPtpControlPanel-WinForms-";
         private const string TempFileExtension = ".settings";
         private const long MaxPayloadBytes = 4096;
+
+        internal const int ExitCodeInvalidPayload = 1;
+        internal const int ExitCodeNotElevated = 2;
+        internal const int ExitCodeSaveFailed = 3;
+        internal const int ExitCodeSavedMask = 0x100;
 
         private static readonly string[] ValueNames =
         {
@@ -429,55 +578,148 @@ namespace AmtPtpControlPanel
             if (!foundFlag)
                 return false;
 
-            string normalizedPath;
-            if (!IsAllowedTempPayloadPath(payloadPath, out normalizedPath))
-            {
-                exitCode = 1;
-                return true;
-            }
-
-            string content = ReadAndDeletePayload(normalizedPath);
-            WinFormsTrackpadSettings settings;
-            if (content == null || !TryDeserialize(content, out settings))
-            {
-                exitCode = 1;
-                return true;
-            }
-
-            if (!IsRunningAsAdministrator())
-            {
-                exitCode = 2;
-                return true;
-            }
-
-            try
-            {
-                SaveToRegistry(settings);
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                exitCode = 0;
-            }
-            catch
-            {
-                exitCode = 3;
-            }
+            exitCode = RunElevatedApply(
+                payloadPath,
+                IsRunningAsAdministrator,
+                ApplyInProcess);
 
             return true;
         }
 
-        public static ElevatedApplyStatus ApplyElevated(WinFormsTrackpadSettings settings)
+        internal static int RunElevatedApply(
+            string payloadPath,
+            Func<bool> isAdministrator,
+            Func<WinFormsTrackpadSettings, WinFormsApplyResult> applyFunc)
         {
-            if (!IsValid(settings))
-                return ElevatedApplyStatus.Failed;
+            string normalizedPath;
+            if (!IsAllowedTempPayloadPath(payloadPath, out normalizedPath))
+                return ExitCodeInvalidPayload;
 
-            string tempFilePath = Path.Combine(
-                Path.GetTempPath(),
-                TempFilePrefix + Guid.NewGuid().ToString("N") + TempFileExtension);
+            string content = ReadAndDeletePayload(normalizedPath);
+            WinFormsTrackpadSettings settings;
+            if (content == null || !TryDeserialize(content, out settings))
+                return ExitCodeInvalidPayload;
+
+            if (!isAdministrator())
+                return ExitCodeNotElevated;
 
             try
             {
-                File.WriteAllText(tempFilePath, Serialize(settings));
+                WinFormsApplyResult result = applyFunc(settings);
+                return EncodeExitCode(result);
+            }
+            catch
+            {
+                return ExitCodeSaveFailed;
+            }
+        }
 
+        public static WinFormsApplyResult ApplyInProcess(WinFormsTrackpadSettings settings)
+        {
+            return ApplyInProcess(
+                settings,
+                SaveToRegistry,
+                UsbDevice.ReloadSettingsWithResult,
+                BtDevice.ReloadSettingsWithResult);
+        }
+
+        internal static WinFormsApplyResult ApplyInProcess(
+            WinFormsTrackpadSettings settings,
+            Action<WinFormsTrackpadSettings> saveAction,
+            Func<TransportReloadResult> reloadUsb,
+            Func<TransportReloadResult> reloadBluetooth)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
+            try
+            {
+                saveAction(settings);
+            }
+            catch (Exception ex)
+            {
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
+
+            TransportReloadResult usbResult = reloadUsb();
+            TransportReloadResult btResult = reloadBluetooth();
+            return WinFormsApplyResult.FromReloadResults(usbResult, btResult);
+        }
+
+        internal static int EncodeExitCode(WinFormsApplyResult result)
+        {
+            if (result == null || !result.SettingsSaved)
+                return ExitCodeSaveFailed;
+
+            int usbBits = ((int)result.Usb.Status) & 0x03;
+            int btBits = ((int)result.Bluetooth.Status) & 0x03;
+            return ExitCodeSavedMask | (usbBits << 2) | btBits;
+        }
+
+        internal static WinFormsApplyResult DecodeExitCode(int exitCode)
+        {
+            if (exitCode == 0)
+            {
+                return WinFormsApplyResult.FromReloadResults(
+                    TransportReloadResult.Succeeded(),
+                    TransportReloadResult.Succeeded());
+            }
+
+            if ((exitCode & ~0x0F) == ExitCodeSavedMask)
+            {
+                TransportReloadStatus usbStatus = (TransportReloadStatus)((exitCode >> 2) & 0x03);
+                TransportReloadStatus btStatus = (TransportReloadStatus)(exitCode & 0x03);
+
+                if (usbStatus != TransportReloadStatus.NotAttempted &&
+                    btStatus != TransportReloadStatus.NotAttempted)
+                {
+                    return WinFormsApplyResult.FromReloadResults(
+                        new TransportReloadResult(usbStatus),
+                        new TransportReloadResult(btStatus));
+                }
+            }
+
+            return WinFormsApplyResult.Failed("Elevated apply failed with exit code " + exitCode + ".");
+        }
+
+        internal static WinFormsApplyFeedback BuildApplyFeedback(WinFormsApplyResult result)
+        {
+            switch (result.Outcome)
+            {
+                case ApplyOutcome.Succeeded:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.None,
+                        null,
+                        null,
+                        null);
+
+                case ApplyOutcome.PartialSuccess:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Warning,
+                        "Elevation.ApplyPartialReloadFailed",
+                        "Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.",
+                        result.GetFailedTransportsDisplay());
+
+                case ApplyOutcome.Cancelled:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Information,
+                        "Elevation.ApplyCancelled",
+                        "Administrator approval was canceled. Your changes were not applied.",
+                        null);
+
+                default:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Error,
+                        "Elevation.ApplyFailed",
+                        "Failed to apply driver settings with administrator privileges.",
+                        null);
+            }
+        }
+
+        public static WinFormsApplyResult ApplyElevated(WinFormsTrackpadSettings settings)
+        {
+            return ApplyElevated(settings, tempFilePath =>
+            {
                 ProcessStartInfo startInfo = new ProcessStartInfo
                 {
                     FileName = Application.ExecutablePath,
@@ -489,29 +731,50 @@ namespace AmtPtpControlPanel
                 using (Process process = Process.Start(startInfo))
                 {
                     if (process == null)
-                        return ElevatedApplyStatus.Failed;
+                        return ExitCodeSaveFailed;
 
                     process.WaitForExit();
-                    return process.ExitCode == 0
-                        ? ElevatedApplyStatus.Succeeded
-                        : ElevatedApplyStatus.Failed;
+                    return process.ExitCode;
                 }
+            });
+        }
+
+        internal static WinFormsApplyResult ApplyElevated(
+            WinFormsTrackpadSettings settings,
+            Func<string, int> runElevatedProcess)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
+            string tempFilePath = CreateTempPayloadPath();
+            try
+            {
+                File.WriteAllText(tempFilePath, Serialize(settings));
+                int exitCode = runElevatedProcess(tempFilePath);
+                return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex)
             {
                 if (ex.NativeErrorCode == ErrorCancelled)
-                    return ElevatedApplyStatus.Cancelled;
+                    return WinFormsApplyResult.Cancelled();
 
-                return ElevatedApplyStatus.Failed;
+                return WinFormsApplyResult.Failed(ex.Message);
             }
-            catch
+            catch (Exception ex)
             {
-                return ElevatedApplyStatus.Failed;
+                return WinFormsApplyResult.Failed(ex.Message);
             }
             finally
             {
                 TryDeleteFile(tempFilePath);
             }
+        }
+
+        internal static string CreateTempPayloadPath()
+        {
+            return Path.Combine(
+                Path.GetTempPath(),
+                TempFilePrefix + Guid.NewGuid().ToString("N") + TempFileExtension);
         }
 
         public static void SaveToRegistry(WinFormsTrackpadSettings s)
@@ -915,10 +1178,95 @@ namespace AmtPtpControlPanel
 
     public class UsbDevice
     {
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+        private const int ErrorAccessDenied = 5;
+
         public static bool ReloadSettings()
         {
-            object r = Send(CmdReloadSettings);
-            return r == null;
+            return ReloadSettingsWithResult().Status == TransportReloadStatus.Succeeded;
+        }
+
+        internal static TransportReloadResult ReloadSettingsWithResult()
+        {
+            try
+            {
+                using (var pipe = new NamedPipeClientStream(
+                    ".", PipeName, PipeDirection.InOut))
+                {
+                    try
+                    {
+                        pipe.Connect(250);
+                    }
+                    catch (Exception ex)
+                    {
+                        return ClassifyConnectException(ex);
+                    }
+
+                    // Send command byte.
+                    pipe.WriteByte(CmdReloadSettings);
+                    pipe.Flush();
+
+                    // Read 2-byte response [status][payload].
+                    var response = new byte[2];
+                    int read = 0;
+                    while (read < response.Length)
+                    {
+                        int n = pipe.Read(response, read, response.Length - read);
+                        if (n <= 0)
+                            throw new IOException("Pipe closed before full response.");
+                        read += n;
+                    }
+
+                    if (read != 2)
+                        throw new IOException("Invalid size of response.");
+
+                    return ClassifyReloadResponse(response[0]);
+                }
+            }
+            catch (Exception ex)
+            {
+                return TransportReloadResult.Failed($"Error: {ex.Message}");
+            }
+        }
+
+        internal static TransportReloadResult ClassifyConnectException(Exception ex)
+        {
+            if (ex is TimeoutException)
+                return TransportReloadResult.NotPresent("USB driver pipe not present.");
+
+            if (ex is FileNotFoundException)
+                return TransportReloadResult.NotPresent("USB driver pipe not present.", ErrorFileNotFound);
+
+            if (ex is UnauthorizedAccessException)
+                return TransportReloadResult.Failed("Access denied to USB driver pipe.", ErrorAccessDenied);
+
+            IOException ioEx = ex as IOException;
+            if (ioEx != null)
+            {
+                int win32Code = ioEx.HResult & 0xFFFF;
+                if (win32Code == ErrorFileNotFound || win32Code == ErrorPathNotFound)
+                    return TransportReloadResult.NotPresent("USB driver pipe not present.", win32Code);
+
+                return TransportReloadResult.Failed($"Error connecting to USB driver pipe: {ioEx.Message}", win32Code);
+            }
+
+            return TransportReloadResult.Failed($"Error connecting to USB driver pipe: {ex.Message}");
+        }
+
+        internal static TransportReloadResult ClassifyReloadResponse(byte status)
+        {
+            switch (status)
+            {
+                case StatusOk:
+                    return TransportReloadResult.Succeeded();
+                case StatusFail:
+                    return TransportReloadResult.Failed("Driver reported failure.");
+                case StatusUnknown:
+                    return TransportReloadResult.Failed("Driver reported unknown command.");
+                default:
+                    return TransportReloadResult.Failed($"Unexpected status 0x{status:X2}.");
+            }
         }
 
         public static bool GetBattery(out uint result)
@@ -1044,6 +1392,10 @@ namespace AmtPtpControlPanel
             IntPtr lpOverlapped
         );
 
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private const int ERROR_ACCESS_DENIED = 5;
+
         public static bool SendIoctl(uint code, bool showMessageBox = false)
         {
             return ExecuteIoctl(code, out _, false, showMessageBox);
@@ -1052,6 +1404,72 @@ namespace AmtPtpControlPanel
         public static bool SendIoctl(uint code, out uint result, bool showMessageBox = false)
         {
             return ExecuteIoctl(code, out result, true, showMessageBox);
+        }
+
+        internal static TransportReloadResult ReloadSettingsWithResult()
+        {
+            return SendIoctlWithResult(IOCTL_RELOAD_SETTINGS);
+        }
+
+        internal static TransportReloadResult SendIoctlWithResult(uint code)
+        {
+            SafeFileHandle hDevice = null;
+
+            try
+            {
+                hDevice = CreateFile(
+                    @"\\.\AmtPtpControlDeviceUm",
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    0,
+                    IntPtr.Zero
+                );
+
+                if (hDevice.IsInvalid)
+                    return ClassifyOpenError(Marshal.GetLastWin32Error());
+
+                bool success = DeviceIoControl(
+                    hDevice,
+                    code,
+                    IntPtr.Zero,
+                    0,
+                    IntPtr.Zero,
+                    0,
+                    out _,
+                    IntPtr.Zero
+                );
+
+                if (success)
+                    return TransportReloadResult.Succeeded();
+
+                return ClassifyIoctlError(Marshal.GetLastWin32Error());
+            }
+            catch (Exception ex)
+            {
+                return TransportReloadResult.Failed($"Bluetooth IOCTL failed: {ex.Message}");
+            }
+            finally
+            {
+                hDevice?.Dispose();
+            }
+        }
+
+        internal static TransportReloadResult ClassifyOpenError(int win32Error)
+        {
+            if (win32Error == ERROR_FILE_NOT_FOUND || win32Error == ERROR_PATH_NOT_FOUND)
+                return TransportReloadResult.NotPresent("Bluetooth control device not present.", win32Error);
+
+            if (win32Error == ERROR_ACCESS_DENIED)
+                return TransportReloadResult.Failed("Access denied to Bluetooth control device.", win32Error);
+
+            return TransportReloadResult.Failed($"Failed to open Bluetooth control device (Win32 error {win32Error}).", win32Error);
+        }
+
+        internal static TransportReloadResult ClassifyIoctlError(int win32Error)
+        {
+            return TransportReloadResult.Failed($"Bluetooth driver rejected command (Win32 error {win32Error}).", win32Error);
         }
 
         private static bool ExecuteIoctl(uint code, out uint result, bool expectData, bool showMessageBox)
