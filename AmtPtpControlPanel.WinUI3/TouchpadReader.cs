@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -53,7 +54,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// parser, so it follows the report descriptor and needs no access to the drivers.
     /// Raw Input is delivered to the given window, which is subclassed while reading.
     /// </summary>
-    public sealed class TouchpadReader : IDisposable
+    public sealed partial class TouchpadReader : IDisposable
     {
         public event Action<TouchFrame>? FrameReceived;
 
@@ -91,7 +92,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
         private readonly ushort[] _usages = new ushort[64];
-        private SubclassProc? _subclassProc;
+        private GCHandle _selfHandle;
         private IntPtr _hwnd;
         private IntPtr _buffer;
         private int _bufferSize;
@@ -105,11 +106,14 @@ namespace AmtPtpControlPanel.WinUI3
             if (IsRunning)
                 return true;
 
-            _subclassProc = WndProc;
-            if (!SetWindowSubclass(hwnd, _subclassProc, SubclassId, UIntPtr.Zero))
+            _selfHandle = GCHandle.Alloc(this);
+            unsafe
             {
-                _subclassProc = null;
-                return false;
+                if (!SetWindowSubclass(hwnd, &SubclassWndProc, SubclassId, unchecked((nuint)GCHandle.ToIntPtr(_selfHandle))))
+                {
+                    _selfHandle.Free();
+                    return false;
+                }
             }
 
             RAWINPUTDEVICE[] rid =
@@ -125,8 +129,12 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
             {
-                RemoveWindowSubclass(hwnd, _subclassProc, SubclassId);
-                _subclassProc = null;
+                unsafe
+                {
+                    RemoveWindowSubclass(hwnd, &SubclassWndProc, SubclassId);
+                }
+                if (_selfHandle.IsAllocated)
+                    _selfHandle.Free();
                 return false;
             }
 
@@ -151,8 +159,12 @@ namespace AmtPtpControlPanel.WinUI3
             };
             RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
 
-            if (_subclassProc != null)
-                RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
+            unsafe
+            {
+                RemoveWindowSubclass(_hwnd, &SubclassWndProc, SubclassId);
+            }
+            if (_selfHandle.IsAllocated)
+                _selfHandle.Free();
 
             _hwnd = IntPtr.Zero;
             _pendingFrame = null;
@@ -177,16 +189,20 @@ namespace AmtPtpControlPanel.WinUI3
                 _bufferSize = 0;
             }
 
-            _subclassProc = null;
+            if (_selfHandle.IsAllocated)
+                _selfHandle.Free();
         }
 
-        private IntPtr WndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+        private static IntPtr SubclassWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
-            if (uMsg == WM_INPUT)
+            if (uMsg == WM_INPUT && dwRefData != UIntPtr.Zero)
             {
                 try
                 {
-                    HandleRawInput(lParam);
+                    GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
+                    if (handle.Target is TouchpadReader reader)
+                        reader.HandleRawInput(lParam);
                 }
                 catch
                 {
@@ -481,8 +497,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         // ---- Win32 ----
 
-        private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
-
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
         {
@@ -502,15 +516,14 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct HIDP_CAPS
+        private unsafe struct HIDP_CAPS
         {
             public ushort Usage;
             public ushort UsagePage;
             public ushort InputReportByteLength;
             public ushort OutputReportByteLength;
             public ushort FeatureReportByteLength;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
-            public ushort[] Reserved;
+            public fixed ushort Reserved[17];
             public ushort NumberLinkCollectionNodes;
             public ushort NumberInputButtonCaps;
             public ushort NumberInputValueCaps;
@@ -565,34 +578,37 @@ namespace AmtPtpControlPanel.WinUI3
                 IsRange != 0 ? usage >= UsageMin && usage <= UsageMax : usage == UsageMin;
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
 
-        [DllImport("user32.dll")]
-        private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+        [LibraryImport("user32.dll")]
+        private static partial uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
 
-        [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
-        private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
+        [LibraryImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
+        private static partial uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
-        [DllImport("comctl32.dll")]
-        private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+        [LibraryImport("comctl32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
-        [DllImport("comctl32.dll")]
-        private static extern bool RemoveWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass);
+        [LibraryImport("comctl32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
 
-        [DllImport("comctl32.dll")]
-        private static extern IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+        [LibraryImport("comctl32.dll")]
+        private static partial IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetUsageValue(int ReportType, ushort UsagePage, ushort LinkCollection, ushort Usage, out uint UsageValue, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetUsageValue(int ReportType, ushort UsagePage, ushort LinkCollection, ushort Usage, out uint UsageValue, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetUsages(int ReportType, ushort UsagePage, ushort LinkCollection, [Out] ushort[] UsageList, ref uint UsageLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetUsages(int ReportType, ushort UsagePage, ushort LinkCollection, [Out] ushort[] UsageList, ref uint UsageLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
     }
 }
