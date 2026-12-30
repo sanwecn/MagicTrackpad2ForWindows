@@ -75,6 +75,7 @@ namespace AmtPtpControlPanel.WinUI3
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
             VisibilityChanged += MainWindow_VisibilityChanged;
+            Activated += MainWindow_Activated;
             AppWindow.Changed += AppWindow_Changed;
             Closed += MainWindow_Closed;
         }
@@ -368,6 +369,12 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateLiveViewState();
         }
 
+        private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
+                UpdateLiveViewState();
+        }
+
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
         {
             if (args.DidPresenterChange || args.DidVisibilityChange)
@@ -379,6 +386,7 @@ namespace AmtPtpControlPanel.WinUI3
             _windowClosed = true;
             _liveViewRunning = false;
             VisibilityChanged -= MainWindow_VisibilityChanged;
+            Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
             LiveView.Shutdown();
         }
@@ -403,10 +411,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (ShouldRunLiveView())
             {
                 if (!_liveViewRunning)
-                {
-                    _liveViewRunning = true;
-                    LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
-                }
+                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
             }
             else if (_liveViewRunning)
             {
@@ -436,6 +441,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
+            if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
+            {
+                UpdateLiveViewState();
+                return;
+            }
+
             if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 

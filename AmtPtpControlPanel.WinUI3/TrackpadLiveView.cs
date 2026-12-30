@@ -177,10 +177,12 @@ namespace AmtPtpControlPanel.WinUI3
         private static string T(string key, string fallback) =>
             LocalizationManager.GetString(key, fallback);
 
-        public void Start(IntPtr hwnd)
+        public bool Start(IntPtr hwnd)
         {
-            _readError = !_reader.Start(hwnd);
+            bool started = _reader.Start(hwnd);
+            _readError = !started;
             ApplyLocalization();
+            return started;
         }
 
         public void Stop()
