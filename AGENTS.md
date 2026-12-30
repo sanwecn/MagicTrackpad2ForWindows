@@ -1,10 +1,30 @@
 # AGENTS.md
 
-This repository builds the Magic Trackpad 2 Precision Touchpad Windows drivers (`AmtPtpDeviceUsbUm` and `AmtPtpHidFilter`) and the WinUI 3 Control Panel (`AmtPtpControlPanel.WinUI3`).
+Guidance for contributors and coding agents building and verifying `MagicTrackpad2ForWindows`.
 
-## Local Build Commands (Windows)
+## Repository Components
 
-All commands below mirror `.github/workflows/build.yml` and assume a Windows environment with Visual Studio 2022 / MSBuild, `nuget`, `makecab`, `.NET 8 SDK`, and Git Bash available.
+- `AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj` — User-Mode Driver Framework (UMDF 2) USB driver (`AmtPtpDeviceUsbUm.dll`) for x64 and ARM64.
+- `AmtPtpHidFilter/AmtPtpHidFilter.vcxproj` — Kernel-Mode Driver Framework (KMDF) HID filter driver (`AmtPtpHidFilter.sys`) for x64 and ARM64.
+- `AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj` — WinUI 3 Control Panel application (`net8.0-windows10.0.19041.0`) published for `win-x64` and `win-arm64`.
+- `build/` — INF definitions (`AmtPtpDevice_AMD64.inf`, `AmtPtpDevice_ARM64.inf`) used when packaging driver CAB archives.
+
+## Local Windows Build Prerequisites
+
+CI builds run on `windows-2022` (`.github/workflows/build.yml`). To build locally on Windows, install:
+
+1. **Windows 10 / 11** (or Windows Server 2022).
+2. **Visual Studio 2022** with:
+   - *Desktop development with C++* workload (including MSVC x64 and ARM64 build tools and Spectre-mitigated libraries).
+   - **MSBuild** (`msbuild.exe`) available on `PATH` (for example, via *Developer Command Prompt for VS 2022* or *Developer PowerShell for VS 2022*).
+   - Windows Driver Kit (WDK) / Windows SDK C++ NuGet packages (`10.0.26100.6584`) are restored into `.\packages` by `nuget restore`.
+3. **NuGet CLI** (`nuget`) available on `PATH`.
+4. **.NET 8 SDK** (`dotnet`) with Windows App SDK / WinUI 3 support targeting `net8.0-windows10.0.19041.0`.
+5. **Git Bash** (optional, if running the exact bash commands from CI) and **`makecab`** (built into Windows) for CAB packaging.
+
+## Local Build Commands (Matching CI)
+
+Run these commands from the repository root.
 
 ### 1. Restore Native Driver NuGet Packages
 
@@ -15,18 +35,16 @@ nuget restore ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -PackagesDirec
 nuget restore ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -PackagesDirectory .\packages
 ```
 
-### 2. Disable API Validator Override (Required to Match CI)
+### 2. Build Drivers (MSBuild — Release, x64 and ARM64)
 
-To match CI builds locally, inject `<ApiValidator_Enable>false</ApiValidator_Enable>` into both driver `.vcxproj` files before running `msbuild.exe`:
+In CI, `<ApiValidator_Enable>false</ApiValidator_Enable>` is injected into both `.vcxproj` files before invoking MSBuild:
 
 ```bash
 sed -i 's|</TimeStampServer>|</TimeStampServer><ApiValidator_Enable>false</ApiValidator_Enable>|g' ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj
 sed -i 's|</TimeStampServer>|</TimeStampServer><ApiValidator_Enable>false</ApiValidator_Enable>|g' ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj
 ```
 
-Revert those temporary `.vcxproj` edits before committing if you only applied them for a local build.
-
-### 3. Build Driver Projects (`x64` and `ARM64`)
+*(Revert temporary `.vcxproj` edits before committing, or pass `-p:ApiValidator_Enable=false` directly to `msbuild.exe` to avoid modifying `.vcxproj` files locally.)*
 
 ```bash
 # x64
@@ -38,7 +56,7 @@ msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration
 msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
 ```
 
-### 4. Package Driver CAB Files (`makecab`)
+### 3. Package Driver CAB Files (`makecab`)
 
 Generate the `.ddf` directive files and package `disk1/drivers_x64.cab` and `disk1/drivers_arm64.cab`:
 
@@ -52,7 +70,7 @@ echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCoun
 makecab -f arm64.ddf
 ```
 
-### 5. Publish WinUI 3 Control Panel (`win-x64` and `win-arm64`)
+### 4. Publish WinUI 3 Control Panel (`dotnet publish`)
 
 ```bash
 dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
@@ -63,9 +81,9 @@ Published executables are written to:
 - `AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe`
 - `AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe`
 
-## CI Workflow Overview (`.github/workflows/build.yml`)
+## CI Workflow Behavior (`.github/workflows/build.yml`)
 
-- Triggered via `workflow_dispatch` on `windows-2022` (with a lightweight `ubuntu-latest` aggregation job).
-- Runs three parallel build jobs (`source-tarball`, `build-drivers`, `build-control-panel`) with `fail-fast: false` on both matrices, followed by a `package-result` aggregation job (`needs: [build-drivers, build-control-panel]`).
-- Caches native NuGet packages (`packages/`) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full commit SHAs.
-- Uploads per-target artifacts (`source-code-<sha>`, `drivers-x64`, `drivers-arm64`, `control-panel-amd64`, `control-panel-arm64`) and aggregates the four build outputs into the combined `result` artifact (`drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`).
+- **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
+- **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
+- **Parallel Compilation & Caching**: Runs `build-drivers` (`x64`, `ARM64`) and `build-control-panel` (`win-x64`, `win-arm64`) in parallel on `windows-2022` with `fail-fast: false` on every trigger, compiling all four targets on PRs as well as `master`/manual builds. Caches native NuGet packages (`packages/`) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full 40-character commit SHAs.
+- **Packaging, Aggregation & Artifact Uploads**: Source tarball creation/upload (`source-tarball` -> `source-code-<sha>`), driver CAB packaging and upload (`drivers-x64`, `drivers-arm64`), Control Panel staging and upload (`control-panel-amd64`, `control-panel-arm64`), and the `ubuntu-latest` `package-result` aggregation job (`result` containing `drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`) run only on `push` to `master` and `workflow_dispatch` — PR builds compile all four targets without publishing artifacts.
