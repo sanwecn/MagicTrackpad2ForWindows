@@ -222,37 +222,42 @@ AmtPtpControlPanelPipeThread(
         }
     }
 
+    hPipe = CreateNamedPipeW(
+        CONTROLPANEL_PIPE_NAME,
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        // Message mode so a request is read as one message: the 1-byte commands
+        // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
+        // all complete their read as soon as that single write arrives. Byte mode
+        // would make the 4-byte read below block forever for the 1-byte commands.
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        CONTROLPANEL_PIPE_BUFFER,
+        CONTROLPANEL_PIPE_BUFFER,
+        0,
+        pipeSecurity.lpSecurityDescriptor != NULL ? &pipeSecurity : NULL
+    );
+
+    if (hPipe == INVALID_HANDLE_VALUE) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! CreateNamedPipeW failed %lu", GetLastError());
+        goto exit_thread;
+    }
+
+    //
+    // Publish the handle so the stop routine can CancelIoEx it.
+    // The worker remains the sole owner and will close it on exit.
+    //
+    InterlockedExchangePointer(
+        (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+        hPipe
+    );
+
     while (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
 
-        hPipe = CreateNamedPipeW(
-            CONTROLPANEL_PIPE_NAME,
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,   // <-- overlapped
-            // Message mode so a request is read as one message: the 1-byte commands
-            // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
-            // all complete their read as soon as that single write arrives. Byte mode
-            // would make the 4-byte read below block forever for the 1-byte commands.
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
-            CONTROLPANEL_PIPE_BUFFER,
-            CONTROLPANEL_PIPE_BUFFER,
-            0,
-            pipeSecurity.lpSecurityDescriptor != NULL ? &pipeSecurity : NULL
-        );
-
-        if (hPipe == INVALID_HANDLE_VALUE) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
-                "%!FUNC! CreateNamedPipeW failed %lu", GetLastError());
-            break;
-        }
-
-        //
-        // Publish the handle so the stop routine can CancelIoEx it.
-        // The worker remains the sole owner and will close it in cleanup.
-        //
-        InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
-            hPipe
-        );
+        RtlZeroMemory(request, sizeof(request));
+        RtlZeroMemory(response, sizeof(response));
+        bytesRead = 0;
+        bytesWritten = 0;
 
         //
         // Overlapped ConnectNamedPipe.
@@ -267,12 +272,22 @@ AmtPtpControlPanelPipeThread(
 
             if (err == ERROR_IO_PENDING) {
                 if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
+                    break;
                 }
                 {
                     DWORD dummy = 0;
                     if (!GetOverlappedResult(hPipe, &ov, &dummy, FALSE)) {
-                        goto cleanup_pipe;
+                        DWORD ovErr = GetLastError();
+                        if (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 0, 0) == 0) {
+                            break;
+                        }
+                        if (ovErr == ERROR_NO_DATA || ovErr == ERROR_BROKEN_PIPE) {
+                            DisconnectNamedPipe(hPipe);
+                            continue;
+                        }
+                        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+                            "%!FUNC! ConnectNamedPipe overlapped failed %lu", ovErr);
+                        break;
                     }
                 }
                 connected = TRUE;
@@ -283,19 +298,21 @@ AmtPtpControlPanelPipeThread(
             else if (err == ERROR_NO_DATA) {
                 //
                 // Client connected and disconnected before ConnectNamedPipe.
-                // Treat as a completed connection so we can recycle.
+                // Disconnect to recycle the persistent pipe instance.
                 //
-                connected = TRUE;
+                DisconnectNamedPipe(hPipe);
+                continue;
             }
             else {
                 TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
                     "%!FUNC! ConnectNamedPipe failed %lu", err);
-                goto cleanup_pipe;
+                break;
             }
         }
 
         if (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 0, 0) == 0) {
-            goto cleanup_pipe;
+            DisconnectNamedPipe(hPipe);
+            break;
         }
 
         //
@@ -313,19 +330,20 @@ AmtPtpControlPanelPipeThread(
 
             if (err == ERROR_IO_PENDING) {
                 if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
+                    DisconnectNamedPipe(hPipe);
+                    break;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
-                    goto cleanup_pipe;
+                    goto disconnect_pipe;
                 }
             }
             else {
-                goto cleanup_pipe;
+                goto disconnect_pipe;
             }
         }
 
         if (bytesRead < 1) {
-            goto cleanup_pipe;
+            goto disconnect_pipe;
         }
 
         //
@@ -398,29 +416,37 @@ AmtPtpControlPanelPipeThread(
 
             if (err == ERROR_IO_PENDING) {
                 if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
-                    goto cleanup_pipe;
+                    DisconnectNamedPipe(hPipe);
+                    break;
                 }
-                GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE);
+                if (!GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE)) {
+                    goto disconnect_pipe;
+                }
             }
-            // else: best-effort; fall through to disconnect
+            else {
+                // Best-effort; skip flush and disconnect.
+                goto disconnect_pipe;
+            }
         }
 
         FlushFileBuffers(hPipe);
+
+disconnect_pipe:
         DisconnectNamedPipe(hPipe);
+    }
 
-cleanup_pipe:
-        //
-        // Worker is the sole owner of hPipe. Clear the published pointer
-        // and close it here so the stop routine never races with us.
-        //
-        InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
-            NULL
-        );
+exit_thread:
+    //
+    // Worker is the sole owner of hPipe. Clear the published pointer
+    // and close it here so the stop routine never races with us.
+    //
+    InterlockedExchangePointer(
+        (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+        NULL
+    );
 
-        if (hPipe != INVALID_HANDLE_VALUE) {
-            CloseHandle(hPipe);
-        }
+    if (hPipe != INVALID_HANDLE_VALUE) {
+        CloseHandle(hPipe);
         hPipe = INVALID_HANDLE_VALUE;
     }
 
