@@ -334,12 +334,14 @@ AmtPtpControlPanelPipeThread(
         switch (request[0]) {
         case CONTROLPANEL_CMD_RELOAD_SETTINGS:
         {
-            ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-            ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-            NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+            NTSTATUS st;
+
+            AmtPtpLoadSettings(devCtx);
+            st = AmtPtpSetHapticFeedback(devCtx, devCtx->FeedbackClick, devCtx->FeedbackRelease);
 
             if (NT_SUCCESS(st)) {
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                MemoryBarrier();
+                devCtx->PrevPtpReportAuxInited = FALSE;
             }
 
             response[0] = NT_SUCCESS(st)
@@ -364,7 +366,7 @@ AmtPtpControlPanelPipeThread(
             // One request at a time is served, so the gap needs no lock.
             ULONG       feedback = (bytesRead == 4)
                 ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
-                : ReadSettingValue(L"FeedbackClick", 0x08081E);
+                : devCtx->FeedbackClick;
             ULONGLONG   elapsed = AmtPtpMilliseconds() - lastActuate;
             NTSTATUS    st;
 

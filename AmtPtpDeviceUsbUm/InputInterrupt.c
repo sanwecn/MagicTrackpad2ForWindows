@@ -523,18 +523,11 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
 
-	if (!DeviceContext->PrevPtpReportAuxAndSettingsInited)
+	if (!DeviceContext->PrevPtpReportAuxInited)
 	{
-		DeviceContext->PrevPtpReportAuxAndSettingsInited = TRUE;
+		DeviceContext->PrevPtpReportAuxInited = TRUE;
 		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
-		DeviceContext->ButtonDisabled = ReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-		DeviceContext->StopPressure = ReadSettingValue(L"StopPressure", 0xffffffff);
-		DeviceContext->StopSize = ReadSettingValue(L"StopSize", 0xffffffff);
-		DeviceContext->IgnoreButtonFinger = ReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-		DeviceContext->IgnoreNearFingers = ReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-		DeviceContext->PalmRejection = ReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-		DeviceContext->InvertMovement = ReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
 	}
 
 	if (DeviceContext->ButtonDisabled)

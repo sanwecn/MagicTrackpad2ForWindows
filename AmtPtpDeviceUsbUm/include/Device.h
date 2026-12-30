@@ -33,7 +33,7 @@ typedef struct _DEVICE_CONTEXT
 	LARGE_INTEGER				PerfCounter;
 
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
-	BOOL						PrevPtpReportAuxAndSettingsInited;
+	BOOL						PrevPtpReportAuxInited;
 	UCHAR                       PrevIsButtonClicked;
 	BOOL                        ButtonDisabled;
 	ULONG                       StopPressure;
@@ -42,6 +42,8 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IgnoreNearFingers;
 	BOOL                        PalmRejection;
 	BOOL                        InvertMovement;
+	ULONG                       FeedbackClick;
+	ULONG                       FeedbackRelease;
 
 	//
 	// Battery-level named-pipe server
@@ -135,6 +137,12 @@ _IRQL_requires_(PASSIVE_LEVEL)
 ULONG ReadSettingValue(
 	_In_ PWCHAR SettingName,
 	_In_ ULONG DefaultValue
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpLoadSettings(
+	_Inout_ PDEVICE_CONTEXT DeviceContext
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

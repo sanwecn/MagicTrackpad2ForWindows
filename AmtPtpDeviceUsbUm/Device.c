@@ -369,6 +369,50 @@ cleanup:
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
+static ULONG
+ReadSettingValueFromKey(
+	_In_opt_ WDFKEY Key,
+	_In_ PCWSTR SettingName,
+	_In_ ULONG DefaultValue
+)
+{
+	NTSTATUS				status;
+	ULONG					value = DefaultValue;
+	UNICODE_STRING			valueName;
+
+	if (Key == NULL)
+	{
+		return DefaultValue;
+	}
+
+	RtlInitUnicodeString(&valueName, SettingName);
+
+	status = WdfRegistryQueryULong(Key, &valueName, &value);
+	if (!NT_SUCCESS(status))
+	{
+		value = DefaultValue;
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfRegistryQueryULong (%ws) failed with %!STATUS!",
+			SettingName,
+			status
+		);
+		return value;
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! read value of %ws is %u",
+		SettingName,
+		value
+	);
+
+	return value;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 ULONG ReadSettingValue(
 	_In_ PWCHAR SettingName,
 	_In_ ULONG DefaultValue
@@ -377,7 +421,6 @@ ULONG ReadSettingValue(
 	WDFKEY					key = NULL;
 	NTSTATUS				status;
 	ULONG					value = DefaultValue;
-	UNICODE_STRING			valueName;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
@@ -404,28 +447,7 @@ ULONG ReadSettingValue(
 		goto cleanup;
 	}
 
-	RtlInitUnicodeString(&valueName, SettingName);
-
-	status = WdfRegistryQueryULong(key, &valueName, &value);
-	if (!NT_SUCCESS(status))
-	{
-		value = DefaultValue;
-		TraceEvents(
-			TRACE_LEVEL_ERROR,
-			TRACE_DEVICE,
-			"%!FUNC! WdfRegistryQueryULong failed with %!STATUS!",
-			status
-		);
-		goto cleanup;
-	}
-
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! read value of %ws is %u",
-		SettingName,
-		value
-	);
+	value = ReadSettingValueFromKey(key, SettingName, DefaultValue);
 
 cleanup:
 	if (key != NULL)
@@ -440,6 +462,60 @@ cleanup:
 	);
 
 	return value;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpLoadSettings(
+	_Inout_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	WDFKEY					key = NULL;
+	NTSTATUS				status;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	status = WdfDriverOpenParametersRegistryKey(
+		WdfGetDriver(),
+		KEY_READ,
+		WDF_NO_OBJECT_ATTRIBUTES,
+		&key);
+
+	if (!NT_SUCCESS(status))
+	{
+		key = NULL;
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS!",
+			status
+		);
+	}
+
+	DeviceContext->ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", 0) ? TRUE : FALSE;
+	DeviceContext->StopPressure = ReadSettingValueFromKey(key, L"StopPressure", 0xffffffff);
+	DeviceContext->StopSize = ReadSettingValueFromKey(key, L"StopSize", 0xffffffff);
+	DeviceContext->IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
+	DeviceContext->IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", 1) ? TRUE : FALSE;
+	DeviceContext->PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", 0) ? TRUE : FALSE;
+	DeviceContext->InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", 0) ? TRUE : FALSE;
+	DeviceContext->FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", 0x08081E);
+	DeviceContext->FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", 0x020218);
+
+	if (key != NULL)
+	{
+		WdfRegistryClose(key);
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -463,14 +539,11 @@ AmtPtpSetWellspringMode(
 		"%!FUNC! Entry"
 	);
 
-	// Push the haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
-	// Other families have no haptics, so skip the registry reads and the transfers.
+	// Push the cached haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
+	// Other families have no haptics, so skip the transfers.
 	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
 	{
-		ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-		ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-
-		AmtPtpSetHapticFeedback(DeviceContext, feedbackClick, feedbackRelease);
+		AmtPtpSetHapticFeedback(DeviceContext, DeviceContext->FeedbackClick, DeviceContext->FeedbackRelease);
 	}
 
 	// Type 3 does not need a mode switch.
@@ -778,6 +851,9 @@ AmtPtpEvtDeviceD0Entry(
 		"%!FUNC! -->AmtPtpDeviceEvtDeviceD0Entry - coming from %s",
 		DbgDevicePowerString(PreviousState)
 	);
+
+	// Load and cache all driver settings once before entering Wellspring mode or starting I/O.
+	AmtPtpLoadSettings(pDeviceContext);
 
 	// Check wellspring mode
 	if (pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
