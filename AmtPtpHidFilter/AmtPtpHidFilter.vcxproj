@@ -245,7 +245,7 @@
     <ClCompile Include="Hid.c" />
     <ClCompile Include="Input.c" />
     <ClCompile Include="Queue.c" />
-    <ClCompile Include="ControlDevice.c" />
+	<ClCompile Include="ControlDevice.c" />
   </ItemGroup>
   <ItemGroup>
     <None Include="include\Driver.h" />
@@ -263,7 +263,7 @@
     <ClInclude Include="include\Metadata\WindowsHID.h" />
     <ClInclude Include="include\Queue.h" />
     <ClInclude Include="include\Trace.h" />
-    <ClInclude Include="include\ControlDevice.h" />
+	<ClInclude Include="include\ControlDevice.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="packages.config" />

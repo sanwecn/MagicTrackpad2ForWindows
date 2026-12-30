@@ -13,7 +13,6 @@ If the driver requires elevation for user-mode access, CreateFile or DeviceIoCon
 fails with ERROR_ACCESS_DENIED; the script then exits with a hint to set
 "AllowNonAdminAccess" in the registry.
 """
-
 import argparse
 import ctypes
 import sys
@@ -31,7 +30,8 @@ OPEN_EXISTING = 3
 ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_ACCESS_DENIED = 2, 231, 5
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
-ACCESS_DENIED_MESSAGE = 'Access denied: consider adding "AllowNonAdminAccess" in the registry.'
+ACCESS_DENIED_MESSAGE = ('Access denied: consider adding "AllowNonAdminAccess" '
+                         'in the registry.')
 
 
 class AccessDeniedError(OSError):
@@ -45,39 +45,14 @@ def check_access(error, what):
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateFileW.restype = wintypes.HANDLE
-k32.CreateFileW.argtypes = [
-    wintypes.LPCWSTR,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.LPVOID,
-    wintypes.DWORD,
-    wintypes.DWORD,
-    wintypes.HANDLE,
-]
-k32.DeviceIoControl.argtypes = [
-    wintypes.HANDLE,
-    wintypes.DWORD,
-    wintypes.LPVOID,
-    wintypes.DWORD,
-    wintypes.LPVOID,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    wintypes.LPVOID,
-]
-k32.WriteFile.argtypes = [
-    wintypes.HANDLE,
-    wintypes.LPCVOID,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    wintypes.LPVOID,
-]
-k32.ReadFile.argtypes = [
-    wintypes.HANDLE,
-    wintypes.LPVOID,
-    wintypes.DWORD,
-    ctypes.POINTER(wintypes.DWORD),
-    wintypes.LPVOID,
-]
+k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+k32.WriteFile.argtypes = [wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+                          ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+k32.ReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                         ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
 k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
 k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
@@ -98,16 +73,8 @@ class Bluetooth:
     def fire(self, strength):
         value = wintypes.ULONG(strength)
         returned = wintypes.DWORD()
-        if not k32.DeviceIoControl(
-            self.handle,
-            IOCTL_PTPFILTER_ACTUATE,
-            ctypes.byref(value),
-            ctypes.sizeof(value),
-            None,
-            0,
-            ctypes.byref(returned),
-            None,
-        ):
+        if not k32.DeviceIoControl(self.handle, IOCTL_PTPFILTER_ACTUATE, ctypes.byref(value),
+                                   ctypes.sizeof(value), None, 0, ctypes.byref(returned), None):
             error = ctypes.get_last_error()
             check_access(error, "DeviceIoControl " + HAPTIC_DEVICE)
             raise OSError(error, "DeviceIoControl")
@@ -144,11 +111,8 @@ class Usb:
                 check_access(error, "ReadFile")
                 raise OSError(error, "ReadFile")
             if response.raw[0] != 0:
-                raise OSError(
-                    0,
-                    "driver answered 0x%02X (0xFF: failed, 0xFE: unknown command, "
-                    "i.e. a driver without CMD_ACTUATE)" % response.raw[0],
-                )
+                raise OSError(0, "driver answered 0x%02X (0xFF: failed, 0xFE: unknown command, "
+                                 "i.e. a driver without CMD_ACTUATE)" % response.raw[0])
         finally:
             k32.CloseHandle(handle)
 
@@ -170,10 +134,8 @@ def connect():
             k32.CloseHandle(handle)  # just probing; each click reconnects
         return Usb()
     check_access(error, "CreateFile " + USB_PIPE)
-    sys.exit(
-        "No Magic Trackpad 2 driver with haptics found: neither %s nor %s (error %d)."
-        % (HAPTIC_DEVICE, USB_PIPE, error)
-    )
+    sys.exit("No Magic Trackpad 2 driver with haptics found: neither %s nor %s (error %d)."
+             % (HAPTIC_DEVICE, USB_PIPE, error))
 
 
 def parse_strength(text):
@@ -187,18 +149,12 @@ def parse_strength(text):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument(
-        "strength",
-        nargs="?",
-        default="medium",
-        type=parse_strength,
-        help="light, medium, firm, or a number like 0x060617 (default: medium)",
-    )
+    parser.add_argument("strength", nargs="?", default="medium", type=parse_strength,
+                        help="light, medium, firm, or a number like 0x060617 (default: medium)")
     parser.add_argument("-n", "--count", type=int, default=1, help="number of clicks (default: 1)")
     parser.add_argument("-i", "--interval", type=float, default=250, help="ms between clicks (default: 250)")
-    parser.add_argument(
-        "--hold", action="store_true", help="keep the device open and click on each Enter, e.g. across a reconnect"
-    )
+    parser.add_argument("--hold", action="store_true",
+                        help="keep the device open and click on each Enter, e.g. across a reconnect")
     args = parser.parse_args()
 
     try:
