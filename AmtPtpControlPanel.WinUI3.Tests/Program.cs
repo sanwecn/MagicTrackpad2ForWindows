@@ -182,7 +182,10 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
             Console.WriteLine();
             Console.WriteLine($"Total: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
-            return _failed == 0 ? 0 : 1;
+
+            Console.WriteLine();
+            int touchpadExitCode = TouchpadReaderTests.RunAll();
+            return (_failed == 0 && touchpadExitCode == 0) ? 0 : 1;
         }
 
         private static void Run(string name, Action test)
