@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -20,7 +22,8 @@ namespace AmtPtpControlPanel.WinUI3
         NotConnected = 2,
         DriverUnavailable = 3,
         AccessDenied = 4,
-        Error = 5
+        Error = 5,
+        TimedOut = 6
     }
 
     public readonly record struct DeviceQueryResult(
@@ -46,6 +49,9 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
 
+        public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
+        public static readonly TimeSpan DefaultResponseTimeout = TimeSpan.FromMilliseconds(1000);
+
         public static bool ReloadSettings()
         {
             return ReloadSettingsWithStatus().IsSuccess;
@@ -66,66 +72,147 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static DeviceQueryResult ReloadSettingsWithStatus()
         {
-            return SendWithStatus(CmdReloadSettings);
+            return ReloadSettingsWithStatusAsync().GetAwaiter().GetResult();
         }
 
         public static DeviceQueryResult GetBatteryWithStatus()
         {
-            return SendWithStatus(CmdGetBattery);
+            return GetBatteryWithStatusAsync().GetAwaiter().GetResult();
         }
 
-        private static DeviceQueryResult SendWithStatus(byte cmd)
+        public static Task<DeviceQueryResult> ReloadSettingsWithStatusAsync(
+            CancellationToken cancellationToken = default)
         {
+            return SendWithStatusAsync(
+                CmdReloadSettings,
+                DefaultResponseTimeout,
+                cancellationToken,
+                PipeName);
+        }
+
+        public static Task<DeviceQueryResult> GetBatteryWithStatusAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return SendWithStatusAsync(
+                CmdGetBattery,
+                DefaultResponseTimeout,
+                cancellationToken,
+                PipeName);
+        }
+
+        internal static Task<DeviceQueryResult> ReloadSettingsWithStatusAsync(
+            TimeSpan timeout,
+            CancellationToken cancellationToken,
+            string pipeName = PipeName)
+        {
+            return SendWithStatusAsync(CmdReloadSettings, timeout, cancellationToken, pipeName);
+        }
+
+        internal static Task<DeviceQueryResult> GetBatteryWithStatusAsync(
+            TimeSpan timeout,
+            CancellationToken cancellationToken,
+            string pipeName = PipeName)
+        {
+            return SendWithStatusAsync(CmdGetBattery, timeout, cancellationToken, pipeName);
+        }
+
+        internal static async Task<DeviceQueryResult> SendWithStatusAsync(
+            byte cmd,
+            TimeSpan timeout,
+            CancellationToken cancellationToken,
+            string pipeName = PipeName)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using CancellationTokenSource deadlineCts =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadlineCts.CancelAfter(timeout);
+            CancellationToken deadlineToken = deadlineCts.Token;
+
+            bool connected = false;
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                using NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous);
+
+                using (CancellationTokenSource connectCts =
+                    CancellationTokenSource.CreateLinkedTokenSource(deadlineToken))
                 {
-                    pipe.Connect(250);
+                    if (DefaultConnectTimeout < timeout)
+                        connectCts.CancelAfter(DefaultConnectTimeout);
 
-                    // Send command byte.
-                    pipe.WriteByte(cmd);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
-
-                    byte status = response[0];
-                    byte payload = response[1];
-
-                    switch (status)
-                    {
-                        case StatusOk:
-                            return new DeviceQueryResult(
-                                DeviceQueryStatus.Ok,
-                                cmd == CmdGetBattery ? (uint)payload : 0);
-                        case StatusFail:
-                            return new DeviceQueryResult(
-                                DeviceQueryStatus.Error,
-                                ErrorMessage: "Driver reported failure.");
-                        case StatusUnknown:
-                            return new DeviceQueryResult(
-                                DeviceQueryStatus.Error,
-                                ErrorMessage: "Driver reported unknown command.");
-                        default:
-                            return new DeviceQueryResult(
-                                DeviceQueryStatus.Error,
-                                ErrorMessage: $"Unexpected status 0x{status:X2}.");
-                    }
+                    await pipe.ConnectAsync(connectCts.Token).ConfigureAwait(false);
                 }
+
+                connected = true;
+
+                // Send command byte.
+                byte[] command = new[] { cmd };
+                await pipe.WriteAsync(command.AsMemory(), deadlineToken).ConfigureAwait(false);
+                await pipe.FlushAsync(deadlineToken).ConfigureAwait(false);
+
+                // Read 2-byte response [status][payload].
+                byte[] response = new byte[2];
+                int read = 0;
+                while (read < response.Length)
+                {
+                    int n = await pipe.ReadAsync(
+                        response.AsMemory(read, response.Length - read),
+                        deadlineToken).ConfigureAwait(false);
+                    if (n <= 0)
+                        throw new IOException("Pipe closed before full response.");
+                    read += n;
+                }
+
+                byte status = response[0];
+                byte payload = response[1];
+
+                switch (status)
+                {
+                    case StatusOk:
+                        return new DeviceQueryResult(
+                            DeviceQueryStatus.Ok,
+                            cmd == CmdGetBattery ? (uint)payload : 0);
+                    case StatusFail:
+                        return new DeviceQueryResult(
+                            DeviceQueryStatus.Error,
+                            ErrorMessage: "Driver reported failure.");
+                    case StatusUnknown:
+                        return new DeviceQueryResult(
+                            DeviceQueryStatus.Error,
+                            ErrorMessage: "Driver reported unknown command.");
+                    default:
+                        return new DeviceQueryResult(
+                            DeviceQueryStatus.Error,
+                            ErrorMessage: $"Unexpected status 0x{status:X2}.");
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+
+                if (!connected)
+                {
+                    return new DeviceQueryResult(
+                        DeviceQueryStatus.NotConnected,
+                        ErrorMessage: "Timed out waiting for driver pipe.");
+                }
+
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.TimedOut,
+                    ErrorMessage: "Timed out waiting for driver pipe response.");
             }
             catch (TimeoutException)
             {
                 return new DeviceQueryResult(
-                    DeviceQueryStatus.NotConnected,
-                    ErrorMessage: "Timed out waiting for driver pipe.");
+                    connected ? DeviceQueryStatus.TimedOut : DeviceQueryStatus.NotConnected,
+                    ErrorMessage: connected
+                        ? "Timed out waiting for driver pipe response."
+                        : "Timed out waiting for driver pipe.");
             }
             catch (FileNotFoundException ex)
             {
@@ -168,7 +255,10 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ERROR_ACCESS_DENIED = 5;
         internal const int ERROR_NOT_READY = 21;
         internal const int ERROR_BAD_COMMAND = 22;
+        internal const int ERROR_OPERATION_ABORTED = 995;
         internal const int ERROR_DEVICE_NOT_CONNECTED = 1167;
+
+        public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(1000);
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -208,6 +298,11 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CancelIoEx(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped);
+
         public static bool SendIoctl(uint code)
         {
             return SendIoctlWithStatus(code, expectData: false).IsSuccess;
@@ -236,10 +331,83 @@ namespace AmtPtpControlPanel.WinUI3
             return SendIoctlWithStatus(IOCTL_GET_BATTERY, expectData: true);
         }
 
+        public static Task<DeviceQueryResult> ReloadSettingsWithStatusAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return SendIoctlWithStatusAsync(
+                IOCTL_RELOAD_SETTINGS,
+                expectData: false,
+                DefaultTimeout,
+                cancellationToken);
+        }
+
+        public static Task<DeviceQueryResult> GetBatteryWithStatusAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return SendIoctlWithStatusAsync(
+                IOCTL_GET_BATTERY,
+                expectData: true,
+                DefaultTimeout,
+                cancellationToken);
+        }
+
+        public static async Task<DeviceQueryResult> SendIoctlWithStatusAsync(
+            uint code,
+            bool expectData = false,
+            TimeSpan? timeout = null,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            TimeSpan effectiveTimeout = timeout ?? DefaultTimeout;
+            using CancellationTokenSource deadlineCts =
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadlineCts.CancelAfter(effectiveTimeout);
+
+            Task<DeviceQueryResult> ioctlTask = Task.Run(
+                () => SendIoctlWithStatusCore(code, expectData, deadlineCts.Token),
+                CancellationToken.None);
+
+            try
+            {
+                return await ioctlTask.WaitAsync(deadlineCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                ObserveFaults(ioctlTask);
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                ObserveFaults(ioctlTask);
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.TimedOut,
+                    ErrorMessage: "Timed out waiting for Bluetooth driver response.");
+            }
+        }
+
         public static DeviceQueryResult SendIoctlWithStatus(uint code, bool expectData = false)
         {
+            return SendIoctlWithStatusCore(code, expectData, CancellationToken.None);
+        }
+
+        private static DeviceQueryResult SendIoctlWithStatusCore(
+            uint code,
+            bool expectData,
+            CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.TimedOut,
+                    ErrorMessage: "Bluetooth driver query was cancelled.");
+            }
+
             SafeFileHandle? hDevice = null;
             IntPtr pOutBuffer = IntPtr.Zero;
+            object handleGate = new object();
+            bool handleDisposed = false;
+            CancellationTokenRegistration cancelRegistration = default;
 
             try
             {
@@ -258,6 +426,27 @@ namespace AmtPtpControlPanel.WinUI3
                     return new DeviceQueryResult(
                         MapWin32Error(openError, fromCreateFile: true),
                         Win32Error: openError);
+                }
+
+                if (cancellationToken.CanBeCanceled)
+                {
+                    cancelRegistration = cancellationToken.Register(() =>
+                    {
+                        lock (handleGate)
+                        {
+                            if (!handleDisposed && hDevice != null && !hDevice.IsInvalid && !hDevice.IsClosed)
+                            {
+                                try
+                                {
+                                    CancelIoEx(hDevice, IntPtr.Zero);
+                                }
+                                catch
+                                {
+                                    // Best-effort cancellation of pending IOCTL.
+                                }
+                            }
+                        }
+                    });
                 }
 
                 uint outBufferSize = 0;
@@ -294,11 +483,26 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
+                cancelRegistration.Dispose();
+
+                lock (handleGate)
+                {
+                    handleDisposed = true;
+                    hDevice?.Dispose();
+                }
+
                 if (pOutBuffer != IntPtr.Zero)
                     Marshal.FreeHGlobal(pOutBuffer);
-
-                hDevice?.Dispose();
             }
+        }
+
+        private static void ObserveFaults(Task task)
+        {
+            _ = task.ContinueWith(
+                t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         public static DeviceQueryStatus MapWin32Error(int win32Error, bool fromCreateFile)
@@ -307,6 +511,8 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 case ERROR_NOT_READY:
                     return DeviceQueryStatus.WarmingUp;
+                case ERROR_OPERATION_ABORTED:
+                    return DeviceQueryStatus.TimedOut;
                 case ERROR_DEVICE_NOT_CONNECTED:
                 case ERROR_BAD_COMMAND:
                     return DeviceQueryStatus.NotConnected;

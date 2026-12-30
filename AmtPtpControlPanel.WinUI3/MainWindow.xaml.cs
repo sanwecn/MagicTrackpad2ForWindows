@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -21,8 +22,8 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _deviceChangeDebounceTimer;
         private readonly DeviceChangeWatcher _deviceChangeWatcher = new DeviceChangeWatcher();
-        private bool _isRefreshingDeviceStatus;
-        private bool _refreshQueued;
+        private readonly DeviceStatusPoller _statusPoller;
+        private readonly CancellationTokenSource _windowCloseCts = new CancellationTokenSource();
         private bool _isWindowMinimized;
         private bool _isClosed;
 
@@ -84,6 +85,11 @@ namespace AmtPtpControlPanel.WinUI3
             _deviceChangeDebounceTimer.Tick += DeviceChangeDebounceTimer_Tick;
 
             _deviceChangeWatcher.DeviceChanged += DeviceChangeWatcher_DeviceChanged;
+            _statusPoller = new DeviceStatusPoller(
+                BtDevice.GetBatteryWithStatusAsync,
+                UsbDevice.GetBatteryWithStatusAsync,
+                OnDeviceStatusUpdated,
+                DeviceStatusPoller.DefaultQueryDeadline);
             AppWindow.Changed += AppWindow_Changed;
 
             RootGrid.Loaded += MainWindow_Loaded;
@@ -103,12 +109,22 @@ namespace AmtPtpControlPanel.WinUI3
             // anything missing across and let the drivers pick it up.
             if (SettingsService.SyncMissingValues())
             {
-                await Task.Run(() =>
+                try
                 {
-                    UsbDevice.ReloadSettingsWithStatus();
-                    BtDevice.ReloadSettingsWithStatus();
-                });
+                    await DeviceStatusPoller.QueryPairAsync(
+                        UsbDevice.ReloadSettingsWithStatusAsync,
+                        BtDevice.ReloadSettingsWithStatusAsync,
+                        DeviceStatusPoller.DefaultQueryDeadline,
+                        _windowCloseCts.Token);
+                }
+                catch (OperationCanceledException) when (_isClosed)
+                {
+                    return;
+                }
             }
+
+            if (_isClosed)
+                return;
 
             LoadSettings();
 
@@ -127,6 +143,9 @@ namespace AmtPtpControlPanel.WinUI3
             _pollTimer.Stop();
             _deviceChangeDebounceTimer.Stop();
             _deviceChangeWatcher.Dispose();
+            _statusPoller.Dispose();
+            _windowCloseCts.Cancel();
+            _windowCloseCts.Dispose();
             LiveView.Shutdown();
         }
 
@@ -588,8 +607,12 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (await SaveSettingsAsync())
                 {
-                    (DeviceQueryResult usbResult, DeviceQueryResult btResult) = await Task.Run(() =>
-                        (UsbDevice.ReloadSettingsWithStatus(), BtDevice.ReloadSettingsWithStatus()));
+                    (DeviceQueryResult usbResult, DeviceQueryResult btResult) =
+                        await DeviceStatusPoller.QueryPairAsync(
+                            UsbDevice.ReloadSettingsWithStatusAsync,
+                            BtDevice.ReloadSettingsWithStatusAsync,
+                            DeviceStatusPoller.DefaultQueryDeadline,
+                            _windowCloseCts.Token);
 
                     if (_isClosed)
                         return;
@@ -598,6 +621,10 @@ namespace AmtPtpControlPanel.WinUI3
                     _lastApplyOutcome = DeviceStatusResolver.ResolveApplyOutcome(usbResult, btResult);
                     RenderApplyStatusInfoBar(open: true);
                 }
+            }
+            catch (OperationCanceledException) when (_isClosed)
+            {
+                // Window closed while reloading driver settings.
             }
             finally
             {
@@ -690,43 +717,25 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private async Task RefreshDeviceStatusAsync()
+        private Task RefreshDeviceStatusAsync()
+        {
+            if (_isClosed)
+                return Task.CompletedTask;
+
+            return _statusPoller.RefreshAsync();
+        }
+
+        private void OnDeviceStatusUpdated(DeviceStatusSnapshot snapshot)
         {
             if (_isClosed)
                 return;
 
-            if (_isRefreshingDeviceStatus)
-            {
-                _refreshQueued = true;
-                return;
-            }
+            _deviceStatus = snapshot;
+            RenderDeviceStatus();
 
-            _isRefreshingDeviceStatus = true;
-            try
-            {
-                do
-                {
-                    _refreshQueued = false;
-
-                    (DeviceQueryResult btResult, DeviceQueryResult usbResult) = await Task.Run(() =>
-                        (BtDevice.GetBatteryWithStatus(), UsbDevice.GetBatteryWithStatus()));
-
-                    if (_isClosed)
-                        return;
-
-                    _deviceStatus = DeviceStatusResolver.Resolve(btResult, usbResult, DateTime.Now);
-                    RenderDeviceStatus();
-
-                    TimeSpan nextInterval = DeviceStatusResolver.GetPollInterval(_deviceStatus.State);
-                    if (_pollTimer.Interval != nextInterval)
-                        _pollTimer.Interval = nextInterval;
-                }
-                while (_refreshQueued && !_isClosed);
-            }
-            finally
-            {
-                _isRefreshingDeviceStatus = false;
-            }
+            TimeSpan nextInterval = DeviceStatusResolver.GetPollInterval(_deviceStatus.State);
+            if (_pollTimer.Interval != nextInterval)
+                _pollTimer.Interval = nextInterval;
         }
 
         private string GetTransportDisplayName(DeviceTransport transport)
