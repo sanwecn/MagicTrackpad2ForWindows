@@ -1,19 +1,29 @@
 # AGENTS.md
 
-## Repository Overview
+Guidance for contributors and coding agents building and verifying `MagicTrackpad2ForWindows`.
 
-MagicTrackpad2ForWindows contains:
-- `AmtPtpDeviceUsbUm/`: UMDF2 USB driver (`MagicTrackpad2PtpDevice.vcxproj`)
-- `AmtPtpHidFilter/`: KMDF HID filter driver (`AmtPtpHidFilter.vcxproj`)
-- `AmtPtpControlPanel.WinUI3/`: WinUI 3 Control Panel (`AmtPtpControlPanel.WinUI3.csproj`), published via `win-x64` and `win-arm64` profiles
-- `build/build.ps1`: Shared PowerShell build, packaging, and signing entrypoint used by both local maintainer workflows and `.github/workflows/build.yml`
-- `build/make.bat` and `build/make_win10.bat`: Thin compatibility wrappers delegating to `build/build.ps1`
+## Repository Components
 
-## Prerequisites (Windows)
+- `AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj` — User-Mode Driver Framework (UMDF 2) USB driver (`AmtPtpDeviceUsbUm.dll`) for x64 and ARM64.
+- `AmtPtpHidFilter/AmtPtpHidFilter.vcxproj` — Kernel-Mode Driver Framework (KMDF) HID filter driver (`AmtPtpHidFilter.sys`) for x64 and ARM64.
+- `AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj` — WinUI 3 Control Panel application (`net8.0-windows10.0.19041.0`) published via `win-x64` and `win-arm64` profiles.
+- `build/build.ps1` — Shared PowerShell build, packaging, and signing entrypoint used by both local maintainer workflows and `.github/workflows/build.yml`.
+- `build/make.bat` and `build/make_win10.bat` — Thin compatibility wrappers delegating to `build/build.ps1`.
+- `build/AmtPtpDevice_AMD64.inf` and `build/AmtPtpDevice_ARM64.inf` — Driver INF definitions staged for release and CAB packaging.
 
-- Visual Studio 2022 with C++ desktop tools, `.NET desktop development` workload, and the `Windows Driver Kit` individual component
-- .NET 8 SDK (for `AmtPtpControlPanel.WinUI3`)
-- Run build commands from an **x64 Native Tools Command Prompt for VS 2022** or a PowerShell shell with MSBuild and .NET SDK on `PATH`
+## Local Windows Build Prerequisites
+
+CI builds run on `windows-2022` (`.github/workflows/build.yml`). To build locally on Windows, install:
+
+1. **Windows 10 / 11** (or Windows Server 2022).
+2. **Visual Studio 2022** with:
+   - *Desktop development with C++* workload (including MSVC x64 and ARM64 build tools and Spectre-mitigated libraries).
+   - *.NET desktop development* workload and the *Windows Driver Kit* individual component (for local signing/catalog tooling such as `inf2cat.exe` and `signtool.exe`).
+   - **MSBuild** (`msbuild.exe`) available on `PATH` (for example, via *x64 Native Tools Command Prompt for VS 2022* or *Developer PowerShell for VS 2022*).
+   - Windows Driver Kit (WDK) / Windows SDK C++ NuGet packages (`10.0.26100.6584`) are restored into `.\packages` by `nuget restore`.
+3. **NuGet CLI** (`nuget`) available on `PATH`.
+4. **.NET 8 SDK** (`dotnet`) with Windows App SDK / WinUI 3 support targeting `net8.0-windows10.0.19041.0`.
+5. **`makecab`** (built into Windows) for CAB packaging (`-CreateCabs`).
 
 ## Build, Signing, and Packaging Commands
 
@@ -78,6 +88,15 @@ The compatibility wrapper forwards all arguments to `-Win10`:
 ```bat
 build\make_win10.bat -Win10SourceDir "C:\path\to\win10-inputs" -SignedSourceDir "C:\path\to\signed-release"
 ```
+
+## CI Workflow Behavior
+
+`.github/workflows/build.yml` (`Build Driver Package and Control Panel`):
+
+- **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
+- **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
+- **Compilation**: Runs `.\build\build.ps1 -DisableApiValidator` on every trigger to restore NuGet packages, build x64/ARM64 drivers, and publish `win-x64`/`win-arm64` WinUI 3 executables.
+- **Packaging & Artifact Uploads**: Source tarball creation/upload (`source-code-<sha>`), driver CAB packaging (`-CreateCabs`), and build artifact upload (`result`) run only on `push` to `master` and `workflow_dispatch`.
 
 ## Guardrails
 
