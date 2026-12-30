@@ -29,6 +29,7 @@ namespace AmtPtpControlPanel.WinUI3
         private const double MinContactMm = 9;
         private const double GlowMm = 8;
         private const double OpacitySnapThreshold = 0.005;
+        private const double SpotBaseSize = 100;
 
         // A fixed blue for fingers and orange for palms, so the two are always easy to
         // tell apart, whatever the accent color is.
@@ -46,8 +47,11 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly TextBlock _hint = new TextBlock();
         private readonly TextBlock _details = new TextBlock();
         private readonly Dictionary<int, Spot> _spots = new Dictionary<int, Spot>();
+        private readonly Stack<Spot> _spotPool = new Stack<Spot>();
+        private readonly List<int> _finished = new List<int>();
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private readonly CompositionRoundedRectangleGeometry _clipGeometry;
+        private readonly RadialGradientBrush _palmBrush = CreateSpotBrush(PalmColor);
 
         private double _surfaceWidthMm = 160.0;
         private double _surfaceHeightMm = 114.9;
@@ -63,6 +67,7 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _darkPad;
         private bool _showDetails;
         private Color _fingerColor;
+        private RadialGradientBrush _fingerBrush = null!;
 
         public TrackpadLiveView()
         {
@@ -183,7 +188,8 @@ namespace AmtPtpControlPanel.WinUI3
             _reader.Stop();
             StopRendering();
 
-            _touchLayer.Children.Clear();
+            foreach (Spot spot in _spots.Values)
+                ReturnSpot(spot);
             _spots.Clear();
             _lastFrame = double.NegativeInfinity;
             _lastDetails = double.NegativeInfinity;
@@ -247,9 +253,8 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (!_spots.TryGetValue(contact.Id, out Spot? spot))
                 {
-                    spot = new Spot();
+                    spot = RentSpot();
                     _spots[contact.Id] = spot;
-                    _touchLayer.Children.Add(spot.Shape);
                 }
 
                 spot.Target = contact;
@@ -310,7 +315,7 @@ namespace AmtPtpControlPanel.WinUI3
             double follow = 1 - Math.Exp(-dt * 30);
             double reshape = 1 - Math.Exp(-dt * 14);
             bool anyVisible = false;
-            List<int>? finished = null;
+            _finished.Clear();
 
             foreach (KeyValuePair<int, Spot> pair in _spots)
             {
@@ -360,37 +365,39 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (!present && s.Opacity < 0.01)
                 {
-                    (finished ??= new List<int>()).Add(pair.Key);
+                    _finished.Add(pair.Key);
                     continue;
                 }
 
                 bool palm = c.IsPalm;
                 if (s.Palm != palm)
                 {
-                    s.SetColor(palm ? PalmColor : _fingerColor);
+                    s.Shape.Fill = palm ? _palmBrush : _fingerBrush;
                     s.Palm = palm;
                 }
 
-                double width = s.Minor * pxPerMm;
-                double height = s.Major * pxPerMm;
-                s.Shape.Width = width;
-                s.Shape.Height = height;
+                double scaleX = Math.Max(0, s.Minor * pxPerMm / SpotBaseSize);
+                double scaleY = Math.Max(0, s.Major * pxPerMm / SpotBaseSize);
+                s.Transform.ScaleX = scaleX;
+                s.Transform.ScaleY = scaleY;
+                s.Transform.Rotation = s.Angle;
+                s.Transform.TranslateX = s.X * _padWidth;
+                s.Transform.TranslateY = s.Y * _padHeight;
                 s.Shape.Opacity = s.Opacity;
-                s.Rotation.Angle = s.Angle;
-                Canvas.SetLeft(s.Shape, s.X * _padWidth - width / 2);
-                Canvas.SetTop(s.Shape, s.Y * _padHeight - height / 2);
 
                 if (s.Opacity > 0.05)
                     anyVisible = true;
             }
 
-            if (finished != null)
+            if (_finished.Count > 0)
             {
-                foreach (int id in finished)
+                for (int i = 0; i < _finished.Count; i++)
                 {
-                    _touchLayer.Children.Remove(_spots[id].Shape);
-                    _spots.Remove(id);
+                    int id = _finished[i];
+                    if (_spots.Remove(id, out Spot? spot))
+                        ReturnSpot(spot);
                 }
+                _finished.Clear();
             }
 
             double clickTarget = _buttonDown && !stale ? 1 : 0;
@@ -534,20 +541,62 @@ namespace AmtPtpControlPanel.WinUI3
                 layer.Background = new SolidColorBrush(Color.FromArgb(shadowAlpha, 0, 0, 0));
 
             _fingerColor = dark ? FingerColorOnBlack : FingerColorOnWhite;
+            _fingerBrush = CreateSpotBrush(_fingerColor);
             _clickGlow.BorderBrush = new SolidColorBrush(WithAlpha(_fingerColor, 0.55));
             _clickGlow.Background = new SolidColorBrush(WithAlpha(_fingerColor, dark ? 0.12 : 0.07));
 
             foreach (Spot spot in _spots.Values)
-                spot.Palm = null; // recolor on the next frame
+            {
+                if (spot.Palm == false)
+                    spot.Shape.Fill = _fingerBrush;
+            }
         }
+
+        private Spot RentSpot()
+        {
+            if (_spotPool.TryPop(out Spot? spot))
+            {
+                spot.Reset();
+                spot.Shape.Visibility = Visibility.Visible;
+                return spot;
+            }
+
+            spot = new Spot();
+            _touchLayer.Children.Add(spot.Shape);
+            return spot;
+        }
+
+        private void ReturnSpot(Spot spot)
+        {
+            spot.Reset();
+            spot.Shape.Visibility = Visibility.Collapsed;
+            _spotPool.Push(spot);
+        }
+
+        private static RadialGradientBrush CreateSpotBrush(Color color) =>
+            new RadialGradientBrush
+            {
+                GradientStops =
+                {
+                    new GradientStop { Offset = 0, Color = WithAlpha(color, 0.85) },
+                    new GradientStop { Offset = 0.38, Color = WithAlpha(color, 0.55) },
+                    new GradientStop { Offset = 0.72, Color = WithAlpha(color, 0.16) },
+                    new GradientStop { Offset = 1, Color = WithAlpha(color, 0) },
+                },
+            };
 
         private static Color WithAlpha(Color color, double alpha) =>
             Color.FromArgb((byte)Math.Round(255 * Math.Clamp(alpha, 0, 1)), color.R, color.G, color.B);
 
         private sealed class Spot
         {
-            public readonly Ellipse Shape = new Ellipse { IsHitTestVisible = false };
-            public readonly RotateTransform Rotation = new RotateTransform();
+            public readonly Ellipse Shape = new Ellipse
+            {
+                IsHitTestVisible = false,
+                Width = SpotBaseSize,
+                Height = SpotBaseSize,
+            };
+            public readonly CompositeTransform Transform = new CompositeTransform();
 
             public TouchContact Target;
             public bool Seen;
@@ -564,25 +613,26 @@ namespace AmtPtpControlPanel.WinUI3
             public Spot()
             {
                 Shape.Opacity = 0;
-                Shape.RenderTransform = Rotation;
+                Shape.RenderTransform = Transform;
                 Shape.RenderTransformOrigin = new Point(0.5, 0.5);
+                Canvas.SetLeft(Shape, -SpotBaseSize / 2);
+                Canvas.SetTop(Shape, -SpotBaseSize / 2);
             }
 
-            public void SetColor(Color color)
+            public void Reset()
             {
-                // RadialGradientBrush does not redraw when the color of one of its stops
-                // changes, so build a new brush instead. Bright in the middle and fading
-                // out to nothing at the edge.
-                Shape.Fill = new RadialGradientBrush
-                {
-                    GradientStops =
-                    {
-                        new GradientStop { Offset = 0, Color = WithAlpha(color, 0.85) },
-                        new GradientStop { Offset = 0.38, Color = WithAlpha(color, 0.55) },
-                        new GradientStop { Offset = 0.72, Color = WithAlpha(color, 0.16) },
-                        new GradientStop { Offset = 1, Color = WithAlpha(color, 0) },
-                    },
-                };
+                Target = default;
+                Seen = false;
+                Initialized = false;
+                Palm = null;
+                Number = 0;
+                X = 0;
+                Y = 0;
+                Major = 0;
+                Minor = 0;
+                Angle = 0;
+                Opacity = 0;
+                Shape.Opacity = 0;
             }
         }
     }
