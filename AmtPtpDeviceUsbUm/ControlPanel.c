@@ -5,10 +5,13 @@
 #include "ControlPanel.tmh"
 
 //
-// Named pipe exposed to user mode. Client connects with just "AmtPtpControlPanelUsbUmInterface".
+// Named pipes exposed to user mode.
+// - Control pipe: client connects with "AmtPtpControlPanelUsbUmInterface" (admin-only unless AllowNonAdminAccess != 0).
+// - Battery pipe: client connects with "AmtPtpBatteryUsbUmInterface" (interactive users, GET_BATTERY_LEVEL only).
 //
-#define CONTROLPANEL_PIPE_NAME      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
-#define CONTROLPANEL_PIPE_BUFFER    64
+#define CONTROLPANEL_PIPE_NAME          L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
+#define CONTROLPANEL_BATTERY_PIPE_NAME  L"\\\\.\\pipe\\AmtPtpBatteryUsbUmInterface"
+#define CONTROLPANEL_PIPE_BUFFER        64
 
 //
 // Command bytes that a client may send.
@@ -186,13 +189,14 @@ AmtPtpWaitForOverlappedIoOrStop(
 }
 
 static
-DWORD
-WINAPI
-AmtPtpControlPanelPipeThread(
-    _In_ LPVOID Context
+VOID
+AmtPtpRunPipeServer(
+    _In_ PDEVICE_CONTEXT devCtx,
+    _In_ PCWSTR pipeName,
+    _In_ BOOLEAN batteryOnly,
+    _Inout_ HANDLE volatile* publishedHandle
 )
 {
-    PDEVICE_CONTEXT devCtx = (PDEVICE_CONTEXT)Context;
     HANDLE          hPipe = INVALID_HANDLE_VALUE;
     HANDLE          ioEvent = NULL;
     OVERLAPPED      ov;
@@ -208,12 +212,13 @@ AmtPtpControlPanelPipeThread(
     if (ioEvent == NULL) {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
             "%!FUNC! CreateEventW failed %lu", GetLastError());
-        return 0;
+        return;
     }
 
-    // Non-admins may open the pipe only when the AllowNonAdminAccess setting is present
-    // and non-zero. Otherwise leave the default DACL, which only lets administrators write.
-    if (ReadSettingValue(L"AllowNonAdminAccess", 0) != 0) {
+    // The dedicated battery pipe always grants interactive users access (and rejects all
+    // commands except GET_BATTERY_LEVEL). The full control pipe stays admin-only unless
+    // AllowNonAdminAccess is present and non-zero.
+    if (batteryOnly || ReadSettingValue(L"AllowNonAdminAccess", 0) != 0) {
         if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(CONTROLPANEL_PIPE_SDDL, SDDL_REVISION_1,
                 &pipeSecurity.lpSecurityDescriptor, NULL)) {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
@@ -225,7 +230,7 @@ AmtPtpControlPanelPipeThread(
     while (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
 
         hPipe = CreateNamedPipeW(
-            CONTROLPANEL_PIPE_NAME,
+            pipeName,
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,   // <-- overlapped
             // Message mode so a request is read as one message: the 1-byte commands
             // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
@@ -250,7 +255,7 @@ AmtPtpControlPanelPipeThread(
         // The worker remains the sole owner and will close it in cleanup.
         //
         InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+            (PVOID volatile*)publishedHandle,
             hPipe
         );
 
@@ -329,9 +334,14 @@ AmtPtpControlPanelPipeThread(
         }
 
         //
-        // Dispatch the command.
+        // Dispatch the command. The battery-only pipe strictly rejects everything
+        // except CONTROLPANEL_CMD_GET_BATTERY_LEVEL.
         //
-        switch (request[0]) {
+        if (batteryOnly && request[0] != CONTROLPANEL_CMD_GET_BATTERY_LEVEL) {
+            response[0] = CONTROLPANEL_STATUS_UNKNOWN;
+            response[1] = 0;
+        }
+        else switch (request[0]) {
         case CONTROLPANEL_CMD_RELOAD_SETTINGS:
         {
             ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
@@ -414,7 +424,7 @@ cleanup_pipe:
         // and close it here so the stop routine never races with us.
         //
         InterlockedExchangePointer(
-            (PVOID volatile*)&devCtx->ControlPanelPipeHandle,
+            (PVOID volatile*)publishedHandle,
             NULL
         );
 
@@ -428,6 +438,29 @@ cleanup_pipe:
     if (pipeSecurity.lpSecurityDescriptor != NULL) {
         LocalFree(pipeSecurity.lpSecurityDescriptor);
     }
+}
+
+static
+DWORD
+WINAPI
+AmtPtpControlPanelPipeThread(
+    _In_ LPVOID Context
+)
+{
+    PDEVICE_CONTEXT devCtx = (PDEVICE_CONTEXT)Context;
+    AmtPtpRunPipeServer(devCtx, CONTROLPANEL_PIPE_NAME, FALSE, &devCtx->ControlPanelPipeHandle);
+    return 0;
+}
+
+static
+DWORD
+WINAPI
+AmtPtpBatteryPipeThread(
+    _In_ LPVOID Context
+)
+{
+    PDEVICE_CONTEXT devCtx = (PDEVICE_CONTEXT)Context;
+    AmtPtpRunPipeServer(devCtx, CONTROLPANEL_BATTERY_PIPE_NAME, TRUE, &devCtx->BatteryPipeHandle);
     return 0;
 }
 
@@ -444,6 +477,8 @@ AmtPtpControlPanelPipeStart(
     }
 
     DeviceContext->ControlPanelPipeHandle = NULL;
+    DeviceContext->BatteryPipeHandle = NULL;
+    DeviceContext->BatteryPipeThread = NULL;
 
     //
     // Manual-reset event: once stop is requested, every waiter wakes.
@@ -476,6 +511,21 @@ AmtPtpControlPanelPipeStart(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    // Start the read-only battery pipe server for unprivileged callers.
+    DeviceContext->BatteryPipeThread = CreateThread(
+        NULL,
+        0,
+        AmtPtpBatteryPipeThread,
+        DeviceContext,
+        0,
+        NULL
+    );
+
+    if (DeviceContext->BatteryPipeThread == NULL) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! CreateThread (battery pipe) failed %lu, continuing without it", GetLastError());
+    }
+
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE,
         "%!FUNC! control panel pipe server started");
 
@@ -493,39 +543,53 @@ AmtPtpControlPanelPipeStop(
 
     PAGED_CODE();
 
-    if (DeviceContext->ControlPanelPipeThread == NULL) {
+    if (DeviceContext->ControlPanelPipeThread == NULL && DeviceContext->BatteryPipeThread == NULL) {
         return;
     }
 
     //
-    // 1. Tell the worker we are stopping.
+    // 1. Tell the workers we are stopping.
     //
     InterlockedExchange(&DeviceContext->ControlPanelPipeRunning, 0);
 
     //
-    // 2. Wake the worker out of any overlapped wait.
+    // 2. Wake the workers out of any overlapped wait.
     //
     if (DeviceContext->ControlPanelStopEvent != NULL) {
         SetEvent(DeviceContext->ControlPanelStopEvent);
     }
 
     //
-    // 3. Cancel any in-flight overlapped I/O on the published handle.
-    //    The worker still owns the handle and will close it in cleanup.
+    // 3. Cancel any in-flight overlapped I/O on the published handles.
+    //    Each worker still owns its handle and will close it in cleanup.
     //
     hPipe = (HANDLE)DeviceContext->ControlPanelPipeHandle;
     if (hPipe != NULL && hPipe != INVALID_HANDLE_VALUE) {
         CancelIoEx(hPipe, NULL);
     }
 
+    hPipe = (HANDLE)DeviceContext->BatteryPipeHandle;
+    if (hPipe != NULL && hPipe != INVALID_HANDLE_VALUE) {
+        CancelIoEx(hPipe, NULL);
+    }
+
     //
     // 4. Now it is safe to wait indefinitely: the stop event guarantees
-    //    the worker will not stay blocked in ConnectNamedPipe/ReadFile.
+    //    the workers will not stay blocked in ConnectNamedPipe/ReadFile.
     //
-    hThread = DeviceContext->ControlPanelPipeThread;
-    WaitForSingleObject(hThread, INFINITE);
-    CloseHandle(hThread);
-    DeviceContext->ControlPanelPipeThread = NULL;
+    if (DeviceContext->ControlPanelPipeThread != NULL) {
+        hThread = DeviceContext->ControlPanelPipeThread;
+        WaitForSingleObject(hThread, INFINITE);
+        CloseHandle(hThread);
+        DeviceContext->ControlPanelPipeThread = NULL;
+    }
+
+    if (DeviceContext->BatteryPipeThread != NULL) {
+        hThread = DeviceContext->BatteryPipeThread;
+        WaitForSingleObject(hThread, INFINITE);
+        CloseHandle(hThread);
+        DeviceContext->BatteryPipeThread = NULL;
+    }
 
     if (DeviceContext->ControlPanelStopEvent != NULL) {
         CloseHandle(DeviceContext->ControlPanelStopEvent);

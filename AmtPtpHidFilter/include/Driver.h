@@ -16,6 +16,7 @@ EXTERN_C_START
 // Driver context
 typedef struct _DRIVER_CONTEXT {
     WDFDEVICE ControlDevice;
+    WDFDEVICE BatteryDevice;
 	WDFDEVICE CDFirstDevice;
 
 	// \\.\AmtPtpHapticDeviceUm. Unlike the control device it is not deleted with the trackpad

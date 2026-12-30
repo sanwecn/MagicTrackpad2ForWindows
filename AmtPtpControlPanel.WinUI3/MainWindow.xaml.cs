@@ -2,8 +2,11 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -13,16 +16,42 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private const int SW_RESTORE = 9;
+
+        private readonly EventWaitHandle? _activateEvent;
+        private readonly ManualResetEventSlim _shutdownEvent = new ManualResetEventSlim(false);
+        private readonly BatteryAlertTracker _batteryAlertTracker = new BatteryAlertTracker();
+
+        private IntPtr _hwnd;
+        private string? _iconPath;
+        private TrayIconManager? _trayIcon;
+        private BatteryNotificationService? _notifications;
+        private DispatcherQueueTimer? _batteryPollTimer;
+        private Thread? _activationThread;
+        private bool _companionInitialized;
+        private bool _companionCleanedUp;
+        private bool _uiInitialized;
+        private bool _isExiting;
+        private bool _updatingBattery;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
+        private bool _updatingCompanionSettings;
         private bool _showingGitHubDialog;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
 
         public MainWindow()
+            : this(false, null)
         {
+        }
+
+        public MainWindow(bool startMinimized, EventWaitHandle? activateEvent)
+        {
+            _activateEvent = activateEvent;
+
             InitializeComponent();
+            _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
 
             NavView.SelectedItem = NavMainItem;
 
@@ -43,8 +72,8 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             // Use the Magic Trackpad icon for the window (Alt+Tab, Task View,
-            // taskbar) instead of the default generated WinUI icon. The .ico is
-            // embedded so it also works in single-file deployments.
+            // taskbar, and system tray) instead of the default generated WinUI icon.
+            // The .ico is embedded so it also works in single-file deployments.
             try
             {
                 string iconPath = Path.Combine(Path.GetTempPath(), "AmtPtpControlPanel.WinUI3.Icon1.ico");
@@ -56,6 +85,7 @@ namespace AmtPtpControlPanel.WinUI3
                         {
                             stream.CopyTo(file);
                         }
+                        _iconPath = iconPath;
                         AppWindow.SetIcon(iconPath);
                     }
                 }
@@ -67,20 +97,164 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            AppWindow.Closing += AppWindow_Closing;
+            Closed += MainWindow_Closed;
+        }
+
+        public void InitializeCompanion()
+        {
+            if (_companionInitialized)
+                return;
+
+            _companionInitialized = true;
+
+            _trayIcon = new TrayIconManager(_hwnd, _iconPath);
+            _trayIcon.OpenRequested += () => DispatcherQueue.TryEnqueue(ShowAndActivate);
+            _trayIcon.RefreshBatteryRequested += () => DispatcherQueue.TryEnqueue(() => _ = UpdateBatteryAsync(showErrorOnFailure: false));
+            _trayIcon.ExitRequested += () => DispatcherQueue.TryEnqueue(ExitApplication);
+            _trayIcon.SystemResumed += () => DispatcherQueue.TryEnqueue(() => _ = RefreshAfterResumeAsync());
+
+            _notifications = new BatteryNotificationService();
+            _notifications.NotificationActivated += () => DispatcherQueue.TryEnqueue(ShowAndActivate);
+            _notifications.Initialize();
+
+            StartActivationListener();
+
+            _batteryPollTimer = DispatcherQueue.CreateTimer();
+            _batteryPollTimer.Interval = TimeSpan.FromMinutes(CompanionSettings.BatteryPollIntervalMinutes);
+            _batteryPollTimer.IsRepeating = true;
+            _batteryPollTimer.Tick += (s, e) => _ = UpdateBatteryAsync(showErrorOnFailure: false);
+            _batteryPollTimer.Start();
+
+            UpdateTrayTooltip();
+            _ = UpdateBatteryAsync(showErrorOnFailure: false);
+        }
+
+        public void ShowAndActivate()
+        {
+            AppWindow.Show();
+            if (IsIconic(_hwnd))
+                ShowWindow(_hwnd, SW_RESTORE);
+
+            Activate();
+            SetForegroundWindow(_hwnd);
+        }
+
+        public void HideToTray()
+        {
+            // Stop Raw Input / HID reads completely whenever the window is hidden.
+            LiveView.Shutdown();
+            if (ReferenceEquals(NavView.SelectedItem, NavLiveViewItem))
+                NavView.SelectedItem = NavMainItem;
+
+            AppWindow.Hide();
+        }
+
+        private void ExitApplication()
+        {
+            _isExiting = true;
+            CleanupCompanion();
+            Close();
+        }
+
+        private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+        {
+            if (!_isExiting && CompanionSettings.MinimizeToTray)
+            {
+                args.Cancel = true;
+                HideToTray();
+            }
+        }
+
+        private void MainWindow_Closed(object sender, WindowEventArgs args)
+        {
+            CleanupCompanion();
+            LiveView.Shutdown();
+        }
+
+        private void CleanupCompanion()
+        {
+            if (_companionCleanedUp)
+                return;
+
+            _companionCleanedUp = true;
+
+            _batteryPollTimer?.Stop();
+            _batteryPollTimer = null;
+
+            _shutdownEvent.Set();
+            _activationThread = null;
+
+            _trayIcon?.Dispose();
+            _trayIcon = null;
+
+            _notifications?.Dispose();
+            _notifications = null;
+        }
+
+        private void StartActivationListener()
+        {
+            if (_activateEvent == null)
+                return;
+
+            _activationThread = new Thread(() =>
+            {
+                WaitHandle[] handles = { _activateEvent, _shutdownEvent.WaitHandle };
+                while (true)
+                {
+                    int index;
+                    try
+                    {
+                        index = WaitHandle.WaitAny(handles);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+
+                    if (index == 0)
+                    {
+                        DispatcherQueue.TryEnqueue(ShowAndActivate);
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "SingleInstanceActivationListener",
+            };
+            _activationThread.Start();
+        }
+
+        private async Task RefreshAfterResumeAsync()
+        {
+            // Give Bluetooth and USB HID devices a brief moment to re-enumerate after sleep.
+            await Task.Delay(TimeSpan.FromSeconds(3));
+            if (!_companionCleanedUp)
+                await UpdateBatteryAsync(showErrorOnFailure: false);
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_uiInitialized)
+                return;
+
+            _uiInitialized = true;
+
             UpdateTitleBarButtonColors();
             ApplyLocalization();
             PopulateLanguageCombo();
             LoadLiveViewOptions();
+            LoadCompanionSettings();
 
             // Installing or updating the driver empties the USB driver's settings, so it
-            // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
+            // falls back to its defaults while Bluetooth keeps the user's settings. When
+            // already elevated, copy anything missing across immediately without prompting.
+            // Unprivileged users get this synced automatically when clicking Apply.
+            if (ElevationHelper.IsProcessElevated() && SettingsService.SyncMissingValues())
             {
                 UsbDevice.ReloadSettings();
                 BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
@@ -88,7 +262,14 @@ namespace AmtPtpControlPanel.WinUI3
 
             LoadSettings();
 
-            await UpdateBatteryAsync(showErrorOnFailure: false);
+            if (_batteryLevel is uint level && _batterySource != null)
+            {
+                ApplyBatteryUi(level, _batterySource);
+            }
+            else
+            {
+                await UpdateBatteryAsync(showErrorOnFailure: false);
+            }
         }
 
         private static readonly SolidColorBrush NavIconLightBrush = new SolidColorBrush(Colors.Black);
@@ -278,6 +459,17 @@ namespace AmtPtpControlPanel.WinUI3
 
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButton.Content = T("ctlApply", "Apply");
+
+            TrayAndAlertsTitle.Text = T("Section.TrayAndAlerts", "System tray & battery alerts");
+            MinimizeToTrayCheckBox.Content = T("Tray.MinimizeToTray", "Minimize to system tray when closing");
+            StartWithWindowsCheckBox.Content = T("Tray.StartWithWindows", "Start minimized in system tray when Windows starts");
+            PollIntervalLabel.Text = T("Tray.PollInterval", "Battery refresh interval (minutes)");
+            BatteryAlertsCheckBox.Content = T("Tray.EnableBatteryAlerts", "Show Windows notifications for battery alerts");
+            LowThresholdLabel.Text = T("Tray.LowThreshold", "Low battery alert (%)");
+            CriticalThresholdLabel.Text = T("Tray.CriticalThreshold", "Critical battery alert (%)");
+            RechargedThresholdLabel.Text = T("Tray.RechargedThreshold", "Recharged alert (%)");
+
+            UpdateTrayTooltip();
         }
 
         private void LoadSettings()
@@ -344,6 +536,74 @@ namespace AmtPtpControlPanel.WinUI3
             LiveView.ShowDetails = LiveViewSettings.ShowDetails;
 
             _updatingLiveViewOptions = false;
+        }
+
+        private void LoadCompanionSettings()
+        {
+            _updatingCompanionSettings = true;
+
+            MinimizeToTrayCheckBox.IsChecked = CompanionSettings.MinimizeToTray;
+            StartWithWindowsCheckBox.IsChecked = CompanionSettings.StartWithWindows;
+            PollIntervalNumberBox.Value = CompanionSettings.BatteryPollIntervalMinutes;
+            BatteryAlertsCheckBox.IsChecked = CompanionSettings.BatteryAlertsEnabled;
+            LowThresholdNumberBox.Value = CompanionSettings.LowBatteryThreshold;
+            CriticalThresholdNumberBox.Value = CompanionSettings.CriticalBatteryThreshold;
+            RechargedThresholdNumberBox.Value = CompanionSettings.RechargedBatteryThreshold;
+
+            UpdateAlertThresholdControlsEnabled();
+
+            _updatingCompanionSettings = false;
+        }
+
+        private void UpdateAlertThresholdControlsEnabled()
+        {
+            bool enabled = BatteryAlertsCheckBox.IsChecked == true;
+            LowThresholdNumberBox.IsEnabled = enabled;
+            CriticalThresholdNumberBox.IsEnabled = enabled;
+            RechargedThresholdNumberBox.IsEnabled = enabled;
+        }
+
+        private void CompanionOption_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updatingCompanionSettings)
+                return;
+
+            CompanionSettings.MinimizeToTray = MinimizeToTrayCheckBox.IsChecked == true;
+            CompanionSettings.StartWithWindows = StartWithWindowsCheckBox.IsChecked == true;
+            CompanionSettings.BatteryAlertsEnabled = BatteryAlertsCheckBox.IsChecked == true;
+            UpdateAlertThresholdControlsEnabled();
+        }
+
+        private void CompanionNumberBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (_updatingCompanionSettings || double.IsNaN(args.NewValue))
+                return;
+
+            int value = (int)Math.Round(args.NewValue);
+
+            if (ReferenceEquals(sender, PollIntervalNumberBox))
+            {
+                CompanionSettings.BatteryPollIntervalMinutes = value;
+                if (_batteryPollTimer != null)
+                {
+                    _batteryPollTimer.Interval = TimeSpan.FromMinutes(CompanionSettings.BatteryPollIntervalMinutes);
+                }
+            }
+            else if (ReferenceEquals(sender, LowThresholdNumberBox))
+            {
+                CompanionSettings.LowBatteryThreshold = value;
+                _batteryAlertTracker.Reset();
+            }
+            else if (ReferenceEquals(sender, CriticalThresholdNumberBox))
+            {
+                CompanionSettings.CriticalBatteryThreshold = value;
+                _batteryAlertTracker.Reset();
+            }
+            else if (ReferenceEquals(sender, RechargedThresholdNumberBox))
+            {
+                CompanionSettings.RechargedBatteryThreshold = value;
+                _batteryAlertTracker.Reset();
+            }
         }
 
         // With a pointer stop selected, the driver holds a finger's reported position
@@ -486,10 +746,8 @@ namespace AmtPtpControlPanel.WinUI3
             ApplyButton.IsEnabled = false;
             try
             {
-                if (await SaveSettingsAsync())
+                if (await SaveAndReloadSettingsAsync())
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
                 }
             }
@@ -521,15 +779,49 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
-            uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                ShowBattery("Bluetooth", level);
-            else if (UsbDevice.GetBattery(out level))
-                ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+            if (_updatingBattery)
+                return;
+
+            _updatingBattery = true;
+            try
+            {
+                (string? source, uint level) reading = await Task.Run(() =>
+                {
+                    if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out uint btLevel))
+                        return ("Bluetooth", btLevel);
+                    if (UsbDevice.GetBattery(out uint usbLevel))
+                        return ("USB", usbLevel);
+                    return ((string?)null, 0u);
+                });
+
+                if (reading.source != null && reading.level <= 100)
+                {
+                    ShowBattery(reading.source, reading.level);
+                    BatteryAlertKind alert = _batteryAlertTracker.Evaluate(
+                        reading.level,
+                        reading.source,
+                        CompanionSettings.GetAlertThresholds());
+                    if (alert != BatteryAlertKind.None)
+                        _notifications?.ShowBatteryAlert(alert, reading.level);
+                }
+                else
+                {
+                    _batteryLevel = null;
+                    _batterySource = null;
+                    UpdateTrayTooltip();
+
+                    if (showErrorOnFailure)
+                    {
+                        await ShowErrorAsync(
+                            T("Message.Error", "Error"),
+                            T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+                    }
+                }
+            }
+            finally
+            {
+                _updatingBattery = false;
+            }
         }
 
         private void ShowBattery(string source, uint level)
@@ -538,17 +830,41 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             _batteryLevel = level;
+            _batterySource = source;
+            _batteryLastUpdated = DateTime.Now;
+
+            ApplyBatteryUi(level, source);
+            UpdateTrayTooltip();
+        }
+
+        private void ApplyBatteryUi(uint level, string source)
+        {
             BatteryProgressBar.Value = level;
 
             int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
             int glyphCode = source == "USB" ? 0xF5FD + bucket : 0xF5F2 + bucket;
             BatteryIcon.Glyph = ((char)glyphCode).ToString();
 
-            _batterySource = source;
-            _batteryLastUpdated = DateTime.Now;
-
             BatteryTitle.Text = string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level);
             BatteryStatusText.Text = FormatBatteryStatus();
+        }
+
+        private void UpdateTrayTooltip()
+        {
+            if (_trayIcon == null)
+                return;
+
+            string appTitle = T("Main", "Magic Trackpad 2 Control Panel");
+            string? formattedTime = _batteryLastUpdated?.ToString("t", CultureInfo.CurrentCulture);
+            string tooltip = TrayTooltipFormatter.Format(
+                appTitle,
+                _batteryLevel,
+                _batterySource,
+                formattedTime,
+                T("Tray.TooltipBattery", "{0} - {1}% ({2}) - {3}"),
+                T("Tray.TooltipDisconnected", "No trackpad connected"));
+
+            _trayIcon.UpdateTooltip(tooltip);
         }
 
         private string FormatBatteryStatus()
@@ -562,7 +878,7 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<bool> SaveSettingsAsync()
+        private async Task<bool> SaveAndReloadSettingsAsync()
         {
             TrackpadSettings s = new TrackpadSettings();
 
@@ -629,18 +945,42 @@ namespace AmtPtpControlPanel.WinUI3
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
-            try
+            if (ElevationHelper.IsProcessElevated())
             {
-                SettingsService.Save(s);
-                return true;
+                try
+                {
+                    SettingsService.Save(s);
+                    UsbDevice.ReloadSettings();
+                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                    return false;
+                }
             }
-            catch (Exception ex)
+
+            ElevatedOperationResult result = await ElevationHelper.ApplySettingsElevatedAsync(s);
+            if (result.Status == ElevatedOperationStatus.Success)
+                return true;
+
+            if (result.Status == ElevatedOperationStatus.Cancelled)
             {
                 await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                    T("Message.ElevationCancelledTitle", "Administrator permission required"),
+                    T("Message.ElevationCancelled", "Saving driver settings was cancelled because administrator permission was not granted. Your changes were not applied."));
                 return false;
             }
+
+            await ShowErrorAsync(
+                T("Message.Error", "Error"),
+                string.Format(
+                    T("Message.RegistryWriteError", "Error writing to the registry: {0}"),
+                    result.ErrorMessage ?? "Unknown error"));
+            return false;
         }
 
         private static bool TryReadInt(NumberBox box, out int value)
@@ -657,16 +997,28 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task ShowErrorAsync(string title, string message)
         {
+            if (RootGrid.XamlRoot == null)
+                return;
+
             ContentDialog dialog = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,
                 Title = title,
                 Content = message,
-                CloseButtonText = "OK",
+                CloseButtonText = T("Message.OK", "OK"),
                 DefaultButton = ContentDialogButton.Close
             };
 
             await dialog.ShowAsync();
         }
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
     }
 }

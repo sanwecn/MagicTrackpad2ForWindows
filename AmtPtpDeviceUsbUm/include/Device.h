@@ -44,10 +44,12 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        InvertMovement;
 
 	//
-	// Battery-level named-pipe server
+	// Control panel and read-only battery named-pipe servers
 	//
 	HANDLE                      ControlPanelPipeThread;
 	HANDLE                      ControlPanelPipeHandle;
+	HANDLE                      BatteryPipeThread;
+	HANDLE                      BatteryPipeHandle;
 	HANDLE                      ControlPanelStopEvent;
 	volatile LONG               ControlPanelPipeRunning;
 

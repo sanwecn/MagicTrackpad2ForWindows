@@ -442,6 +442,113 @@
                     </StackPanel>
                     </Expander>
 
+                <!-- System tray & battery alerts -->
+                <Expander
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    IsExpanded="False">
+                        <Expander.Header>
+                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
+                                <Border Style="{StaticResource SettingsIconTileStyle}">
+                                    <FontIcon
+                                        Glyph="&#xEA8F;"
+                                        FontFamily="Segoe MDL2 Assets"
+                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                                </Border>
+                                <TextBlock
+                                    x:Name="TrayAndAlertsTitle"
+                                    Margin="0"
+                                    Style="{StaticResource CardTitleStyle}"
+                                    VerticalAlignment="Center"
+                                    Text="System tray &amp; battery alerts" />
+                            </StackPanel>
+                        </Expander.Header>
+                        <StackPanel Spacing="12">
+
+                        <CheckBox
+                            x:Name="MinimizeToTrayCheckBox"
+                            Click="CompanionOption_Click"
+                            Content="Minimize to system tray when closing" />
+
+                        <CheckBox
+                            x:Name="StartWithWindowsCheckBox"
+                            Click="CompanionOption_Click"
+                            Content="Start minimized in system tray when Windows starts" />
+
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <TextBlock
+                                x:Name="PollIntervalLabel"
+                                VerticalAlignment="Center"
+                                Text="Battery refresh interval (minutes)" />
+                            <NumberBox
+                                x:Name="PollIntervalNumberBox"
+                                Width="110"
+                                Minimum="1"
+                                Maximum="120"
+                                SpinButtonPlacementMode="Compact"
+                                Value="15"
+                                ValueChanged="CompanionNumberBox_ValueChanged" />
+                        </StackPanel>
+
+                        <CheckBox
+                            x:Name="BatteryAlertsCheckBox"
+                            Click="CompanionOption_Click"
+                            Content="Show Windows notifications for battery alerts" />
+
+                        <StackPanel x:Name="AlertThresholdsPanel" Padding="28,0,0,0" Spacing="10">
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <TextBlock
+                                    x:Name="LowThresholdLabel"
+                                    Width="220"
+                                    VerticalAlignment="Center"
+                                    Text="Low battery alert (%)" />
+                                <NumberBox
+                                    x:Name="LowThresholdNumberBox"
+                                    Width="110"
+                                    Minimum="1"
+                                    Maximum="50"
+                                    SpinButtonPlacementMode="Compact"
+                                    Value="10"
+                                    ValueChanged="CompanionNumberBox_ValueChanged" />
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <TextBlock
+                                    x:Name="CriticalThresholdLabel"
+                                    Width="220"
+                                    VerticalAlignment="Center"
+                                    Text="Critical battery alert (%)" />
+                                <NumberBox
+                                    x:Name="CriticalThresholdNumberBox"
+                                    Width="110"
+                                    Minimum="1"
+                                    Maximum="50"
+                                    SpinButtonPlacementMode="Compact"
+                                    Value="5"
+                                    ValueChanged="CompanionNumberBox_ValueChanged" />
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <TextBlock
+                                    x:Name="RechargedThresholdLabel"
+                                    Width="220"
+                                    VerticalAlignment="Center"
+                                    Text="Recharged alert (%)" />
+                                <NumberBox
+                                    x:Name="RechargedThresholdNumberBox"
+                                    Width="110"
+                                    Minimum="50"
+                                    Maximum="100"
+                                    SpinButtonPlacementMode="Compact"
+                                    Value="100"
+                                    ValueChanged="CompanionNumberBox_ValueChanged" />
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                    </Expander>
+
                             </StackPanel>
                         </ScrollViewer>
 

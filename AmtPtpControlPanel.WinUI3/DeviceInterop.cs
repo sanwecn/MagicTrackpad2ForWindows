@@ -12,6 +12,7 @@ namespace AmtPtpControlPanel.WinUI3
     public static class UsbDevice
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
+        private const string BatteryPipeName = "AmtPtpBatteryUsbUmInterface";
 
         private const byte CmdReloadSettings = 0x00;
         private const byte CmdGetBattery = 0x01;
@@ -22,15 +23,25 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool ReloadSettings()
         {
-            return Send(CmdReloadSettings) == null;
+            return Send(PipeName, CmdReloadSettings) == null;
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(CmdGetBattery);
+            // Prefer the dedicated read-only interactive-user battery pipe so standard
+            // users can read battery without elevation or AllowNonAdminAccess. Fall back
+            // to the control pipe for compatibility with older driver versions.
+            object? r = Send(BatteryPipeName, CmdGetBattery);
             if (r is uint value)
             {
                 result = value;
+                return true;
+            }
+
+            r = Send(PipeName, CmdGetBattery);
+            if (r is uint fallbackValue)
+            {
+                result = fallbackValue;
                 return true;
             }
 
@@ -38,11 +49,11 @@ namespace AmtPtpControlPanel.WinUI3
             return false;
         }
 
-        private static object? Send(byte cmd)
+        private static object? Send(string pipeName, byte cmd)
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut))
                 {
                     pipe.Connect(250);
 
@@ -135,17 +146,29 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
+        private const string ControlDevicePath = @"\\.\AmtPtpControlDeviceUm";
+        private const string BatteryDevicePath = @"\\.\AmtPtpBatteryDeviceUm";
+
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return ExecuteIoctl(ControlDevicePath, GENERIC_READ | GENERIC_WRITE, code, out _, false);
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            if (code == IOCTL_GET_BATTERY)
+            {
+                // Prefer the read-only interactive-user battery device so standard users can
+                // query Bluetooth battery without elevation; fall back to the admin control
+                // device for compatibility with older driver versions.
+                if (ExecuteIoctl(BatteryDevicePath, GENERIC_READ, code, out result, true))
+                    return true;
+            }
+
+            return ExecuteIoctl(ControlDevicePath, GENERIC_READ | GENERIC_WRITE, code, out result, true);
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        private static bool ExecuteIoctl(string devicePath, uint desiredAccess, uint code, out uint result, bool expectData)
         {
             result = 0;
             SafeFileHandle? hDevice = null;
@@ -154,8 +177,8 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
+                    devicePath,
+                    desiredAccess,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     IntPtr.Zero,
                     OPEN_EXISTING,
