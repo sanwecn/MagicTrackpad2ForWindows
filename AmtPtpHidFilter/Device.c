@@ -54,7 +54,7 @@ PtpFilterCreateDevice(
     pnpPowerCallbacks.EvtDeviceD0Exit = PtpFilterDeviceD0Exit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoInit = PtpFilterSelfManagedIoInit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoRestart = PtpFilterSelfManagedIoRestart;
-    pnpPowerCallbacks.EvtDeviceSelfManagedIoSuspend = PtpBatterySuspend;
+    pnpPowerCallbacks.EvtDeviceSelfManagedIoSuspend = PtpFilterSelfManagedIoSuspend;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoCleanup = PtpFilterSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
@@ -271,6 +271,26 @@ PtpFilterHapticTargetInitialize(
     deviceContext->HapticIoTarget = target;
 }
 
+static VOID
+PtpFilterHapticTargetRestart(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (deviceContext->HapticIoTarget == NULL) {
+        return;
+    }
+
+    status = WdfIoTargetStart(deviceContext->HapticIoTarget);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart failed: %!STATUS!", status);
+    }
+}
+
 NTSTATUS
 PtpFilterSelfManagedIoInit(
     _In_ WDFDEVICE Device
@@ -316,7 +336,7 @@ PtpFilterSelfManagedIoInit(
         deviceContext->ProductID, deviceContext->VersionNumber);
 
     // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to its
-    // dedicated target, which PnP stop can purge independently of touch reads.
+    // dedicated target, which self-managed I/O suspend and cleanup can purge independently of touch reads.
     PtpFilterHapticTargetInitialize(Device);
     PtpFilterHapticTrackpadStarted(Device);
 
@@ -350,6 +370,21 @@ PtpFilterSelfManagedIoInit(
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
+}
+
+NTSTATUS
+PtpFilterSelfManagedIoSuspend(
+    _In_ WDFDEVICE Device
+)
+{
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    (void)PtpBatterySuspend(Device);
+    PtpFilterHapticTrackpadStopped(Device);
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", STATUS_SUCCESS);
+    return STATUS_SUCCESS;
 }
 
 VOID
@@ -394,6 +429,8 @@ PtpFilterSelfManagedIoRestart(
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
+    PtpFilterHapticTargetRestart(Device);
+    PtpFilterHapticTrackpadStarted(Device);
     PtpBatteryStart(Device);
 
 exit:

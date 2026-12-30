@@ -15,8 +15,8 @@ PtpFilterDeleteControlDevice(
 );
 
 // \\.\AmtPtpHapticDeviceUm lifetime, driven by the trackpad devices:
-// Added after WdfDeviceCreate, Started once the HID transport is usable,
-// Stopped in self-managed I/O cleanup, Removed in the device's cleanup callback.
+// Added after WdfDeviceCreate, Started once the HID transport is usable (and on restart),
+// Stopped in self-managed I/O suspend/cleanup, Removed in the device's cleanup callback.
 VOID
 PtpFilterHapticTrackpadAdded(
     _In_ WDFDRIVER Driver

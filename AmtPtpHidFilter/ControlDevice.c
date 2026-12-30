@@ -451,8 +451,12 @@ PtpFilterHapticTrackpadStarted(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (InterlockedExchange(&deviceContext->HapticStopped, 0) != 0) {
+        ExReInitializeRundownProtection(&deviceContext->HapticRundown);
+    }
     if (driverContext->HapticTrackpad == NULL) {
         driverContext->HapticTrackpad = Device;
     }
