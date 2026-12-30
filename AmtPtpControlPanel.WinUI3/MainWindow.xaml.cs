@@ -7,15 +7,29 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 
 namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private sealed record LastApplyContext(
+            DeviceOperationResult? UsbResult,
+            DeviceOperationResult? BtResult,
+            bool AllowNonAdminChanged,
+            string? RegistryError);
+
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _suppressDirtyTracking;
+        private bool _isDirty;
+        private bool _isApplying;
+        private bool _isUpdatingBattery;
+        private TrackpadSettings? _savedSettings;
+        private LastApplyContext? _lastApplyContext;
+        private ApplyRetryAction _currentRetryAction = ApplyRetryAction.None;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -79,11 +93,13 @@ namespace AmtPtpControlPanel.WinUI3
 
             // Installing or updating the driver empties the USB driver's settings, so it
             // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
+            // anything missing across and let the drivers pick it up off the UI thread.
+            bool synced = await Task.Run(SettingsService.SyncMissingValues);
+            if (synced)
             {
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                await Task.WhenAll(
+                    UsbDevice.ReloadSettingsAsync(),
+                    BtDevice.ReloadSettingsAsync());
             }
 
             LoadSettings();
@@ -254,6 +270,7 @@ namespace AmtPtpControlPanel.WinUI3
             PalmRejection.Content = T("ctlPalmRejection", "Palm Rejection");
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
+            AllowNonAdminAccessHint.Text = T("ctlAllowNonAdminAccessHint", "Requires reconnecting the trackpad to take effect.");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
 
             BatteryTitle.Text = _batteryLevel is uint level
@@ -276,59 +293,103 @@ namespace AmtPtpControlPanel.WinUI3
                 T("ctlStopDoNothing", "Do nothing"));
             LiveView.ApplyLocalization();
 
+            ResetDefaultsButton.Content = T("ctlResetDefaults", "Reset to defaults");
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButton.Content = T("ctlApply", "Apply");
+            UpdateDirtyStateLabel();
+
+            if (StatusInfoBar.IsOpen && _lastApplyContext != null)
+                RenderApplyFeedback(_lastApplyContext);
         }
 
         private void LoadSettings()
         {
             TrackpadSettings s = SettingsService.Load();
+            ApplySettingsToControls(s);
 
-            if (s.ButtonDisabled != 0)
-            {
-                DisableFeedback.IsChecked = true;
-            }
-            else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
-            {
-                MaximumFeedback.IsChecked = true;
-            }
-            else
-            {
-                MacOSClickOptions.IsChecked = true;
-
-                if ((s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0)
-                    SilentClicking.IsChecked = true;
-
-                if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
-                    FeedbackSlider.Value = 0;
-                else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
-                    FeedbackSlider.Value = 2;
-                else
-                    FeedbackSlider.Value = 1;
-            }
-
-            if (s.StopPressure == -1 && s.StopSize == -1)
-            {
-                StopDoNothing.IsChecked = true;
-            }
-            else if (s.StopPressure != -1)
-            {
-                StopPressure.IsChecked = true;
-                StopPressureValue.Value = s.StopPressure;
-            }
-            else
-            {
-                StopSize.IsChecked = true;
-                StopSizeValue.Value = s.StopSize;
-            }
-
-            IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
-            IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
-            PalmRejection.IsChecked = s.PalmRejection != 0;
-            InvertMovement.IsChecked = s.InvertMovement != 0;
-            AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
+            _savedSettings = TryBuildSettingsFromControls(out TrackpadSettings normalized)
+                ? normalized
+                : s.Clone();
 
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
+            UpdateDirtyState();
+        }
+
+        private void ApplySettingsToControls(TrackpadSettings s)
+        {
+            _suppressDirtyTracking = true;
+            try
+            {
+                if (s.ButtonDisabled != 0)
+                {
+                    DisableFeedback.IsChecked = true;
+                    MacOSClickOptions.IsChecked = false;
+                    MaximumFeedback.IsChecked = false;
+                    SilentClicking.IsChecked = false;
+                }
+                else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
+                {
+                    MaximumFeedback.IsChecked = true;
+                    MacOSClickOptions.IsChecked = false;
+                    DisableFeedback.IsChecked = false;
+                    SilentClicking.IsChecked = false;
+                }
+                else
+                {
+                    MacOSClickOptions.IsChecked = true;
+                    DisableFeedback.IsChecked = false;
+                    MaximumFeedback.IsChecked = false;
+
+                    SilentClicking.IsChecked = (s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0;
+
+                    if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
+                        FeedbackSlider.Value = 0;
+                    else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
+                        FeedbackSlider.Value = 2;
+                    else
+                        FeedbackSlider.Value = 1;
+                }
+
+                bool macEnabled = MacOSClickOptions.IsChecked == true;
+                SilentClicking.IsEnabled = macEnabled;
+                FeedbackSlider.IsEnabled = macEnabled;
+
+                if (s.StopPressure == -1 && s.StopSize == -1)
+                {
+                    StopDoNothing.IsChecked = true;
+                    StopPressure.IsChecked = false;
+                    StopSize.IsChecked = false;
+                    StopPressureValue.Value = 0;
+                    StopSizeValue.Value = 7;
+                }
+                else if (s.StopPressure != -1)
+                {
+                    StopPressure.IsChecked = true;
+                    StopDoNothing.IsChecked = false;
+                    StopSize.IsChecked = false;
+                    StopPressureValue.Value = s.StopPressure;
+                }
+                else
+                {
+                    StopSize.IsChecked = true;
+                    StopDoNothing.IsChecked = false;
+                    StopPressure.IsChecked = false;
+                    StopSizeValue.Value = s.StopSize;
+                }
+
+                StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
+                StopSizeValue.IsEnabled = StopSize.IsChecked == true;
+
+                IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
+                IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
+                PalmRejection.IsChecked = s.PalmRejection != 0;
+                InvertMovement.IsChecked = s.InvertMovement != 0;
+                AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
+            }
+            finally
+            {
+                _suppressDirtyTracking = false;
+            }
         }
 
         private void LoadLiveViewOptions()
@@ -454,6 +515,9 @@ namespace AmtPtpControlPanel.WinUI3
             bool macEnabled = MacOSClickOptions.IsChecked == true;
             SilentClicking.IsEnabled = macEnabled;
             FeedbackSlider.IsEnabled = macEnabled;
+
+            if (!_suppressDirtyTracking)
+                UpdateDirtyState();
         }
 
         private void StopOptions_Checked(object sender, RoutedEventArgs e)
@@ -479,24 +543,221 @@ namespace AmtPtpControlPanel.WinUI3
 
             StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
+
+            if (!_suppressDirtyTracking)
+                UpdateDirtyState();
+        }
+
+        private void SettingControl_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_suppressDirtyTracking)
+                UpdateDirtyState();
+        }
+
+        private void FeedbackSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (!_suppressDirtyTracking)
+                UpdateDirtyState();
+        }
+
+        private void NumberBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (!_suppressDirtyTracking)
+                UpdateDirtyState();
+        }
+
+        private void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isApplying)
+                return;
+
+            ApplySettingsToControls(new TrackpadSettings());
+            UpdateDirtyState();
+        }
+
+        private void UpdateDirtyState()
+        {
+            if (_savedSettings == null)
+            {
+                _isDirty = false;
+            }
+            else if (TryBuildSettingsFromControls(out TrackpadSettings current))
+            {
+                _isDirty = !current.ValueEquals(_savedSettings);
+            }
+            else
+            {
+                _isDirty = true;
+            }
+
+            ApplyButton.IsEnabled = !_isApplying && _isDirty;
+            UpdateDirtyStateLabel();
+        }
+
+        private void UpdateDirtyStateLabel()
+        {
+            DirtyStateText.Text = _isDirty
+                ? T("Status.UnsavedChanges", "Unsaved changes")
+                : T("Status.AllChangesSaved", "All changes saved");
+        }
+
+        private void SetApplyingState(bool applying)
+        {
+            _isApplying = applying;
+            ApplyProgressRing.IsActive = applying;
+            ApplyProgressRing.Visibility = applying ? Visibility.Visible : Visibility.Collapsed;
+            ApplyButton.IsEnabled = !applying && _isDirty;
+            ResetDefaultsButton.IsEnabled = !applying;
+            StatusInfoBarRetryButton.IsEnabled = !applying;
         }
 
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
-            ApplyButton.IsEnabled = false;
+            await ApplySettingsAsync();
+        }
+
+        private async void StatusInfoBarRetryButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isApplying)
+                return;
+
+            if (_currentRetryAction == ApplyRetryAction.RetryApply)
+            {
+                await ApplySettingsAsync();
+            }
+            else if (_currentRetryAction == ApplyRetryAction.RetryReload)
+            {
+                bool allowNonAdminChanged = _lastApplyContext?.AllowNonAdminChanged ?? false;
+                await ReloadDriversAndShowStatusAsync(allowNonAdminChanged);
+            }
+        }
+
+        private async Task ApplySettingsAsync()
+        {
+            if (_isApplying)
+                return;
+
+            if (!TryBuildSettingsFromControls(out TrackpadSettings current))
+            {
+                if (StopPressure.IsChecked == true)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        T("Message.PressureInvalid", "Pressure must be greater than or equal to 0."));
+                }
+                else
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        T("Message.SizeInvalid", "Size must be greater than or equal to 0."));
+                }
+                return;
+            }
+
+            bool allowNonAdminChanged = _savedSettings != null
+                && current.AllowNonAdminAccess != _savedSettings.AllowNonAdminAccess;
+
+            SetApplyingState(true);
             try
             {
-                if (await SaveSettingsAsync())
+                try
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                    UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    await Task.Run(() => SettingsService.Save(current));
                 }
+                catch (Exception ex)
+                {
+                    _lastApplyContext = new LastApplyContext(null, null, allowNonAdminChanged, ex.Message);
+                    RenderApplyFeedback(_lastApplyContext);
+                    return;
+                }
+
+                _savedSettings = current.Clone();
+                UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
+                UpdateDirtyState();
+
+                Task<DeviceOperationResult> usbTask = UsbDevice.ReloadSettingsAsync();
+                Task<DeviceOperationResult> btTask = BtDevice.ReloadSettingsAsync();
+                await Task.WhenAll(usbTask, btTask);
+
+                _lastApplyContext = new LastApplyContext(usbTask.Result, btTask.Result, allowNonAdminChanged, null);
+                RenderApplyFeedback(_lastApplyContext);
             }
             finally
             {
-                ApplyButton.IsEnabled = true;
+                SetApplyingState(false);
             }
+        }
+
+        private async Task ReloadDriversAndShowStatusAsync(bool allowNonAdminChanged)
+        {
+            if (_isApplying)
+                return;
+
+            SetApplyingState(true);
+            try
+            {
+                Task<DeviceOperationResult> usbTask = UsbDevice.ReloadSettingsAsync();
+                Task<DeviceOperationResult> btTask = BtDevice.ReloadSettingsAsync();
+                await Task.WhenAll(usbTask, btTask);
+
+                _lastApplyContext = new LastApplyContext(usbTask.Result, btTask.Result, allowNonAdminChanged, null);
+                RenderApplyFeedback(_lastApplyContext);
+            }
+            finally
+            {
+                SetApplyingState(false);
+            }
+        }
+
+        private void RenderApplyFeedback(LastApplyContext context)
+        {
+            ApplyFeedback feedback = context.RegistryError != null
+                ? ApplyOutcomeEvaluator.EvaluateRegistrySaveError(context.RegistryError, T)
+                : ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+                    context.UsbResult!,
+                    context.BtResult!,
+                    context.AllowNonAdminChanged,
+                    T);
+
+            _currentRetryAction = feedback.RetryAction;
+
+            StatusInfoBar.Severity = feedback.Severity switch
+            {
+                ApplyStatusSeverity.Success => InfoBarSeverity.Success,
+                ApplyStatusSeverity.Warning => InfoBarSeverity.Warning,
+                ApplyStatusSeverity.Error => InfoBarSeverity.Error,
+                _ => InfoBarSeverity.Informational
+            };
+
+            StatusInfoBar.Message = feedback.Message;
+
+            if (!string.IsNullOrWhiteSpace(feedback.Detail))
+            {
+                StatusInfoBarDetailText.Text = feedback.Detail;
+                StatusInfoBarDetailText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                StatusInfoBarDetailText.Text = "";
+                StatusInfoBarDetailText.Visibility = Visibility.Collapsed;
+            }
+
+            if (feedback.RetryAction == ApplyRetryAction.RetryApply)
+            {
+                StatusInfoBarRetryButton.Content = T("Status.Retry", "Retry");
+                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
+            }
+            else if (feedback.RetryAction == ApplyRetryAction.RetryReload)
+            {
+                StatusInfoBarRetryButton.Content = T("Status.RetryReload", "Retry reload");
+                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                StatusInfoBarRetryButton.Visibility = Visibility.Collapsed;
+            }
+
+            StatusInfoBar.IsOpen = true;
         }
 
         private void TouchpadSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -521,15 +782,44 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
-            uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                ShowBattery("Bluetooth", level);
-            else if (UsbDevice.GetBattery(out level))
-                ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+            if (_isUpdatingBattery)
+                return;
+
+            _isUpdatingBattery = true;
+            UpdateBatteryButton.IsEnabled = false;
+            BatteryProgressRing.IsActive = true;
+            BatteryProgressRing.Visibility = Visibility.Visible;
+
+            try
+            {
+                DeviceOperationResult btResult = await BtDevice.GetBatteryAsync();
+                if (btResult.Succeeded && btResult.Value is uint btLevel)
+                {
+                    ShowBattery("Bluetooth", btLevel);
+                    return;
+                }
+
+                DeviceOperationResult usbResult = await UsbDevice.GetBatteryAsync();
+                if (usbResult.Succeeded && usbResult.Value is uint usbLevel)
+                {
+                    ShowBattery("USB", usbLevel);
+                    return;
+                }
+
+                if (showErrorOnFailure)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+                }
+            }
+            finally
+            {
+                BatteryProgressRing.IsActive = false;
+                BatteryProgressRing.Visibility = Visibility.Collapsed;
+                UpdateBatteryButton.IsEnabled = true;
+                _isUpdatingBattery = false;
+            }
         }
 
         private void ShowBattery(string source, uint level)
@@ -562,9 +852,9 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<bool> SaveSettingsAsync()
+        private bool TryBuildSettingsFromControls(out TrackpadSettings s)
         {
-            TrackpadSettings s = new TrackpadSettings();
+            s = new TrackpadSettings();
 
             if (DisableFeedback.IsChecked == true)
             {
@@ -603,24 +893,14 @@ namespace AmtPtpControlPanel.WinUI3
                 s.StopSize = -1;
 
                 if (!TryReadInt(StopPressureValue, out s.StopPressure) || s.StopPressure < 0)
-                {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.PressureInvalid", "Pressure must be greater than or equal to 0."));
                     return false;
-                }
             }
             else
             {
                 s.StopPressure = -1;
 
                 if (!TryReadInt(StopSizeValue, out s.StopSize) || s.StopSize < 0)
-                {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.SizeInvalid", "Size must be greater than or equal to 0."));
                     return false;
-                }
             }
 
             s.IgnoreButtonFinger = IgnoreButtonFinger.IsChecked == true ? 1 : 0;
@@ -628,19 +908,7 @@ namespace AmtPtpControlPanel.WinUI3
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
-
-            try
-            {
-                SettingsService.Save(s);
-                return true;
-            }
-            catch (Exception ex)
-            {
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
-                return false;
-            }
+            return true;
         }
 
         private static bool TryReadInt(NumberBox box, out int value)

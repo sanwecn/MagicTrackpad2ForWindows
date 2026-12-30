@@ -97,6 +97,7 @@
                         <Grid.RowDefinitions>
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
                         <!-- Settings -->
@@ -144,12 +145,23 @@
                                     Style="{StaticResource CaptionTextBlockStyle}" />
                             </StackPanel>
 
-                            <Button
-                                x:Name="UpdateBatteryButton"
+                            <StackPanel
                                 Grid.Column="1"
-                                VerticalAlignment="Center"
-                                Click="UpdateBatteryButton_Click"
-                                Content="Update Battery" />
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <ProgressRing
+                                    x:Name="BatteryProgressRing"
+                                    Width="16"
+                                    Height="16"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                                <Button
+                                    x:Name="UpdateBatteryButton"
+                                    VerticalAlignment="Center"
+                                    Click="UpdateBatteryButton_Click"
+                                    Content="Update Battery" />
+                            </StackPanel>
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -204,7 +216,8 @@
                                     SnapsTo="Ticks"
                                     StepFrequency="1"
                                     TickFrequency="1"
-                                    Value="1" />
+                                    Value="1"
+                                    ValueChanged="FeedbackSlider_ValueChanged" />
 
                                 <Grid Width="360" HorizontalAlignment="Left">
                                     <Grid.ColumnDefinitions>
@@ -234,7 +247,12 @@
                                 </Grid>
                             </StackPanel>
 
-                            <CheckBox x:Name="SilentClicking" Content="Silent clicking" VerticalAlignment="Center" />
+                            <CheckBox
+                                x:Name="SilentClicking"
+                                Checked="SettingControl_Changed"
+                                Content="Silent clicking"
+                                Unchecked="SettingControl_Changed"
+                                VerticalAlignment="Center" />
                         </StackPanel>
                     </StackPanel>
                     </Expander>
@@ -331,7 +349,8 @@
                                         VerticalAlignment="Top"
                                         Minimum="0"
                                         SpinButtonPlacementMode="Compact"
-                                        Value="0" />
+                                        Value="0"
+                                        ValueChanged="NumberBox_ValueChanged" />
                                     <TextBlock
                                         x:Name="StopPressureLabelText"
                                         Grid.Column="1"
@@ -367,7 +386,8 @@
                                         VerticalAlignment="Top"
                                         Minimum="0"
                                         SpinButtonPlacementMode="Compact"
-                                        Value="7" />
+                                        Value="7"
+                                        ValueChanged="NumberBox_ValueChanged" />
                                     <TextBlock
                                         x:Name="StopSizeLabelText"
                                         Grid.Column="1"
@@ -405,29 +425,55 @@
                         </Expander.Header>
                         <StackPanel Spacing="12">
 
-                        <CheckBox x:Name="IgnoreNearFingers" Content="Ignore input from fingers not touching the trackpad surface" />
-                        <CheckBox x:Name="PalmRejection" Content="Palm Rejection" />
+                        <CheckBox
+                            x:Name="IgnoreNearFingers"
+                            Checked="SettingControl_Changed"
+                            Content="Ignore input from fingers not touching the trackpad surface"
+                            Unchecked="SettingControl_Changed" />
+                        <CheckBox
+                            x:Name="PalmRejection"
+                            Checked="SettingControl_Changed"
+                            Content="Palm Rejection"
+                            Unchecked="SettingControl_Changed" />
 
-                        <CheckBox x:Name="IgnoreButtonFinger">
+                        <CheckBox
+                            x:Name="IgnoreButtonFinger"
+                            Checked="SettingControl_Changed"
+                            Unchecked="SettingControl_Changed">
                             <TextBlock
                                 x:Name="IgnoreButtonFingerText"
                                 Text="Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)"
                                 TextWrapping="Wrap" />
                         </CheckBox>
 
-                        <CheckBox x:Name="InvertMovement">
+                        <CheckBox
+                            x:Name="InvertMovement"
+                            Checked="SettingControl_Changed"
+                            Unchecked="SettingControl_Changed">
                             <TextBlock
                                 x:Name="InvertMovementText"
                                 Text="Invert up/down and left/right (for upside-down use)"
                                 TextWrapping="Wrap" />
                         </CheckBox>
 
-                        <CheckBox x:Name="AllowNonAdminAccess">
+                        <StackPanel Spacing="2">
+                            <CheckBox
+                                x:Name="AllowNonAdminAccess"
+                                Checked="SettingControl_Changed"
+                                Unchecked="SettingControl_Changed">
+                                <TextBlock
+                                    x:Name="AllowNonAdminAccessText"
+                                    Text="ADVANCED: Let non-admin apps communicate with the drivers"
+                                    TextWrapping="Wrap" />
+                            </CheckBox>
                             <TextBlock
-                                x:Name="AllowNonAdminAccessText"
-                                Text="ADVANCED: Let non-admin apps communicate with the drivers"
+                                x:Name="AllowNonAdminAccessHint"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Requires reconnecting the trackpad to take effect."
                                 TextWrapping="Wrap" />
-                        </CheckBox>
+                        </StackPanel>
 
                         <TextBlock
                             x:Name="LanguageLabel"
@@ -445,26 +491,78 @@
                             </StackPanel>
                         </ScrollViewer>
 
+                        <!-- Inline status feedback -->
+                        <InfoBar
+                            x:Name="StatusInfoBar"
+                            Grid.Row="1"
+                            Margin="32,0,32,8"
+                            IsClosable="True"
+                            IsOpen="False">
+                            <InfoBar.ActionButton>
+                                <Button
+                                    x:Name="StatusInfoBarRetryButton"
+                                    Click="StatusInfoBarRetryButton_Click"
+                                    Content="Retry reload" />
+                            </InfoBar.ActionButton>
+                            <InfoBar.Content>
+                                <TextBlock
+                                    x:Name="StatusInfoBarDetailText"
+                                    Margin="0,0,0,12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap"
+                                    Visibility="Collapsed" />
+                            </InfoBar.Content>
+                        </InfoBar>
+
                         <!-- Footer actions -->
-                        <Grid Grid.Row="1" Padding="32,8,32,24" ColumnSpacing="12">
+                        <Grid Grid.Row="2" Padding="32,8,32,24" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
                             <Button
+                                x:Name="ResetDefaultsButton"
+                                Grid.Column="0"
+                                Click="ResetDefaultsButton_Click"
+                                Content="Reset to defaults" />
+
+                            <TextBlock
+                                x:Name="DirtyStateText"
+                                Grid.Column="2"
+                                VerticalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="All changes saved" />
+
+                            <Button
                                 x:Name="TouchpadSettingsButton"
-                                Grid.Column="1"
+                                Grid.Column="3"
                                 Click="TouchpadSettingsButton_Click"
                                 Content="Windows Touchpad Settings" />
 
-                            <Button
-                                x:Name="ApplyButton"
-                                Grid.Column="2"
-                                Click="ApplyButton_Click"
-                                Content="Apply"
-                                Style="{StaticResource AccentButtonStyle}" />
+                            <StackPanel
+                                Grid.Column="4"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <ProgressRing
+                                    x:Name="ApplyProgressRing"
+                                    Width="16"
+                                    Height="16"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                                <Button
+                                    x:Name="ApplyButton"
+                                    Click="ApplyButton_Click"
+                                    Content="Apply"
+                                    IsEnabled="False"
+                                    Style="{StaticResource AccentButtonStyle}" />
+                            </StackPanel>
                         </Grid>
                     </Grid>
 

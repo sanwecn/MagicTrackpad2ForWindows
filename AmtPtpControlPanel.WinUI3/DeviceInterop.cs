@@ -2,16 +2,39 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum DeviceOperationStatus
+    {
+        Succeeded,
+        NotConnected,
+        Failed
+    }
+
+    public sealed record DeviceOperationResult(
+        string Transport,
+        DeviceOperationStatus Status,
+        uint? Value = null,
+        string? ErrorMessage = null,
+        int? Win32ErrorCode = null)
+    {
+        public bool Succeeded => Status == DeviceOperationStatus.Succeeded;
+        public bool IsNotConnected => Status == DeviceOperationStatus.NotConnected;
+        public bool Failed => Status == DeviceOperationStatus.Failed;
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
     public static class UsbDevice
     {
+        private const string TransportName = "USB";
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
+        private const int ConnectTimeoutMs = 250;
 
         private const byte CmdReloadSettings = 0x00;
         private const byte CmdGetBattery = 0x01;
@@ -20,31 +43,31 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
 
-        public static bool ReloadSettings()
+        public static Task<DeviceOperationResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
         {
-            return Send(CmdReloadSettings) == null;
+            return SendAsync(CmdReloadSettings, cancellationToken);
         }
 
-        public static bool GetBattery(out uint result)
+        public static Task<DeviceOperationResult> GetBatteryAsync(CancellationToken cancellationToken = default)
         {
-            object? r = Send(CmdGetBattery);
-            if (r is uint value)
-            {
-                result = value;
-                return true;
-            }
-
-            result = 0;
-            return false;
+            return SendAsync(CmdGetBattery, cancellationToken);
         }
 
-        private static object? Send(byte cmd)
+        private static Task<DeviceOperationResult> SendAsync(byte cmd, CancellationToken cancellationToken)
+        {
+            return Task.Run(() => SendCore(cmd, cancellationToken), cancellationToken);
+        }
+
+        private static DeviceOperationResult SendCore(byte cmd, CancellationToken cancellationToken)
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
                 {
-                    pipe.Connect(250);
+                    pipe.Connect(ConnectTimeoutMs);
+                    cancellationToken.ThrowIfCancellationRequested();
 
                     // Send command byte.
                     pipe.WriteByte(cmd);
@@ -55,35 +78,67 @@ namespace AmtPtpControlPanel.WinUI3
                     int read = 0;
                     while (read < response.Length)
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         int n = pipe.Read(response, read, response.Length - read);
                         if (n <= 0)
                             throw new IOException("Pipe closed before full response.");
                         read += n;
                     }
 
-                    byte status = response[0];
-                    byte payload = response[1];
-
-                    switch (status)
-                    {
-                        case StatusOk:
-                            return cmd == CmdGetBattery ? (object)(uint)payload : null;
-                        case StatusFail:
-                            return "Driver reported failure.";
-                        case StatusUnknown:
-                            return "Driver reported unknown command.";
-                        default:
-                            return $"Unexpected status 0x{status:X2}.";
-                    }
+                    return InterpretResponse(cmd, response[0], response[1]);
                 }
             }
             catch (TimeoutException)
             {
-                return "Timed out waiting for driver pipe.";
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.NotConnected,
+                    ErrorMessage: "Timed out waiting for driver pipe.");
+            }
+            catch (FileNotFoundException ex)
+            {
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.NotConnected,
+                    ErrorMessage: ex.Message);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
-                return $"Error: {ex.Message}";
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.Failed,
+                    ErrorMessage: $"Error: {ex.Message}");
+            }
+        }
+
+        internal static DeviceOperationResult InterpretResponse(byte cmd, byte status, byte payload)
+        {
+            switch (status)
+            {
+                case StatusOk:
+                    return new DeviceOperationResult(
+                        TransportName,
+                        DeviceOperationStatus.Succeeded,
+                        Value: cmd == CmdGetBattery ? (uint)payload : null);
+                case StatusFail:
+                    return new DeviceOperationResult(
+                        TransportName,
+                        DeviceOperationStatus.Failed,
+                        ErrorMessage: "Driver reported failure.");
+                case StatusUnknown:
+                    return new DeviceOperationResult(
+                        TransportName,
+                        DeviceOperationStatus.Failed,
+                        ErrorMessage: "Driver reported unknown command.");
+                default:
+                    return new DeviceOperationResult(
+                        TransportName,
+                        DeviceOperationStatus.Failed,
+                        ErrorMessage: $"Unexpected status 0x{status:X2}.");
             }
         }
     }
@@ -93,6 +148,10 @@ namespace AmtPtpControlPanel.WinUI3
     /// </summary>
     public static class BtDevice
     {
+        private const string TransportName = "Bluetooth";
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
@@ -135,19 +194,28 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
-        public static bool SendIoctl(uint code)
+        public static Task<DeviceOperationResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
         {
-            return ExecuteIoctl(code, out _, false);
+            return SendIoctlAsync(IOCTL_RELOAD_SETTINGS, expectData: false, cancellationToken);
         }
 
-        public static bool SendIoctl(uint code, out uint result)
+        public static Task<DeviceOperationResult> GetBatteryAsync(CancellationToken cancellationToken = default)
         {
-            return ExecuteIoctl(code, out result, true);
+            return SendIoctlAsync(IOCTL_GET_BATTERY, expectData: true, cancellationToken);
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        public static Task<DeviceOperationResult> SendIoctlAsync(
+            uint code,
+            bool expectData = false,
+            CancellationToken cancellationToken = default)
         {
-            result = 0;
+            return Task.Run(() => ExecuteIoctl(code, expectData, cancellationToken), cancellationToken);
+        }
+
+        private static DeviceOperationResult ExecuteIoctl(uint code, bool expectData, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
             SafeFileHandle? hDevice = null;
             IntPtr pOutBuffer = IntPtr.Zero;
 
@@ -163,7 +231,10 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
-                    return false;
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    return CreateOpenDeviceFailureResult(openError);
+                }
 
                 uint outBufferSize = 0;
                 if (expectData)
@@ -182,10 +253,28 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
+                if (!success)
+                {
+                    int ioctlError = Marshal.GetLastWin32Error();
+                    return CreateIoctlFailureResult(ioctlError);
+                }
 
-                return success;
+                uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.Succeeded,
+                    Value: value);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.Failed,
+                    ErrorMessage: $"Error: {ex.Message}");
             }
             finally
             {
@@ -194,6 +283,25 @@ namespace AmtPtpControlPanel.WinUI3
 
                 hDevice?.Dispose();
             }
+        }
+
+        internal static DeviceOperationResult CreateOpenDeviceFailureResult(int win32ErrorCode)
+        {
+            bool notConnected = win32ErrorCode == ErrorFileNotFound || win32ErrorCode == ErrorPathNotFound;
+            return new DeviceOperationResult(
+                TransportName,
+                notConnected ? DeviceOperationStatus.NotConnected : DeviceOperationStatus.Failed,
+                ErrorMessage: $"Failed to open device. Error: {win32ErrorCode}",
+                Win32ErrorCode: win32ErrorCode);
+        }
+
+        internal static DeviceOperationResult CreateIoctlFailureResult(int win32ErrorCode)
+        {
+            return new DeviceOperationResult(
+                TransportName,
+                DeviceOperationStatus.Failed,
+                ErrorMessage: $"DeviceIoControl failed. Error: {win32ErrorCode}",
+                Win32ErrorCode: win32ErrorCode);
         }
     }
 }

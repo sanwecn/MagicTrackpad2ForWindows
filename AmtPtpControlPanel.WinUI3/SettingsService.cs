@@ -19,6 +19,40 @@ namespace AmtPtpControlPanel.WinUI3
         public int PalmRejection = 0;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
+
+        public TrackpadSettings Clone()
+        {
+            return new TrackpadSettings
+            {
+                ButtonDisabled = ButtonDisabled,
+                FeedbackClick = FeedbackClick,
+                FeedbackRelease = FeedbackRelease,
+                StopPressure = StopPressure,
+                StopSize = StopSize,
+                IgnoreButtonFinger = IgnoreButtonFinger,
+                IgnoreNearFingers = IgnoreNearFingers,
+                PalmRejection = PalmRejection,
+                InvertMovement = InvertMovement,
+                AllowNonAdminAccess = AllowNonAdminAccess,
+            };
+        }
+
+        public bool ValueEquals(TrackpadSettings? other)
+        {
+            if (other is null)
+                return false;
+
+            return ButtonDisabled == other.ButtonDisabled
+                && FeedbackClick == other.FeedbackClick
+                && FeedbackRelease == other.FeedbackRelease
+                && StopPressure == other.StopPressure
+                && StopSize == other.StopSize
+                && IgnoreButtonFinger == other.IgnoreButtonFinger
+                && IgnoreNearFingers == other.IgnoreNearFingers
+                && PalmRejection == other.PalmRejection
+                && InvertMovement == other.InvertMovement
+                && AllowNonAdminAccess == other.AllowNonAdminAccess;
+        }
     }
 
     public static class SettingsService
