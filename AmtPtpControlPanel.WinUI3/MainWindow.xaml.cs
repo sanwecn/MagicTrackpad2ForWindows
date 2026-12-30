@@ -231,16 +231,18 @@ namespace AmtPtpControlPanel.WinUI3
             Title = T("Main", "Magic Trackpad 2 Control Panel");
             TitleText.Text = Title;
 
-            ClickFeedbackTitle.Text = T("Section.ClickFeedback", "Click feedback");
+            ClickFeedbackTitle.Text = T("Section.ClickFeedbackMacOS", "MacOS click options");
             MacOSClickOptions.Content = T("ctlMacOSClickOptions", "Use macOS Click Options:");
             SilentClicking.Content = T("ctlSilentClicking", "Silent clicking");
             ClickStrengthLabel.Text = T("Section.ClickStrength", "Click strength");
             LightLabel.Text = T("ctlLightLabel", "Light");
             MediumLabel.Text = T("ctlMediumLabel", "Medium");
             FirmLabel.Text = T("ctlFirmLabel", "Firm");
+            TestClickButton.Content = T("ctlTestClick", "Test click");
+
+            ClickFeedbackOtherTitle.Text = T("Section.ClickFeedbackOther", "Click options not available in macOS");
             DisableFeedback.Content = T("ctlDisableFeedback", "Disable haptic feedback and force touch button completely");
             MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud!)");
-            TestClickButton.Content = T("ctlTestClick", "Test click");
 
             LiftFingerTitle.Text = T("groupBox3", "When you lift your finger from the trackpad");
             StopDoNothing.Content = T("ctlStopDoNothing", "Do nothing");
@@ -277,7 +279,6 @@ namespace AmtPtpControlPanel.WinUI3
                 T("ctlStopDoNothing", "Do nothing"));
             LiveView.ApplyLocalization();
 
-            ResetDefaultsButton.Content = T("ctlResetDefaults", "Reset to Defaults");
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButton.Content = T("ctlApply", "Apply");
 
@@ -290,12 +291,6 @@ namespace AmtPtpControlPanel.WinUI3
             TrackpadSettings s = SettingsService.Load();
             _appliedAllowNonAdminAccess = s.AllowNonAdminAccess != 0;
 
-            ApplySettingsToUi(s);
-            UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
-        }
-
-        private void ApplySettingsToUi(TrackpadSettings s)
-        {
             if (s.ButtonDisabled != 0)
             {
                 DisableFeedback.IsChecked = true;
@@ -308,8 +303,8 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 MacOSClickOptions.IsChecked = true;
 
-                SilentClicking.IsChecked =
-                    (s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0;
+                if ((s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0)
+                    SilentClicking.IsChecked = true;
 
                 if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
                     FeedbackSlider.Value = 0;
@@ -322,8 +317,6 @@ namespace AmtPtpControlPanel.WinUI3
             if (s.StopPressure == -1 && s.StopSize == -1)
             {
                 StopDoNothing.IsChecked = true;
-                StopPressureValue.Value = 0;
-                StopSizeValue.Value = 7;
             }
             else if (s.StopPressure != -1)
             {
@@ -343,7 +336,7 @@ namespace AmtPtpControlPanel.WinUI3
             AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
 
             UpdateClickControlsState();
-            UpdateStopControlsState();
+            UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
         }
 
         private void LoadLiveViewOptions()
@@ -498,11 +491,6 @@ namespace AmtPtpControlPanel.WinUI3
                 StopPressure.IsChecked = false;
             }
 
-            UpdateStopControlsState();
-        }
-
-        private void UpdateStopControlsState()
-        {
             StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
         }
@@ -517,64 +505,15 @@ namespace AmtPtpControlPanel.WinUI3
                     bool allowNonAdminChanged = (AllowNonAdminAccess.IsChecked == true) != _appliedAllowNonAdminAccess;
                     _appliedAllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true;
 
-                    (bool usbOk, string? usbError, bool usbDriverFailed, bool btOk) = await Task.Run(() =>
+                    (TransportResult usb, TransportResult bt) = await Task.Run(() =>
                     {
-                        bool uOk = UsbDevice.ReloadSettings(out string? uErr, out bool uDriverFailed);
-                        bool bOk = BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                        return (uOk, uErr, uDriverFailed, bOk);
+                        TransportResult usbResult = UsbDevice.ReloadSettingsWithResult();
+                        TransportResult btResult = BtDevice.ReloadSettingsWithResult();
+                        return (usbResult, btResult);
                     });
 
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
-
-                    if (usbOk && btOk)
-                    {
-                        ShowStatusInfoBar(
-                            InfoBarSeverity.Success,
-                            T("Status.ApplySuccessTitle", "Settings applied"),
-                            T("Status.ApplySuccessBoth", "Settings saved and reloaded on USB and Bluetooth trackpads."));
-                    }
-                    else if (usbOk)
-                    {
-                        ShowStatusInfoBar(
-                            InfoBarSeverity.Success,
-                            T("Status.ApplySuccessTitle", "Settings applied"),
-                            T("Status.ApplySuccessUsb", "Settings saved and reloaded on the USB trackpad."));
-                    }
-                    else if (btOk)
-                    {
-                        if (usbDriverFailed)
-                        {
-                            ShowStatusInfoBar(
-                                InfoBarSeverity.Warning,
-                                T("Status.ApplyPartialTitle", "Settings partially applied"),
-                                string.Format(
-                                    T("Status.ApplyBtOkUsbFailed", "Settings saved and reloaded on Bluetooth, but the USB driver failed to reload ({0})."),
-                                    usbError));
-                        }
-                        else
-                        {
-                            ShowStatusInfoBar(
-                                InfoBarSeverity.Success,
-                                T("Status.ApplySuccessTitle", "Settings applied"),
-                                T("Status.ApplySuccessBt", "Settings saved and reloaded on the Bluetooth trackpad."));
-                        }
-                    }
-                    else if (usbDriverFailed)
-                    {
-                        ShowStatusInfoBar(
-                            InfoBarSeverity.Warning,
-                            T("Status.ApplyWarningTitle", "Settings saved, driver reload failed"),
-                            string.Format(
-                                T("Status.ApplyReloadFailed", "Settings were saved to the registry, but the USB driver failed to reload ({0}). Try reconnecting the trackpad."),
-                                usbError));
-                    }
-                    else
-                    {
-                        ShowStatusInfoBar(
-                            InfoBarSeverity.Warning,
-                            T("Status.ApplyNoDeviceTitle", "Settings saved"),
-                            T("Status.ApplyNoDevice", "Settings were saved to the registry, but no active USB or Bluetooth trackpad reloaded them. They will take effect the next time a trackpad connects."));
-                    }
+                    ShowApplyStatusInfoBar(usb, bt);
 
                     if (allowNonAdminChanged)
                     {
@@ -585,6 +524,84 @@ namespace AmtPtpControlPanel.WinUI3
             finally
             {
                 ApplyButton.IsEnabled = true;
+            }
+        }
+
+        private void ShowApplyStatusInfoBar(TransportResult usb, TransportResult bt)
+        {
+            if (usb.Succeeded && bt.Succeeded)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Success,
+                    T("Status.ApplySuccessTitle", "Settings applied"),
+                    T("Status.ApplySuccessBoth", "Settings saved and reloaded on USB and Bluetooth trackpads."));
+            }
+            else if (usb.Succeeded && bt.IsAbsent)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Success,
+                    T("Status.ApplySuccessTitle", "Settings applied"),
+                    T("Status.ApplySuccessUsb", "Settings saved and reloaded on the USB trackpad."));
+            }
+            else if (bt.Succeeded && usb.IsAbsent)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Success,
+                    T("Status.ApplySuccessTitle", "Settings applied"),
+                    T("Status.ApplySuccessBt", "Settings saved and reloaded on the Bluetooth trackpad."));
+            }
+            else if (usb.Succeeded && bt.IsFailure)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyPartialTitle", "Settings partially applied"),
+                    string.Format(
+                        T("Status.ApplyUsbOkBtFailed", "Settings saved and reloaded on USB, but the Bluetooth driver failed to reload ({0})."),
+                        FormatTransportFailure(bt)));
+            }
+            else if (bt.Succeeded && usb.IsFailure)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyPartialTitle", "Settings partially applied"),
+                    string.Format(
+                        T("Status.ApplyBtOkUsbFailed", "Settings saved and reloaded on Bluetooth, but the USB driver failed to reload ({0})."),
+                        FormatTransportFailure(usb)));
+            }
+            else if (usb.IsFailure && bt.IsFailure)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyWarningTitle", "Settings saved, driver reload failed"),
+                    string.Format(
+                        T("Status.ApplyBothReloadFailed", "Settings were saved to the registry, but both drivers failed to reload (USB: {0}; Bluetooth: {1}). Try reconnecting the trackpad."),
+                        FormatTransportFailure(usb),
+                        FormatTransportFailure(bt)));
+            }
+            else if (usb.IsFailure)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyWarningTitle", "Settings saved, driver reload failed"),
+                    string.Format(
+                        T("Status.ApplyUsbReloadFailed", "Settings were saved to the registry, but the USB driver failed to reload ({0}). Try reconnecting the trackpad."),
+                        FormatTransportFailure(usb)));
+            }
+            else if (bt.IsFailure)
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyWarningTitle", "Settings saved, driver reload failed"),
+                    string.Format(
+                        T("Status.ApplyBtReloadFailed", "Settings were saved to the registry, but the Bluetooth driver failed to reload ({0}). Try reconnecting the trackpad."),
+                        FormatTransportFailure(bt)));
+            }
+            else
+            {
+                ShowStatusInfoBar(
+                    InfoBarSeverity.Warning,
+                    T("Status.ApplyNoDeviceTitle", "Settings saved"),
+                    T("Status.ApplyNoDevice", "Settings were saved to the registry, but no active USB or Bluetooth trackpad reloaded them. They will take effect the next time a trackpad connects."));
             }
         }
 
@@ -599,27 +616,19 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateClickControlsState();
             try
             {
-                (bool ok, string? usbError, bool usbDriverFailed) = await Task.Run(() =>
+                (TransportResult bt, TransportResult usb) = await Task.Run(() =>
                 {
-                    if (BtDevice.Actuate(clickStrength))
-                        return (true, (string?)null, false);
+                    TransportResult btResult = BtDevice.ActuateWithResult(clickStrength);
+                    if (btResult.Succeeded)
+                        return (btResult, new TransportResult(TransportResultKind.Absent));
 
-                    bool uOk = UsbDevice.Actuate(clickStrength, out string? uErr, out bool uDriverFailed);
-                    return (uOk, uErr, uDriverFailed);
+                    TransportResult usbResult = UsbDevice.ActuateWithResult(clickStrength);
+                    return (btResult, usbResult);
                 });
 
-                if (!ok)
+                if (!bt.Succeeded && !usb.Succeeded)
                 {
-                    string message = usbDriverFailed && !string.IsNullOrEmpty(usbError)
-                        ? string.Format(
-                            T("Status.TestClickFailedDetail", "Could not trigger a test click on the trackpad ({0})."),
-                            usbError)
-                        : T("Status.TestClickFailed", "Could not trigger a test click. Make sure a Magic Trackpad 2 is connected via USB or Bluetooth.");
-
-                    ShowStatusInfoBar(
-                        InfoBarSeverity.Warning,
-                        T("Status.TestClickFailedTitle", "Test click failed"),
-                        message);
+                    ShowTestClickFailureInfoBar(usb, bt);
                 }
             }
             finally
@@ -629,13 +638,52 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
+        private void ShowTestClickFailureInfoBar(TransportResult usb, TransportResult bt)
         {
-            ApplySettingsToUi(new TrackpadSettings());
+            string message;
+            if (usb.IsFailure && bt.IsFailure)
+            {
+                message = string.Format(
+                    T("Status.TestClickFailedBoth", "Could not trigger a test click (USB: {0}; Bluetooth: {1})."),
+                    FormatTransportFailure(usb),
+                    FormatTransportFailure(bt));
+            }
+            else if (usb.IsFailure)
+            {
+                message = string.Format(
+                    T("Status.TestClickFailedUsb", "Could not trigger a test click on the USB trackpad ({0})."),
+                    FormatTransportFailure(usb));
+            }
+            else if (bt.IsFailure)
+            {
+                message = string.Format(
+                    T("Status.TestClickFailedBt", "Could not trigger a test click on the Bluetooth trackpad ({0})."),
+                    FormatTransportFailure(bt));
+            }
+            else
+            {
+                message = T("Status.TestClickFailed", "Could not trigger a test click. Make sure a Magic Trackpad 2 is connected via USB or Bluetooth.");
+            }
+
             ShowStatusInfoBar(
-                InfoBarSeverity.Informational,
-                T("Status.DefaultsRestoredTitle", "Defaults restored"),
-                T("Status.DefaultsRestored", "Default settings have been loaded. Click Apply to save and apply them."));
+                InfoBarSeverity.Warning,
+                T("Status.TestClickFailedTitle", "Test click failed"),
+                message);
+        }
+
+        private static string FormatTransportFailure(TransportResult result)
+        {
+            return result.Kind switch
+            {
+                TransportResultKind.Denied => T("Status.ReasonDenied", "access denied"),
+                TransportResultKind.Timeout => T("Status.ReasonTimeout", "timed out"),
+                TransportResultKind.Rejected => !string.IsNullOrWhiteSpace(result.Error)
+                    ? result.Error
+                    : T("Status.ReasonRejected", "rejected by driver"),
+                _ => !string.IsNullOrWhiteSpace(result.Error)
+                    ? result.Error
+                    : T("Status.ReasonRejected", "rejected by driver")
+            };
         }
 
         private void ShowStatusInfoBar(InfoBarSeverity severity, string title, string message)

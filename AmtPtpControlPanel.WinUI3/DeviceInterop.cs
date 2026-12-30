@@ -1,4 +1,6 @@
 using System;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -6,12 +8,81 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum TransportResultKind
+    {
+        Succeeded,
+        Absent,
+        Denied,
+        Timeout,
+        Rejected
+    }
+
+    public readonly record struct TransportResult(TransportResultKind Kind, string? Error = null)
+    {
+        public bool Succeeded => Kind == TransportResultKind.Succeeded;
+        public bool IsAbsent => Kind == TransportResultKind.Absent;
+        public bool IsFailure => Kind != TransportResultKind.Succeeded && Kind != TransportResultKind.Absent;
+    }
+
+    internal static class TransportErrorClassifier
+    {
+        internal const int ErrorFileNotFound = 2;
+        internal const int ErrorPathNotFound = 3;
+        internal const int ErrorAccessDenied = 5;
+        internal const int ErrorBadNetpath = 53;
+        internal const int ErrorDevNotExist = 55;
+        internal const int ErrorSemTimeout = 121;
+        internal const int ErrorPipeBusy = 231;
+        internal const int WaitTimeout = 258;
+        internal const int ErrorDeviceNotConnected = 1167;
+
+        public static TransportResultKind ClassifyWin32Error(int errorCode)
+        {
+            return errorCode switch
+            {
+                ErrorFileNotFound or ErrorPathNotFound or ErrorBadNetpath or ErrorDevNotExist or ErrorDeviceNotConnected
+                    => TransportResultKind.Absent,
+                ErrorAccessDenied
+                    => TransportResultKind.Denied,
+                ErrorSemTimeout or ErrorPipeBusy or WaitTimeout
+                    => TransportResultKind.Timeout,
+                _
+                    => TransportResultKind.Rejected
+            };
+        }
+
+        public static TransportResult FromWin32Error(int errorCode)
+        {
+            TransportResultKind kind = ClassifyWin32Error(errorCode);
+            if (kind == TransportResultKind.Absent)
+                return new TransportResult(TransportResultKind.Absent);
+
+            string message = new Win32Exception(errorCode).Message;
+            return new TransportResult(kind, message);
+        }
+
+        public static TransportResult FromException(Exception ex)
+        {
+            if (ex is UnauthorizedAccessException)
+                return new TransportResult(TransportResultKind.Denied, ex.Message);
+
+            if (ex is TimeoutException)
+                return new TransportResult(TransportResultKind.Timeout, ex.Message);
+
+            if (ex is IOException && ((uint)ex.HResult & 0xFFFF0000u) == 0x80070000u)
+                return FromWin32Error(ex.HResult & 0xFFFF);
+
+            return new TransportResult(TransportResultKind.Rejected, ex.Message);
+        }
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
     public static class UsbDevice
     {
-        private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
+        private const string PipePath = @"\\.\pipe\AmtPtpControlPanelUsbUmInterface";
+        private const int ConnectTimeoutMs = 250;
 
         private const byte CmdReloadSettings = 0x00;
         private const byte CmdGetBattery = 0x01;
@@ -21,34 +92,41 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
 
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
+        private const uint OPEN_EXISTING = 3;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern SafePipeHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool WaitNamedPipeW(
+            string lpNamedPipeName,
+            uint nTimeOut);
+
         public static bool ReloadSettings()
         {
-            return ReloadSettings(out _, out _);
+            return ReloadSettingsWithResult().Succeeded;
         }
 
-        public static bool ReloadSettings(out string? error)
+        public static TransportResult ReloadSettingsWithResult()
         {
-            return ReloadSettings(out error, out _);
-        }
-
-        public static bool ReloadSettings(out string? error, out bool driverFailed)
-        {
-            object? r = Send(new[] { CmdReloadSettings }, out driverFailed);
-            error = r as string;
-            return r == null;
+            return Send(new[] { CmdReloadSettings }, out _);
         }
 
         public static bool Actuate(uint strength)
         {
-            return Actuate(strength, out _, out _);
+            return ActuateWithResult(strength).Succeeded;
         }
 
-        public static bool Actuate(uint strength, out string? error)
-        {
-            return Actuate(strength, out error, out _);
-        }
-
-        public static bool Actuate(uint strength, out string? error, out bool driverFailed)
+        public static TransportResult ActuateWithResult(uint strength)
         {
             byte[] request =
             {
@@ -58,17 +136,15 @@ namespace AmtPtpControlPanel.WinUI3
                 (byte)((strength >> 16) & 0xFF)
             };
 
-            object? r = Send(request, out driverFailed);
-            error = r as string;
-            return r == null;
+            return Send(request, out _);
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(new[] { CmdGetBattery }, out _);
-            if (r is uint value)
+            TransportResult status = Send(new[] { CmdGetBattery }, out uint payload);
+            if (status.Succeeded)
             {
-                result = value;
+                result = payload;
                 return true;
             }
 
@@ -76,14 +152,60 @@ namespace AmtPtpControlPanel.WinUI3
             return false;
         }
 
-        private static object? Send(byte[] request, out bool driverFailed)
+        private static TransportResult OpenPipe(out SafePipeHandle? handle)
         {
-            driverFailed = false;
+            handle = null;
+            Stopwatch sw = Stopwatch.StartNew();
+
+            while (true)
+            {
+                SafePipeHandle hPipe = CreateFileW(
+                    PipePath,
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    0,
+                    IntPtr.Zero);
+
+                if (!hPipe.IsInvalid)
+                {
+                    handle = hPipe;
+                    return new TransportResult(TransportResultKind.Succeeded);
+                }
+
+                int err = Marshal.GetLastWin32Error();
+                hPipe.Dispose();
+
+                if (err != TransportErrorClassifier.ErrorPipeBusy)
+                    return TransportErrorClassifier.FromWin32Error(err);
+
+                int remaining = ConnectTimeoutMs - (int)sw.ElapsedMilliseconds;
+                if (remaining <= 0)
+                    return new TransportResult(TransportResultKind.Timeout, "Timed out waiting for driver pipe.");
+
+                if (!WaitNamedPipeW(PipePath, (uint)remaining))
+                {
+                    int waitErr = Marshal.GetLastWin32Error();
+                    return TransportErrorClassifier.FromWin32Error(waitErr);
+                }
+            }
+        }
+
+        private static TransportResult Send(byte[] request, out uint payloadValue)
+        {
+            payloadValue = 0;
+            SafePipeHandle? hPipe = null;
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                TransportResult openResult = OpenPipe(out hPipe);
+                if (!openResult.Succeeded || hPipe == null)
+                    return openResult;
+
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(PipeDirection.InOut, isAsync: false, isConnected: true, hPipe))
                 {
-                    pipe.Connect(250);
+                    // NamedPipeClientStream now owns hPipe.
+                    hPipe = null;
 
                     // Send full request message in a single write (pipe is message-mode).
                     pipe.Write(request, 0, request.Length);
@@ -96,7 +218,7 @@ namespace AmtPtpControlPanel.WinUI3
                     {
                         int n = pipe.Read(response, read, response.Length - read);
                         if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
+                            return new TransportResult(TransportResultKind.Rejected, "Pipe closed before full response.");
                         read += n;
                     }
 
@@ -106,26 +228,25 @@ namespace AmtPtpControlPanel.WinUI3
                     switch (status)
                     {
                         case StatusOk:
-                            return request[0] == CmdGetBattery ? (object)(uint)payload : null;
+                            if (request[0] == CmdGetBattery)
+                                payloadValue = payload;
+                            return new TransportResult(TransportResultKind.Succeeded);
                         case StatusFail:
-                            driverFailed = true;
-                            return "Driver reported failure.";
+                            return new TransportResult(TransportResultKind.Rejected, "Driver reported failure.");
                         case StatusUnknown:
-                            driverFailed = true;
-                            return "Driver reported unknown command.";
+                            return new TransportResult(TransportResultKind.Rejected, "Driver reported unknown command.");
                         default:
-                            driverFailed = true;
-                            return $"Unexpected status 0x{status:X2}.";
+                            return new TransportResult(TransportResultKind.Rejected, $"Unexpected status 0x{status:X2}.");
                     }
                 }
             }
-            catch (TimeoutException)
-            {
-                return "Timed out waiting for driver pipe.";
-            }
             catch (Exception ex)
             {
-                return $"Error: {ex.Message}";
+                return TransportErrorClassifier.FromException(ex);
+            }
+            finally
+            {
+                hPipe?.Dispose();
             }
         }
     }
@@ -183,20 +304,30 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, null, out _, false);
+            return ExecuteIoctl(code, null, out _, false).Succeeded;
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, null, out result, true);
+            return ExecuteIoctl(code, null, out result, true).Succeeded;
+        }
+
+        public static TransportResult ReloadSettingsWithResult()
+        {
+            return ExecuteIoctl(IOCTL_RELOAD_SETTINGS, null, out _, false);
         }
 
         public static bool Actuate(uint strength)
         {
+            return ActuateWithResult(strength).Succeeded;
+        }
+
+        public static TransportResult ActuateWithResult(uint strength)
+        {
             return ExecuteIoctl(IOCTL_ACTUATE, strength, out _, false);
         }
 
-        private static bool ExecuteIoctl(uint code, uint? input, out uint result, bool expectData)
+        private static TransportResult ExecuteIoctl(uint code, uint? input, out uint result, bool expectData)
         {
             result = 0;
             SafeFileHandle? hDevice = null;
@@ -215,7 +346,7 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
-                    return false;
+                    return TransportErrorClassifier.FromWin32Error(Marshal.GetLastWin32Error());
 
                 uint inBufferSize = 0;
                 if (input.HasValue)
@@ -242,10 +373,17 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
+                if (!success)
+                    return TransportErrorClassifier.FromWin32Error(Marshal.GetLastWin32Error());
+
+                if (expectData)
                     result = (uint)Marshal.ReadInt32(pOutBuffer);
 
-                return success;
+                return new TransportResult(TransportResultKind.Succeeded);
+            }
+            catch (Exception ex)
+            {
+                return TransportErrorClassifier.FromException(ex);
             }
             finally
             {
