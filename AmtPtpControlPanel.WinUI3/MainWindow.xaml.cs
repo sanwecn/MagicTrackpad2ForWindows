@@ -1,24 +1,34 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private static readonly TimeSpan DriverRestartTimeout = TimeSpan.FromSeconds(15);
+
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
-        private uint? _batteryLevel;
-        private string? _batterySource;
-        private DateTime? _batteryLastUpdated;
+        private bool _isProbingBattery;
+        private bool _isRefreshingDiagnostics;
+        private bool _isRestartingDriver;
+        private bool _isExportingDiagnostics;
+        private ConnectionState _connectionState = ConnectionState.Probing;
+        private BatteryProbeResult? _lastProbeResult;
+        private IReadOnlyList<PnpDeviceInfo> _lastPnpDevices = Array.Empty<PnpDeviceInfo>();
+        private readonly StringBuilder _recoveryLog = new StringBuilder();
 
         public MainWindow()
         {
@@ -82,8 +92,7 @@ namespace AmtPtpControlPanel.WinUI3
             // anything missing across and let the drivers pick it up.
             if (SettingsService.SyncMissingValues())
             {
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                await TrackpadDeviceProbe.ReloadDriversAsync();
             }
 
             LoadSettings();
@@ -256,15 +265,32 @@ namespace AmtPtpControlPanel.WinUI3
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
 
-            BatteryTitle.Text = _batteryLevel is uint level
-                ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
-                : T("Section.Battery", "Battery");
-            BatteryStatusText.Text = FormatBatteryStatus();
+            RenderConnectionState();
             UpdateBatteryButton.Content = T("ctlBatteryUpdate", "Update Battery");
+            BatteryDiagnosticsLink.Content = T("Diagnostics.OpenLink", "Open Diagnostics and Recovery");
+
+            ApplyWarningInfoBar.Title = T("Warning.ReloadFailedTitle", "Settings saved, but no active driver confirmed reload");
+            ApplyWarningInfoBar.Message = T("Warning.ReloadFailedMessage", "Your settings were written to the registry, but neither the USB nor Bluetooth trackpad driver responded. Open Diagnostics and Recovery to inspect or restart the driver.");
+            ApplyWarningDiagnosticsButton.Content = T("Section.Diagnostics", "Diagnostics and Recovery");
 
             NavMainItem.Content = T("Section.Main", "Main");
             NavLiveViewItem.Content = T("Section.LiveView", "Live view");
+            NavDiagnosticsItem.Content = T("Section.Diagnostics", "Diagnostics and Recovery");
             NavGitHubItem.Content = T("Link.GitHub", "Project on GitHub");
+
+            DiagnosticsDevicesTitle.Text = T("Diagnostics.DevicesTitle", "Detected Magic Trackpad 2 Devices");
+            RefreshDiagnosticsButton.Content = T("Diagnostics.Refresh", "Refresh");
+            DiagnosticsNoDevicesText.Text = T("Diagnostics.NoDevices", "No Apple Magic Trackpad 2 PnP device instances were detected.");
+            DiagnosticsRecoveryTitle.Text = T("Diagnostics.RecoveryTitle", "Driver Recovery");
+            DiagnosticsRecoveryDescription.Text = T("Diagnostics.RecoveryDescription", "Restart matched Apple Magic Trackpad 2 USB and Bluetooth PnP driver instances (VID_05AC / VID_004C, PID_0265) and re-check trackpad connectivity.");
+            RestartDriverButton.Content = T("Diagnostics.RestartDriver", "Restart Trackpad Driver");
+            DiagnosticsExportTitle.Text = T("Diagnostics.ExportTitle", "Diagnostic Logs and Support");
+            DiagnosticsExportDescription.Text = T("Diagnostics.ExportDescription", "Export a redacted diagnostic ZIP (device status, driver versions, settings, System event excerpts, and setupapi.dev.log excerpts) or copy a plain-text summary for GitHub issues.");
+            ExportDiagnosticsButton.Content = T("Diagnostics.ExportZip", "Export Diagnostics ZIP");
+            CopySummaryButton.Content = T("Diagnostics.CopySummary", "Copy Summary");
+            RenderDiagnosticsDevices(_lastPnpDevices);
+            UpdateDiagnosticsConnectionSummary();
+
             PadColorLabel.Text = T("LiveView.PadColor", "Trackpad color");
             PadColorWhite.Content = T("LiveView.PadWhite", "White");
             PadColorBlack.Content = T("LiveView.PadBlack", "Black");
@@ -358,18 +384,38 @@ namespace AmtPtpControlPanel.WinUI3
             if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
             {
                 MainPane.Visibility = Visibility.Collapsed;
+                DiagnosticsPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
                 LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            }
+            else if (ReferenceEquals(args.SelectedItem, NavDiagnosticsItem))
+            {
+                LiveView.Stop();
+                MainPane.Visibility = Visibility.Collapsed;
+                LiveViewPane.Visibility = Visibility.Collapsed;
+                DiagnosticsPane.Visibility = Visibility.Visible;
+                _ = RefreshDiagnosticsAsync();
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
                 LiveView.Stop();
                 LiveViewPane.Visibility = Visibility.Collapsed;
+                DiagnosticsPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
 
             // Selection visual states can reapply PathIcon's fill; restore the outline.
             DispatcherQueue.TryEnqueue(RestyleNavIcons);
+        }
+
+        private void OpenDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavigateToDiagnostics();
+        }
+
+        private void NavigateToDiagnostics()
+        {
+            NavView.SelectedItem = NavDiagnosticsItem;
         }
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
@@ -488,9 +534,19 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (await SaveSettingsAsync())
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                    DriverReloadResult reload = await TrackpadDeviceProbe.ReloadDriversAsync();
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+
+                    if (!reload.AnyReloaded)
+                    {
+                        ApplyWarningInfoBar.Title = T("Warning.ReloadFailedTitle", "Settings saved, but no active driver confirmed reload");
+                        ApplyWarningInfoBar.Message = T("Warning.ReloadFailedMessage", "Your settings were written to the registry, but neither the USB nor Bluetooth trackpad driver responded. Open Diagnostics and Recovery to inspect or restart the driver.");
+                        ApplyWarningInfoBar.IsOpen = true;
+                    }
+                    else
+                    {
+                        ApplyWarningInfoBar.IsOpen = false;
+                    }
                 }
             }
             finally
@@ -521,45 +577,430 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
-            uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                ShowBattery("Bluetooth", level);
-            else if (UsbDevice.GetBattery(out level))
-                ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
-        }
-
-        private void ShowBattery(string source, uint level)
-        {
-            if (level > 100)
+            if (_isProbingBattery)
                 return;
 
-            _batteryLevel = level;
-            BatteryProgressBar.Value = level;
+            _isProbingBattery = true;
+            UpdateBatteryButton.IsEnabled = false;
+            _connectionState = ConnectionState.Probing;
+            RenderConnectionState();
 
-            int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
-            int glyphCode = source == "USB" ? 0xF5FD + bucket : 0xF5F2 + bucket;
-            BatteryIcon.Glyph = ((char)glyphCode).ToString();
+            try
+            {
+                BatteryProbeResult result = await TrackpadDeviceProbe.ProbeConnectionAsync();
+                _lastProbeResult = result;
+                _connectionState = result.State;
+                RenderConnectionState();
+                UpdateDiagnosticsConnectionSummary();
 
-            _batterySource = source;
-            _batteryLastUpdated = DateTime.Now;
+                if (result.State != ConnectionState.Connected && showErrorOnFailure)
+                {
+                    string message = result.State == ConnectionState.Error && !string.IsNullOrEmpty(result.ErrorDetail)
+                        ? string.Format(T("Message.ConnectionError", "Error communicating with Magic Trackpad 2 driver: {0}"), result.ErrorDetail)
+                        : T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found.");
 
-            BatteryTitle.Text = string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level);
-            BatteryStatusText.Text = FormatBatteryStatus();
+                    await ShowErrorAsync(T("Message.Error", "Error"), message);
+                }
+            }
+            finally
+            {
+                _isProbingBattery = false;
+                UpdateBatteryButton.IsEnabled = true;
+            }
         }
 
-        private string FormatBatteryStatus()
+        private void RenderConnectionState()
         {
-            if (_batterySource == null || _batteryLastUpdated is not DateTime updated)
-                return "";
+            switch (_connectionState)
+            {
+                case ConnectionState.Probing:
+                    BatteryIcon.Glyph = "\uE895";
+                    BatteryProgressBar.ShowError = false;
+                    BatteryProgressBar.IsIndeterminate = true;
+                    BatteryProgressBar.Value = 0;
+                    BatteryTitle.Text = string.Format("{0} — {1}",
+                        T("Section.Battery", "Battery"),
+                        T("Connection.Probing", "Probing..."));
+                    BatteryStatusText.Text = T("Connection.ProbingDetail", "Checking trackpad connection over Bluetooth and USB...");
+                    BatteryDiagnosticsLink.Visibility = Visibility.Collapsed;
+                    break;
 
-            return string.Format(
-                T("Battery.LastUpdated", "Battery ({0}) --- LAST UPDATED: {1}"),
-                _batterySource,
-                updated.ToString(CultureInfo.CurrentCulture));
+                case ConnectionState.Connected when _lastProbeResult?.BatteryLevel is uint level && _lastProbeResult.Transport != null:
+                    BatteryProgressBar.ShowError = false;
+                    BatteryProgressBar.IsIndeterminate = false;
+                    BatteryProgressBar.Value = level;
+
+                    int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
+                    int glyphCode = _lastProbeResult.Transport == "USB" ? 0xF5FD + bucket : 0xF5F2 + bucket;
+                    BatteryIcon.Glyph = ((char)glyphCode).ToString();
+
+                    BatteryTitle.Text = string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level);
+                    BatteryStatusText.Text = string.Format(
+                        T("Battery.LastUpdated", "Battery ({0}) --- LAST UPDATED: {1}"),
+                        _lastProbeResult.Transport,
+                        _lastProbeResult.Timestamp.ToString(CultureInfo.CurrentCulture));
+                    BatteryDiagnosticsLink.Visibility = Visibility.Collapsed;
+                    break;
+
+                case ConnectionState.Error:
+                    BatteryIcon.Glyph = "\uE783";
+                    BatteryProgressBar.IsIndeterminate = false;
+                    BatteryProgressBar.ShowError = true;
+                    BatteryProgressBar.Value = 100;
+                    BatteryTitle.Text = string.Format("{0} — {1}",
+                        T("Section.Battery", "Battery"),
+                        T("Connection.Error", "Error"));
+                    BatteryStatusText.Text = !string.IsNullOrEmpty(_lastProbeResult?.ErrorDetail)
+                        ? string.Format(T("Connection.ErrorDetail", "Driver communication error: {0}"), _lastProbeResult.ErrorDetail)
+                        : T("Connection.ErrorGeneric", "Unable to communicate with the Magic Trackpad 2 driver.");
+                    BatteryDiagnosticsLink.Visibility = Visibility.Visible;
+                    break;
+
+                default: // Disconnected
+                    BatteryIcon.Glyph = "\uE996";
+                    BatteryProgressBar.IsIndeterminate = false;
+                    BatteryProgressBar.ShowError = false;
+                    BatteryProgressBar.Value = 0;
+                    BatteryTitle.Text = string.Format("{0} — {1}",
+                        T("Section.Battery", "Battery"),
+                        T("Connection.Disconnected", "Disconnected"));
+                    BatteryStatusText.Text = T("Connection.DisconnectedDetail", "No Magic Trackpad 2 responded over Bluetooth or USB.");
+                    BatteryDiagnosticsLink.Visibility = Visibility.Visible;
+                    break;
+            }
+        }
+
+        private async void RefreshDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+        {
+            await RefreshDiagnosticsAsync();
+        }
+
+        private async Task RefreshDiagnosticsAsync()
+        {
+            if (_isRefreshingDiagnostics)
+                return;
+
+            _isRefreshingDiagnostics = true;
+            RefreshDiagnosticsButton.IsEnabled = false;
+            DiagnosticsLoadingBar.Visibility = Visibility.Visible;
+
+            try
+            {
+                Task<IReadOnlyList<PnpDeviceInfo>> pnpTask = PnpDeviceService.EnumerateTrackpadDevicesAsync();
+                Task probeTask = UpdateBatteryAsync(showErrorOnFailure: false);
+                await Task.WhenAll(pnpTask, probeTask);
+
+                _lastPnpDevices = await pnpTask;
+                RenderDiagnosticsDevices(_lastPnpDevices);
+                UpdateDiagnosticsConnectionSummary();
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsNoDevicesText.Text = string.Format(
+                    T("Diagnostics.ScanError", "Failed to enumerate PnP devices: {0}"),
+                    ex.Message);
+                DiagnosticsNoDevicesText.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                DiagnosticsLoadingBar.Visibility = Visibility.Collapsed;
+                RefreshDiagnosticsButton.IsEnabled = true;
+                _isRefreshingDiagnostics = false;
+            }
+        }
+
+        private void UpdateDiagnosticsConnectionSummary()
+        {
+            string summary = _connectionState switch
+            {
+                ConnectionState.Probing => T("Connection.ProbingDetail", "Checking trackpad connection over Bluetooth and USB..."),
+                ConnectionState.Connected when _lastProbeResult?.BatteryLevel is uint level && _lastProbeResult.Transport != null =>
+                    string.Format(
+                        T("Diagnostics.ConnectionConnected", "Live driver probe: Connected via {0} ({1}% battery)."),
+                        _lastProbeResult.Transport,
+                        level),
+                ConnectionState.Error =>
+                    string.Format(
+                        T("Diagnostics.ConnectionError", "Live driver probe: Error ({0})."),
+                        _lastProbeResult?.ErrorDetail ?? T("Connection.Error", "Error")),
+                _ => T("Diagnostics.ConnectionDisconnected", "Live driver probe: Disconnected (no USB or Bluetooth driver responded).")
+            };
+
+            DiagnosticsConnectionSummary.Text = summary;
+        }
+
+        private void RenderDiagnosticsDevices(IReadOnlyList<PnpDeviceInfo> devices)
+        {
+            DiagnosticsDeviceListPanel.Children.Clear();
+
+            if (devices.Count == 0)
+            {
+                DiagnosticsNoDevicesText.Text = T("Diagnostics.NoDevices", "No Apple Magic Trackpad 2 PnP device instances were detected.");
+                DiagnosticsNoDevicesText.Visibility = Visibility.Visible;
+                return;
+            }
+
+            DiagnosticsNoDevicesText.Visibility = Visibility.Collapsed;
+
+            string driverLabel = T("Diagnostics.FieldDriver", "Driver");
+            string statusLabel = T("Diagnostics.FieldStatus", "PnP Status");
+            string problemLabel = T("Diagnostics.FieldProblem", "Problem Code");
+            string instanceLabel = T("Diagnostics.FieldInstanceId", "Instance ID");
+            string unknownText = T("Diagnostics.Unknown", "Unknown");
+
+            foreach (PnpDeviceInfo device in devices)
+            {
+                Border card = new Border
+                {
+                    Padding = new Thickness(12),
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = TryGetResource<Brush>("CardStrokeColorDefaultBrush"),
+                    Background = TryGetResource<Brush>("LayerFillColorDefaultBrush")
+                };
+
+                Style? captionStyle = TryGetResource<Style>("CaptionTextBlockStyle");
+                Brush? secondaryBrush = TryGetResource<Brush>("TextFillColorSecondaryBrush");
+
+                StackPanel stack = new StackPanel { Spacing = 4 };
+
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"[{device.Transport}] {device.FriendlyName}",
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    TextWrapping = TextWrapping.Wrap
+                });
+
+                string driverInfo = string.IsNullOrWhiteSpace(device.DriverVersion)
+                    ? unknownText
+                    : string.IsNullOrWhiteSpace(device.DriverProvider)
+                        ? device.DriverVersion
+                        : $"{device.DriverVersion} ({device.DriverProvider})";
+
+                if (!string.IsNullOrWhiteSpace(device.Service))
+                    driverInfo = $"{driverInfo} — {device.Service}";
+
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"{driverLabel}: {driverInfo}",
+                    Style = captionStyle,
+                    TextWrapping = TextWrapping.Wrap
+                });
+
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"{statusLabel}: {device.StatusSummary}  |  {problemLabel}: {device.ProblemDescription}",
+                    Style = captionStyle,
+                    TextWrapping = TextWrapping.Wrap
+                });
+
+                stack.Children.Add(new TextBlock
+                {
+                    Text = $"{instanceLabel}: {device.InstanceId}",
+                    Style = captionStyle,
+                    Foreground = secondaryBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true
+                });
+
+                card.Child = stack;
+                DiagnosticsDeviceListPanel.Children.Add(card);
+            }
+        }
+
+        private static T? TryGetResource<T>(string key) where T : class
+        {
+            if (Application.Current?.Resources != null &&
+                Application.Current.Resources.TryGetValue(key, out object? value) &&
+                value is T typed)
+            {
+                return typed;
+            }
+
+            return null;
+        }
+
+        private async void RestartDriverButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isRestartingDriver)
+                return;
+
+            _isRestartingDriver = true;
+            RestartDriverButton.IsEnabled = false;
+            RefreshDiagnosticsButton.IsEnabled = false;
+            RestartDriverProgressRing.IsActive = true;
+            RestartDriverProgressRing.Visibility = Visibility.Visible;
+            RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
+            RestartDriverStatusText.Visibility = Visibility.Visible;
+
+            try
+            {
+                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Starting PnP driver restart...");
+
+                PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(DriverRestartTimeout);
+
+                if (result.MatchedCount == 0)
+                {
+                    string msg = T("Diagnostics.RestartNoTargets", "No present Apple Magic Trackpad 2 PnP devices found to restart.");
+                    RestartDriverStatusText.Text = msg;
+                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                }
+                else
+                {
+                    foreach (PnpDeviceRestartOutcome outcome in result.Outcomes)
+                    {
+                        string prefix = outcome.Succeeded ? "OK" : (outcome.TimedOut ? "TIMEOUT" : "FAILED");
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [{prefix}] [{outcome.Transport}] {outcome.InstanceId}: {outcome.Message}");
+                    }
+
+                    // Give Windows a brief moment to finish starting the re-enabled driver before probing.
+                    await Task.Delay(1200);
+
+                    await RefreshDiagnosticsAsync();
+
+                    if (result.TimedOut)
+                    {
+                        RestartDriverStatusText.Text = T("Diagnostics.RestartTimeout", "Driver restart timed out. Check the recovery log below.");
+                    }
+                    else if (result.AllSucceeded)
+                    {
+                        RestartDriverStatusText.Text = string.Format(
+                            T("Diagnostics.RestartSucceeded", "Restarted {0} trackpad driver instance(s) and refreshed connection status."),
+                            result.SucceededCount);
+                    }
+                    else
+                    {
+                        RestartDriverStatusText.Text = string.Format(
+                            T("Diagnostics.RestartPartial", "Restarted {0} of {1} trackpad driver instance(s). See log for details."),
+                            result.SucceededCount,
+                            result.MatchedCount);
+                    }
+
+                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Post-restart probe: {_connectionState}" +
+                        (_lastProbeResult?.BatteryLevel is uint level ? $" ({_lastProbeResult.Transport}, {level}%)" : ""));
+                }
+            }
+            catch (Exception ex)
+            {
+                string err = string.Format(T("Diagnostics.RestartError", "Driver restart failed: {0}"), ex.Message);
+                RestartDriverStatusText.Text = err;
+                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] ERROR: {ex.Message}");
+            }
+            finally
+            {
+                RestartDriverProgressRing.IsActive = false;
+                RestartDriverProgressRing.Visibility = Visibility.Collapsed;
+                RestartDriverButton.IsEnabled = true;
+                RefreshDiagnosticsButton.IsEnabled = true;
+                _isRestartingDriver = false;
+            }
+        }
+
+        private void AppendRecoveryLog(string line)
+        {
+            if (_recoveryLog.Length > 0)
+                _recoveryLog.AppendLine();
+
+            _recoveryLog.Append(line);
+            DiagnosticsRecoveryLogBox.Text = _recoveryLog.ToString();
+            DiagnosticsRecoveryLogBox.Visibility = Visibility.Visible;
+        }
+
+        private async void ExportDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isExportingDiagnostics)
+                return;
+
+            string defaultFileName = $"MagicTrackpad2-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip";
+            IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            string? targetPath = NativeFileSaveDialog.ShowZipSaveDialog(
+                hwnd,
+                defaultFileName,
+                T("Diagnostics.ExportZip", "Export Diagnostics ZIP"));
+
+            if (string.IsNullOrWhiteSpace(targetPath))
+                return;
+
+            _isExportingDiagnostics = true;
+            ExportDiagnosticsButton.IsEnabled = false;
+            CopySummaryButton.IsEnabled = false;
+            ExportProgressRing.IsActive = true;
+            ExportProgressRing.Visibility = Visibility.Visible;
+            DiagnosticsExportStatusText.Text = T("Diagnostics.Exporting", "Collecting and exporting diagnostic archive...");
+            DiagnosticsExportStatusText.Visibility = Visibility.Visible;
+
+            try
+            {
+                DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
+                    _lastProbeResult,
+                    _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
+                    _recoveryLog.ToString());
+
+                await DiagnosticsService.ExportZipAsync(bundle, targetPath);
+
+                DiagnosticsExportStatusText.Text = string.Format(
+                    T("Diagnostics.ExportSuccess", "Diagnostics archive saved to: {0}"),
+                    targetPath);
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsExportStatusText.Text = string.Format(
+                    T("Diagnostics.ExportError", "Failed to export diagnostics archive: {0}"),
+                    ex.Message);
+            }
+            finally
+            {
+                ExportProgressRing.IsActive = false;
+                ExportProgressRing.Visibility = Visibility.Collapsed;
+                ExportDiagnosticsButton.IsEnabled = true;
+                CopySummaryButton.IsEnabled = true;
+                _isExportingDiagnostics = false;
+            }
+        }
+
+        private async void CopySummaryButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isExportingDiagnostics)
+                return;
+
+            _isExportingDiagnostics = true;
+            ExportDiagnosticsButton.IsEnabled = false;
+            CopySummaryButton.IsEnabled = false;
+            ExportProgressRing.IsActive = true;
+            ExportProgressRing.Visibility = Visibility.Visible;
+            DiagnosticsExportStatusText.Text = T("Diagnostics.Copying", "Collecting diagnostic summary...");
+            DiagnosticsExportStatusText.Visibility = Visibility.Visible;
+
+            try
+            {
+                DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
+                    _lastProbeResult,
+                    _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
+                    _recoveryLog.ToString());
+
+                string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
+
+                DataPackage package = new DataPackage();
+                package.SetText(summary);
+                Clipboard.SetContent(package);
+                Clipboard.Flush();
+
+                DiagnosticsExportStatusText.Text = T("Diagnostics.CopySuccess", "Redacted diagnostic summary copied to the clipboard.");
+            }
+            catch (Exception ex)
+            {
+                DiagnosticsExportStatusText.Text = string.Format(
+                    T("Diagnostics.CopyError", "Failed to copy diagnostic summary: {0}"),
+                    ex.Message);
+            }
+            finally
+            {
+                ExportProgressRing.IsActive = false;
+                ExportProgressRing.Visibility = Visibility.Collapsed;
+                ExportDiagnosticsButton.IsEnabled = true;
+                CopySummaryButton.IsEnabled = true;
+                _isExportingDiagnostics = false;
+            }
         }
 
         private async Task<bool> SaveSettingsAsync()

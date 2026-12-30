@@ -2,10 +2,141 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum ConnectionState
+    {
+        Probing,
+        Connected,
+        Disconnected,
+        Error
+    }
+
+    public sealed class BatteryProbeResult
+    {
+        public ConnectionState State { get; init; }
+        public string? Transport { get; init; }
+        public uint? BatteryLevel { get; init; }
+        public string? ErrorDetail { get; init; }
+        public DateTime Timestamp { get; init; } = DateTime.Now;
+    }
+
+    public sealed class DriverReloadResult
+    {
+        public bool UsbReloaded { get; init; }
+        public bool BluetoothReloaded { get; init; }
+        public bool AnyReloaded => UsbReloaded || BluetoothReloaded;
+    }
+
+    public static class TrackpadDeviceProbe
+    {
+        public static Task<BatteryProbeResult> ProbeConnectionAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => ProbeConnection(), cancellationToken);
+        }
+
+        public static Task<DriverReloadResult> ReloadDriversAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => new DriverReloadResult
+            {
+                UsbReloaded = UsbDevice.ReloadSettings(),
+                BluetoothReloaded = BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS)
+            }, cancellationToken);
+        }
+
+        private static BatteryProbeResult ProbeConnection()
+        {
+            try
+            {
+                if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out uint btLevel, out int btWin32Error))
+                {
+                    if (btLevel <= 100)
+                    {
+                        return new BatteryProbeResult
+                        {
+                            State = ConnectionState.Connected,
+                            Transport = "Bluetooth",
+                            BatteryLevel = btLevel,
+                            Timestamp = DateTime.Now
+                        };
+                    }
+
+                    return new BatteryProbeResult
+                    {
+                        State = ConnectionState.Error,
+                        Transport = "Bluetooth",
+                        ErrorDetail = $"Bluetooth driver returned invalid battery level ({btLevel}%).",
+                        Timestamp = DateTime.Now
+                    };
+                }
+
+                if (UsbDevice.TryGetBattery(out uint usbLevel, out string? usbError, out bool usbIsTransportError))
+                {
+                    if (usbLevel <= 100)
+                    {
+                        return new BatteryProbeResult
+                        {
+                            State = ConnectionState.Connected,
+                            Transport = "USB",
+                            BatteryLevel = usbLevel,
+                            Timestamp = DateTime.Now
+                        };
+                    }
+
+                    return new BatteryProbeResult
+                    {
+                        State = ConnectionState.Error,
+                        Transport = "USB",
+                        ErrorDetail = $"USB driver returned invalid battery level ({usbLevel}%).",
+                        Timestamp = DateTime.Now
+                    };
+                }
+
+                if (usbIsTransportError && !string.IsNullOrEmpty(usbError))
+                {
+                    return new BatteryProbeResult
+                    {
+                        State = ConnectionState.Error,
+                        ErrorDetail = usbError,
+                        Timestamp = DateTime.Now
+                    };
+                }
+
+                // Win32 ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3) means the Bluetooth
+                // control device is simply not present; other errors (e.g., ERROR_ACCESS_DENIED = 5)
+                // indicate an actual error communicating with an existing driver.
+                if (btWin32Error != 0 && btWin32Error != 2 && btWin32Error != 3)
+                {
+                    return new BatteryProbeResult
+                    {
+                        State = ConnectionState.Error,
+                        ErrorDetail = $"Bluetooth driver IOCTL failed (Win32 error {btWin32Error}).",
+                        Timestamp = DateTime.Now
+                    };
+                }
+
+                return new BatteryProbeResult
+                {
+                    State = ConnectionState.Disconnected,
+                    Timestamp = DateTime.Now
+                };
+            }
+            catch (Exception ex)
+            {
+                return new BatteryProbeResult
+                {
+                    State = ConnectionState.Error,
+                    ErrorDetail = ex.Message,
+                    Timestamp = DateTime.Now
+                };
+            }
+        }
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
@@ -22,24 +153,47 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool ReloadSettings()
         {
-            return Send(CmdReloadSettings) == null;
+            return Send(CmdReloadSettings, out _) == null;
+        }
+
+        public static Task<bool> ReloadSettingsAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.Run(ReloadSettings, cancellationToken);
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(CmdGetBattery);
+            return TryGetBattery(out result, out _, out _);
+        }
+
+        public static Task<(bool Success, uint Level, string? Error, bool IsTransportError)> GetBatteryAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() =>
+            {
+                bool ok = TryGetBattery(out uint level, out string? error, out bool isTransportError);
+                return (ok, level, error, isTransportError);
+            }, cancellationToken);
+        }
+
+        internal static bool TryGetBattery(out uint result, out string? error, out bool isTransportError)
+        {
+            object? r = Send(CmdGetBattery, out isTransportError);
             if (r is uint value)
             {
                 result = value;
+                error = null;
                 return true;
             }
 
             result = 0;
+            error = r as string;
             return false;
         }
 
-        private static object? Send(byte cmd)
+        private static object? Send(byte cmd, out bool isTransportError)
         {
+            isTransportError = false;
             try
             {
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
@@ -69,11 +223,14 @@ namespace AmtPtpControlPanel.WinUI3
                         case StatusOk:
                             return cmd == CmdGetBattery ? (object)(uint)payload : null;
                         case StatusFail:
-                            return "Driver reported failure.";
+                            isTransportError = true;
+                            return "USB driver reported failure.";
                         case StatusUnknown:
-                            return "Driver reported unknown command.";
+                            isTransportError = true;
+                            return "USB driver reported unknown command.";
                         default:
-                            return $"Unexpected status 0x{status:X2}.";
+                            isTransportError = true;
+                            return $"USB driver returned unexpected status 0x{status:X2}.";
                     }
                 }
             }
@@ -81,9 +238,24 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 return "Timed out waiting for driver pipe.";
             }
+            catch (FileNotFoundException)
+            {
+                return "Driver pipe not found.";
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                isTransportError = true;
+                return $"Access denied to USB driver pipe: {ex.Message}";
+            }
+            catch (IOException ex)
+            {
+                isTransportError = true;
+                return $"USB driver pipe I/O error: {ex.Message}";
+            }
             catch (Exception ex)
             {
-                return $"Error: {ex.Message}";
+                isTransportError = true;
+                return $"USB driver error: {ex.Message}";
             }
         }
     }
@@ -137,17 +309,39 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return ExecuteIoctl(code, out _, false, out _);
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            return ExecuteIoctl(code, out result, true, out _);
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        internal static bool SendIoctl(uint code, out uint result, out int win32Error)
+        {
+            return ExecuteIoctl(code, out result, true, out win32Error);
+        }
+
+        public static Task<bool> SendIoctlAsync(uint code, CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() => SendIoctl(code), cancellationToken);
+        }
+
+        public static Task<(bool Success, uint Result, int Win32Error)> SendIoctlWithResultAsync(
+            uint code,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run(() =>
+            {
+                bool ok = ExecuteIoctl(code, out uint result, true, out int error);
+                return (ok, result, error);
+            }, cancellationToken);
+        }
+
+        private static bool ExecuteIoctl(uint code, out uint result, bool expectData, out int win32Error)
         {
             result = 0;
+            win32Error = 0;
             SafeFileHandle? hDevice = null;
             IntPtr pOutBuffer = IntPtr.Zero;
 
@@ -163,7 +357,10 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
                     return false;
+                }
 
                 uint outBufferSize = 0;
                 if (expectData)
@@ -182,8 +379,14 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
+                if (!success)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                }
+                else if (expectData)
+                {
                     result = (uint)Marshal.ReadInt32(pOutBuffer);
+                }
 
                 return success;
             }

@@ -1,7 +1,17 @@
+using System.Collections.Generic;
 using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public sealed class DriverSettingsSnapshot
+    {
+        public bool UsbParametersKeyPresent { get; init; }
+        public bool BluetoothParametersKeyPresent { get; init; }
+        public Dictionary<string, int?> UsbValues { get; init; } = new Dictionary<string, int?>();
+        public Dictionary<string, int?> BluetoothValues { get; init; } = new Dictionary<string, int?>();
+        public TrackpadSettings Effective { get; init; } = new TrackpadSettings();
+    }
+
     public sealed class TrackpadSettings
     {
         // These defaults are only used when a value is missing from the registry, so they
@@ -87,6 +97,56 @@ namespace AmtPtpControlPanel.WinUI3
         {
             Save(WudfServicesBase, "AmtPtpDeviceUsbUm", s);
             Save(SystemServicesBase, "AmtPtpHidFilter", s);
+        }
+
+        /// <summary>
+        /// Reads only the known Magic Trackpad 2 driver parameters from both USB and Bluetooth
+        /// registry keys for diagnostic export, excluding any unrelated registry data.
+        /// </summary>
+        public static DriverSettingsSnapshot LoadDiagnosticSnapshot()
+        {
+            Dictionary<string, int?> usbValues = new Dictionary<string, int?>();
+            Dictionary<string, int?> btValues = new Dictionary<string, int?>();
+            bool usbPresent = false;
+            bool btPresent = false;
+
+            if (System.OperatingSystem.IsWindows())
+            {
+                try
+                {
+                    using (RegistryKey? usb = Registry.LocalMachine.OpenSubKey(UmdfParametersPath))
+                    {
+                        usbPresent = usb != null;
+                        foreach (string name in ValueNames)
+                            usbValues[name] = GetInt32(usb, name);
+                    }
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    using (RegistryKey? bt = Registry.LocalMachine.OpenSubKey(FilterParametersPath))
+                    {
+                        btPresent = bt != null;
+                        foreach (string name in ValueNames)
+                            btValues[name] = GetInt32(bt, name);
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return new DriverSettingsSnapshot
+            {
+                UsbParametersKeyPresent = usbPresent,
+                BluetoothParametersKeyPresent = btPresent,
+                UsbValues = usbValues,
+                BluetoothValues = btValues,
+                Effective = Load()
+            };
         }
 
         /// <summary>

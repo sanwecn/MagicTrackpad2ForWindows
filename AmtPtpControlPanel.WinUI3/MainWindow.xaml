@@ -78,6 +78,11 @@
                             Data="M 2.667,2.667 H 13.333 A 2,2 0 0 1 15.333,4.667 V 11.333 A 2,2 0 0 1 13.333,13.333 H 2.667 A 2,2 0 0 1 0.667,11.333 V 4.667 A 2,2 0 0 1 2.667,2.667 Z M 6.667,7.333 A 1.333,1.333 0 1 1 9.333,7.333 A 1.333,1.333 0 1 1 6.667,7.333 Z" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
+                <NavigationViewItem x:Name="NavDiagnosticsItem" Content="Diagnostics and Recovery" Tag="diagnostics">
+                    <NavigationViewItem.Icon>
+                        <FontIcon Glyph="&#xE9D9;" />
+                    </NavigationViewItem.Icon>
+                </NavigationViewItem>
                 <NavigationViewItem x:Name="NavGitHubItem" Content="Project on GitHub" SelectsOnInvoked="False" Tag="github">
                     <NavigationViewItem.Icon>
                         <PathIcon
@@ -103,14 +108,29 @@
                         <ScrollViewer Grid.Row="0" Padding="32,8,32,16">
                             <StackPanel Spacing="8">
 
-                <!-- Battery -->
+                <!-- Apply reload warning banner -->
+                <InfoBar
+                    x:Name="ApplyWarningInfoBar"
+                    IsClosable="True"
+                    IsOpen="False"
+                    Severity="Warning"
+                    Title="Settings saved, but no active driver confirmed reload">
+                    <InfoBar.ActionButton>
+                        <Button
+                            x:Name="ApplyWarningDiagnosticsButton"
+                            Click="OpenDiagnosticsButton_Click"
+                            Content="Diagnostics and Recovery" />
+                    </InfoBar.ActionButton>
+                </InfoBar>
+
+                <!-- Battery & Connection Status -->
                 <Border Style="{StaticResource CardStyle}">
                     <StackPanel Spacing="12">
                         <StackPanel Orientation="Horizontal" Spacing="12">
                             <Border Style="{StaticResource SettingsIconTileStyle}">
                                 <FontIcon
                                     x:Name="BatteryIcon"
-                                    Glyph="&#xF608;"
+                                    Glyph="&#xE895;"
                                     FontFamily="Segoe MDL2 Assets"
                                     FontSize="28"
                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
@@ -131,17 +151,26 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
-                            <StackPanel Spacing="8" VerticalAlignment="Center">
+                            <StackPanel Spacing="6" VerticalAlignment="Center">
                                 <ProgressBar
                                     x:Name="BatteryProgressBar"
                                     Height="16"
+                                    IsIndeterminate="True"
                                     Maximum="100"
                                     Minimum="0"
                                     Value="0" />
                                 <TextBlock
                                     x:Name="BatteryStatusText"
                                     Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}" />
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    Text="Checking trackpad connection..."
+                                    TextWrapping="Wrap" />
+                                <HyperlinkButton
+                                    x:Name="BatteryDiagnosticsLink"
+                                    Padding="0"
+                                    Click="OpenDiagnosticsButton_Click"
+                                    Content="Open Diagnostics and Recovery"
+                                    Visibility="Collapsed" />
                             </StackPanel>
 
                             <Button
@@ -512,6 +541,189 @@
                                         Click="LiveViewOption_Click"
                                         Content="Show touch details" />
                                 </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+
+                    <!-- Diagnostics and Recovery pane -->
+                    <Grid x:Name="DiagnosticsPane" Visibility="Collapsed">
+                        <ScrollViewer Padding="32,8,32,24">
+                            <StackPanel Spacing="12">
+
+                                <!-- Detected Magic Trackpad 2 PnP Devices -->
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <Grid ColumnSpacing="12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                                <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                    <FontIcon
+                                                        Glyph="&#xE9D9;"
+                                                        FontFamily="Segoe MDL2 Assets"
+                                                        FontSize="24"
+                                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                        HorizontalAlignment="Center"
+                                                        VerticalAlignment="Center" />
+                                                </Border>
+                                                <TextBlock
+                                                    x:Name="DiagnosticsDevicesTitle"
+                                                    Margin="0"
+                                                    Style="{StaticResource CardTitleStyle}"
+                                                    VerticalAlignment="Center"
+                                                    Text="Detected Magic Trackpad 2 Devices" />
+                                            </StackPanel>
+                                            <Button
+                                                x:Name="RefreshDiagnosticsButton"
+                                                Grid.Column="1"
+                                                VerticalAlignment="Center"
+                                                Click="RefreshDiagnosticsButton_Click"
+                                                Content="Refresh" />
+                                        </Grid>
+
+                                        <TextBlock
+                                            x:Name="DiagnosticsConnectionSummary"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource BodyTextBlockStyle}"
+                                            TextWrapping="Wrap" />
+
+                                        <ProgressBar
+                                            x:Name="DiagnosticsLoadingBar"
+                                            IsIndeterminate="True"
+                                            Visibility="Collapsed" />
+
+                                        <StackPanel
+                                            x:Name="DiagnosticsDeviceListPanel"
+                                            Spacing="8" />
+
+                                        <TextBlock
+                                            x:Name="DiagnosticsNoDevicesText"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource BodyTextBlockStyle}"
+                                            Text="No Apple Magic Trackpad 2 PnP device instances were detected."
+                                            TextWrapping="Wrap"
+                                            Visibility="Collapsed" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Driver Recovery -->
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                <FontIcon
+                                                    Glyph="&#xE72C;"
+                                                    FontFamily="Segoe MDL2 Assets"
+                                                    FontSize="24"
+                                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock
+                                                x:Name="DiagnosticsRecoveryTitle"
+                                                Margin="0"
+                                                Style="{StaticResource CardTitleStyle}"
+                                                VerticalAlignment="Center"
+                                                Text="Driver Recovery" />
+                                        </StackPanel>
+
+                                        <TextBlock
+                                            x:Name="DiagnosticsRecoveryDescription"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource BodyTextBlockStyle}"
+                                            Text="Restart matched Apple Magic Trackpad 2 USB and Bluetooth PnP driver instances (VID_05AC / VID_004C, PID_0265) and re-check trackpad connectivity."
+                                            TextWrapping="Wrap" />
+
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Button
+                                                x:Name="RestartDriverButton"
+                                                Click="RestartDriverButton_Click"
+                                                Content="Restart Trackpad Driver"
+                                                Style="{StaticResource AccentButtonStyle}" />
+                                            <ProgressRing
+                                                x:Name="RestartDriverProgressRing"
+                                                Width="20"
+                                                Height="20"
+                                                IsActive="False"
+                                                Visibility="Collapsed" />
+                                        </StackPanel>
+
+                                        <TextBlock
+                                            x:Name="RestartDriverStatusText"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            TextWrapping="Wrap"
+                                            Visibility="Collapsed" />
+
+                                        <TextBox
+                                            x:Name="DiagnosticsRecoveryLogBox"
+                                            AcceptsReturn="True"
+                                            FontFamily="Consolas"
+                                            FontSize="12"
+                                            IsReadOnly="True"
+                                            MaxHeight="160"
+                                            MinHeight="72"
+                                            TextWrapping="Wrap"
+                                            Visibility="Collapsed" />
+                                    </StackPanel>
+                                </Border>
+
+                                <!-- Diagnostic Logs & Support -->
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                <FontIcon
+                                                    Glyph="&#xE7C3;"
+                                                    FontFamily="Segoe MDL2 Assets"
+                                                    FontSize="24"
+                                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock
+                                                x:Name="DiagnosticsExportTitle"
+                                                Margin="0"
+                                                Style="{StaticResource CardTitleStyle}"
+                                                VerticalAlignment="Center"
+                                                Text="Diagnostic Logs and Support" />
+                                        </StackPanel>
+
+                                        <TextBlock
+                                            x:Name="DiagnosticsExportDescription"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource BodyTextBlockStyle}"
+                                            Text="Export a redacted diagnostic ZIP (device status, driver versions, settings, System event excerpts, and setupapi.dev.log excerpts) or copy a plain-text summary for GitHub issues."
+                                            TextWrapping="Wrap" />
+
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Button
+                                                x:Name="ExportDiagnosticsButton"
+                                                Click="ExportDiagnosticsButton_Click"
+                                                Content="Export Diagnostics ZIP" />
+                                            <Button
+                                                x:Name="CopySummaryButton"
+                                                Click="CopySummaryButton_Click"
+                                                Content="Copy Summary" />
+                                            <ProgressRing
+                                                x:Name="ExportProgressRing"
+                                                Width="20"
+                                                Height="20"
+                                                IsActive="False"
+                                                Visibility="Collapsed" />
+                                        </StackPanel>
+
+                                        <TextBlock
+                                            x:Name="DiagnosticsExportStatusText"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            Style="{StaticResource CaptionTextBlockStyle}"
+                                            TextWrapping="Wrap"
+                                            Visibility="Collapsed" />
+                                    </StackPanel>
+                                </Border>
+
                             </StackPanel>
                         </ScrollViewer>
                     </Grid>
