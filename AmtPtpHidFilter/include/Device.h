@@ -49,6 +49,15 @@ typedef struct _BATTERY_CONTEXT {
     PDEVICE_OBJECT Pdo;
 } BATTERY_CONTEXT;
 
+// Preallocated transport read request/memory slot.
+#define HID_READ_REQUEST_POOL_SIZE 4UL
+
+typedef struct _HID_READ_REQUEST_SLOT {
+    WDFREQUEST Request;
+    WDFMEMORY Memory;
+    volatile LONG InUse;
+} HID_READ_REQUEST_SLOT, *PHID_READ_REQUEST_SLOT;
+
 // Device Context
 typedef struct _DEVICE_CONTEXT
 {
@@ -66,6 +75,7 @@ typedef struct _DEVICE_CONTEXT
 
     // List of buffers
     WDFLOOKASIDE HidReadBufferLookaside;
+    HID_READ_REQUEST_SLOT HidReadRequestPool[HID_READ_REQUEST_POOL_SIZE];
 
     // System HID transport
     WDFIOTARGET HidIoTarget;
@@ -103,6 +113,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, PtpFilterGetContext)
 typedef struct _WORKER_REQUEST_CONTEXT {
     PDEVICE_CONTEXT DeviceContext;
     WDFMEMORY RequestMemory;
+    PHID_READ_REQUEST_SLOT PoolSlot;
 } WORKER_REQUEST_CONTEXT, * PWORKER_REQUEST_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WORKER_REQUEST_CONTEXT, WorkerRequestGetContext)
