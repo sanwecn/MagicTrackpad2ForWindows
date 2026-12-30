@@ -16,9 +16,15 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
-        private uint? _batteryLevel;
-        private string? _batterySource;
-        private DateTime? _batteryLastUpdated;
+        private DeviceStatusSnapshot _deviceStatus = DeviceStatusSnapshot.Checking;
+        private ApplyOutcomeKind? _lastApplyOutcome;
+        private readonly DispatcherTimer _pollTimer;
+        private readonly DispatcherTimer _deviceChangeDebounceTimer;
+        private readonly DeviceChangeWatcher _deviceChangeWatcher = new DeviceChangeWatcher();
+        private bool _isRefreshingDeviceStatus;
+        private bool _refreshQueued;
+        private bool _isWindowMinimized;
+        private bool _isClosed;
 
         public MainWindow()
         {
@@ -65,9 +71,24 @@ namespace AmtPtpControlPanel.WinUI3
                 // The icon is cosmetic; keep the default if anything fails.
             }
 
+            _pollTimer = new DispatcherTimer
+            {
+                Interval = DeviceStatusResolver.NormalPollInterval
+            };
+            _pollTimer.Tick += PollTimer_Tick;
+
+            _deviceChangeDebounceTimer = new DispatcherTimer
+            {
+                Interval = TimeSpan.FromMilliseconds(350)
+            };
+            _deviceChangeDebounceTimer.Tick += DeviceChangeDebounceTimer_Tick;
+
+            _deviceChangeWatcher.DeviceChanged += DeviceChangeWatcher_DeviceChanged;
+            AppWindow.Changed += AppWindow_Changed;
+
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += MainWindow_Closed;
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -82,13 +103,92 @@ namespace AmtPtpControlPanel.WinUI3
             // anything missing across and let the drivers pick it up.
             if (SettingsService.SyncMissingValues())
             {
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                await Task.Run(() =>
+                {
+                    UsbDevice.ReloadSettingsWithStatus();
+                    BtDevice.ReloadSettingsWithStatus();
+                });
             }
 
             LoadSettings();
 
-            await UpdateBatteryAsync(showErrorOnFailure: false);
+            _deviceChangeWatcher.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            UpdateMinimizedState();
+
+            await RefreshDeviceStatusAsync();
+
+            if (!_isClosed && !_isWindowMinimized)
+                _pollTimer.Start();
+        }
+
+        private void MainWindow_Closed(object sender, WindowEventArgs args)
+        {
+            _isClosed = true;
+            _pollTimer.Stop();
+            _deviceChangeDebounceTimer.Stop();
+            _deviceChangeWatcher.Dispose();
+            LiveView.Shutdown();
+        }
+
+        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (_isClosed)
+                return;
+
+            UpdateMinimizedState();
+        }
+
+        private void UpdateMinimizedState()
+        {
+            bool minimized = AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized;
+
+            if (minimized == _isWindowMinimized)
+                return;
+
+            _isWindowMinimized = minimized;
+            if (minimized)
+            {
+                _pollTimer.Stop();
+                _deviceChangeDebounceTimer.Stop();
+            }
+            else if (!_isClosed)
+            {
+                _pollTimer.Start();
+                _ = RefreshDeviceStatusAsync();
+            }
+        }
+
+        private void PollTimer_Tick(object? sender, object e)
+        {
+            if (_isClosed || _isWindowMinimized)
+                return;
+
+            _ = RefreshDeviceStatusAsync();
+        }
+
+        private void DeviceChangeWatcher_DeviceChanged()
+        {
+            if (_isClosed)
+                return;
+
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed || _isWindowMinimized)
+                    return;
+
+                _deviceChangeDebounceTimer.Stop();
+                _deviceChangeDebounceTimer.Start();
+            });
+        }
+
+        private void DeviceChangeDebounceTimer_Tick(object? sender, object e)
+        {
+            _deviceChangeDebounceTimer.Stop();
+            if (_isClosed || _isWindowMinimized)
+                return;
+
+            _ = RefreshDeviceStatusAsync();
         }
 
         private static readonly SolidColorBrush NavIconLightBrush = new SolidColorBrush(Colors.Black);
@@ -256,11 +356,11 @@ namespace AmtPtpControlPanel.WinUI3
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
 
-            BatteryTitle.Text = _batteryLevel is uint level
-                ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
-                : T("Section.Battery", "Battery");
-            BatteryStatusText.Text = FormatBatteryStatus();
+            BatteryTitle.Text = T("Section.DeviceBattery", "Device & Battery");
             UpdateBatteryButton.Content = T("ctlBatteryUpdate", "Update Battery");
+            RenderDeviceStatus();
+            if (ApplyStatusInfoBar.IsOpen)
+                RenderApplyStatusInfoBar(open: true);
 
             NavMainItem.Content = T("Section.Main", "Main");
             NavLiveViewItem.Content = T("Section.LiveView", "Live view");
@@ -488,14 +588,76 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (await SaveSettingsAsync())
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                    (DeviceQueryResult usbResult, DeviceQueryResult btResult) = await Task.Run(() =>
+                        (UsbDevice.ReloadSettingsWithStatus(), BtDevice.ReloadSettingsWithStatus()));
+
+                    if (_isClosed)
+                        return;
+
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    _lastApplyOutcome = DeviceStatusResolver.ResolveApplyOutcome(usbResult, btResult);
+                    RenderApplyStatusInfoBar(open: true);
                 }
             }
             finally
             {
-                ApplyButton.IsEnabled = true;
+                if (!_isClosed)
+                    ApplyButton.IsEnabled = true;
+            }
+        }
+
+        private void ApplyStatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+        {
+            ApplyStatusInfoBar.Visibility = Visibility.Collapsed;
+        }
+
+        private void RenderApplyStatusInfoBar(bool open)
+        {
+            if (_lastApplyOutcome is not ApplyOutcomeKind outcome)
+                return;
+
+            string btName = GetTransportDisplayName(DeviceTransport.Bluetooth);
+            string usbName = GetTransportDisplayName(DeviceTransport.Usb);
+
+            switch (outcome)
+            {
+                case ApplyOutcomeKind.AppliedBluetooth:
+                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
+                    ApplyStatusInfoBar.Message = string.Format(
+                        T("Apply.AppliedTransport", "Settings saved and applied to {0} trackpad."),
+                        btName);
+                    break;
+                case ApplyOutcomeKind.AppliedUsb:
+                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
+                    ApplyStatusInfoBar.Message = string.Format(
+                        T("Apply.AppliedTransport", "Settings saved and applied to {0} trackpad."),
+                        usbName);
+                    break;
+                case ApplyOutcomeKind.AppliedBoth:
+                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
+                    ApplyStatusInfoBar.Message = string.Format(
+                        T("Apply.AppliedBoth", "Settings saved and applied to {0} and {1} trackpads."),
+                        usbName,
+                        btName);
+                    break;
+                case ApplyOutcomeKind.SavedReloadFailed:
+                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Warning;
+                    ApplyStatusInfoBar.Message = T(
+                        "Apply.SavedReloadFailed",
+                        "Settings saved to the registry, but the driver could not reload them right now.");
+                    break;
+                default:
+                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Informational;
+                    ApplyStatusInfoBar.Message = T(
+                        "Apply.SavedRegistryOnly",
+                        "Settings saved to the registry. Changes will apply when a trackpad reconnects.");
+                    break;
+            }
+
+            if (open)
+            {
+                ApplyStatusInfoBar.Visibility = Visibility.Visible;
+                ApplyStatusInfoBar.IsOpen = true;
             }
         }
 
@@ -516,50 +678,163 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void UpdateBatteryButton_Click(object sender, RoutedEventArgs e)
         {
-            await UpdateBatteryAsync(showErrorOnFailure: true);
+            UpdateBatteryButton.IsEnabled = false;
+            try
+            {
+                await RefreshDeviceStatusAsync();
+            }
+            finally
+            {
+                if (!_isClosed)
+                    UpdateBatteryButton.IsEnabled = true;
+            }
         }
 
-        private async Task UpdateBatteryAsync(bool showErrorOnFailure)
+        private async Task RefreshDeviceStatusAsync()
         {
-            uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                ShowBattery("Bluetooth", level);
-            else if (UsbDevice.GetBattery(out level))
-                ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
-        }
-
-        private void ShowBattery(string source, uint level)
-        {
-            if (level > 100)
+            if (_isClosed)
                 return;
 
-            _batteryLevel = level;
-            BatteryProgressBar.Value = level;
+            if (_isRefreshingDeviceStatus)
+            {
+                _refreshQueued = true;
+                return;
+            }
 
-            int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
-            int glyphCode = source == "USB" ? 0xF5FD + bucket : 0xF5F2 + bucket;
-            BatteryIcon.Glyph = ((char)glyphCode).ToString();
+            _isRefreshingDeviceStatus = true;
+            try
+            {
+                do
+                {
+                    _refreshQueued = false;
 
-            _batterySource = source;
-            _batteryLastUpdated = DateTime.Now;
+                    (DeviceQueryResult btResult, DeviceQueryResult usbResult) = await Task.Run(() =>
+                        (BtDevice.GetBatteryWithStatus(), UsbDevice.GetBatteryWithStatus()));
 
-            BatteryTitle.Text = string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level);
-            BatteryStatusText.Text = FormatBatteryStatus();
+                    if (_isClosed)
+                        return;
+
+                    _deviceStatus = DeviceStatusResolver.Resolve(btResult, usbResult, DateTime.Now);
+                    RenderDeviceStatus();
+
+                    TimeSpan nextInterval = DeviceStatusResolver.GetPollInterval(_deviceStatus.State);
+                    if (_pollTimer.Interval != nextInterval)
+                        _pollTimer.Interval = nextInterval;
+                }
+                while (_refreshQueued && !_isClosed);
+            }
+            finally
+            {
+                _isRefreshingDeviceStatus = false;
+            }
         }
 
-        private string FormatBatteryStatus()
+        private string GetTransportDisplayName(DeviceTransport transport)
         {
-            if (_batterySource == null || _batteryLastUpdated is not DateTime updated)
-                return "";
+            return transport switch
+            {
+                DeviceTransport.Bluetooth => T("Transport.Bluetooth", "Bluetooth"),
+                DeviceTransport.Usb => T("Transport.USB", "USB"),
+                _ => ""
+            };
+        }
 
-            return string.Format(
-                T("Battery.LastUpdated", "Battery ({0}) --- LAST UPDATED: {1}"),
-                _batterySource,
-                updated.ToString(CultureInfo.CurrentCulture));
+        private void RenderDeviceStatus()
+        {
+            BatteryTitle.Text = T("Section.DeviceBattery", "Device & Battery");
+
+            switch (_deviceStatus.State)
+            {
+                case DeviceConnectionState.Connected when _deviceStatus.BatteryLevel is uint level:
+                {
+                    string transportName = GetTransportDisplayName(_deviceStatus.Transport);
+                    DeviceConnectionText.Text = string.Format(
+                        T("Device.ConnectedVia", "Connected via {0}"),
+                        transportName);
+
+                    BatteryPercentText.Text = $"{level}%";
+                    BatteryPercentBadge.Visibility = Visibility.Visible;
+
+                    BatteryProgressBar.Visibility = Visibility.Visible;
+                    BatteryProgressBar.IsIndeterminate = false;
+                    BatteryProgressBar.Value = level;
+
+                    int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
+                    int glyphCode = _deviceStatus.Transport == DeviceTransport.Usb
+                        ? 0xF5FD + bucket
+                        : 0xF5F2 + bucket;
+                    BatteryIcon.Glyph = ((char)glyphCode).ToString();
+                    BatteryIcon.Opacity = 1.0;
+
+                    string timestamp = (_deviceStatus.LastChecked ?? DateTime.Now)
+                        .ToString("t", CultureInfo.CurrentCulture);
+                    BatteryStatusText.Text = string.Format(
+                        T("Battery.LastChecked", "Last checked: {0} \u00B7 Auto-refresh active"),
+                        timestamp);
+                    break;
+                }
+
+                case DeviceConnectionState.WarmingUp:
+                {
+                    string transportName = GetTransportDisplayName(_deviceStatus.Transport);
+                    DeviceConnectionText.Text = string.Format(
+                        T("Device.WarmingUp", "Connected via {0} \u00B7 Reading battery\u2026"),
+                        transportName);
+
+                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                    BatteryPercentText.Text = "";
+
+                    BatteryProgressBar.Visibility = Visibility.Visible;
+                    BatteryProgressBar.Value = 0;
+                    BatteryProgressBar.IsIndeterminate = true;
+
+                    BatteryIcon.Glyph = "\uF608";
+                    BatteryIcon.Opacity = 0.85;
+
+                    BatteryStatusText.Text = T(
+                        "Device.WarmingUpHint",
+                        "Waiting for initial battery reading from trackpad\u2026");
+                    break;
+                }
+
+                case DeviceConnectionState.Checking:
+                {
+                    DeviceConnectionText.Text = T("Device.Checking", "Checking device status\u2026");
+
+                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                    BatteryPercentText.Text = "";
+
+                    BatteryProgressBar.Visibility = Visibility.Visible;
+                    BatteryProgressBar.Value = 0;
+                    BatteryProgressBar.IsIndeterminate = true;
+
+                    BatteryIcon.Glyph = "\uF608";
+                    BatteryIcon.Opacity = 0.7;
+
+                    BatteryStatusText.Text = "";
+                    break;
+                }
+
+                default:
+                {
+                    DeviceConnectionText.Text = T("Device.Disconnected", "Disconnected");
+
+                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                    BatteryPercentText.Text = "";
+
+                    BatteryProgressBar.IsIndeterminate = false;
+                    BatteryProgressBar.Value = 0;
+                    BatteryProgressBar.Visibility = Visibility.Collapsed;
+
+                    BatteryIcon.Glyph = "\uF608";
+                    BatteryIcon.Opacity = 0.5;
+
+                    BatteryStatusText.Text = T(
+                        "Device.DisconnectedHint",
+                        "No Magic Trackpad 2 connected via USB or Bluetooth. Connect via USB or wake Bluetooth to refresh automatically.");
+                    break;
+                }
+            }
         }
 
         private async Task<bool> SaveSettingsAsync()
@@ -662,7 +937,7 @@ namespace AmtPtpControlPanel.WinUI3
                 XamlRoot = RootGrid.XamlRoot,
                 Title = title,
                 Content = message,
-                CloseButtonText = "OK",
+                CloseButtonText = T("Message.OK", "OK"),
                 DefaultButton = ContentDialogButton.Close
             };
 

@@ -6,6 +6,32 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum DeviceTransport
+    {
+        None = 0,
+        Bluetooth = 1,
+        Usb = 2
+    }
+
+    public enum DeviceQueryStatus
+    {
+        Ok = 0,
+        WarmingUp = 1,
+        NotConnected = 2,
+        DriverUnavailable = 3,
+        AccessDenied = 4,
+        Error = 5
+    }
+
+    public readonly record struct DeviceQueryResult(
+        DeviceQueryStatus Status,
+        uint Value = 0,
+        int Win32Error = 0,
+        string? ErrorMessage = null)
+    {
+        public bool IsSuccess => Status == DeviceQueryStatus.Ok;
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
@@ -22,15 +48,15 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool ReloadSettings()
         {
-            return Send(CmdReloadSettings) == null;
+            return ReloadSettingsWithStatus().IsSuccess;
         }
 
         public static bool GetBattery(out uint result)
         {
-            object? r = Send(CmdGetBattery);
-            if (r is uint value)
+            DeviceQueryResult query = GetBatteryWithStatus();
+            if (query.IsSuccess)
             {
-                result = value;
+                result = query.Value;
                 return true;
             }
 
@@ -38,7 +64,17 @@ namespace AmtPtpControlPanel.WinUI3
             return false;
         }
 
-        private static object? Send(byte cmd)
+        public static DeviceQueryResult ReloadSettingsWithStatus()
+        {
+            return SendWithStatus(CmdReloadSettings);
+        }
+
+        public static DeviceQueryResult GetBatteryWithStatus()
+        {
+            return SendWithStatus(CmdGetBattery);
+        }
+
+        private static DeviceQueryResult SendWithStatus(byte cmd)
         {
             try
             {
@@ -67,23 +103,53 @@ namespace AmtPtpControlPanel.WinUI3
                     switch (status)
                     {
                         case StatusOk:
-                            return cmd == CmdGetBattery ? (object)(uint)payload : null;
+                            return new DeviceQueryResult(
+                                DeviceQueryStatus.Ok,
+                                cmd == CmdGetBattery ? (uint)payload : 0);
                         case StatusFail:
-                            return "Driver reported failure.";
+                            return new DeviceQueryResult(
+                                DeviceQueryStatus.Error,
+                                ErrorMessage: "Driver reported failure.");
                         case StatusUnknown:
-                            return "Driver reported unknown command.";
+                            return new DeviceQueryResult(
+                                DeviceQueryStatus.Error,
+                                ErrorMessage: "Driver reported unknown command.");
                         default:
-                            return $"Unexpected status 0x{status:X2}.";
+                            return new DeviceQueryResult(
+                                DeviceQueryStatus.Error,
+                                ErrorMessage: $"Unexpected status 0x{status:X2}.");
                     }
                 }
             }
             catch (TimeoutException)
             {
-                return "Timed out waiting for driver pipe.";
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.NotConnected,
+                    ErrorMessage: "Timed out waiting for driver pipe.");
+            }
+            catch (FileNotFoundException ex)
+            {
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.NotConnected,
+                    ErrorMessage: ex.Message);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.AccessDenied,
+                    ErrorMessage: ex.Message);
+            }
+            catch (IOException ex)
+            {
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.NotConnected,
+                    ErrorMessage: ex.Message);
             }
             catch (Exception ex)
             {
-                return $"Error: {ex.Message}";
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.Error,
+                    ErrorMessage: ex.Message);
             }
         }
     }
@@ -96,6 +162,13 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
+
+        internal const int ERROR_FILE_NOT_FOUND = 2;
+        internal const int ERROR_PATH_NOT_FOUND = 3;
+        internal const int ERROR_ACCESS_DENIED = 5;
+        internal const int ERROR_NOT_READY = 21;
+        internal const int ERROR_BAD_COMMAND = 22;
+        internal const int ERROR_DEVICE_NOT_CONNECTED = 1167;
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -137,17 +210,34 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return SendIoctlWithStatus(code, expectData: false).IsSuccess;
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            DeviceQueryResult query = SendIoctlWithStatus(code, expectData: true);
+            if (query.IsSuccess)
+            {
+                result = query.Value;
+                return true;
+            }
+
+            result = 0;
+            return false;
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        public static DeviceQueryResult ReloadSettingsWithStatus()
         {
-            result = 0;
+            return SendIoctlWithStatus(IOCTL_RELOAD_SETTINGS, expectData: false);
+        }
+
+        public static DeviceQueryResult GetBatteryWithStatus()
+        {
+            return SendIoctlWithStatus(IOCTL_GET_BATTERY, expectData: true);
+        }
+
+        public static DeviceQueryResult SendIoctlWithStatus(uint code, bool expectData = false)
+        {
             SafeFileHandle? hDevice = null;
             IntPtr pOutBuffer = IntPtr.Zero;
 
@@ -163,7 +253,12 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
-                    return false;
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    return new DeviceQueryResult(
+                        MapWin32Error(openError, fromCreateFile: true),
+                        Win32Error: openError);
+                }
 
                 uint outBufferSize = 0;
                 if (expectData)
@@ -182,10 +277,20 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
+                if (!success)
+                {
+                    int ioctlError = Marshal.GetLastWin32Error();
+                    return new DeviceQueryResult(
+                        MapWin32Error(ioctlError, fromCreateFile: false),
+                        Win32Error: ioctlError);
+                }
 
-                return success;
+                uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0;
+                return new DeviceQueryResult(DeviceQueryStatus.Ok, Value: value);
+            }
+            catch (Exception ex)
+            {
+                return new DeviceQueryResult(DeviceQueryStatus.Error, ErrorMessage: ex.Message);
             }
             finally
             {
@@ -193,6 +298,27 @@ namespace AmtPtpControlPanel.WinUI3
                     Marshal.FreeHGlobal(pOutBuffer);
 
                 hDevice?.Dispose();
+            }
+        }
+
+        public static DeviceQueryStatus MapWin32Error(int win32Error, bool fromCreateFile)
+        {
+            switch (win32Error)
+            {
+                case ERROR_NOT_READY:
+                    return DeviceQueryStatus.WarmingUp;
+                case ERROR_DEVICE_NOT_CONNECTED:
+                case ERROR_BAD_COMMAND:
+                    return DeviceQueryStatus.NotConnected;
+                case ERROR_FILE_NOT_FOUND:
+                case ERROR_PATH_NOT_FOUND:
+                    return fromCreateFile
+                        ? DeviceQueryStatus.DriverUnavailable
+                        : DeviceQueryStatus.NotConnected;
+                case ERROR_ACCESS_DENIED:
+                    return DeviceQueryStatus.AccessDenied;
+                default:
+                    return DeviceQueryStatus.Error;
             }
         }
     }
