@@ -16,6 +16,8 @@ PtpFilterControlActuate(
 	NTSTATUS status;
 	PULONG pInputBuffer = NULL;
 	ULONG feedback;
+	WDFDEVICE trackpad;
+	WDFIOTARGET hapticTarget = NULL;
 	ULONGLONG elapsed;
 	LARGE_INTEGER delay;
 
@@ -30,15 +32,27 @@ PtpFilterControlActuate(
 		feedback = *pInputBuffer & 0xFFFFFF;
 	}
 
-	// The lock keeps the trackpad from being torn down during the send and serializes
-	// actuations from both control devices.
+	// Snapshot HapticTrackpad under HapticLock and reference both the device and its
+	// dedicated HapticIoTarget so they remain valid after HapticLock is released.
 	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
-
-	if (DriverContext->HapticTrackpad == NULL) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
-		status = STATUS_DEVICE_NOT_CONNECTED;
-		goto Exit;
+	trackpad = DriverContext->HapticTrackpad;
+	if (trackpad != NULL) {
+		WdfObjectReference(trackpad);
+		hapticTarget = PtpFilterGetContext(trackpad)->HapticIoTarget;
+		if (hapticTarget != NULL) {
+			WdfObjectReference(hapticTarget);
+		}
 	}
+	WdfWaitLockRelease(DriverContext->HapticLock);
+
+	if (trackpad == NULL) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
+		return STATUS_DEVICE_NOT_CONNECTED;
+	}
+
+	// Serialize pacing and the synchronous HID write on ActuateLock, outside HapticLock,
+	// so battery queries, file open/close, and PnP callbacks never block on haptic I/O.
+	WdfWaitLockAcquire(DriverContext->ActuateLock, NULL);
 
 	elapsed = KeQueryInterruptTime() - DriverContext->LastActuateTime;
 	if (elapsed < ACTUATE_MIN_GAP) {
@@ -47,10 +61,13 @@ PtpFilterControlActuate(
 	}
 	DriverContext->LastActuateTime = KeQueryInterruptTime();
 
-	status = PtpFilterActuate(DriverContext->HapticTrackpad, feedback);
+	status = PtpFilterActuate(trackpad, feedback);
 
-Exit:
-	WdfWaitLockRelease(DriverContext->HapticLock);
+	WdfWaitLockRelease(DriverContext->ActuateLock);
+	if (hapticTarget != NULL) {
+		WdfObjectDereference(hapticTarget);
+	}
+	WdfObjectDereference(trackpad);
 	return status;
 }
 
@@ -153,14 +170,15 @@ PtpFilterEvtIoHapticDeviceControl(
 NTSTATUS
 PtpFilterControlDeviceQueueInitialize(
     _In_ WDFDEVICE Device,
-    _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl
+    _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl,
+    _In_ WDF_IO_QUEUE_DISPATCH_TYPE DispatchType
 )
 {
     WDF_IO_QUEUE_CONFIG queueConfig;
     NTSTATUS status;
     WDFQUEUE queue;
 
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, DispatchType);
     queueConfig.EvtIoDeviceControl = EvtIoDeviceControl;
 
     status = WdfIoQueueCreate(Device,
@@ -183,6 +201,7 @@ PtpFilterCreateNamedControlDevice(
     _In_ PCUNICODE_STRING SymLink,
     _In_ PCUNICODE_STRING Sddl,
     _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl,
+    _In_ WDF_IO_QUEUE_DISPATCH_TYPE DispatchType,
     _In_opt_ PWDF_FILEOBJECT_CONFIG FileObjectConfig,
     _Out_ WDFDEVICE* Device
 )
@@ -232,7 +251,7 @@ PtpFilterCreateNamedControlDevice(
         return status;
     }
 
-    status = PtpFilterControlDeviceQueueInitialize(controlDevice, EvtIoDeviceControl);
+    status = PtpFilterControlDeviceQueueInitialize(controlDevice, EvtIoDeviceControl, DispatchType);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(controlDevice);
         return status;
@@ -257,7 +276,7 @@ PtpFilterCreateControlDevice(
     DECLARE_CONST_UNICODE_STRING(controlDeviceSymLink, L"\\DosDevices\\AmtPtpControlDeviceUm");
 
     status = PtpFilterCreateNamedControlDevice(Driver, &controlDeviceName, &controlDeviceSymLink,
-        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, PtpFilterEvtIoDeviceControl, NULL, &controlDevice);
+        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, PtpFilterEvtIoDeviceControl, WdfIoQueueDispatchParallel, NULL, &controlDevice);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -410,7 +429,7 @@ PtpFilterHapticTrackpadAdded(
     if (driverContext->HapticDevice == NULL) {
         WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, PtpFilterEvtHapticFileCreate, PtpFilterEvtHapticFileClose, WDF_NO_EVENT_CALLBACK);
         status = PtpFilterCreateNamedControlDevice(Driver, &hapticDeviceName, &hapticDeviceSymLink,
-            hapticDeviceSddl, PtpFilterEvtIoHapticDeviceControl, &fileConfig, &hapticDevice);
+            hapticDeviceSddl, PtpFilterEvtIoHapticDeviceControl, WdfIoQueueDispatchSequential, &fileConfig, &hapticDevice);
         if (NT_SUCCESS(status)) {
             driverContext->HapticDevice = hapticDevice;
             driverContext->HapticHandles = 0;
@@ -445,7 +464,8 @@ PtpFilterHapticTrackpadStopped(
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
 
-    // Waits for an actuation in flight on this trackpad to finish.
+    // Clears HapticTrackpad without waiting on ActuateLock; the caller purges HapticIoTarget
+    // to cancel any actuation already in flight on this trackpad.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
