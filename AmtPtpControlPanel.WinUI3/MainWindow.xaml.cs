@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -16,9 +17,17 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _checkingForUpdates;
+        private bool _windowClosed;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
+        private readonly UpdateService _updateService = new UpdateService();
+        private readonly CancellationTokenSource _windowCloseCts = new CancellationTokenSource();
+        private string? _installedDriverVersion;
+        private string? _latestUpdateTag;
+        private string? _latestUpdateUrl;
+        private UpdateCheckResult? _lastManualUpdateResult;
 
         public MainWindow()
         {
@@ -67,12 +76,19 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += (s, e) =>
+            {
+                _windowClosed = true;
+                _windowCloseCts.Cancel();
+                _windowCloseCts.Dispose();
+                LiveView.Shutdown();
+            };
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             UpdateTitleBarButtonColors();
+            LoadAboutAndUpdateInfo();
             ApplyLocalization();
             PopulateLanguageCombo();
             LoadLiveViewOptions();
@@ -89,6 +105,11 @@ namespace AmtPtpControlPanel.WinUI3
             LoadSettings();
 
             await UpdateBatteryAsync(showErrorOnFailure: false);
+
+            if (_updateService.CheckUpdatesOnStartup)
+            {
+                await CheckForUpdatesAsync(isStartupCheck: true);
+            }
         }
 
         private static readonly SolidColorBrush NavIconLightBrush = new SolidColorBrush(Colors.Black);
@@ -278,6 +299,31 @@ namespace AmtPtpControlPanel.WinUI3
 
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButton.Content = T("ctlApply", "Apply");
+
+            AboutTitle.Text = T("Section.About", "About and updates");
+            AppVersionLabel.Text = T("About.AppVersion", "Control Panel version");
+            DriverVersionLabel.Text = T("About.DriverVersion", "Driver version");
+            DriverVersionValue.Text = _installedDriverVersion ?? T("About.DriverNotInstalled", "Not installed");
+            CheckUpdatesButton.Content = T("About.CheckUpdates", "Check for updates");
+            CheckUpdatesOnStartupCheckBox.Content = T("About.CheckOnStartup", "Check for updates on startup");
+            UpdateDownloadButton.Content = T("About.DownloadUpdate", "Download update");
+
+            if (_latestUpdateTag != null)
+            {
+                UpdateInfoBar.Title = T("About.UpdateBannerTitle", "Update available");
+                UpdateInfoBar.Message = string.Format(
+                    T("About.UpdateBannerMessage", "Version {0} is available on GitHub Releases."),
+                    _latestUpdateTag);
+            }
+
+            if (_checkingForUpdates)
+            {
+                UpdateStatusText.Text = T("About.Checking", "Checking for updates...");
+            }
+            else if (_lastManualUpdateResult != null)
+            {
+                UpdateStatusText.Text = FormatUpdateStatus(_lastManualUpdateResult);
+            }
         }
 
         private void LoadSettings()
@@ -329,6 +375,120 @@ namespace AmtPtpControlPanel.WinUI3
             AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
 
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
+        }
+
+        private void LoadAboutAndUpdateInfo()
+        {
+            AppVersionValue.Text = _updateService.CurrentVersion;
+            _installedDriverVersion = UpdateService.GetInstalledDriverVersion();
+            DriverVersionValue.Text = _installedDriverVersion ?? T("About.DriverNotInstalled", "Not installed");
+            CheckUpdatesOnStartupCheckBox.IsChecked = _updateService.CheckUpdatesOnStartup;
+        }
+
+        private void CheckUpdatesOnStartupCheckBox_Click(object sender, RoutedEventArgs e)
+        {
+            _updateService.CheckUpdatesOnStartup = CheckUpdatesOnStartupCheckBox.IsChecked == true;
+        }
+
+        private async void CheckUpdatesButton_Click(object sender, RoutedEventArgs e)
+        {
+            await CheckForUpdatesAsync(isStartupCheck: false);
+        }
+
+        private void UpdateDownloadButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!UpdateService.IsSafeReleaseUrl(_latestUpdateUrl))
+                return;
+
+            try
+            {
+                Process.Start(new ProcessStartInfo(_latestUpdateUrl!)
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch
+            {
+                // Opening the browser is best-effort only.
+            }
+        }
+
+        private void UpdateInfoBar_CloseButtonClick(InfoBar sender, object args)
+        {
+            if (!string.IsNullOrWhiteSpace(_latestUpdateTag))
+            {
+                _updateService.DismissUpdate(_latestUpdateTag);
+            }
+        }
+
+        private async Task CheckForUpdatesAsync(bool isStartupCheck)
+        {
+            if (_checkingForUpdates || _windowClosed)
+                return;
+
+            _checkingForUpdates = true;
+            CheckUpdatesButton.IsEnabled = false;
+            if (!isStartupCheck)
+            {
+                UpdateStatusText.Text = T("About.Checking", "Checking for updates...");
+            }
+
+            try
+            {
+                UpdateCheckResult result = await _updateService.CheckForUpdatesAsync(
+                    isStartupCheck,
+                    _windowCloseCts.Token);
+
+                if (_windowClosed)
+                    return;
+
+                if (!isStartupCheck)
+                {
+                    _lastManualUpdateResult = result;
+                    UpdateStatusText.Text = FormatUpdateStatus(result);
+                }
+
+                if (result.Status == UpdateCheckStatus.UpdateAvailable && result.LatestRelease != null)
+                {
+                    _latestUpdateTag = result.LatestRelease.TagName;
+                    _latestUpdateUrl = result.LatestRelease.HtmlUrl;
+
+                    UpdateInfoBar.Title = T("About.UpdateBannerTitle", "Update available");
+                    UpdateInfoBar.Message = string.Format(
+                        T("About.UpdateBannerMessage", "Version {0} is available on GitHub Releases."),
+                        result.LatestRelease.TagName);
+                    UpdateInfoBar.IsOpen = true;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Window closed while checking for updates.
+            }
+            finally
+            {
+                _checkingForUpdates = false;
+                if (!_windowClosed)
+                {
+                    CheckUpdatesButton.IsEnabled = true;
+                }
+            }
+        }
+
+        private string FormatUpdateStatus(UpdateCheckResult result)
+        {
+            return result.Status switch
+            {
+                UpdateCheckStatus.UpdateAvailable when result.LatestRelease != null =>
+                    string.Format(
+                        T("About.UpdateAvailable", "Update available: {0}"),
+                        result.LatestRelease.TagName),
+                UpdateCheckStatus.UpToDate =>
+                    T("About.UpToDate", "You're up to date."),
+                UpdateCheckStatus.RateLimited =>
+                    T("About.ErrorRateLimited", "GitHub rate limit reached. Please try again later."),
+                _ =>
+                    T("About.ErrorOffline", "Could not check for updates. Check your internet connection.")
+            };
         }
 
         private void LoadLiveViewOptions()

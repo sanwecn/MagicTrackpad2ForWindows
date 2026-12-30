@@ -1,4 +1,10 @@
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 2.3.0). Defaults to git tag if building a tag, or 0.0.0-dev.'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -46,8 +52,27 @@ jobs:
           msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=x64
           msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=ARM64
           msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
-          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
-          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
+          RAW_VERSION="${{ inputs.version }}"
+          if [ -z "$RAW_VERSION" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_VERSION="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$RAW_VERSION" ]; then
+            RAW_VERSION="$(git describe --tags --exact-match 2>/dev/null || true)"
+          fi
+          APP_VERSION="${RAW_VERSION#v}"
+          APP_VERSION="${APP_VERSION#V}"
+          if [ -z "$APP_VERSION" ]; then
+            APP_VERSION="0.0.0-dev"
+          fi
+          CORE_VERSION="${APP_VERSION%%[-+]*}"
+          IFS='.' read -r V_MAJ V_MIN V_PAT V_REV <<< "$CORE_VERSION"
+          if [[ "$V_MAJ" =~ ^[0-9]+$ ]]; then
+            NUMERIC_VERSION="${V_MAJ}.${V_MIN:-0}.${V_PAT:-0}.${V_REV:-0}"
+          else
+            NUMERIC_VERSION="0.0.0.0"
+          fi
+          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64 -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}"
+          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64 -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}"
           echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_x64.cab\n.Set DestinationDir=AMD64\nbuild\\AmtPtpDevice_AMD64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.pdb\n' > x64.ddf
           echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_arm64.cab\n.Set DestinationDir=ARM64\nbuild\\AmtPtpDevice_ARM64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.pdb\n' > arm64.ddf
           makecab -f x64.ddf && makecab -f arm64.ddf
