@@ -7,7 +7,7 @@ Guidance for contributors and coding agents building and verifying `MagicTrackpa
 - `AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj` — User-Mode Driver Framework (UMDF 2) USB driver (`AmtPtpDeviceUsbUm.dll`) for x64 and ARM64.
 - `AmtPtpHidFilter/AmtPtpHidFilter.vcxproj` — Kernel-Mode Driver Framework (KMDF) HID filter driver (`AmtPtpHidFilter.sys`) for x64 and ARM64.
 - `AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj` — WinUI 3 Control Panel application (`net8.0-windows10.0.19041.0`) published for `win-x64` and `win-arm64`.
-- `build/` — INF template (`AmtPtpDevice.inf.in`) used to generate per-architecture `AmtPtpDevice.inf` files (`NTamd64` / `NTARM64`) when packaging driver CAB archives.
+- `build/` — INF template (`AmtPtpDevice.inf.in`) and standalone generator/validator (`generate_inf.ps1`) used to produce and verify per-architecture `AmtPtpDevice.inf` files (`NTamd64` / `NTARM64`) for CI, local builds (`make.bat`), and pre-build diagnostics.
 
 ## Local Windows Build Prerequisites
 
@@ -52,6 +52,16 @@ msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -
 dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
 dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
 ```
+
+### 4. Generate and Validate Driver INF Files (Standalone / Diagnostics)
+
+To generate and validate `build/result/AMD64/AmtPtpDevice.inf` and `build/result/ARM64/AmtPtpDevice.inf` (checking both architecture sections, matching `DriverVer`, and no unexpanded `@...@` tokens) without running MSBuild or signing:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/generate_inf.ps1
+```
+
+Pass `-ValidateOnly` to validate already-generated INF files without rewriting them, or `-OutputDir <path>` to write to a custom directory.
 
 ## CI Workflow Behavior
 

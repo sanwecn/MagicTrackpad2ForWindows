@@ -37,9 +37,7 @@ rmdir result /S /Q
 mkdir result
 mkdir result\AMD64
 mkdir result\ARM64
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $c=[System.IO.File]::ReadAllText((Join-Path $PWD 'AmtPtpDevice.inf.in')).Replace('@ARCH@','NTamd64'); [System.IO.File]::WriteAllText((Join-Path $PWD 'result\AMD64\AmtPtpDevice.inf'), $c, (New-Object System.Text.UTF8Encoding($false)))"
-if %errorlevel% neq 0 exit /b %errorlevel%
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $c=[System.IO.File]::ReadAllText((Join-Path $PWD 'AmtPtpDevice.inf.in')).Replace('@ARCH@','NTARM64'); [System.IO.File]::WriteAllText((Join-Path $PWD 'result\ARM64\AmtPtpDevice.inf'), $c, (New-Object System.Text.UTF8Encoding($false)))"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0generate_inf.ps1" -OutputDir "%~dp0result"
 if %errorlevel% neq 0 exit /b %errorlevel%
 copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
