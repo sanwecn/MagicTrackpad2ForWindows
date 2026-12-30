@@ -42,10 +42,29 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=x64
-          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=x64
-          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=ARM64
-          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
+          FAILED=0
+          run_build() {
+            local label="$1"
+            local proj="$2"
+            local plat="$3"
+            local logfile="msbuild_${label}.log"
+            if ! msbuild.exe "$proj" -p:Configuration=Release -p:Platform="$plat" > "$logfile" 2>&1; then
+              FAILED=1
+              local summary
+              summary=$(grep -i -E "error|apivalidator|aitstatic|failed|violation|not supported" "$logfile" | head -n 30 | tr '\r\n' ' | ' | cut -c1-1500)
+              echo "::error title=${label}::${summary}"
+            else
+              local av
+              av=$(grep -i -E "apivalidator|ApiValidation" "$logfile" | head -n 10 | tr '\r\n' ' | ' | cut -c1-1000)
+              echo "::notice title=${label} PASSED::${av:-ok}"
+            fi
+            cat "$logfile"
+          }
+          run_build "UsbUm_x64" ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj x64
+          run_build "HidFilter_x64" ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj x64
+          run_build "UsbUm_ARM64" ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj ARM64
+          run_build "HidFilter_ARM64" ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj ARM64
+          if [ "$FAILED" -ne 0 ]; then exit 1; fi
           dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
           dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
           echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_x64.cab\n.Set DestinationDir=AMD64\nbuild\\AmtPtpDevice_AMD64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.pdb\n' > x64.ddf
