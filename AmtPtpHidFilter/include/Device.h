@@ -22,7 +22,6 @@ DEFINE_GUID(GUID_DEVICEINTERFACE_AmtPtpHidFilter,
 
 /* device-specific parameters */
 typedef struct _BCM5974_PARAM {
-    int snratio;		/* signal-to-noise ratio */
     int min;			/* device minimum reading */
     int max;			/* device maximum reading */
 } BCM5974_PARAM, *PBCM5974_PARAM;
@@ -89,12 +88,6 @@ typedef struct _DEVICE_CONTEXT
     // device. Always accessed via interlocked operations.
     volatile LONG DeviceConfigured;
 
-    // PTP report specific
-    LARGE_INTEGER   LastReportTime;
-    BOOLEAN         PtpInputOn;
-    BOOLEAN         PtpReportTouch;
-    BOOLEAN         PtpReportButton;
-	
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;

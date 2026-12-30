@@ -327,19 +327,14 @@ PtpFilterSelfManagedIoInit(
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
-    deviceContext->X.snratio = 250;
     deviceContext->X.min = -3678;
     deviceContext->X.max = 3934;
-    deviceContext->Y.snratio = 250;
     deviceContext->Y.min = -2479;
     deviceContext->Y.max = 2586;
 
     // Input processing also needs the settings.
     driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
     PtpFilterReadSettings(driverContext);
-
-    // Stamp last query performance counter
-    KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Activate power epoch and allow reads before starting the recovery timer so an
     // immediate callback sees the active epoch.
@@ -414,9 +409,6 @@ PtpFilterSelfManagedIoRestart(
         status = STATUS_INVALID_STATE_TRANSITION;
         goto exit;
     }
-
-    // Stamp last query performance counter
-    KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Activate power epoch and allow reads before starting the recovery timer.
     PtpFilterPowerEpochActivate(deviceContext);
@@ -862,7 +854,6 @@ PtpFilterRecoveryTimerCallback(
     }
 
     if (NT_SUCCESS(status)) {
-        KeQueryPerformanceCounter(&deviceContext->LastReportTime);
         InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
         // If suspend/D0 exit raced with setting DeviceConfigured = TRUE, clear it back
         // immediately so replenish cannot issue reads outside the active epoch.
