@@ -5,6 +5,8 @@ jobs:
     name: Build Driver Package and Control Panel
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: windows-2022
     steps:
 
@@ -56,8 +58,34 @@ jobs:
           cp AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-arm64.exe
           mv disk1/*.cab result/
 
+      - name: Generate SHA-256 Checksums
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ steps.create_tarball.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          {
+            (cd result && sha256sum \
+              drivers_x64.cab \
+              drivers_arm64.cab \
+              AmtPtpControlPanel.WinUI3-amd64.exe \
+              AmtPtpControlPanel.WinUI3-arm64.exe)
+            (cd .tarball && sha256sum "source-${COMMIT_SHA}.tar.gz")
+          } > result/SHA256SUMS.txt
+          cat result/SHA256SUMS.txt
+
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: result
           path: result/
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            result/drivers_x64.cab
+            result/drivers_arm64.cab
+            result/AmtPtpControlPanel.WinUI3-amd64.exe
+            result/AmtPtpControlPanel.WinUI3-arm64.exe
+            .tarball/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz
