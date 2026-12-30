@@ -64,6 +64,9 @@
     <ClInclude Include="include\DeviceFamily\Wellspring8.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>
+    <ClInclude Include="include\DeviceFamily\WellspringCommon.h">
+      <Filter>Device Specific Metadata Files</Filter>
+    </ClInclude>
     <ClInclude Include="include\DeviceFamily\WellspringMt2.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>
