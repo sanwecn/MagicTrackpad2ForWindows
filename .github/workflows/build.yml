@@ -5,8 +5,8 @@ jobs:
     name: Build Driver Package and Control Panel
     permissions:
       contents: read
-      id-token: write
-      attestations: write
+    outputs:
+      commit_sha: ${{ steps.create_tarball.outputs.commit_sha }}
     runs-on: windows-2022
     steps:
 
@@ -21,16 +21,19 @@ jobs:
         shell: bash
         id: create_tarball
         run: |
+          set -euo pipefail
           COMMIT_SHA=$(git rev-parse HEAD)
           echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
-          mkdir .tarball
-          tar -czf .tarball/source-${COMMIT_SHA}.tar.gz --exclude='.git' --exclude='.tarball' .
+          mkdir -p .tarball
+          tar -czf ".tarball/source-${COMMIT_SHA}.tar.gz" --exclude='.git' --exclude='.tarball' .
+          (cd .tarball && sha256sum "source-${COMMIT_SHA}.tar.gz" > "source-${COMMIT_SHA}.tar.gz.sha256")
+          cat ".tarball/source-${COMMIT_SHA}.tar.gz.sha256"
 
       - name: Upload Source Tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source-code-${{ steps.create_tarball.outputs.commit_sha }}
-          path: .tarball/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz
+          path: .tarball/
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
@@ -61,18 +64,13 @@ jobs:
 
       - name: Generate SHA-256 Checksums
         shell: bash
-        env:
-          COMMIT_SHA: ${{ steps.create_tarball.outputs.commit_sha }}
         run: |
           set -euo pipefail
-          {
-            (cd result && sha256sum \
-              drivers_x64.cab \
-              drivers_arm64.cab \
-              AmtPtpControlPanel.WinUI3-amd64.exe \
-              AmtPtpControlPanel.WinUI3-arm64.exe)
-            (cd .tarball && sha256sum "source-${COMMIT_SHA}.tar.gz")
-          } > result/SHA256SUMS.txt
+          (cd result && sha256sum \
+            drivers_x64.cab \
+            drivers_arm64.cab \
+            AmtPtpControlPanel.WinUI3-amd64.exe \
+            AmtPtpControlPanel.WinUI3-arm64.exe) > result/SHA256SUMS.txt
           cat result/SHA256SUMS.txt
 
       - name: Upload Build Artifacts
@@ -81,12 +79,43 @@ jobs:
           name: result
           path: result/
 
+  release:
+    name: Verify Artifacts and Attest Build Provenance
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Download Build Artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: result
+          path: artifacts/result
+
+      - name: Download Source Tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: source-code-${{ needs.build.outputs.commit_sha }}
+          path: artifacts/source
+
+      - name: Verify SHA-256 Checksums
+        shell: bash
+        env:
+          COMMIT_SHA: ${{ needs.build.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          (cd artifacts/result && sha256sum -c SHA256SUMS.txt)
+          (cd artifacts/source && sha256sum -c "source-${COMMIT_SHA}.tar.gz.sha256")
+
       - name: Attest Build Provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
-            result/drivers_x64.cab
-            result/drivers_arm64.cab
-            result/AmtPtpControlPanel.WinUI3-amd64.exe
-            result/AmtPtpControlPanel.WinUI3-arm64.exe
-            .tarball/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz
+            artifacts/result/drivers_x64.cab
+            artifacts/result/drivers_arm64.cab
+            artifacts/result/AmtPtpControlPanel.WinUI3-amd64.exe
+            artifacts/result/AmtPtpControlPanel.WinUI3-arm64.exe
+            artifacts/source/source-${{ needs.build.outputs.commit_sha }}.tar.gz
