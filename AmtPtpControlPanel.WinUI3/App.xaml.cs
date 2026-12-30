@@ -27,8 +27,8 @@ namespace AmtPtpControlPanel.WinUI3
             // AppWindow.Resize takes physical pixels, so scale from DIPs by the
             // active monitor DPI and clamp to the monitor work area.
             double scale = window.GetDpiScale();
-            int width = (int)Math.Round(DefaultWidthDip * scale);
-            int height = (int)Math.Round(DefaultHeightDip * scale);
+            int workAreaWidth = 0;
+            int workAreaHeight = 0;
 
             DisplayArea? displayArea = DisplayArea.GetFromWindowId(
                 window.AppWindow.Id,
@@ -36,11 +36,16 @@ namespace AmtPtpControlPanel.WinUI3
             if (displayArea != null)
             {
                 RectInt32 workArea = displayArea.WorkArea;
-                if (workArea.Width > 0)
-                    width = Math.Min(width, workArea.Width);
-                if (workArea.Height > 0)
-                    height = Math.Min(height, workArea.Height);
+                workAreaWidth = workArea.Width;
+                workAreaHeight = workArea.Height;
             }
+
+            (int width, int height) = MainWindow.CalculateClampedPixelSize(
+                DefaultWidthDip,
+                DefaultHeightDip,
+                scale,
+                workAreaWidth,
+                workAreaHeight);
 
             window.AppWindow.Resize(new SizeInt32(width, height));
 
