@@ -104,7 +104,7 @@ PtpFilterInputIssueTransportRequest(
 	for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
 		PHID_READ_REQUEST_SLOT candidate = &deviceContext->HidReadRequestPool[i];
 		if (candidate->Request != NULL && candidate->Memory != NULL &&
-			InterlockedCompareExchange(&candidate->InUse, 1, 0) == 0) {
+			InterlockedCompareExchange(&candidate->OwnerMask, HID_READ_SLOT_SENDER_OWNED, HID_READ_SLOT_FREE) == HID_READ_SLOT_FREE) {
 			WDF_REQUEST_REUSE_PARAMS_INIT(
 				&reuseParams,
 				WDF_REQUEST_REUSE_NO_FLAGS,
@@ -120,7 +120,7 @@ PtpFilterInputIssueTransportRequest(
 
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 				"%!FUNC! WdfRequestReuse failed for pool slot %lu, status = %!STATUS!", i, status);
-			InterlockedExchange(&candidate->InUse, 0);
+			InterlockedExchange(&candidate->OwnerMask, HID_READ_SLOT_FREE);
 		}
 	}
 
@@ -160,7 +160,7 @@ PtpFilterInputIssueTransportRequest(
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfIoTargetFormatRequestForInternalIoctl fails, status = %!STATUS!", status);
 
 		if (poolSlot != NULL) {
-			InterlockedExchange(&poolSlot->InUse, 0);
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
 		else {
 			if (hidReadOutputMemory != NULL) {
@@ -179,6 +179,12 @@ PtpFilterInputIssueTransportRequest(
 	// Set callback
 	WdfRequestSetCompletionRoutine(hidReadRequest, PtpFilterInputRequestCompletionCallback, requestContext);
 
+	// Grant completion-callback ownership before WdfRequestSend while retaining
+	// sender ownership until WdfRequestSend has fully unwound.
+	if (poolSlot != NULL) {
+		InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_SENDER_OWNED | HID_READ_SLOT_COMPLETION_OWNED);
+	}
+
 	// Count before sending: the completion routine, which decrements, can run before
 	// WdfRequestSend returns.
 	InterlockedIncrement(&deviceContext->OutstandingTransportReads);
@@ -193,7 +199,7 @@ PtpFilterInputIssueTransportRequest(
 		WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 
 		if (poolSlot != NULL) {
-			InterlockedExchange(&poolSlot->InUse, 0);
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
 		else {
 			if (hidReadOutputMemory != NULL) {
@@ -206,6 +212,13 @@ PtpFilterInputIssueTransportRequest(
 		}
 
 		return FALSE;
+	}
+
+	// WdfRequestSend has unwound; release sender ownership. If the completion
+	// callback already finished on another thread or inline, this returns the
+	// slot to HID_READ_SLOT_FREE.
+	if (poolSlot != NULL) {
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_SENDER_OWNED);
 	}
 
 	return TRUE;
@@ -574,7 +587,7 @@ PtpFilterInputRequestCompletionCallback(
 
 cleanup:
 	if (poolSlot != NULL) {
-		InterlockedExchange(&poolSlot->InUse, 0);
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_COMPLETION_OWNED);
 	}
 	else {
 		WdfObjectDelete(Request);

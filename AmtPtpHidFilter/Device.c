@@ -298,7 +298,7 @@ PtpFilterSelfManagedIoInit(
 
         slot->Request = poolRequest;
         slot->Memory = poolMemory;
-        slot->InUse = 0;
+        slot->OwnerMask = HID_READ_SLOT_FREE;
     }
 
     // Request device attribute descriptor for self-identification.

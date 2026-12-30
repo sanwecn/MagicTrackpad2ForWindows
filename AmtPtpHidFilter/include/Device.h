@@ -50,12 +50,18 @@ typedef struct _BATTERY_CONTEXT {
 } BATTERY_CONTEXT;
 
 // Preallocated transport read request/memory slot.
-#define HID_READ_REQUEST_POOL_SIZE 4UL
+// OwnerMask tracks both the issuing stack (while WdfRequestSend is unwinding)
+// and the in-flight completion callback so a slot is never reused while either
+// stack still references the WDFREQUEST.
+#define HID_READ_REQUEST_POOL_SIZE     4UL
+#define HID_READ_SLOT_FREE             0L
+#define HID_READ_SLOT_SENDER_OWNED     1L
+#define HID_READ_SLOT_COMPLETION_OWNED 2L
 
 typedef struct _HID_READ_REQUEST_SLOT {
     WDFREQUEST Request;
     WDFMEMORY Memory;
-    volatile LONG InUse;
+    volatile LONG OwnerMask;
 } HID_READ_REQUEST_SLOT, *PHID_READ_REQUEST_SLOT;
 
 // Device Context
