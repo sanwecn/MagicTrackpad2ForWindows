@@ -96,7 +96,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	NTSTATUS        status;
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
+		TRACE_LEVEL_VERBOSE,
 		TRACE_DRIVER,
 		"%!FUNC! Entry"
 	);
@@ -203,7 +203,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	}
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
+		TRACE_LEVEL_VERBOSE,
 		TRACE_DRIVER,
 		"%!FUNC! Exit"
 	);
@@ -471,7 +471,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	const struct TRACKPAD_COMBINED_REPORT_TYPE5* full_report;
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION, 
+		TRACE_LEVEL_VERBOSE, 
 		TRACE_DRIVER, 
 		"%!FUNC! Entry"
 	);
@@ -761,7 +761,7 @@ AmtPtpServiceTouchInputInterruptType5(
 			PtpReport.Contacts[i].Finger = (UCHAR)f->Finger;
 			PtpReport.Contacts[i].State = (UCHAR)f->State;
 
-//#ifdef INPUT_CONTENT_TRACE
+#ifdef INPUT_CONTENT_TRACE
 			TraceEvents(
 				TRACE_LEVEL_INFORMATION,
 				TRACE_INPUT,
@@ -779,7 +779,7 @@ AmtPtpServiceTouchInputInterruptType5(
 				f->Pressure,
 				f->Size
 			);
-//#endif
+#endif
 		}
 #undef UINT32_SET_MSB
 #undef MT2_PALM_TOUCH_AXIS_MAX
@@ -819,7 +819,7 @@ AmtPtpServiceTouchInputInterruptType5(
 
 exit:
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION, 
+		TRACE_LEVEL_VERBOSE, 
 		TRACE_DRIVER, 
 		"%!FUNC! Exit"
 	);

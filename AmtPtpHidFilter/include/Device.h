@@ -22,7 +22,6 @@ DEFINE_GUID(GUID_DEVICEINTERFACE_AmtPtpHidFilter,
 
 /* device-specific parameters */
 typedef struct _BCM5974_PARAM {
-    int snratio;		/* signal-to-noise ratio */
     int min;			/* device minimum reading */
     int max;			/* device maximum reading */
 } BCM5974_PARAM, *PBCM5974_PARAM;
@@ -87,12 +86,6 @@ typedef struct _DEVICE_CONTEXT
     // transport failure until the recovery timer has reconfigured the device.
     BOOLEAN DeviceConfigured;
 
-    // PTP report specific
-    LARGE_INTEGER   LastReportTime;
-    BOOLEAN         PtpInputOn;
-    BOOLEAN         PtpReportTouch;
-    BOOLEAN         PtpReportButton;
-	
 	// for locking the pointer and tracking per-slot origin zone (matches PTP_REPORT.Contacts[5])
 	PTP_REPORT_AUX  PrevPtpReportAux[5];
 	UCHAR           PrevIsButtonClicked;
