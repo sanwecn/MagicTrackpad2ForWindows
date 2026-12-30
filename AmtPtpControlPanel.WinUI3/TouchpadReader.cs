@@ -58,8 +58,8 @@ namespace AmtPtpControlPanel.WinUI3
         /// <summary>
         /// Raised when a complete touchpad frame has been decoded.
         /// The <see cref="TouchFrame"/> instance and its <see cref="TouchFrame.Contacts"/> list
-        /// are reused across frames, so subscribers must consume the frame synchronously
-        /// without retaining references to it.
+        /// are reused across frames for each device, so subscribers must consume the frame
+        /// synchronously without retaining references to it.
         /// </summary>
         public event Action<TouchFrame>? FrameReceived;
 
@@ -99,13 +99,10 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly int RawInputHeaderDeviceOffset = (int)Marshal.OffsetOf<RAWINPUTHEADER>(nameof(RAWINPUTHEADER.hDevice));
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
-        private readonly TouchFrame _reusableFrame = new TouchFrame { Contacts = new List<TouchContact>(16) };
         private SubclassProc? _subclassProc;
         private IntPtr _hwnd;
         private IntPtr _buffer;
         private int _bufferSize;
-        private bool _hasPendingFrame;
-        private int _pendingContacts;
 
         public bool IsRunning => _hwnd != IntPtr.Zero;
 
@@ -164,9 +161,15 @@ namespace AmtPtpControlPanel.WinUI3
                 RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
 
             _hwnd = IntPtr.Zero;
-            _reusableFrame.Contacts.Clear();
-            _hasPendingFrame = false;
-            _pendingContacts = 0;
+            foreach (DeviceInfo? device in _devices.Values)
+            {
+                if (device != null)
+                {
+                    device.ReusableFrame.Contacts.Clear();
+                    device.HasPendingFrame = false;
+                    device.PendingContacts = 0;
+                }
+            }
         }
 
         public void Dispose()
@@ -221,7 +224,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (copied == uint.MaxValue)
             {
                 size = 0;
-                if (GetRawInputData(hRawInput, RID_INPUT, IntPtr.Zero, ref size, RawInputHeaderSize) != 0 || size == 0)
+                if (GetRawInputData(hRawInput, RID_INPUT, IntPtr.Zero, ref size, RawInputHeaderSize) != 0 || size == 0 || size > int.MaxValue)
                     return;
 
                 if (size > _bufferSize)
@@ -243,7 +246,7 @@ namespace AmtPtpControlPanel.WinUI3
             if ((uint)Marshal.ReadInt32(_buffer, RawInputHeaderTypeOffset) != RIM_TYPEHID)
                 return;
 
-            if (copied < RawInputHeaderSize + 8)
+            if (!TryGetRawHidPayload(_buffer, copied, out IntPtr reports, out uint sizeHid, out uint count))
                 return;
 
             IntPtr hDevice = Marshal.ReadIntPtr(_buffer, RawInputHeaderDeviceOffset);
@@ -251,16 +254,31 @@ namespace AmtPtpControlPanel.WinUI3
             if (device == null)
                 return;
 
+            for (uint i = 0; i < count; i++)
+                ParseReport(device, reports + (int)(i * sizeHid), sizeHid);
+        }
+
+        private static bool TryGetRawHidPayload(IntPtr buffer, uint copied, out IntPtr reports, out uint sizeHid, out uint count)
+        {
+            reports = IntPtr.Zero;
+            sizeHid = 0;
+            count = 0;
+
+            uint payloadOffset = RawInputHeaderSize + 8;
+            if (copied < payloadOffset)
+                return false;
+
             // RAWHID follows the header: dwSizeHid, dwCount, then dwCount reports.
-            int sizeHid = Marshal.ReadInt32(_buffer, (int)RawInputHeaderSize);
-            int count = Marshal.ReadInt32(_buffer, (int)RawInputHeaderSize + 4);
-            if (sizeHid <= 0 || count <= 0)
-                return;
+            uint rawSizeHid = (uint)Marshal.ReadInt32(buffer, (int)RawInputHeaderSize);
+            uint rawCount = (uint)Marshal.ReadInt32(buffer, (int)RawInputHeaderSize + 4);
+            ulong remaining = copied - payloadOffset;
+            if (rawSizeHid == 0 || rawCount == 0 || (ulong)rawCount * rawSizeHid > remaining)
+                return false;
 
-            IntPtr reports = _buffer + (int)RawInputHeaderSize + 8;
-
-            for (int i = 0; i < count; i++)
-                ParseReport(device, reports + i * sizeHid, (uint)sizeHid);
+            reports = buffer + (int)payloadOffset;
+            sizeHid = rawSizeHid;
+            count = rawCount;
+            return true;
         }
 
         private void ParseReport(DeviceInfo device, IntPtr report, uint length)
@@ -337,23 +355,23 @@ namespace AmtPtpControlPanel.WinUI3
 
             // In hybrid reporting the first report of a frame carries the total contact
             // count and the following ones carry 0, with the rest of the contacts.
-            if (contactCount > 0 || !_hasPendingFrame)
+            if (contactCount > 0 || !device.HasPendingFrame)
             {
-                _reusableFrame.SurfaceWidthMm = device.SurfaceWidthMm;
-                _reusableFrame.SurfaceHeightMm = device.SurfaceHeightMm;
-                _reusableFrame.ButtonDown = buttonDown;
-                _reusableFrame.Contacts.Clear();
-                _hasPendingFrame = true;
-                _pendingContacts = (int)contactCount;
+                device.ReusableFrame.SurfaceWidthMm = device.SurfaceWidthMm;
+                device.ReusableFrame.SurfaceHeightMm = device.SurfaceHeightMm;
+                device.ReusableFrame.ButtonDown = buttonDown;
+                device.ReusableFrame.Contacts.Clear();
+                device.HasPendingFrame = true;
+                device.PendingContacts = (int)contactCount;
             }
 
-            TouchFrame frame = _reusableFrame;
+            TouchFrame frame = device.ReusableFrame;
 
             for (int i = 0; i < slots.Length; i++)
             {
-                if (_pendingContacts <= 0)
+                if (device.PendingContacts <= 0)
                     break;
-                _pendingContacts--;
+                device.PendingContacts--;
 
                 ref readonly ContactSlot slot = ref slots[i];
                 TouchContact c = new TouchContact
@@ -381,9 +399,9 @@ namespace AmtPtpControlPanel.WinUI3
                 frame.Contacts.Add(c);
             }
 
-            if (_pendingContacts <= 0)
+            if (device.PendingContacts <= 0)
             {
-                _hasPendingFrame = false;
+                device.HasPendingFrame = false;
                 FrameReceived?.Invoke(frame);
             }
         }
@@ -639,6 +657,9 @@ namespace AmtPtpControlPanel.WinUI3
             public DataMapping[] DataMap = Array.Empty<DataMapping>();
             public HIDP_DATA[] DataBuffer = Array.Empty<HIDP_DATA>();
             public ContactSlot[] Slots = Array.Empty<ContactSlot>();
+            public TouchFrame ReusableFrame = new TouchFrame { Contacts = new List<TouchContact>(16) };
+            public bool HasPendingFrame;
+            public int PendingContacts;
             public Axis X;
             public Axis Y;
             public bool HasPressure;
