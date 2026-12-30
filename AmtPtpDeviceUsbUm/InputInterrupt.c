@@ -452,6 +452,109 @@ AmtPtpMt2ContactBox(
 	*Width = (USHORT)(w ? w : 1);        // never zero while touching (spec)
 	*Height = (USHORT)(h ? h : 1);
 }
+static TFD_U64
+AmtPtpGetMonotonicMs(VOID)
+{
+	LARGE_INTEGER counter, frequency;
+	if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart >= 1000) {
+		QueryPerformanceCounter(&counter);
+		return (TFD_U64)(counter.QuadPart / (frequency.QuadPart / 1000));
+	}
+	return (TFD_U64)GetTickCount64();
+}
+
+static VOID
+AmtPtpEmitButtonUpReport(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ USHORT ScanTime
+)
+{
+	NTSTATUS status;
+	WDFREQUEST request;
+	WDFMEMORY requestMemory;
+	PTP_REPORT_MT2 ptpReport;
+
+	status = WdfIoQueueRetrieveNextRequest(DeviceContext->InputQueue, &request);
+	if (!NT_SUCCESS(status)) {
+		return;
+	}
+
+	RtlZeroMemory(&ptpReport, sizeof(ptpReport));
+	ptpReport.ReportID = REPORTID_MULTITOUCH;
+	ptpReport.ScanTime = ScanTime;
+	ptpReport.ContactCount = 0;
+	ptpReport.IsButtonClicked = 0;
+
+	status = WdfRequestRetrieveOutputMemory(request, &requestMemory);
+	if (!NT_SUCCESS(status)) {
+		WdfRequestComplete(request, status);
+		return;
+	}
+
+	status = WdfMemoryCopyFromBuffer(requestMemory, 0, (PVOID)&ptpReport, sizeof(PTP_REPORT_MT2));
+	if (!NT_SUCCESS(status)) {
+		WdfRequestComplete(request, status);
+		return;
+	}
+
+	WdfRequestSetInformation(request, sizeof(PTP_REPORT_MT2));
+	WdfRequestComplete(request, status);
+}
+
+VOID
+AmtPtpThreeFingerDragTimerCallback(
+	_In_ WDFTIMER Timer
+)
+{
+	WDFDEVICE device;
+	PDEVICE_CONTEXT deviceContext;
+	TFD_ACTION action;
+	TFD_U16 scanTime = 0;
+	TFD_BOOL emitButtonUp = TFD_FALSE;
+	TFD_U64 nowMs;
+
+	device = WdfTimerGetParentObject(Timer);
+	deviceContext = DeviceGetContext(device);
+	nowMs = AmtPtpGetMonotonicMs();
+
+	WdfWaitLockAcquire(deviceContext->ThreeFingerDragLock, NULL);
+	emitButtonUp = TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
+	WdfWaitLockRelease(deviceContext->ThreeFingerDragLock);
+
+	if (action.TimerAction == TFD_TIMER_START) {
+		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
+	}
+	if (emitButtonUp) {
+		AmtPtpEmitButtonUpReport(deviceContext, scanTime);
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpResetThreeFingerDrag(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	TFD_BOOL needButtonUp = TFD_FALSE;
+	TFD_U16 scanTime = 0;
+
+	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragLock == NULL) {
+		return;
+	}
+
+	if (DeviceContext->ThreeFingerDragTimer != NULL) {
+		WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+	}
+
+	WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+	needButtonUp = TfdReset(&DeviceContext->ThreeFingerDragState, &scanTime);
+	WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+
+	if (needButtonUp) {
+		AmtPtpEmitButtonUpReport(DeviceContext, scanTime);
+	}
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpServiceTouchInputInterruptType5(
@@ -535,6 +638,10 @@ AmtPtpServiceTouchInputInterruptType5(
 		DeviceContext->IgnoreNearFingers = ReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
 		DeviceContext->PalmRejection = ReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
 		DeviceContext->InvertMovement = ReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+		DeviceContext->ThreeFingerDrag = ReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+		DeviceContext->ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+			ReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
+		);
 	}
 
 	if (DeviceContext->ButtonDisabled)
@@ -714,7 +821,64 @@ AmtPtpServiceTouchInputInterruptType5(
 		}
 	}
 
+	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
 	DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+
+	// Run shared three-finger drag state machine.
+	if (DeviceContext->IsSurfaceReportOn) {
+		TFD_CONFIG tfdConfig;
+		TFD_INPUT_FRAME tfdInput;
+		TFD_ACTION tfdAction;
+		UCHAR c;
+
+		tfdConfig.Enabled = DeviceContext->ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.ReleaseDelayMs = DeviceContext->ThreeFingerDragReleaseDelayMs;
+		tfdConfig.MaxX = (TFD_U16)(DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min);
+		tfdConfig.MaxY = (TFD_U16)(DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min);
+
+		RtlZeroMemory(&tfdInput, sizeof(tfdInput));
+		tfdInput.NowMs = AmtPtpGetMonotonicMs();
+		tfdInput.ScanTime = PtpReport.ScanTime;
+		tfdInput.PhysicalButton = PtpReport.IsButtonClicked;
+		tfdInput.ContactCount = PtpReport.ContactCount;
+		for (c = 0; c < PtpReport.ContactCount && c < PTP_MAX_CONTACT_POINTS; c++) {
+			tfdInput.Contacts[c].ContactId = PtpReport.Contacts[c].ContactID;
+			tfdInput.Contacts[c].X = PtpReport.Contacts[c].X;
+			tfdInput.Contacts[c].Y = PtpReport.Contacts[c].Y;
+			tfdInput.Contacts[c].Width = PtpReport.Contacts[c].Width;
+			tfdInput.Contacts[c].Height = PtpReport.Contacts[c].Height;
+			tfdInput.Contacts[c].Pressure = PtpReport.Contacts[c].Pressure;
+			tfdInput.Contacts[c].TipSwitch = PtpReport.Contacts[c].TipSwitch;
+			tfdInput.Contacts[c].Confidence = PtpReport.Contacts[c].Confidence;
+		}
+
+		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+		TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+
+		if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+		} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+			WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+		}
+
+		if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+			RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
+			PtpReport.ContactCount = tfdAction.Report.ContactCount;
+			PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+			PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
+			if (tfdAction.Report.ContactCount == 1) {
+				PtpReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
+				PtpReport.Contacts[0].TipSwitch = tfdAction.Report.Contact.TipSwitch;
+				PtpReport.Contacts[0].Confidence = tfdAction.Report.Contact.Confidence;
+				PtpReport.Contacts[0].X = tfdAction.Report.Contact.X;
+				PtpReport.Contacts[0].Y = tfdAction.Report.Contact.Y;
+				PtpReport.Contacts[0].Width = tfdAction.Report.Contact.Width;
+				PtpReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
+				PtpReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
+			}
+		}
+	}
 
 	// Write output
 	Status = WdfMemoryCopyFromBuffer(

@@ -215,6 +215,104 @@ AmtPtpMt2ContactBox(
 	*Width = (USHORT)(w ? w : 1);        // never zero while touching (spec)
 	*Height = (USHORT)(h ? h : 1);
 }
+static VOID
+PtpFilterEmitButtonUpReport(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ USHORT ScanTime
+)
+{
+	NTSTATUS status;
+	WDFREQUEST ptpRequest;
+	WDFMEMORY ptpRequestMemory;
+	PTP_REPORT ptpOutputReport;
+
+	status = WdfIoQueueRetrieveNextRequest(DeviceContext->HidReadQueue, &ptpRequest);
+	if (!NT_SUCCESS(status)) {
+		return;
+	}
+
+	RtlZeroMemory(&ptpOutputReport, sizeof(ptpOutputReport));
+	ptpOutputReport.ReportID = REPORTID_MULTITOUCH;
+	ptpOutputReport.ScanTime = ScanTime;
+	ptpOutputReport.ContactCount = 0;
+	ptpOutputReport.IsButtonClicked = 0;
+
+	status = WdfRequestRetrieveOutputMemory(ptpRequest, &ptpRequestMemory);
+	if (!NT_SUCCESS(status)) {
+		WdfRequestComplete(ptpRequest, status);
+		return;
+	}
+
+	status = WdfMemoryCopyFromBuffer(ptpRequestMemory, 0, (PVOID)&ptpOutputReport, sizeof(PTP_REPORT));
+	if (!NT_SUCCESS(status)) {
+		WdfRequestComplete(ptpRequest, status);
+		return;
+	}
+
+	WdfRequestSetInformation(ptpRequest, sizeof(PTP_REPORT));
+	WdfRequestComplete(ptpRequest, status);
+}
+
+VOID
+PtpFilterThreeFingerDragTimerCallback(
+	_In_ WDFTIMER Timer
+)
+{
+	WDFDEVICE device;
+	PDEVICE_CONTEXT deviceContext;
+	TFD_ACTION action;
+	TFD_U16 scanTime = 0;
+	TFD_BOOL emitButtonUp = TFD_FALSE;
+	TFD_U64 nowMs;
+
+	device = WdfTimerGetParentObject(Timer);
+	deviceContext = PtpFilterGetContext(device);
+	nowMs = KeQueryInterruptTime() / 10000ULL;
+
+	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
+	emitButtonUp = TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
+	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+
+	if (action.TimerAction == TFD_TIMER_START) {
+		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
+	}
+	if (emitButtonUp) {
+		PtpFilterEmitButtonUpReport(deviceContext, scanTime);
+	}
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+PtpFilterResetThreeFingerDrag(
+	_In_ WDFDEVICE Device
+)
+{
+	PDEVICE_CONTEXT deviceContext;
+	TFD_BOOL needButtonUp = TFD_FALSE;
+	TFD_U16 scanTime = 0;
+
+	if (Device == NULL) {
+		return;
+	}
+
+	deviceContext = PtpFilterGetContext(Device);
+	if (deviceContext->ThreeFingerDragLock == NULL) {
+		return;
+	}
+
+	if (deviceContext->ThreeFingerDragTimer != NULL) {
+		WdfTimerStop(deviceContext->ThreeFingerDragTimer, FALSE);
+	}
+
+	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
+	needButtonUp = TfdReset(&deviceContext->ThreeFingerDragState, &scanTime);
+	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+
+	if (needButtonUp) {
+		PtpFilterEmitButtonUpReport(deviceContext, scanTime);
+	}
+}
+
 static
 VOID
 PtpFilterInputParseMT2Report(
@@ -252,6 +350,7 @@ PtpFilterInputParseMT2Report(
 		(BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) % sizeof(TRACKPAD_FINGER_TYPE5) != 0)
 	{
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Malformed input received. Length = %llu. Attempt to reconfigure the device.", BufferLength);
+		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 		return;
 	}
@@ -419,7 +518,64 @@ PtpFilterInputParseMT2Report(
 #undef UINT32_SET_MSB
 	}
 	
+	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
 	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
+
+	// Run shared three-finger drag state machine (dispatch-safe, no allocations).
+	{
+		TFD_CONFIG tfdConfig;
+		TFD_INPUT_FRAME tfdInput;
+		TFD_ACTION tfdAction;
+		UCHAR c;
+
+		tfdConfig.Enabled = driverContext->ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.ReleaseDelayMs = driverContext->ThreeFingerDragReleaseDelayMs;
+		tfdConfig.MaxX = (TFD_U16)(DeviceContext->X.max - DeviceContext->X.min);
+		tfdConfig.MaxY = (TFD_U16)(DeviceContext->Y.max - DeviceContext->Y.min);
+
+		RtlZeroMemory(&tfdInput, sizeof(tfdInput));
+		tfdInput.NowMs = KeQueryInterruptTime() / 10000ULL;
+		tfdInput.ScanTime = ptpOutputReport.ScanTime;
+		tfdInput.PhysicalButton = ptpOutputReport.IsButtonClicked;
+		tfdInput.ContactCount = ptpOutputReport.ContactCount;
+		for (c = 0; c < ptpOutputReport.ContactCount && c < PTP_MAX_CONTACT_POINTS; c++) {
+			tfdInput.Contacts[c].ContactId = ptpOutputReport.Contacts[c].ContactID;
+			tfdInput.Contacts[c].X = ptpOutputReport.Contacts[c].X;
+			tfdInput.Contacts[c].Y = ptpOutputReport.Contacts[c].Y;
+			tfdInput.Contacts[c].Width = ptpOutputReport.Contacts[c].Width;
+			tfdInput.Contacts[c].Height = ptpOutputReport.Contacts[c].Height;
+			tfdInput.Contacts[c].Pressure = ptpOutputReport.Contacts[c].Pressure;
+			tfdInput.Contacts[c].TipSwitch = ptpOutputReport.Contacts[c].TipSwitch;
+			tfdInput.Contacts[c].Confidence = ptpOutputReport.Contacts[c].Confidence;
+		}
+
+		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+		TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+
+		if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+		} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+			WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+		}
+
+		if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+			RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
+			ptpOutputReport.ContactCount = tfdAction.Report.ContactCount;
+			ptpOutputReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+			ptpOutputReport.MechanicalForce = tfdAction.Report.MechanicalForce;
+			if (tfdAction.Report.ContactCount == 1) {
+				ptpOutputReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
+				ptpOutputReport.Contacts[0].TipSwitch = tfdAction.Report.Contact.TipSwitch;
+				ptpOutputReport.Contacts[0].Confidence = tfdAction.Report.Contact.Confidence;
+				ptpOutputReport.Contacts[0].X = tfdAction.Report.Contact.X;
+				ptpOutputReport.Contacts[0].Y = tfdAction.Report.Contact.Y;
+				ptpOutputReport.Contacts[0].Width = tfdAction.Report.Contact.Width;
+				ptpOutputReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
+				ptpOutputReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
+			}
+		}
+	}
 
 	status = WdfRequestRetrieveOutputMemory(ptpRequest, &ptpRequestMemory);
 	if (!NT_SUCCESS(status))
@@ -465,6 +621,7 @@ PtpFilterInputParseReport(
 		{
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 				"%!FUNC! Mouse Packet - Setting Wellspring mode");
+			PtpFilterResetThreeFingerDrag(DeviceContext->Device);
 			WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 		}
 		break;

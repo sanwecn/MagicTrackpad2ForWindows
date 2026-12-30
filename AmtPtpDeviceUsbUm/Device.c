@@ -79,6 +79,33 @@ AmtPtpCreateDevice(
 	//
 	deviceContext = DeviceGetContext(device);
 
+	// Initialize three-finger drag state machine, lock, and release timer
+	TfdInit(&deviceContext->ThreeFingerDragState);
+	{
+		WDF_OBJECT_ATTRIBUTES tfdAttributes;
+		WDF_TIMER_CONFIG timerConfig;
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->ThreeFingerDragLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (ThreeFingerDrag) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_TIMER_CONFIG_INIT(&timerConfig, AmtPtpThreeFingerDragTimerCallback);
+		timerConfig.AutomaticSerialization = FALSE;
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfTimerCreate(&timerConfig, &tfdAttributes, &deviceContext->ThreeFingerDragTimer);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfTimerCreate (ThreeFingerDrag) failed with Status code %!STATUS!", status);
+			return status;
+		}
+	}
+
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
 	// that you don't get the popup in usermode 
@@ -900,6 +927,10 @@ AmtPtpEvtDeviceD0Exit(
 		WdfIoTargetCancelSentIo
 	);
 
+	// Release any active three-finger drag so the left button never sticks down
+	// across sleep or USB unplug.
+	AmtPtpResetThreeFingerDrag(pDeviceContext);
+
 	// Cancel Wellspring mode.
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
@@ -1056,6 +1087,8 @@ AmtPtpEmergResetDevice(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,
 		"%!FUNC! Entry");
+
+	AmtPtpResetThreeFingerDrag(DeviceContext);
 
 	status = AmtPtpSetWellspringMode(
 		DeviceContext, 

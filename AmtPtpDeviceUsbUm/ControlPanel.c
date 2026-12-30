@@ -340,6 +340,9 @@ AmtPtpControlPanelPipeThread(
 
             if (NT_SUCCESS(st)) {
                 devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                if (ReadSettingValue(L"ThreeFingerDrag", 0) == 0) {
+                    AmtPtpResetThreeFingerDrag(devCtx);
+                }
             }
 
             response[0] = NT_SUCCESS(st)

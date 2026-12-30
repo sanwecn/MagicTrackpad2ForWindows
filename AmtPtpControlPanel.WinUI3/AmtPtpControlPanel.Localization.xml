@@ -24,6 +24,9 @@
     <String id="ctlIgnoreButtonFinger">Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)</String>
     <String id="ctlPalmRejection">Palm Rejection</String>
     <String id="ctlInvertMovement">Invert up/down and left/right (for upside-down use)</String>
+    <String id="ctlThreeFingerDrag">Enable three-finger dragging</String>
+    <String id="ctlThreeFingerDragDelay">Release delay after lifting fingers</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (allows repositioning fingers for long drags)</String>
     <String id="ctlAllowNonAdminAccess">ADVANCED: Let non-admin apps communicate with the drivers</String>
     <String id="Section.Battery">Battery</String>
     <String id="ctlBatteryUpdate">Update Battery</String>
@@ -39,6 +42,7 @@
     <String id="Message.NoDevice">No Magic Trackpad 2 connected via USB or Bluetooth found.</String>
     <String id="Message.PressureInvalid">Pressure must be greater than or equal to 0.</String>
     <String id="Message.SizeInvalid">Size must be greater than or equal to 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Release delay must be between 0 and 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
     <String id="Battery.LastUpdated">Battery ({0}) --- LAST UPDATED: {1}</String>
     <String id="Section.LiveView">Live view</String>
@@ -80,6 +84,9 @@
     <String id="ctlIgnoreButtonFinger">Ignora l'input del dito usato per fare clic sul pulsante Force Touch (utile per il trascinamento, ad esempio se usi il pollice per fare clic sul pulsante e l'indice per muovere il puntatore)</String>
     <String id="ctlPalmRejection">Rifiuto del palmo</String>
     <String id="ctlInvertMovement">Inverti su/giù e sinistra/destra (per uso capovolto)</String>
+    <String id="ctlThreeFingerDrag">Abilita trascinamento con tre dita</String>
+    <String id="ctlThreeFingerDragDelay">Ritardo di rilascio dopo il sollevamento delle dita</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (consente di riposizionare le dita per trascinamenti lunghi)</String>
     <String id="ctlAllowNonAdminAccess">AVANZATO: Consenti alle app non amministratore di comunicare con i driver</String>
     <String id="Section.Battery">Batteria</String>
     <String id="ctlBatteryUpdate">Aggiorna batteria</String>
@@ -95,6 +102,7 @@
     <String id="Message.NoDevice">Nessun Magic Trackpad 2 connesso via USB o Bluetooth trovato.</String>
     <String id="Message.PressureInvalid">La pressione deve essere maggiore o uguale a 0.</String>
     <String id="Message.SizeInvalid">La dimensione deve essere maggiore o uguale a 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Il ritardo di rilascio deve essere compreso tra 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
     <String id="Battery.LastUpdated">Batteria ({0}) --- ULTIMO AGGIORNAMENTO: {1}</String>
     <String id="Section.LiveView">Vista in tempo reale</String>
@@ -136,6 +144,9 @@
     <String id="ctlIgnoreButtonFinger">Ignorar la entrada del dedo usado para hacer clic en el botón Force Touch (útil para arrastrar si, por ejemplo, usas el pulgar para hacer clic y el índice para mover el puntero)</String>
     <String id="ctlPalmRejection">Rechazo de palma</String>
     <String id="ctlInvertMovement">Invertir arriba/abajo e izquierda/derecha (para uso boca abajo)</String>
+    <String id="ctlThreeFingerDrag">Habilitar arrastre con tres dedos</String>
+    <String id="ctlThreeFingerDragDelay">Retardo de liberación al levantar los dedos</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permite reposicionar los dedos en arrastres largos)</String>
     <String id="ctlAllowNonAdminAccess">AVANZADO: Permitir que aplicaciones no administrador se comuniquen con los controladores</String>
     <String id="Section.Battery">Batería</String>
     <String id="ctlBatteryUpdate">Actualizar batería</String>
@@ -151,6 +162,7 @@
     <String id="Message.NoDevice">No se encontró ningún Magic Trackpad 2 conectado por USB o Bluetooth.</String>
     <String id="Message.PressureInvalid">La presión debe ser mayor o igual que 0.</String>
     <String id="Message.SizeInvalid">El tamaño debe ser mayor o igual que 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">El retardo de liberación debe estar entre 0 y 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
     <String id="Battery.LastUpdated">Batería ({0}) --- ÚLTIMA ACTUALIZACIÓN: {1}</String>
     <String id="Section.LiveView">Vista en vivo</String>
@@ -192,6 +204,9 @@
     <String id="ctlIgnoreButtonFinger">Ignorer l'entrée du doigt utilisé pour cliquer sur le bouton Force Touch (utile pour le glisser-déposer si, par exemple, vous utilisez le pouce pour cliquer et l'index pour déplacer le pointeur)</String>
     <String id="ctlPalmRejection">Rejet de la paume</String>
     <String id="ctlInvertMovement">Inverser haut/bas et gauche/droite (pour une utilisation à l'envers)</String>
+    <String id="ctlThreeFingerDrag">Activer le glisser-déposer à trois doigts</String>
+    <String id="ctlThreeFingerDragDelay">Délai de relâchement après avoir levé les doigts</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permet de repositionner les doigts pour les longs glissements)</String>
     <String id="ctlAllowNonAdminAccess">AVANCÉ : Autoriser les applications non administrateur à communiquer avec les pilotes</String>
     <String id="Section.Battery">Batterie</String>
     <String id="ctlBatteryUpdate">Mettre à jour la batterie</String>
@@ -207,6 +222,7 @@
     <String id="Message.NoDevice">Aucun Magic Trackpad 2 connecté par USB ou Bluetooth n'a été trouvé.</String>
     <String id="Message.PressureInvalid">La pression doit être supérieure ou égale à 0.</String>
     <String id="Message.SizeInvalid">La taille doit être supérieure ou égale à 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Le délai de relâchement doit être compris entre 0 et 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- DERNIÈRE MISE À JOUR : {1}</String>
     <String id="Section.LiveView">Vue en direct</String>
@@ -248,6 +264,9 @@
     <String id="ctlIgnoreButtonFinger">Eingabe des Fingers ignorieren, der zum Klicken der Force-Touch-Taste verwendet wird (nützlich zum Ziehen, wenn Sie z. B. den Daumen zum Klicken und den Zeigefinger zum Bewegen des Zeigers verwenden)</String>
     <String id="ctlPalmRejection">Handballenerkennung</String>
     <String id="ctlInvertMovement">Oben/unten und links/rechts umkehren (für überkopf Verwendung)</String>
+    <String id="ctlThreeFingerDrag">Ziehen mit drei Fingern aktivieren</String>
+    <String id="ctlThreeFingerDragDelay">Freigabeverzögerung nach dem Anheben der Finger</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (ermöglicht das Umsetzen der Finger bei langem Ziehen)</String>
     <String id="ctlAllowNonAdminAccess">ERWEITERT: Nicht-Administrator-Apps die Kommunikation mit den Treibern erlauben</String>
     <String id="Section.Battery">Batterie</String>
     <String id="ctlBatteryUpdate">Batterie aktualisieren</String>
@@ -263,6 +282,7 @@
     <String id="Message.NoDevice">Kein Magic Trackpad 2 über USB oder Bluetooth gefunden.</String>
     <String id="Message.PressureInvalid">Der Druck muss größer oder gleich 0 sein.</String>
     <String id="Message.SizeInvalid">Die Größe muss größer oder gleich 0 sein.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Die Freigabeverzögerung muss zwischen 0 und 5000 ms liegen.</String>
     <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- LETZTES UPDATE: {1}</String>
     <String id="Section.LiveView">Live-Ansicht</String>
@@ -304,6 +324,9 @@
     <String id="ctlIgnoreButtonFinger">Ignorar a entrada do dedo usado para clicar no botão Force Touch (útil para arrastar se, por exemplo, você usa o polegar para clicar e o indicador para mover o ponteiro)</String>
     <String id="ctlPalmRejection">Rejeição de palma</String>
     <String id="ctlInvertMovement">Inverter cima/baixo e esquerda/direita (para uso de cabeça para baixo)</String>
+    <String id="ctlThreeFingerDrag">Ativar arrastar com três dedos</String>
+    <String id="ctlThreeFingerDragDelay">Atraso de liberação após levantar os dedos</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permite reposicionar os dedos em arrastos longos)</String>
     <String id="ctlAllowNonAdminAccess">AVANÇADO: Permitir que aplicativos não administradores se comuniquem com os drivers</String>
     <String id="Section.Battery">Bateria</String>
     <String id="ctlBatteryUpdate">Atualizar bateria</String>
@@ -319,6 +342,7 @@
     <String id="Message.NoDevice">Nenhum Magic Trackpad 2 conectado via USB ou Bluetooth foi encontrado.</String>
     <String id="Message.PressureInvalid">A pressão deve ser maior ou igual a 0.</String>
     <String id="Message.SizeInvalid">O tamanho deve ser maior ou igual a 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">O atraso de liberação deve estar entre 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
     <String id="Battery.LastUpdated">Bateria ({0}) --- ÚLTIMA ATUALIZAÇÃO: {1}</String>
     <String id="Section.LiveView">Visualização ao vivo</String>
@@ -360,6 +384,9 @@
     <String id="ctlIgnoreButtonFinger">Игнорировать ввод от пальца, которым нажимается кнопка Force Touch (удобно для перетаскивания, если, например, вы нажимаете большим пальцем, а указательным перемещаете указатель)</String>
     <String id="ctlPalmRejection">Отклонение ладони</String>
     <String id="ctlInvertMovement">Инвертировать вверх/вниз и влево/вправо (для перевёрнутого использования)</String>
+    <String id="ctlThreeFingerDrag">Включить перетаскивание тремя пальцами</String>
+    <String id="ctlThreeFingerDragDelay">Задержка отпускания после поднятия пальцев</String>
+    <String id="ctlThreeFingerDragDelayUnit">мс (позволяет переставлять пальцы при длинном перетаскивании)</String>
     <String id="ctlAllowNonAdminAccess">РАСШИРЕННО: Разрешить приложениям без прав администратора общаться с драйверами</String>
     <String id="Section.Battery">Батарея</String>
     <String id="ctlBatteryUpdate">Обновить батарею</String>
@@ -375,6 +402,7 @@
     <String id="Message.NoDevice">Magic Trackpad 2 не найден через USB или Bluetooth.</String>
     <String id="Message.PressureInvalid">Давление должно быть больше или равно 0.</String>
     <String id="Message.SizeInvalid">Размер должен быть больше или равен 0.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Задержка отпускания должна быть от 0 до 5000 мс.</String>
     <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
     <String id="Battery.LastUpdated">Батарея ({0}) --- ПОСЛЕДНЕЕ ОБНОВЛЕНИЕ: {1}</String>
     <String id="Section.LiveView">Просмотр в реальном времени</String>
@@ -416,6 +444,9 @@
     <String id="ctlIgnoreButtonFinger">忽略用于点按 Force Touch 按钮的手指输入（例如，如果您用拇指点按按钮并用食指移动指针，这在拖拽时很有用）</String>
     <String id="ctlPalmRejection">手掌误触</String>
     <String id="ctlInvertMovement">反转上/下和左/右（用于倒置使用）</String>
+    <String id="ctlThreeFingerDrag">启用三指拖移</String>
+    <String id="ctlThreeFingerDragDelay">抬起手指后的释放延迟</String>
+    <String id="ctlThreeFingerDragDelayUnit">毫秒（允许在长距离拖移时重新放置手指）</String>
     <String id="ctlAllowNonAdminAccess">高级：允许非管理员应用与驱动程序通信</String>
     <String id="Section.Battery">电池</String>
     <String id="ctlBatteryUpdate">更新电池</String>
@@ -431,6 +462,7 @@
     <String id="Message.NoDevice">未找到通过 USB 或蓝牙连接的 Magic Trackpad 2。</String>
     <String id="Message.PressureInvalid">压力必须大于或等于 0。</String>
     <String id="Message.SizeInvalid">大小必须大于或等于 0。</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">释放延迟必须在 0 到 5000 毫秒之间。</String>
     <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
     <String id="Battery.LastUpdated">电池 ({0}) --- 上次更新：{1}</String>
     <String id="Section.LiveView">实时视图</String>
@@ -472,6 +504,9 @@
     <String id="ctlIgnoreButtonFinger">Force Touch ボタンをクリックするために使用する指の入力を無視する（たとえば親指でボタンをクリックし人差し指でポインターを動かす場合、ドラッグに便利です）</String>
     <String id="ctlPalmRejection">手のひらの拒否</String>
     <String id="ctlInvertMovement">上下と左右を反転する（逆さまにして使用する場合）</String>
+    <String id="ctlThreeFingerDrag">3本指ドラッグを有効にする</String>
+    <String id="ctlThreeFingerDragDelay">指を離した後の解除遅延</String>
+    <String id="ctlThreeFingerDragDelayUnit">ミリ秒（長いドラッグ時に指を置き直すことができます）</String>
     <String id="ctlAllowNonAdminAccess">詳細設定: 管理者以外のアプリがドライバーと通信できるようにする</String>
     <String id="Section.Battery">バッテリー</String>
     <String id="ctlBatteryUpdate">バッテリーを更新</String>
@@ -487,6 +522,7 @@
     <String id="Message.NoDevice">USB または Bluetooth で接続された Magic Trackpad 2 が見つかりません。</String>
     <String id="Message.PressureInvalid">圧力は 0 以上である必要があります。</String>
     <String id="Message.SizeInvalid">サイズは 0 以上である必要があります。</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">解除遅延は 0 ～ 5000 ミリ秒の間である必要があります。</String>
     <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
     <String id="Battery.LastUpdated">バッテリー ({0}) --- 最終更新: {1}</String>
     <String id="Section.LiveView">ライブビュー</String>
@@ -528,6 +564,9 @@
     <String id="ctlIgnoreButtonFinger">Force Touch 버튼을 클릭하는 데 사용하는 손가락 입력 무시(예: 엄지로 버튼을 클릭하고 검지로 포인터를 움직이는 경우 드래그에 유용)</String>
     <String id="ctlPalmRejection">손바닥 거부</String>
     <String id="ctlInvertMovement">위/아래 및 왼쪽/오른쪽 반전(거꾸로 사용 시)</String>
+    <String id="ctlThreeFingerDrag">세 손가락으로 드래그 활성화</String>
+    <String id="ctlThreeFingerDragDelay">손가락을 뗀 후 해제 지연 시간</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (긴 드래그 시 손가락을 다시 놓을 수 있음)</String>
     <String id="ctlAllowNonAdminAccess">고급: 관리자가 아닌 앱이 드라이버와 통신하도록 허용</String>
     <String id="Section.Battery">배터리</String>
     <String id="ctlBatteryUpdate">배터리 업데이트</String>
@@ -543,6 +582,7 @@
     <String id="Message.NoDevice">USB 또는 Bluetooth로 연결된 Magic Trackpad 2를 찾을 수 없습니다.</String>
     <String id="Message.PressureInvalid">압력은 0보다 크거나 같아야 합니다.</String>
     <String id="Message.SizeInvalid">크기는 0보다 크거나 같아야 합니다.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">해제 지연 시간은 0에서 5000 ms 사이여야 합니다.</String>
     <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
     <String id="Battery.LastUpdated">배터리 ({0}) --- 마지막 업데이트: {1}</String>
     <String id="Section.LiveView">실시간 보기</String>

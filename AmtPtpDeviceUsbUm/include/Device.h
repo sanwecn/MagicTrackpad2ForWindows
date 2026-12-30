@@ -1,5 +1,7 @@
 // Device.h: Device definitions
 
+#include "../../common/ThreeFingerDrag.h"
+
 EXTERN_C_START
 
 typedef struct _PTP_REPORT_AUX {
@@ -42,6 +44,13 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IgnoreNearFingers;
 	BOOL                        PalmRejection;
 	BOOL                        InvertMovement;
+	BOOL                        ThreeFingerDrag;
+	ULONG                       ThreeFingerDragReleaseDelayMs;
+
+	// Three-finger drag state machine
+	TFD_STATE                   ThreeFingerDragState;
+	WDFWAITLOCK                 ThreeFingerDragLock;
+	WDFTIMER                    ThreeFingerDragTimer;
 
 	//
 	// Battery-level named-pipe server
@@ -179,6 +188,14 @@ AmtPtpServiceTouchInputInterruptType5(
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpEmergResetDevice(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpResetThreeFingerDrag(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
 

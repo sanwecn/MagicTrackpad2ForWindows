@@ -253,6 +253,9 @@ namespace AmtPtpControlPanel.WinUI3
             IgnoreButtonFingerText.Text = T("ctlIgnoreButtonFinger", "Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)");
             PalmRejection.Content = T("ctlPalmRejection", "Palm Rejection");
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
+            ThreeFingerDragText.Text = T("ctlThreeFingerDrag", "Enable three-finger dragging");
+            ThreeFingerDragDelayText.Text = T("ctlThreeFingerDragDelay", "Release delay after lifting fingers");
+            ThreeFingerDragDelayUnitText.Text = T("ctlThreeFingerDragDelayUnit", "ms (allows repositioning fingers for long drags)");
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
 
@@ -326,6 +329,9 @@ namespace AmtPtpControlPanel.WinUI3
             IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
             PalmRejection.IsChecked = s.PalmRejection != 0;
             InvertMovement.IsChecked = s.InvertMovement != 0;
+            ThreeFingerDrag.IsChecked = s.ThreeFingerDrag != 0;
+            ThreeFingerDragDelayValue.Value = Math.Clamp(s.ThreeFingerDragReleaseDelayMs, 0, 5000);
+            ThreeFingerDragDelayValue.IsEnabled = s.ThreeFingerDrag != 0;
             AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
 
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
@@ -481,6 +487,11 @@ namespace AmtPtpControlPanel.WinUI3
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
         }
 
+        private void ThreeFingerDrag_Changed(object sender, RoutedEventArgs e)
+        {
+            ThreeFingerDragDelayValue.IsEnabled = ThreeFingerDrag.IsChecked == true;
+        }
+
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
             ApplyButton.IsEnabled = false;
@@ -627,6 +638,16 @@ namespace AmtPtpControlPanel.WinUI3
             s.IgnoreNearFingers = IgnoreNearFingers.IsChecked == true ? 1 : 0;
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
+            s.ThreeFingerDrag = ThreeFingerDrag.IsChecked == true ? 1 : 0;
+            if (!TryReadInt(ThreeFingerDragDelayValue, out s.ThreeFingerDragReleaseDelayMs) ||
+                s.ThreeFingerDragReleaseDelayMs < 0 ||
+                s.ThreeFingerDragReleaseDelayMs > 5000)
+            {
+                await ShowErrorAsync(
+                    T("Message.Error", "Error"),
+                    T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."));
+                return false;
+            }
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
             try
