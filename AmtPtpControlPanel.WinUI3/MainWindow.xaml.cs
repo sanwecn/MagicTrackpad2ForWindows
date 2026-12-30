@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
 using Microsoft.UI;
@@ -53,20 +53,24 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             // Use the Magic Trackpad icon for the window (Alt+Tab, Task View,
-            // taskbar) instead of the default generated WinUI icon. The .ico is
-            // embedded so it also works in single-file deployments.
+            // taskbar) instead of the default generated WinUI icon. Load it
+            // directly from the executable's embedded Win32 icon resource so we
+            // never write to %TEMP% from an elevated process.
             try
             {
-                string iconPath = Path.Combine(Path.GetTempPath(), "AmtPtpControlPanel.WinUI3.Icon1.ico");
-                using (Stream? stream = typeof(MainWindow).Assembly.GetManifestResourceStream("AmtPtpControlPanel.WinUI3.Icon1.ico"))
+                IntPtr hModule = GetModuleHandleW(null);
+                if (hModule != IntPtr.Zero)
                 {
-                    if (stream != null)
+                    IntPtr hIcon = LoadImageW(
+                        hModule,
+                        IDI_APPLICATION,
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE | LR_SHARED);
+                    if (hIcon != IntPtr.Zero)
                     {
-                        using (FileStream file = File.Create(iconPath))
-                        {
-                            stream.CopyTo(file);
-                        }
-                        AppWindow.SetIcon(iconPath);
+                        AppWindow.SetIcon(Win32Interop.GetIconIdFromIcon(hIcon));
                     }
                 }
             }
@@ -1109,5 +1113,22 @@ namespace AmtPtpControlPanel.WinUI3
 
             await dialog.ShowAsync();
         }
+
+        private const uint IMAGE_ICON = 1;
+        private const uint LR_DEFAULTSIZE = 0x00000040;
+        private const uint LR_SHARED = 0x00008000;
+        private static readonly IntPtr IDI_APPLICATION = new IntPtr(32512);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr LoadImageW(
+            IntPtr hInst,
+            IntPtr lpszName,
+            uint uType,
+            int cxDesired,
+            int cyDesired,
+            uint fuLoad);
     }
 }
