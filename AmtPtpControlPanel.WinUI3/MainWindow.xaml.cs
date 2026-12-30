@@ -16,6 +16,9 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _isWindowVisible = true;
+        private bool _liveViewRunning;
+        private bool _windowClosed;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -71,9 +74,10 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            VisibilityChanged += (s, e) => UpdateLiveViewActiveState();
+            VisibilityChanged += MainWindow_VisibilityChanged;
+            Activated += MainWindow_Activated;
             AppWindow.Changed += AppWindow_Changed;
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += MainWindow_Closed;
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -276,11 +280,10 @@ namespace AmtPtpControlPanel.WinUI3
             PadColorBlack.Content = T("LiveView.PadBlack", "Black");
             ShowHoverCheckBox.Content = T("LiveView.ShowHover", "Show fingers hovering over the surface");
             ShowDetailsCheckBox.Content = T("LiveView.ShowDetails", "Show touch details");
-            LiveViewStopWarning.Message = string.Format(
+            LiveViewStopWarning.Text = string.Format(
                 T("LiveView.StopWarning", "Fingers may look stuck as they lift, because \"{0}\" is not set to \"{1}\"."),
                 T("groupBox3", "When you lift your finger from the trackpad"),
                 T("ctlStopDoNothing", "Do nothing"));
-            LiveViewChangeSettingButton.Content = T("LiveView.ChangeSetting", "Change setting");
             LiveView.ApplyLocalization();
 
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
@@ -357,50 +360,64 @@ namespace AmtPtpControlPanel.WinUI3
         // still while it lifts, so the live view shows it stuck in place for a moment.
         private void UpdateLiveViewStopWarning(bool pointerStopEnabled)
         {
-            LiveViewStopWarning.IsOpen = pointerStopEnabled;
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        private void LiveViewChangeSettingButton_Click(object sender, RoutedEventArgs e)
+        private void MainWindow_VisibilityChanged(object sender, WindowVisibilityChangedEventArgs args)
         {
-            NavView.SelectedItem = NavMainItem;
-            LiftFingerExpander.IsExpanded = true;
-            DispatcherQueue.TryEnqueue(() => LiftFingerExpander.StartBringIntoView());
+            _isWindowVisible = args.Visible;
+            UpdateLiveViewState();
+        }
+
+        private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
+                UpdateLiveViewState();
         }
 
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
         {
-            if (args.DidVisibilityChange || args.DidPresenterChange)
-                UpdateLiveViewActiveState();
+            if (args.DidPresenterChange || args.DidVisibilityChange)
+                UpdateLiveViewState();
         }
 
-        private bool IsWindowMinimizedOrHidden()
+        private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
-            if (!Visible)
-                return true;
+            _windowClosed = true;
+            _liveViewRunning = false;
+            VisibilityChanged -= MainWindow_VisibilityChanged;
+            Activated -= MainWindow_Activated;
+            AppWindow.Changed -= AppWindow_Changed;
+            LiveView.Shutdown();
+        }
 
-            if (AppWindow != null)
+        private bool ShouldRunLiveView()
+        {
+            if (_windowClosed || !ReferenceEquals(NavView.SelectedItem, NavLiveViewItem))
+                return false;
+
+            if (!_isWindowVisible || !AppWindow.IsVisible)
+                return false;
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+                return false;
+
+            return true;
+        }
+
+        private void UpdateLiveViewState()
+        {
+            if (ShouldRunLiveView())
             {
-                if (!AppWindow.IsVisible)
-                    return true;
-
-                if (AppWindow.Presenter is OverlappedPresenter presenter &&
-                    presenter.State == OverlappedPresenterState.Minimized)
-                {
-                    return true;
-                }
+                if (!_liveViewRunning)
+                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
             }
-
-            return false;
-        }
-
-        private void UpdateLiveViewActiveState()
-        {
-            bool shouldRun = ReferenceEquals(NavView.SelectedItem, NavLiveViewItem) && !IsWindowMinimizedOrHidden();
-            if (shouldRun)
-                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
-            else
+            else if (_liveViewRunning || LiveView.IsRunning)
+            {
+                _liveViewRunning = false;
                 LiveView.Stop();
+            }
         }
 
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
@@ -409,14 +426,14 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 MainPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
+                UpdateLiveViewState();
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
+                UpdateLiveViewState();
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
-
-            UpdateLiveViewActiveState();
 
             // Selection visual states can reapply PathIcon's fill; restore the outline.
             DispatcherQueue.TryEnqueue(RestyleNavIcons);
@@ -424,6 +441,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
+            if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
+            {
+                UpdateLiveViewState();
+                return;
+            }
+
             if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 
