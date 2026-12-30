@@ -2,7 +2,9 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -13,6 +15,11 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
+        private bool _isClosed;
+        private bool _startupStarted;
+        private bool _isApplying;
+        private bool _isUpdatingBattery;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
@@ -67,26 +74,54 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += (s, e) =>
+            {
+                _isClosed = true;
+                _closeCts.Cancel();
+                LiveView.Shutdown();
+            };
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_startupStarted || _isClosed)
+                return;
+
+            _startupStarted = true;
+
             UpdateTitleBarButtonColors();
             ApplyLocalization();
             PopulateLanguageCombo();
             LoadLiveViewOptions();
 
-            // Installing or updating the driver empties the USB driver's settings, so it
-            // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
-            {
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-            }
+            CancellationToken ct = _closeCts.Token;
 
-            LoadSettings();
+            ApplyButton.IsEnabled = false;
+            try
+            {
+                // Installing or updating the driver empties the USB driver's settings, so it
+                // falls back to its defaults while Bluetooth keeps the user's settings. Copy
+                // anything missing across and let the drivers pick it up.
+                if (await SettingsService.SyncMissingValuesAsync(ct))
+                {
+                    await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                }
+
+                TrackpadSettings settings = await SettingsService.LoadAsync(ct);
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                ApplySettingsToControls(settings);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            finally
+            {
+                if (!_isClosed)
+                    ApplyButton.IsEnabled = true;
+            }
 
             await UpdateBatteryAsync(showErrorOnFailure: false);
         }
@@ -280,9 +315,8 @@ namespace AmtPtpControlPanel.WinUI3
             ApplyButton.Content = T("ctlApply", "Apply");
         }
 
-        private void LoadSettings()
+        private void ApplySettingsToControls(TrackpadSettings s)
         {
-            TrackpadSettings s = SettingsService.Load();
 
             if (s.ButtonDisabled != 0)
             {
@@ -483,19 +517,31 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
+            if (_isApplying || _isClosed)
+                return;
+
+            _isApplying = true;
             ApplyButton.IsEnabled = false;
+            CancellationToken ct = _closeCts.Token;
+
             try
             {
-                if (await SaveSettingsAsync())
+                bool pointerStopEnabled = StopDoNothing.IsChecked != true;
+                if (await SaveSettingsAsync(ct))
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                    UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                    if (!_isClosed && !ct.IsCancellationRequested)
+                        UpdateLiveViewStopWarning(pointerStopEnabled);
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             finally
             {
-                ApplyButton.IsEnabled = true;
+                _isApplying = false;
+                if (!_isClosed)
+                    ApplyButton.IsEnabled = true;
             }
         }
 
@@ -521,15 +567,35 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
-            uint level;
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                ShowBattery("Bluetooth", level);
-            else if (UsbDevice.GetBattery(out level))
-                ShowBattery("USB", level);
-            else if (showErrorOnFailure)
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+            if (_isUpdatingBattery || _isClosed)
+                return;
+
+            _isUpdatingBattery = true;
+            UpdateBatteryButton.IsEnabled = false;
+            CancellationToken ct = _closeCts.Token;
+
+            try
+            {
+                BatteryQueryResult result = await DeviceIpcClient.Default.GetBatteryAsync(ct);
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                if (result.Success)
+                    ShowBattery(result.SourceName, result.Level);
+                else if (showErrorOnFailure)
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                _isUpdatingBattery = false;
+                if (!_isClosed)
+                    UpdateBatteryButton.IsEnabled = true;
+            }
         }
 
         private void ShowBattery(string source, uint level)
@@ -562,7 +628,7 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<bool> SaveSettingsAsync()
+        private async Task<bool> SaveSettingsAsync(CancellationToken cancellationToken)
         {
             TrackpadSettings s = new TrackpadSettings();
 
@@ -631,14 +697,21 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                SettingsService.Save(s);
+                await SettingsService.SaveAsync(s, cancellationToken);
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
             }
             catch (Exception ex)
             {
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                if (!_isClosed && !cancellationToken.IsCancellationRequested)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                }
                 return false;
             }
         }
@@ -657,6 +730,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task ShowErrorAsync(string title, string message)
         {
+            if (_isClosed || RootGrid.XamlRoot == null)
+                return;
+
             ContentDialog dialog = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,
