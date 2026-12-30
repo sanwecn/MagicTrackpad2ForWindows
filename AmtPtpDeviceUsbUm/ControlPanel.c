@@ -7,9 +7,11 @@
 //
 // Named pipe exposed to user mode. Client connects with just "AmtPtpControlPanelUsbUmInterface".
 //
-#define CONTROLPANEL_PIPE_NAME      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
-#define CONTROLPANEL_PIPE_BUFFER    64
-#define CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS   2000
+#define CONTROLPANEL_PIPE_NAME                      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
+#define CONTROLPANEL_PIPE_BUFFER                    64
+#define CONTROLPANEL_PIPE_IO_TIMEOUT_MS             1000
+#define CONTROLPANEL_PIPE_MAX_REQUESTS_PER_SESSION  16
+#define CONTROLPANEL_PIPE_MAX_SESSION_MS            2000
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -153,6 +155,78 @@ AmtPtpMilliseconds(VOID)
     return (ULONGLONG)(counter.QuadPart / (frequency.QuadPart / 1000));
 }
 
+//
+// Checks whether the connected named-pipe client is an Administrator or SYSTEM.
+// Always calls RevertToSelf() before returning if impersonation succeeded.
+//
+static
+BOOL
+AmtPtpIsPipeClientPrivileged(
+    _In_ HANDLE hPipe
+)
+{
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    PSID adminSid = NULL;
+    PSID systemSid = NULL;
+    BOOL isMember = FALSE;
+    BOOL isPrivileged = FALSE;
+
+    if (!AllocateAndInitializeSid(
+            &ntAuthority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0,
+            &adminSid)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! AllocateAndInitializeSid(Admins) failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (!AllocateAndInitializeSid(
+            &ntAuthority,
+            1,
+            SECURITY_LOCAL_SYSTEM_RID,
+            0, 0, 0, 0, 0, 0, 0,
+            &systemSid)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! AllocateAndInitializeSid(System) failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (!ImpersonateNamedPipeClient(hPipe)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! ImpersonateNamedPipeClient failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (CheckTokenMembership(NULL, adminSid, &isMember) && isMember) {
+        isPrivileged = TRUE;
+    }
+    else {
+        isMember = FALSE;
+        if (CheckTokenMembership(NULL, systemSid, &isMember) && isMember) {
+            isPrivileged = TRUE;
+        }
+    }
+
+    if (!RevertToSelf()) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! RevertToSelf failed %lu", GetLastError());
+        isPrivileged = FALSE;
+    }
+
+cleanup:
+    if (systemSid != NULL) {
+        FreeSid(systemSid);
+    }
+    if (adminSid != NULL) {
+        FreeSid(adminSid);
+    }
+
+    return isPrivileged;
+}
+
 typedef enum _AMTP_PIPE_WAIT_RESULT {
     AmtPtpPipeWaitCompleted = 0,
     AmtPtpPipeWaitStopped,
@@ -250,13 +324,13 @@ AmtPtpCreateControlPanelPipe(
 {
     HANDLE hPipe = CreateNamedPipeW(
         CONTROLPANEL_PIPE_NAME,
-        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,   // <-- overlapped
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
         // Message mode so a request is read as one message: the 1-byte commands
         // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
         // all complete their read as soon as that single write arrives. Byte mode
         // would make the 4-byte read below block forever for the 1-byte commands.
-        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
-        PIPE_UNLIMITED_INSTANCES,
+        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
         CONTROLPANEL_PIPE_BUFFER,
         CONTROLPANEL_PIPE_BUFFER,
         0,
@@ -442,156 +516,208 @@ AmtPtpControlPanelPipeThread(
         }
 
         //
-        // Serve one or more commands on the connected client handle until the client
-        // disconnects (ERROR_BROKEN_PIPE / zero bytes), an idle timeout expires, or
-        // ControlPanelStopEvent fires.
+        // Serve a bounded batch of commands on the connected client handle until the
+        // client disconnects (ERROR_BROKEN_PIPE / zero bytes), an I/O idle timeout
+        // expires, the per-session request budget or duration cap is reached (so a
+        // continuously sending client yields to other callers), or ControlPanelStopEvent
+        // fires.
         //
-        while (!stopRequested &&
-               InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
+        {
+            ULONGLONG sessionStartMs = AmtPtpMilliseconds();
+            ULONG     sessionRequests = 0;
 
-            //
-            // Overlapped read of one request message: the command byte and, for ACTUATE,
-            // its optional three strength bytes. Message mode completes the read as soon as
-            // the client's single write arrives, whether it is 1 byte (legacy commands) or
-            // 4 bytes (ACTUATE with an explicit strength).
-            //
-            RtlZeroMemory(&ov, sizeof(ov));
-            ov.hEvent = ioEvent;
-            ResetEvent(ioEvent);
-            bytesRead = 0;
+            while (!stopRequested &&
+                   InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 1, 1) == 1) {
 
-            if (!ReadFile(hPipe, request, sizeof(request), &bytesRead, &ov)) {
-                DWORD err = GetLastError();
+                ULONGLONG nowMs;
+                ULONGLONG sessionElapsedMs;
+                ULONGLONG remainingSessionMs;
+                DWORD     readTimeoutMs;
 
-                if (err == ERROR_IO_PENDING) {
-                    AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
-                        hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS);
-
-                    if (waitRes == AmtPtpPipeWaitStopped) {
-                        stopRequested = TRUE;
-                        break;
-                    }
-                    if (waitRes == AmtPtpPipeWaitTimedOut) {
-                        break;
-                    }
-
-                    if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
-                        break;
-                    }
-                }
-                else {
+                if (sessionRequests >= CONTROLPANEL_PIPE_MAX_REQUESTS_PER_SESSION) {
                     break;
                 }
-            }
 
-            if (bytesRead < 1) {
-                break;
-            }
-
-            //
-            // Dispatch the command.
-            //
-            switch (request[0]) {
-            case CONTROLPANEL_CMD_RELOAD_SETTINGS:
-            {
-                ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-                ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-                NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
-
-                if (NT_SUCCESS(st)) {
-                    devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                nowMs = AmtPtpMilliseconds();
+                sessionElapsedMs = (nowMs >= sessionStartMs) ? (nowMs - sessionStartMs) : 0;
+                if (sessionElapsedMs >= CONTROLPANEL_PIPE_MAX_SESSION_MS) {
+                    break;
                 }
 
-                response[0] = NT_SUCCESS(st)
-                    ? CONTROLPANEL_STATUS_OK
-                    : CONTROLPANEL_STATUS_FAIL;
-                response[1] = 0;
-                break;
-            }
-            case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
-            {
-                UCHAR    level = 0;
-                NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
+                remainingSessionMs = CONTROLPANEL_PIPE_MAX_SESSION_MS - sessionElapsedMs;
+                readTimeoutMs = (remainingSessionMs < CONTROLPANEL_PIPE_IO_TIMEOUT_MS)
+                    ? (DWORD)remainingSessionMs
+                    : CONTROLPANEL_PIPE_IO_TIMEOUT_MS;
 
-                response[0] = NT_SUCCESS(st)
-                    ? CONTROLPANEL_STATUS_OK
-                    : CONTROLPANEL_STATUS_FAIL;
-                response[1] = level;
-                break;
-            }
-            case CONTROLPANEL_CMD_ACTUATE:
-            {
-                // One request at a time is served, so the gap needs no lock.
-                ULONG     feedback = (bytesRead == 4)
-                    ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
-                    : ReadSettingValue(L"FeedbackClick", 0x08081E);
-                ULONGLONG now = AmtPtpMilliseconds();
-                NTSTATUS  st;
+                //
+                // Overlapped read of one request message: the command byte and, for ACTUATE,
+                // its optional three strength bytes. Message mode completes the read as soon as
+                // the client's single write arrives, whether it is 1 byte (legacy commands) or
+                // 4 bytes (ACTUATE with an explicit strength).
+                //
+                RtlZeroMemory(request, sizeof(request));
+                RtlZeroMemory(response, sizeof(response));
+                RtlZeroMemory(&ov, sizeof(ov));
+                ov.hEvent = ioEvent;
+                ResetEvent(ioEvent);
+                bytesRead = 0;
 
-                if (lastActuate != 0 && now >= lastActuate) {
-                    ULONGLONG elapsed = now - lastActuate;
+                if (!ReadFile(hPipe, request, sizeof(request), &bytesRead, &ov)) {
+                    DWORD err = GetLastError();
 
-                    if (elapsed < ACTUATE_MIN_GAP_MS) {
-                        if (!AmtPtpWaitActuateGapOrStop(
-                                actuateTimer,
-                                devCtx,
-                                ACTUATE_MIN_GAP_MS - elapsed)) {
+                    if (err == ERROR_IO_PENDING) {
+                        AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                            hPipe, devCtx, &ov, readTimeoutMs);
+
+                        if (waitRes == AmtPtpPipeWaitStopped) {
                             stopRequested = TRUE;
                             break;
                         }
+                        if (waitRes == AmtPtpPipeWaitTimedOut) {
+                            break;
+                        }
+
+                        if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
+                            break;
+                        }
                     }
-                }
-                lastActuate = AmtPtpMilliseconds();
-                st = AmtPtpActuate(devCtx, feedback);
-
-                response[0] = NT_SUCCESS(st)
-                    ? CONTROLPANEL_STATUS_OK
-                    : CONTROLPANEL_STATUS_FAIL;
-                response[1] = 0;
-                break;
-            }
-            default:
-                response[0] = CONTROLPANEL_STATUS_UNKNOWN;
-                response[1] = 0;
-                break;
-            }
-
-            if (stopRequested) {
-                break;
-            }
-
-            //
-            // Overlapped write of the two response bytes. Do not call synchronous
-            // FlushFileBuffers; looping back to overlapped ReadFile keeps the response
-            // buffered until the client reads and closes or sends another command, while
-            // remaining interruptible by ControlPanelStopEvent and the idle timeout.
-            //
-            RtlZeroMemory(&ov, sizeof(ov));
-            ov.hEvent = ioEvent;
-            ResetEvent(ioEvent);
-            bytesWritten = 0;
-
-            if (!WriteFile(hPipe, response, sizeof(response), &bytesWritten, &ov)) {
-                DWORD err = GetLastError();
-
-                if (err == ERROR_IO_PENDING) {
-                    AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
-                        hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IDLE_TIMEOUT_MS);
-
-                    if (waitRes == AmtPtpPipeWaitStopped) {
-                        stopRequested = TRUE;
-                        break;
-                    }
-                    if (waitRes == AmtPtpPipeWaitTimedOut) {
-                        break;
-                    }
-
-                    if (!GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE)) {
+                    else {
                         break;
                     }
                 }
-                else {
+
+                if (InterlockedCompareExchange(&devCtx->ControlPanelPipeRunning, 0, 0) == 0) {
+                    stopRequested = TRUE;
                     break;
+                }
+
+                if (bytesRead < 1) {
+                    break;
+                }
+
+                sessionRequests++;
+
+                //
+                // Dispatch the command.
+                //
+                switch (request[0]) {
+                case CONTROLPANEL_CMD_RELOAD_SETTINGS:
+                {
+                    if (!AmtPtpIsPipeClientPrivileged(hPipe)) {
+                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                            "%!FUNC! rejected unprivileged RELOAD_SETTINGS request");
+                        response[0] = CONTROLPANEL_STATUS_FAIL;
+                        response[1] = 0;
+                    }
+                    else {
+                        ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
+                        ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
+                        NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+
+                        if (NT_SUCCESS(st)) {
+                            devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                        }
+
+                        response[0] = NT_SUCCESS(st)
+                            ? CONTROLPANEL_STATUS_OK
+                            : CONTROLPANEL_STATUS_FAIL;
+                        response[1] = 0;
+                    }
+                    break;
+                }
+                case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
+                {
+                    if (!AmtPtpIsPipeClientPrivileged(hPipe)) {
+                        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                            "%!FUNC! rejected unprivileged GET_BATTERY_LEVEL request");
+                        response[0] = CONTROLPANEL_STATUS_FAIL;
+                        response[1] = 0;
+                    }
+                    else {
+                        UCHAR    level = 0;
+                        NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
+
+                        response[0] = NT_SUCCESS(st)
+                            ? CONTROLPANEL_STATUS_OK
+                            : CONTROLPANEL_STATUS_FAIL;
+                        response[1] = level;
+                    }
+                    break;
+                }
+                case CONTROLPANEL_CMD_ACTUATE:
+                {
+                    // One request at a time is served, so the gap needs no lock.
+                    ULONG     feedback = (bytesRead == 4)
+                        ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
+                        : ReadSettingValue(L"FeedbackClick", 0x08081E);
+                    ULONGLONG now = AmtPtpMilliseconds();
+                    NTSTATUS  st;
+
+                    if (lastActuate != 0 && now >= lastActuate) {
+                        ULONGLONG elapsed = now - lastActuate;
+
+                        if (elapsed < ACTUATE_MIN_GAP_MS) {
+                            if (!AmtPtpWaitActuateGapOrStop(
+                                    actuateTimer,
+                                    devCtx,
+                                    ACTUATE_MIN_GAP_MS - elapsed)) {
+                                stopRequested = TRUE;
+                                break;
+                            }
+                        }
+                    }
+                    lastActuate = AmtPtpMilliseconds();
+                    st = AmtPtpActuate(devCtx, feedback);
+
+                    response[0] = NT_SUCCESS(st)
+                        ? CONTROLPANEL_STATUS_OK
+                        : CONTROLPANEL_STATUS_FAIL;
+                    response[1] = 0;
+                    break;
+                }
+                default:
+                    response[0] = CONTROLPANEL_STATUS_UNKNOWN;
+                    response[1] = 0;
+                    break;
+                }
+
+                if (stopRequested) {
+                    break;
+                }
+
+                //
+                // Overlapped write of the two response bytes. Do not call synchronous
+                // FlushFileBuffers; looping back to overlapped ReadFile keeps the response
+                // buffered until the client reads and closes or sends another command, while
+                // remaining interruptible by ControlPanelStopEvent and bounded timeouts.
+                //
+                RtlZeroMemory(&ov, sizeof(ov));
+                ov.hEvent = ioEvent;
+                ResetEvent(ioEvent);
+                bytesWritten = 0;
+
+                if (!WriteFile(hPipe, response, sizeof(response), &bytesWritten, &ov)) {
+                    DWORD err = GetLastError();
+
+                    if (err == ERROR_IO_PENDING) {
+                        AMTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                            hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS);
+
+                        if (waitRes == AmtPtpPipeWaitStopped) {
+                            stopRequested = TRUE;
+                            break;
+                        }
+                        if (waitRes == AmtPtpPipeWaitTimedOut) {
+                            break;
+                        }
+
+                        if (!GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE)) {
+                            break;
+                        }
+                    }
+                    else {
+                        break;
+                    }
                 }
             }
         }
