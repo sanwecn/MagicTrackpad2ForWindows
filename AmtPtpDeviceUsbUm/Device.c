@@ -855,6 +855,14 @@ AmtPtpEvtDeviceD0Entry(
 	);
 
 	//
+	// Mark the device active and clear any stale emergency-reset recovery state
+	// before starting the interrupt pipe.
+	//
+	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	InterlockedExchange(&pDeviceContext->IsDeviceActive, 1);
+
+	//
 	// Since continuous reader is configured for this interrupt-pipe, we must explicitly start
 	// the I/O target to get the framework to post read requests.
 	//
@@ -874,6 +882,8 @@ AmtPtpEvtDeviceD0Entry(
 End:
 
 	if (!NT_SUCCESS(status)) {
+		InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
+
 		//
 		// Stop the pipe server before tearing down so the worker thread
 		// does not outlive the device context.
@@ -889,6 +899,9 @@ End:
 				WdfUsbTargetPipeGetIoTarget(pDeviceContext->InterruptPipe), 
 				WdfIoTargetCancelSentIo
 			);
+			if (pDeviceContext->EmergResetWorkItem != NULL) {
+				WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+			}
 		}
 	}
 
@@ -933,12 +946,15 @@ AmtPtpEvtDeviceD0Exit(
 		WdfIoTargetCancelSentIo
 	);
 
-	// Prevent a queued emergency reset from re-enabling Wellspring mode and
-	// wait for any in-flight reset work item to finish before power-down.
-	pDeviceContext->IsWellspringModeOn = FALSE;
+	// Mark the device inactive to prevent any queued or in-flight emergency reset
+	// from re-enabling Wellspring mode, then wait for it to finish before power-down.
+	InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
 	if (pDeviceContext->EmergResetWorkItem != NULL) {
 		WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
 	}
+	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	pDeviceContext->IsWellspringModeOn = FALSE;
 
 	// Cancel Wellspring mode.
 	TraceEvents(
@@ -1109,6 +1125,14 @@ AmtPtpEmergResetDevice(
 			status);
 	}
 
+	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device is no longer active, skipping Wellspring mode re-enable");
+		return STATUS_CANCELLED;
+	}
+
 	status = AmtPtpSetWellspringMode(
 		DeviceContext,
 		TRUE);
@@ -1148,7 +1172,17 @@ AmtPtpEvtEmergResetWorkItem(
 
 	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
 
-	if (!pDeviceContext->IsWellspringModeOn) {
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device is not active, skipping emergency reset"
+		);
+		goto exit;
+	}
+
+	if (!pDeviceContext->IsWellspringModeOn &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
@@ -1158,13 +1192,35 @@ AmtPtpEvtEmergResetWorkItem(
 	}
 
 	status = AmtPtpEmergResetDevice(pDeviceContext);
-	if (!NT_SUCCESS(status)) {
+	if (NT_SUCCESS(status)) {
+		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+		InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	} else {
+		LONG retryCount;
+
 		TraceEvents(
 			TRACE_LEVEL_WARNING,
 			TRACE_DRIVER,
 			"%!FUNC! AmtPtpEmergResetDevice failed with %!STATUS!",
 			status
 		);
+
+		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0) {
+			retryCount = InterlockedIncrement(&pDeviceContext->EmergResetRetryCount);
+			if (retryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES) {
+				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
+			} else {
+				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Emergency reset retry limit (%d) reached; stopping retries",
+					AMT_PTP_EMERG_RESET_MAX_RETRIES
+				);
+			}
+		} else {
+			InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+		}
 	}
 
 exit:

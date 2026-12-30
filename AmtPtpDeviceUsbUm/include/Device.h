@@ -48,6 +48,9 @@ typedef struct _DEVICE_CONTEXT
 	//
 	WDFWORKITEM                 EmergResetWorkItem;
 	volatile LONG               EmergResetInProgress;
+	volatile LONG               IsDeviceActive;
+	volatile LONG               EmergResetRecoveryPending;
+	volatile LONG               EmergResetRetryCount;
 
 	//
 	// Battery-level named-pipe server
@@ -75,6 +78,11 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 // Timeout for synchronous USB control transfers
 //
 #define AMT_PTP_USB_CONTROL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(3)
+
+//
+// Maximum retry attempts after a failed emergency reset while the device is active
+//
+#define AMT_PTP_EMERG_RESET_MAX_RETRIES 3
 
 //
 // Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
