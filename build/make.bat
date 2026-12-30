@@ -37,8 +37,10 @@ rmdir result /S /Q
 mkdir result
 mkdir result\AMD64
 mkdir result\ARM64
-copy AmtPtpDevice_AMD64.inf result\AMD64\AmtPtpDevice.inf
-copy AmtPtpDevice_ARM64.inf result\ARM64\AmtPtpDevice.inf
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $c=[System.IO.File]::ReadAllText((Join-Path $PWD 'AmtPtpDevice.inf.in')).Replace('@ARCH@','NTamd64'); [System.IO.File]::WriteAllText((Join-Path $PWD 'result\AMD64\AmtPtpDevice.inf'), $c, (New-Object System.Text.UTF8Encoding($false)))"
+if %errorlevel% neq 0 exit /b %errorlevel%
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $c=[System.IO.File]::ReadAllText((Join-Path $PWD 'AmtPtpDevice.inf.in')).Replace('@ARCH@','NTARM64'); [System.IO.File]::WriteAllText((Join-Path $PWD 'result\ARM64\AmtPtpDevice.inf'), $c, (New-Object System.Text.UTF8Encoding($false)))"
+if %errorlevel% neq 0 exit /b %errorlevel%
 copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll result\ARM64

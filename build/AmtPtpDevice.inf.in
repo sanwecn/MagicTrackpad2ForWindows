@@ -23,9 +23,9 @@ AmtPtpDeviceUsbUm.dll = 1,,
 AmtPtpHidFilter.sys   = 1,,
 
 [Manufacturer]
-%ManufacturerName%=Standard,NTamd64.10.0...17134
+%ManufacturerName%=Standard,@ARCH@.10.0...17134
 
-[Standard.NTamd64.10.0...17134]
+[Standard.@ARCH@.10.0...17134]
 ; Traditional Mac trackpad
 %AmtPtpDeviceUsbUm.DeviceDesc%=AmtPtpDeviceUsbUm_Install, USB\Vid_05ac&Pid_0236&MI_01
 %AmtPtpDeviceUsbUm.DeviceDesc%=AmtPtpDeviceUsbUm_Install, USB\Vid_05ac&Pid_0237&MI_01
