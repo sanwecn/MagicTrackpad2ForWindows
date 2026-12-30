@@ -4,18 +4,28 @@ using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 
 namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private const int PreviewDebounceMs = 120;
+
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _isLoadingSettings = true;
+        private bool _isClosed;
+        private bool _macOSPreviewDisconnected;
+        private bool _maximumPreviewDisconnected;
+        private int _previewRequestId;
+        private readonly DispatcherQueueTimer _previewDebounceTimer;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -23,6 +33,11 @@ namespace AmtPtpControlPanel.WinUI3
         public MainWindow()
         {
             InitializeComponent();
+
+            _previewDebounceTimer = DispatcherQueue.CreateTimer();
+            _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(PreviewDebounceMs);
+            _previewDebounceTimer.IsRepeating = false;
+            _previewDebounceTimer.Tick += PreviewDebounceTimer_Tick;
 
             NavView.SelectedItem = NavMainItem;
 
@@ -67,7 +82,12 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += (s, e) =>
+            {
+                _isClosed = true;
+                _previewDebounceTimer.Stop();
+                LiveView.Shutdown();
+            };
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -236,10 +256,17 @@ namespace AmtPtpControlPanel.WinUI3
             LightLabel.Text = T("ctlLightLabel", "Light");
             MediumLabel.Text = T("ctlMediumLabel", "Medium");
             FirmLabel.Text = T("ctlFirmLabel", "Firm");
+            string testClickText = T("ctlTestClick", "Test click");
+            MacOSTestClickLabel.Text = testClickText;
+            MacOSPreviewHint.Text = T("Preview.LiveHint", "Changes preview on your trackpad immediately. Click Apply to save.");
 
             ClickFeedbackOtherTitle.Text = T("Section.ClickFeedbackOther", "Click options not available in macOS");
             DisableFeedback.Content = T("ctlDisableFeedback", "Disable haptic feedback and force touch button completely");
             MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud!)");
+            MaximumTestClickButton.Content = testClickText;
+            MaximumPreviewCapNote.Text = T("Preview.SafetyCapNote", "Preview strength is capped for hardware safety.");
+
+            UpdatePreviewStatusTexts();
 
             LiftFingerTitle.Text = T("groupBox3", "When you lift your finger from the trackpad");
             StopDoNothing.Content = T("ctlStopDoNothing", "Do nothing");
@@ -282,53 +309,61 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void LoadSettings()
         {
-            TrackpadSettings s = SettingsService.Load();
-
-            if (s.ButtonDisabled != 0)
+            _isLoadingSettings = true;
+            try
             {
-                DisableFeedback.IsChecked = true;
-            }
-            else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
-            {
-                MaximumFeedback.IsChecked = true;
-            }
-            else
-            {
-                MacOSClickOptions.IsChecked = true;
+                TrackpadSettings s = SettingsService.Load();
 
-                if ((s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0)
-                    SilentClicking.IsChecked = true;
-
-                if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
-                    FeedbackSlider.Value = 0;
-                else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
-                    FeedbackSlider.Value = 2;
+                if (s.ButtonDisabled != 0)
+                {
+                    DisableFeedback.IsChecked = true;
+                }
+                else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
+                {
+                    MaximumFeedback.IsChecked = true;
+                }
                 else
-                    FeedbackSlider.Value = 1;
-            }
+                {
+                    MacOSClickOptions.IsChecked = true;
 
-            if (s.StopPressure == -1 && s.StopSize == -1)
-            {
-                StopDoNothing.IsChecked = true;
-            }
-            else if (s.StopPressure != -1)
-            {
-                StopPressure.IsChecked = true;
-                StopPressureValue.Value = s.StopPressure;
-            }
-            else
-            {
-                StopSize.IsChecked = true;
-                StopSizeValue.Value = s.StopSize;
-            }
+                    SilentClicking.IsChecked = (s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0;
 
-            IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
-            IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
-            PalmRejection.IsChecked = s.PalmRejection != 0;
-            InvertMovement.IsChecked = s.InvertMovement != 0;
-            AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
+                    if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
+                        FeedbackSlider.Value = 0;
+                    else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
+                        FeedbackSlider.Value = 2;
+                    else
+                        FeedbackSlider.Value = 1;
+                }
 
-            UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
+                if (s.StopPressure == -1 && s.StopSize == -1)
+                {
+                    StopDoNothing.IsChecked = true;
+                }
+                else if (s.StopPressure != -1)
+                {
+                    StopPressure.IsChecked = true;
+                    StopPressureValue.Value = s.StopPressure;
+                }
+                else
+                {
+                    StopSize.IsChecked = true;
+                    StopSizeValue.Value = s.StopSize;
+                }
+
+                IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
+                IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
+                PalmRejection.IsChecked = s.PalmRejection != 0;
+                InvertMovement.IsChecked = s.InvertMovement != 0;
+                AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
+
+                UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
+                UpdateClickPreviewControls();
+            }
+            finally
+            {
+                _isLoadingSettings = false;
+            }
         }
 
         private void LoadLiveViewOptions()
@@ -451,9 +486,138 @@ namespace AmtPtpControlPanel.WinUI3
                 MaximumFeedback.IsChecked = false;
             }
 
+            UpdateClickPreviewControls();
+            _previewDebounceTimer.Stop();
+            ClearPreviewStatus();
+        }
+
+        private void UpdateClickPreviewControls()
+        {
             bool macEnabled = MacOSClickOptions.IsChecked == true;
+            bool maxEnabled = MaximumFeedback.IsChecked == true;
+
             SilentClicking.IsEnabled = macEnabled;
             FeedbackSlider.IsEnabled = macEnabled;
+            MacOSTestClickButton.IsEnabled = macEnabled;
+            MaximumTestClickButton.IsEnabled = maxEnabled;
+        }
+
+        private void FeedbackSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            ScheduleDebouncedPreview();
+        }
+
+        private void SilentClicking_Changed(object sender, RoutedEventArgs e)
+        {
+            ScheduleDebouncedPreview();
+        }
+
+        private void ScheduleDebouncedPreview()
+        {
+            if (_isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
+                return;
+
+            _previewDebounceTimer.Stop();
+            _previewDebounceTimer.Start();
+        }
+
+        private async void PreviewDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
+        {
+            if (_isLoadingSettings || MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
+                return;
+
+            await TriggerHapticPreviewAsync(forMaximumOption: false);
+        }
+
+        private async void MacOSTestClickButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (MacOSClickOptions.IsChecked != true || DisableFeedback.IsChecked == true)
+                return;
+
+            _previewDebounceTimer.Stop();
+            await TriggerHapticPreviewAsync(forMaximumOption: false);
+        }
+
+        private async void MaximumTestClickButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (MaximumFeedback.IsChecked != true || DisableFeedback.IsChecked == true)
+                return;
+
+            _previewDebounceTimer.Stop();
+            await TriggerHapticPreviewAsync(forMaximumOption: true);
+        }
+
+        private async Task TriggerHapticPreviewAsync(bool forMaximumOption)
+        {
+            if (DisableFeedback.IsChecked == true)
+                return;
+
+            int feedbackClick = GetSelectedFeedbackClick();
+            if (feedbackClick == 0)
+                return;
+
+            int requestId = ++_previewRequestId;
+            bool actuated = await TrackpadHaptics.ActuateAsync((uint)feedbackClick);
+
+            if (_isClosed || requestId != _previewRequestId)
+                return;
+
+            if (forMaximumOption)
+            {
+                _macOSPreviewDisconnected = false;
+                _maximumPreviewDisconnected = !actuated;
+            }
+            else
+            {
+                _maximumPreviewDisconnected = false;
+                _macOSPreviewDisconnected = !actuated;
+            }
+
+            UpdatePreviewStatusTexts();
+        }
+
+        private void ClearPreviewStatus()
+        {
+            _macOSPreviewDisconnected = false;
+            _maximumPreviewDisconnected = false;
+            UpdatePreviewStatusTexts();
+        }
+
+        private void UpdatePreviewStatusTexts()
+        {
+            string noDeviceText = T("Preview.NoDevice", "No connected Magic Trackpad 2 found to preview click.");
+
+            MacOSPreviewStatusText.Text = _macOSPreviewDisconnected ? noDeviceText : "";
+            MacOSPreviewStatusText.Visibility = _macOSPreviewDisconnected ? Visibility.Visible : Visibility.Collapsed;
+
+            MaximumPreviewStatusText.Text = _maximumPreviewDisconnected ? noDeviceText : "";
+            MaximumPreviewStatusText.Visibility = _maximumPreviewDisconnected ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private int GetSelectedFeedbackClick()
+        {
+            return ComputeFeedbackClick(
+                disableFeedback: DisableFeedback.IsChecked == true,
+                maximumFeedback: MaximumFeedback.IsChecked == true,
+                sliderValue: FeedbackSlider.Value,
+                silentClicking: SilentClicking.IsChecked == true);
+        }
+
+        internal static int ComputeFeedbackClick(bool disableFeedback, bool maximumFeedback, double sliderValue, bool silentClicking)
+        {
+            if (disableFeedback)
+                return 0;
+
+            if (maximumFeedback)
+                return 0xffffff;
+
+            int strength = (int)Math.Round(sliderValue);
+            int feedbackClick = strength == 0 ? 0x040415 : strength == 1 ? 0x060617 : 0x08081e;
+
+            if (silentClicking)
+                feedbackClick &= 0x0000ff;
+
+            return feedbackClick;
         }
 
         private void StopOptions_Checked(object sender, RoutedEventArgs e)
@@ -566,16 +730,16 @@ namespace AmtPtpControlPanel.WinUI3
         {
             TrackpadSettings s = new TrackpadSettings();
 
+            s.FeedbackClick = GetSelectedFeedbackClick();
+
             if (DisableFeedback.IsChecked == true)
             {
                 s.ButtonDisabled = 1;
-                s.FeedbackClick = 0;
                 s.FeedbackRelease = 0;
             }
             else if (MaximumFeedback.IsChecked == true)
             {
                 s.ButtonDisabled = 0;
-                s.FeedbackClick = 0xffffff;
                 s.FeedbackRelease = 0xffffff;
             }
             else
@@ -583,14 +747,10 @@ namespace AmtPtpControlPanel.WinUI3
                 s.ButtonDisabled = 0;
 
                 int strength = (int)Math.Round(FeedbackSlider.Value);
-                s.FeedbackClick = strength == 0 ? 0x040415 : strength == 1 ? 0x060617 : 0x08081e;
                 s.FeedbackRelease = strength == 0 ? 0x000010 : strength == 1 ? 0x000014 : 0x020218;
 
                 if (SilentClicking.IsChecked == true)
-                {
-                    s.FeedbackClick &= 0x0000ff;
                     s.FeedbackRelease &= 0x0000ff;
-                }
             }
 
             if (StopDoNothing.IsChecked == true)

@@ -188,7 +188,13 @@
                             Content="Use macOS Click Options:"
                             Checked="ClickOptions_Checked" />
 
-                        <StackPanel x:Name="MacOSOptionsPanel" Padding="28,0,0,0" Orientation="Horizontal" Spacing="48">
+                        <Grid x:Name="MacOSOptionsPanel" Padding="28,0,0,0" ColumnSpacing="32">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+
                             <StackPanel Spacing="8">
                                 <TextBlock
                                     x:Name="ClickStrengthLabel"
@@ -204,7 +210,8 @@
                                     SnapsTo="Ticks"
                                     StepFrequency="1"
                                     TickFrequency="1"
-                                    Value="1" />
+                                    Value="1"
+                                    ValueChanged="FeedbackSlider_ValueChanged" />
 
                                 <Grid Width="360" HorizontalAlignment="Left">
                                     <Grid.ColumnDefinitions>
@@ -234,8 +241,46 @@
                                 </Grid>
                             </StackPanel>
 
-                            <CheckBox x:Name="SilentClicking" Content="Silent clicking" VerticalAlignment="Center" />
-                        </StackPanel>
+                            <CheckBox
+                                x:Name="SilentClicking"
+                                Grid.Column="1"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                Checked="SilentClicking_Changed"
+                                Content="Silent clicking"
+                                Unchecked="SilentClicking_Changed" />
+
+                            <Button
+                                x:Name="MacOSTestClickButton"
+                                Grid.Column="2"
+                                VerticalAlignment="Center"
+                                Click="MacOSTestClickButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon
+                                        FontFamily="Segoe MDL2 Assets"
+                                        FontSize="16"
+                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                        Glyph="&#xE815;" />
+                                    <TextBlock x:Name="MacOSTestClickLabel" Text="Test click" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+
+                        <TextBlock
+                            x:Name="MacOSPreviewHint"
+                            Margin="28,0,0,0"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Style="{StaticResource CaptionTextBlockStyle}"
+                            Text="Changes preview on your trackpad immediately. Click Apply to save."
+                            TextWrapping="Wrap" />
+
+                        <TextBlock
+                            x:Name="MacOSPreviewStatusText"
+                            Margin="28,0,0,0"
+                            Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                            Style="{StaticResource CaptionTextBlockStyle}"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
                     </StackPanel>
                     </Expander>
 
@@ -269,10 +314,43 @@
                             Content="Disable haptic feedback and force touch button completely"
                             Checked="ClickOptions_Checked" />
 
-                        <RadioButton
-                            x:Name="MaximumFeedback"
-                            Content="Maximum haptic feedback (very clicky and loud!)"
-                            Checked="ClickOptions_Checked" />
+                        <StackPanel Spacing="4">
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+
+                                <RadioButton
+                                    x:Name="MaximumFeedback"
+                                    VerticalAlignment="Center"
+                                    Content="Maximum haptic feedback (very clicky and loud!)"
+                                    Checked="ClickOptions_Checked" />
+
+                                <Button
+                                    x:Name="MaximumTestClickButton"
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    Click="MaximumTestClickButton_Click"
+                                    Content="Test click" />
+                            </Grid>
+
+                            <TextBlock
+                                x:Name="MaximumPreviewCapNote"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Preview strength is capped for hardware safety."
+                                TextWrapping="Wrap" />
+
+                            <TextBlock
+                                x:Name="MaximumPreviewStatusText"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                TextWrapping="Wrap"
+                                Visibility="Collapsed" />
+                        </StackPanel>
                     </StackPanel>
                     </Expander>
 
