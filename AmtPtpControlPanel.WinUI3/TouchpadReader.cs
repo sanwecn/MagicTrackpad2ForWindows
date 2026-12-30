@@ -58,6 +58,7 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public event Action<TouchFrame>? FrameReceived;
 
+        private const uint WM_NCDESTROY = 0x0082;
         private const uint WM_INPUT = 0x00FF;
         private const uint RID_INPUT = 0x10000003;
         private const uint RIM_TYPEHID = 2;
@@ -92,88 +93,130 @@ namespace AmtPtpControlPanel.WinUI3
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
         private readonly ushort[] _usages = new ushort[64];
-        private GCHandle _selfHandle;
+        private readonly object _subclassLock = new object();
+        private readonly Dictionary<IntPtr, GCHandle> _subclassHandles = new Dictionary<IntPtr, GCHandle>();
+        private readonly IWindowSubclassApi? _interop;
         private IntPtr _hwnd;
+        private bool _disposed;
         private IntPtr _buffer;
         private int _bufferSize;
         private TouchFrame? _pendingFrame;
         private int _pendingContacts;
 
+        public TouchpadReader()
+        {
+        }
+
+        internal TouchpadReader(IWindowSubclassApi interop)
+        {
+            _interop = interop ?? throw new ArgumentNullException(nameof(interop));
+        }
+
         public bool IsRunning => _hwnd != IntPtr.Zero;
+
+        internal int ActiveSubclassHandleCount
+        {
+            get
+            {
+                lock (_subclassLock)
+                    return _subclassHandles.Count;
+            }
+        }
+
+        internal bool HasActiveSubclassHandle(IntPtr hwnd)
+        {
+            lock (_subclassLock)
+                return _subclassHandles.TryGetValue(hwnd, out GCHandle handle) && handle.IsAllocated;
+        }
 
         public bool Start(IntPtr hwnd)
         {
+            if (_disposed)
+                return false;
+
             if (IsRunning)
                 return true;
 
-            _selfHandle = GCHandle.Alloc(this);
-            unsafe
+            GCHandle handle;
+            bool reused;
+            lock (_subclassLock)
             {
-                if (!SetWindowSubclass(hwnd, &SubclassWndProc, SubclassId, unchecked((nuint)GCHandle.ToIntPtr(_selfHandle))))
+                if (_subclassHandles.TryGetValue(hwnd, out handle))
                 {
-                    _selfHandle.Free();
-                    return false;
+                    reused = true;
+                }
+                else
+                {
+                    handle = GCHandle.Alloc(this);
+                    _subclassHandles[hwnd] = handle;
+                    reused = false;
                 }
             }
 
-            RAWINPUTDEVICE[] rid =
+            bool subclassed;
+            unsafe
             {
-                new RAWINPUTDEVICE
-                {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_INPUTSINK,
-                    hwndTarget = hwnd,
-                },
-            };
+                subclassed = InvokeSetWindowSubclass(hwnd, &SubclassWndProc, SubclassId, unchecked((nuint)GCHandle.ToIntPtr(handle)));
+            }
 
-            if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
+            if (!subclassed)
             {
-                unsafe
-                {
-                    RemoveWindowSubclass(hwnd, &SubclassWndProc, SubclassId);
-                }
-                if (_selfHandle.IsAllocated)
-                    _selfHandle.Free();
+                if (!reused)
+                    ReleaseSubclassHandle(hwnd, handle);
                 return false;
             }
 
-            _hwnd = hwnd;
+            if (!InvokeRegisterRawInputDevices(hwnd, RIDEV_INPUTSINK))
+            {
+                // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+                TryRemoveWindowSubclass(hwnd);
+                return false;
+            }
+
+            lock (_subclassLock)
+            {
+                if (!_subclassHandles.ContainsKey(hwnd))
+                    return false;
+
+                _hwnd = hwnd;
+            }
+
             return true;
         }
 
         public void Stop()
         {
-            if (!IsRunning)
+            IntPtr hwnd = _hwnd;
+            if (hwnd == IntPtr.Zero)
                 return;
 
-            RAWINPUTDEVICE[] rid =
-            {
-                new RAWINPUTDEVICE
-                {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_REMOVE,
-                    hwndTarget = IntPtr.Zero,
-                },
-            };
-            RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-
-            unsafe
-            {
-                RemoveWindowSubclass(_hwnd, &SubclassWndProc, SubclassId);
-            }
-            if (_selfHandle.IsAllocated)
-                _selfHandle.Free();
+            InvokeRegisterRawInputDevices(IntPtr.Zero, RIDEV_REMOVE);
 
             _hwnd = IntPtr.Zero;
             _pendingFrame = null;
             _pendingContacts = 0;
+
+            // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+            TryRemoveWindowSubclass(hwnd);
         }
 
         public void Dispose()
         {
+            _disposed = true;
             Stop();
+
+            // Retry removal for any windows whose earlier RemoveWindowSubclass failed.
+            // Handles whose removal still fails remain allocated until WM_NCDESTROY.
+            IntPtr[] remainingHwnds;
+            lock (_subclassLock)
+            {
+                remainingHwnds = _subclassHandles.Count > 0
+                    ? new List<IntPtr>(_subclassHandles.Keys).ToArray()
+                    : Array.Empty<IntPtr>();
+            }
+
+            foreach (IntPtr hwnd in remainingHwnds)
+                TryRemoveWindowSubclass(hwnd);
 
             foreach (DeviceInfo? device in _devices.Values)
             {
@@ -188,30 +231,134 @@ namespace AmtPtpControlPanel.WinUI3
                 _buffer = IntPtr.Zero;
                 _bufferSize = 0;
             }
+        }
 
-            if (_selfHandle.IsAllocated)
-                _selfHandle.Free();
+        private bool IsActiveWindow(IntPtr hwnd) => !_disposed && _hwnd == hwnd && hwnd != IntPtr.Zero;
+
+        private unsafe bool InvokeSetWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        {
+            return _interop != null
+                ? _interop.SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData)
+                : SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData);
+        }
+
+        private unsafe bool InvokeRemoveWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass)
+        {
+            return _interop != null
+                ? _interop.RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass)
+                : RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass);
+        }
+
+        private bool InvokeRegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags)
+        {
+            if (_interop != null)
+                return _interop.RegisterRawInputDevices(hwndTarget, dwFlags);
+
+            RAWINPUTDEVICE[] rid =
+            {
+                new RAWINPUTDEVICE
+                {
+                    usUsagePage = PageDigitizer,
+                    usUsage = UsageTouchPad,
+                    dwFlags = dwFlags,
+                    hwndTarget = hwndTarget,
+                },
+            };
+
+            return RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+        }
+
+        private bool TryRemoveWindowSubclass(IntPtr hwnd)
+        {
+            bool removed;
+            unsafe
+            {
+                removed = InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, SubclassId);
+            }
+
+            if (removed)
+                ReleaseSubclassHandle(hwnd);
+
+            return removed;
+        }
+
+        private void ReleaseSubclassHandle(IntPtr hwnd, GCHandle? expectedHandle = null)
+        {
+            GCHandle handleToFree = default;
+            lock (_subclassLock)
+            {
+                if (_subclassHandles.TryGetValue(hwnd, out GCHandle existing) &&
+                    (expectedHandle == null || GCHandle.ToIntPtr(existing) == GCHandle.ToIntPtr(expectedHandle.Value)))
+                {
+                    _subclassHandles.Remove(hwnd);
+                    handleToFree = existing;
+                }
+            }
+
+            if (handleToFree.IsAllocated)
+                handleToFree.Free();
+        }
+
+        private void HandleWindowDestroyed(IntPtr hwnd, UIntPtr uIdSubclass, GCHandle handle)
+        {
+            if (_hwnd == hwnd)
+            {
+                _hwnd = IntPtr.Zero;
+                _pendingFrame = null;
+                _pendingContacts = 0;
+            }
+
+            unsafe
+            {
+                InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, uIdSubclass);
+            }
+
+            ReleaseSubclassHandle(hwnd, handle);
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
         private static IntPtr SubclassWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
-            if (uMsg == WM_INPUT && dwRefData != UIntPtr.Zero)
+            IWindowSubclassApi? interop = null;
+
+            if (dwRefData != UIntPtr.Zero && (uMsg == WM_INPUT || uMsg == WM_NCDESTROY))
             {
                 try
                 {
                     GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
                     if (handle.Target is TouchpadReader reader)
-                        reader.HandleRawInput(lParam);
+                    {
+                        interop = reader._interop;
+
+                        if (uMsg == WM_INPUT)
+                        {
+                            if (reader.IsActiveWindow(hWnd))
+                                reader.HandleRawInput(lParam);
+                        }
+                        else if (uMsg == WM_NCDESTROY)
+                        {
+                            reader.HandleWindowDestroyed(hWnd, uIdSubclass, handle);
+                        }
+                    }
                 }
                 catch
                 {
-                    // Never let a malformed report take down the window procedure.
+                    // Never let a malformed report or teardown error take down the window procedure.
                 }
             }
 
             // WM_INPUT must still reach DefWindowProc so the system can clean up.
-            return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            return interop != null
+                ? interop.DefSubclassProc(hWnd, uMsg, wParam, lParam)
+                : DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        }
+
+        internal unsafe interface IWindowSubclassApi
+        {
+            bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+            bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
+            IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+            bool RegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags);
         }
 
         private void HandleRawInput(IntPtr hRawInput)
