@@ -9,6 +9,7 @@
 //
 #define CONTROLPANEL_PIPE_NAME      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
 #define CONTROLPANEL_PIPE_BUFFER    64
+#define CONTROLPANEL_PIPE_IO_TIMEOUT_MS 1000
 
 //
 // Command bytes that a client may send.
@@ -149,16 +150,90 @@ AmtPtpMilliseconds(VOID)
 }
 
 //
-// Waits on either the overlapped I/O event or the stop event.
+// Checks whether the connected named-pipe client is an Administrator or SYSTEM.
+// Always calls RevertToSelf() before returning if impersonation succeeded.
+//
+static
+BOOL
+AmtPtpIsPipeClientPrivileged(
+    _In_ HANDLE hPipe
+)
+{
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    PSID adminSid = NULL;
+    PSID systemSid = NULL;
+    BOOL isMember = FALSE;
+    BOOL isPrivileged = FALSE;
+
+    if (!AllocateAndInitializeSid(
+            &ntAuthority,
+            2,
+            SECURITY_BUILTIN_DOMAIN_RID,
+            DOMAIN_ALIAS_RID_ADMINS,
+            0, 0, 0, 0, 0, 0,
+            &adminSid)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! AllocateAndInitializeSid(Admins) failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (!AllocateAndInitializeSid(
+            &ntAuthority,
+            1,
+            SECURITY_LOCAL_SYSTEM_RID,
+            0, 0, 0, 0, 0, 0, 0,
+            &systemSid)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! AllocateAndInitializeSid(System) failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (!ImpersonateNamedPipeClient(hPipe)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! ImpersonateNamedPipeClient failed %lu", GetLastError());
+        goto cleanup;
+    }
+
+    if (CheckTokenMembership(NULL, adminSid, &isMember) && isMember) {
+        isPrivileged = TRUE;
+    }
+    else {
+        isMember = FALSE;
+        if (CheckTokenMembership(NULL, systemSid, &isMember) && isMember) {
+            isPrivileged = TRUE;
+        }
+    }
+
+    if (!RevertToSelf()) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! RevertToSelf failed %lu", GetLastError());
+        isPrivileged = FALSE;
+    }
+
+cleanup:
+    if (systemSid != NULL) {
+        FreeSid(systemSid);
+    }
+    if (adminSid != NULL) {
+        FreeSid(adminSid);
+    }
+
+    return isPrivileged;
+}
+
+//
+// Waits on either the overlapped I/O event or the stop event, up to timeoutMs.
 // Returns TRUE if the I/O completed (caller must call GetOverlappedResult),
-// FALSE if stop was requested (caller must CancelIoEx + GetOverlappedResult).
+// FALSE if stop was requested, the wait timed out, or the wait failed
+// (in which case this function cancels and reaps the pending I/O).
 //
 static
 BOOL
 AmtPtpWaitForOverlappedIoOrStop(
-    _In_  HANDLE    hPipe,
+    _In_  HANDLE          hPipe,
     _In_  PDEVICE_CONTEXT devCtx,
-    _In_  LPOVERLAPPED pov
+    _In_  LPOVERLAPPED    pov,
+    _In_  DWORD           timeoutMs
 )
 {
     HANDLE waitHandles[2];
@@ -167,22 +242,32 @@ AmtPtpWaitForOverlappedIoOrStop(
     waitHandles[0] = pov->hEvent;
     waitHandles[1] = devCtx->ControlPanelStopEvent;
 
-    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
 
-    if (waitResult == WAIT_OBJECT_0 + 1) {
-        //
-        // Stop requested. Cancel the pending I/O and reap it so the
-        // OVERLAPPED is no longer in use before we return.
-        //
-        CancelIoEx(hPipe, pov);
-        {
-            DWORD dummy = 0;
-            GetOverlappedResult(hPipe, pov, &dummy, TRUE);
-        }
-        return FALSE;
+    if (waitResult == WAIT_OBJECT_0) {
+        return TRUE;
     }
 
-    return TRUE;
+    //
+    // Stop requested, timed out, or wait failed. Cancel the pending I/O and
+    // reap it so the OVERLAPPED is no longer in use before we return.
+    //
+    if (waitResult == WAIT_TIMEOUT) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! overlapped pipe I/O timed out after %lu ms", timeoutMs);
+    }
+    else if (waitResult != WAIT_OBJECT_0 + 1) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! WaitForMultipleObjects returned %lu (err=%lu)",
+            waitResult, GetLastError());
+    }
+
+    CancelIoEx(hPipe, pov);
+    {
+        DWORD dummy = 0;
+        GetOverlappedResult(hPipe, pov, &dummy, TRUE);
+    }
+    return FALSE;
 }
 
 static
@@ -231,7 +316,7 @@ AmtPtpControlPanelPipeThread(
             // (RELOAD_SETTINGS / GET_BATTERY_LEVEL) and the 1- or 4-byte ACTUATE command
             // all complete their read as soon as that single write arrives. Byte mode
             // would make the 4-byte read below block forever for the 1-byte commands.
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
             CONTROLPANEL_PIPE_BUFFER,
             CONTROLPANEL_PIPE_BUFFER,
@@ -266,7 +351,7 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov, INFINITE)) {
                     goto cleanup_pipe;
                 }
                 {
@@ -312,7 +397,7 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS)) {
                     goto cleanup_pipe;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
@@ -334,29 +419,45 @@ AmtPtpControlPanelPipeThread(
         switch (request[0]) {
         case CONTROLPANEL_CMD_RELOAD_SETTINGS:
         {
-            ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-            ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-            NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
-
-            if (NT_SUCCESS(st)) {
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+            if (!AmtPtpIsPipeClientPrivileged(hPipe)) {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                    "%!FUNC! rejected unprivileged RELOAD_SETTINGS request");
+                response[0] = CONTROLPANEL_STATUS_FAIL;
+                response[1] = 0;
             }
+            else {
+                ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
+                ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
+                NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
 
-            response[0] = NT_SUCCESS(st)
-                ? CONTROLPANEL_STATUS_OK
-                : CONTROLPANEL_STATUS_FAIL;
-            response[1] = 0;
+                if (NT_SUCCESS(st)) {
+                    devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                }
+
+                response[0] = NT_SUCCESS(st)
+                    ? CONTROLPANEL_STATUS_OK
+                    : CONTROLPANEL_STATUS_FAIL;
+                response[1] = 0;
+            }
             break;
         }
         case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
         {
-            UCHAR    level = 0;
-            NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
+            if (!AmtPtpIsPipeClientPrivileged(hPipe)) {
+                TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                    "%!FUNC! rejected unprivileged GET_BATTERY_LEVEL request");
+                response[0] = CONTROLPANEL_STATUS_FAIL;
+                response[1] = 0;
+            }
+            else {
+                UCHAR    level = 0;
+                NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
 
-            response[0] = NT_SUCCESS(st)
-                ? CONTROLPANEL_STATUS_OK
-                : CONTROLPANEL_STATUS_FAIL;
-            response[1] = level;
+                response[0] = NT_SUCCESS(st)
+                    ? CONTROLPANEL_STATUS_OK
+                    : CONTROLPANEL_STATUS_FAIL;
+                response[1] = level;
+            }
             break;
         }
         case CONTROLPANEL_CMD_ACTUATE:
@@ -397,16 +498,13 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS)) {
                     goto cleanup_pipe;
                 }
                 GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE);
             }
-            // else: best-effort; fall through to disconnect
+            // else: best-effort; fall through to cleanup_pipe
         }
-
-        FlushFileBuffers(hPipe);
-        DisconnectNamedPipe(hPipe);
 
 cleanup_pipe:
         //
