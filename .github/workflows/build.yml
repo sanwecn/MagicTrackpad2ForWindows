@@ -51,9 +51,9 @@ jobs:
         env:
           CREATE_CABS: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
         run: |
-          $buildArgs = @('-DisableApiValidator')
+          $buildArgs = @{ DisableApiValidator = $true }
           if ($env:CREATE_CABS -eq 'true') {
-            $buildArgs += '-CreateCabs'
+            $buildArgs.CreateCabs = $true
           }
           .\build\build.ps1 @buildArgs
 
