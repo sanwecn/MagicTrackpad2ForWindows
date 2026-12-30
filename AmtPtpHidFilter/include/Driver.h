@@ -27,6 +27,7 @@ typedef struct _DRIVER_CONTEXT {
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
 	WDFDEVICE HapticTrackpad;     // started trackpad that IOCTL_PTPFILTER_ACTUATE sends to
 	ULONGLONG LastActuateTime;    // KeQueryInterruptTime() of the last actuation
+	BOOLEAN HapticActuateInProgress; // TRUE while an actuation HID report is in flight
 	
 	BOOLEAN ButtonDisabled;
 	ULONG StopPressure;

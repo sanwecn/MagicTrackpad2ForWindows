@@ -67,12 +67,15 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize context and interface. Initialize HapticRundown before HapticTrackpadAdded
+    // so cleanup always sees a valid rundown reference even if creation fails below.
+    deviceContext = PtpFilterGetContext(device);
+    ExInitializeRundownProtection(&deviceContext->HapticRundown);
+
     // Paired with PtpFilterHapticTrackpadRemoved in the cleanup callback, which runs even if
     // the rest of this function fails.
     PtpFilterHapticTrackpadAdded(Driver);
 
-    // Initialize context and interface
-    deviceContext = PtpFilterGetContext(device);
     deviceContext->Device = device;
     deviceContext->WdmDeviceObject = WdfDeviceWdmGetDeviceObject(device);
     if (deviceContext->WdmDeviceObject == NULL) {
@@ -238,6 +241,36 @@ PtpFilterDeviceD0Exit(
     return STATUS_SUCCESS;
 }
 
+static VOID
+PtpFilterHapticTargetInitialize(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDFIOTARGET target = NULL;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetCreate failed: %!STATUS!", status);
+        return;
+    }
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&openParams,
+        WdfIoTargetWdmGetTargetDeviceObject(deviceContext->HidIoTarget));
+    status = WdfIoTargetOpen(target, &openParams);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetOpen failed: %!STATUS!", status);
+        WdfObjectDelete(target);
+        return;
+    }
+
+    deviceContext->HapticIoTarget = target;
+}
+
 NTSTATUS
 PtpFilterSelfManagedIoInit(
     _In_ WDFDEVICE Device
@@ -282,7 +315,9 @@ PtpFilterSelfManagedIoInit(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", deviceContext->VendorID,
         deviceContext->ProductID, deviceContext->VersionNumber);
 
-    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to it.
+    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to its
+    // dedicated target, which PnP stop can purge independently of touch reads.
+    PtpFilterHapticTargetInitialize(Device);
     PtpFilterHapticTrackpadStarted(Device);
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
@@ -370,7 +405,7 @@ exit:
 // HID_XFER_PACKET in Irp->UserBuffer: IOCTL_HID_SET_FEATURE or IOCTL_HID_WRITE_REPORT.
 static NTSTATUS
 PtpFilterSendHidReport(
-    _In_ WDFDEVICE Device,
+    _In_opt_ WDFIOTARGET IoTarget,
     _In_ ULONG IoControlCode,
     _In_ UCHAR ReportId,
     _In_ PUCHAR pReportData,
@@ -379,7 +414,6 @@ PtpFilterSendHidReport(
     )
 {
     NTSTATUS status = STATUS_SUCCESS;
-    PDEVICE_CONTEXT deviceContext = NULL;
     WDFREQUEST request = NULL;
     WDFMEMORY memory = NULL;
     PHID_XFER_PACKET pHidPacket = NULL;
@@ -390,18 +424,21 @@ PtpFilterSendHidReport(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry: Ioctl=0x%08lX, ReportId=0x%02x, DataSize=%lu", IoControlCode, ReportId, ReportDataSize);
 
-    if (Device == NULL || pReportData == NULL) {
+    if (pReportData == NULL) {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Invalid parameter");
         return STATUS_INVALID_PARAMETER;
     }
 
-    deviceContext = PtpFilterGetContext(Device);
+    if (IoTarget == NULL) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! I/O target not ready");
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
 
     // Total buffer = ReportId (1 byte) + payload
     totalBufferSize = 1 + ReportDataSize;
 
     // Allocate request
-    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, deviceContext->HidIoTarget, &request);
+    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, IoTarget, &request);
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate failed: %!STATUS!", status);
         goto Exit;
@@ -439,7 +476,7 @@ PtpFilterSendHidReport(
 
     // Format request
     status = WdfIoTargetFormatRequestForInternalIoctl(
-        deviceContext->HidIoTarget,
+        IoTarget,
         request,
         IoControlCode,
         memory,     // Input buffer (report)
@@ -467,7 +504,7 @@ PtpFilterSendHidReport(
         WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, Timeout);
     }
 
-    if (!WdfRequestSend(request, deviceContext->HidIoTarget, &sendOptions)) {
+    if (!WdfRequestSend(request, IoTarget, &sendOptions)) {
         status = WdfRequestGetStatus(request);
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed: %!STATUS!", status);
         goto Exit;
@@ -501,8 +538,11 @@ PtpFilterSendHidFeatureReport(
     )
 {
     PAGED_CODE();
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
     // Bounded, because the pad may never acknowledge a SET_FEATURE: see PTP_FEATURE_REPORT_TIMEOUT_SEC.
-    return PtpFilterSendHidReport(Device, IOCTL_HID_SET_FEATURE, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
+    return PtpFilterSendHidReport(PtpFilterGetContext(Device)->HidIoTarget, IOCTL_HID_SET_FEATURE, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
 }
 
 NTSTATUS
@@ -514,10 +554,13 @@ PtpFilterSendHidOutputReport(
     )
 {
     PAGED_CODE();
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
     // A click that comes seconds late is useless, and the actuation queue is sequential:
     // don't let a link that is up but unresponsive hold it. A send takes ~70 ms, up to ~2 s
-    // around a reconnect.
-    return PtpFilterSendHidReport(Device, IOCTL_HID_WRITE_REPORT, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(3));
+    // around a reconnect. Sent on the dedicated haptic target so PnP stop can purge it.
+    return PtpFilterSendHidReport(PtpFilterGetContext(Device)->HapticIoTarget, IOCTL_HID_WRITE_REPORT, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(3));
 }
 
 NTSTATUS
