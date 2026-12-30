@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for contributors and coding agents building and verifying `MagicTrackpad2ForWindows`.
+Guidance for contributors and coding agents building, linting, and verifying `MagicTrackpad2ForWindows`.
 
 ## Repository Components
 
@@ -81,9 +81,44 @@ Published executables are written to:
 - `AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe`
 - `AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe`
 
-## CI Workflow Behavior (`.github/workflows/build.yml`)
+## Lint and Formatting Checks
+
+This repository enforces lightweight formatting and lint checks locally via `pre-commit` and in CI via `.github/workflows/lint.yml`.
+
+### Local Setup
+
+Install `pre-commit` and enable the git hooks once per clone:
+
+```bash
+python -m pip install pre-commit==4.7.0
+pre-commit install
+```
+
+### Running Checks
+
+Run the exact checks enforced by `.github/workflows/lint.yml` before committing or opening a pull request:
+
+```bash
+pre-commit run --all-files
+dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
+```
+
+### Notes
+
+- **Python (`tools/*.py`)**: Validated by `ruff-check` using `ruff.toml` (`E`, `F`, `W` rules). To inspect or auto-fix locally, run `ruff check tools`.
+- **WinUI 3 C# (`AmtPtpControlPanel.WinUI3`)**: Use `dotnet format whitespace --folder` on Linux rather than a full MSBuild-backed `dotnet format`, because the project targets `net8.0-windows10.0.19041.0` with WinUI 3 build tools that require Windows.
+- **Legacy C driver and WinForms files**: `trailing-whitespace` and `end-of-file-fixer` exclude `AmtPtpDeviceUsbUm/`, `AmtPtpHidFilter/`, and `AmtPtpControlPanel/` to avoid bulk reformatting that would obscure `git blame` on upstream C code and designer-generated files. XML syntax validation (`check-xml`) still applies to all XML/project files across the repository.
+
+## CI Workflow Behavior
+
+`.github/workflows/build.yml` (`Build Driver Package and Control Panel`):
 
 - **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
 - **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
 - **Parallel Compilation & Caching**: Runs `build-drivers` (`x64`, `ARM64`) and `build-control-panel` (`win-x64`, `win-arm64`) in parallel on `windows-2022` with `fail-fast: false` on every trigger, compiling all four targets on PRs as well as `master`/manual builds. Caches native NuGet packages (`packages/`) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full 40-character commit SHAs.
 - **Packaging, Aggregation & Artifact Uploads**: Source tarball creation/upload (`source-tarball` -> `source-code-<sha>`), driver CAB packaging and upload (`drivers-x64`, `drivers-arm64`), Control Panel staging and upload (`control-panel-amd64`, `control-panel-arm64`), and the `ubuntu-latest` `package-result` aggregation job (`result` containing `drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`) run only on `push` to `master` and `workflow_dispatch` — PR builds compile all four targets without publishing artifacts.
+
+`.github/workflows/lint.yml` (`Lint`):
+
+- **Triggers**: `pull_request` and `push` to `master`.
+- **Runner & Checks**: Runs on `ubuntu-latest` with `pre-commit run --all-files` and `dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes`.
