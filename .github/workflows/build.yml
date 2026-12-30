@@ -1,18 +1,20 @@
 on: workflow_dispatch
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Driver Package and Control Panel
-    permissions:
-      contents: write
     runs-on: windows-2022
     steps:
 
       - name: Checkout Code
         uses: actions/checkout@v4
-        #with:
-        #  repository: vitoplantamura/MagicTrackpad2ForWindows
-        #  ref: master
+        with:
+          persist-credentials: false
+          # repository: vitoplantamura/MagicTrackpad2ForWindows
+          # ref: master
 
       - name: Create Source Tarball
         shell: bash
