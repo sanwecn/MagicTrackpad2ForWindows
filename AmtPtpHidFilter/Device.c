@@ -137,11 +137,23 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize haptic feedback state lock
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfWaitLockCreate(&deviceAttributes, &deviceContext->HapticFeedbackLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfWaitLockCreate (haptic) failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Set initial state
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
     deviceContext->VersionNumber = 0;
     deviceContext->DeviceConfigured = FALSE;
+    deviceContext->HapticGeneration = 1;
+    deviceContext->AppliedFeedbackClickGeneration = 0;
+    deviceContext->AppliedFeedbackReleaseGeneration = 0;
 
     // Initialize IO queue
     status = PtpFilterIoQueueInitialize(device);
@@ -192,6 +204,7 @@ PtpFilterPrepareHardware(
     deviceContext->ProductID = 0;
     deviceContext->VersionNumber = 0;
     deviceContext->DeviceConfigured = FALSE;
+    PtpFilterAdvanceHapticGeneration(deviceContext);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
@@ -232,6 +245,7 @@ PtpFilterDeviceD0Exit(
 
     // Reset device state
     deviceContext->DeviceConfigured = FALSE;
+    PtpFilterAdvanceHapticGeneration(deviceContext);
 
     // Cancelling all outstanding requests
     while (NT_SUCCESS(status)) {
@@ -319,6 +333,7 @@ PtpFilterSelfManagedIoInit(
     KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Set device state
+    PtpFilterAdvanceHapticGeneration(deviceContext);
     deviceContext->DeviceConfigured = TRUE;
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
@@ -376,6 +391,7 @@ PtpFilterSelfManagedIoRestart(
     KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Set device state
+    PtpFilterAdvanceHapticGeneration(deviceContext);
     deviceContext->DeviceConfigured = TRUE;
     PtpBatteryStart(Device);
 
@@ -542,41 +558,66 @@ NTSTATUS
 PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,
-    _In_ BOOLEAN UpdateClick,
-    _In_ ULONG FeedbackRelease,
-    _In_ BOOLEAN UpdateRelease
+    _In_ ULONG FeedbackRelease
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
+    PDEVICE_CONTEXT deviceContext;
+    LONG generation;
+    BOOLEAN updateClick;
+    BOOLEAN updateRelease;
     BYTE mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
     BYTE mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    if (UpdateClick) {
+    if (Device == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    deviceContext = PtpFilterGetContext(Device);
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+
+    generation = InterlockedCompareExchange(&deviceContext->HapticGeneration, 0, 0);
+    updateClick = (deviceContext->AppliedFeedbackClickGeneration != generation ||
+                   deviceContext->AppliedFeedbackClick != FeedbackClick);
+    updateRelease = (deviceContext->AppliedFeedbackReleaseGeneration != generation ||
+                     deviceContext->AppliedFeedbackRelease != FeedbackRelease);
+
+    if (updateClick) {
         mt2Click[2] = (BYTE)(FeedbackClick >> 0);
         mt2Click[5] = (BYTE)(FeedbackClick >> 8);
         mt2Click[10] = (BYTE)(FeedbackClick >> 16);
 
         status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
         if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
-            goto Exit;
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (click) failed: %!STATUS!", status);
+            goto ReleaseLock;
         }
+
+        deviceContext->AppliedFeedbackClick = FeedbackClick;
+        deviceContext->AppliedFeedbackClickGeneration = generation;
     }
 
-    if (UpdateRelease) {
+    if (updateRelease) {
         mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
         mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
         mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
 
         status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
         if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
-            goto Exit;
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (release) failed: %!STATUS!", status);
+            goto ReleaseLock;
         }
+
+        deviceContext->AppliedFeedbackRelease = FeedbackRelease;
+        deviceContext->AppliedFeedbackReleaseGeneration = generation;
     }
+
+ReleaseLock:
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
 Exit:
 
@@ -767,18 +808,18 @@ PtpFilterHapticWorkItemCallback(
     device = WdfWorkItemGetParentObject(WorkItem);
     deviceContext = PtpFilterGetContext(device);
 
+    // Clear before applying so a new recovery completing while this callback runs can
+    // re-enqueue the work item for the new generation.
+    InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
+
     if (deviceContext->DeviceConfigured && deviceContext->VendorID == HID_VID_APPLE_BT) {
         driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(device));
-        PtpFilterSetHapticFeedback(
+        (void)PtpFilterSetHapticFeedback(
             device,
             driverContext->FeedbackClick,
-            TRUE,
-            driverContext->FeedbackRelease,
-            TRUE
+            driverContext->FeedbackRelease
         );
     }
-
-    InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
 }
 
 VOID
@@ -809,6 +850,7 @@ PtpFilterRecoveryTimerCallback(
     // never does, then holds up only this callback.
     status = PtpFilterConfigureMultiTouch(device);
     if (NT_SUCCESS(status)) {
+        PtpFilterAdvanceHapticGeneration(deviceContext);
         KeQueryPerformanceCounter(&deviceContext->LastReportTime);
         deviceContext->DeviceConfigured = TRUE;
     }

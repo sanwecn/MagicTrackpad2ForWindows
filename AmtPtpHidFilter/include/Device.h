@@ -82,6 +82,16 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
     volatile LONG HapticFeedbackInProgress;
+    // Serializes 0xF2 0x22/0x23 haptic configuration writes and AppliedFeedback* state.
+    WDFWAITLOCK HapticFeedbackLock;
+    // Incremented whenever the hardware may have lost its haptic configuration (prepare,
+    // D0 exit, self-managed I/O init/restart, transport failure, or multitouch recovery).
+    // Never 0; 0 is reserved in AppliedFeedback*Generation to mean "not yet applied".
+    volatile LONG HapticGeneration;
+    LONG  AppliedFeedbackClickGeneration;
+    ULONG AppliedFeedbackClick;
+    LONG  AppliedFeedbackReleaseGeneration;
+    ULONG AppliedFeedbackRelease;
 
     // Device State. TRUE while transport reads may be issued. Set when self-managed I/O starts
     // or restarts, before the multitouch configuration has run; cleared on D0 exit and on a
@@ -138,13 +148,24 @@ PtpFilterRecoveryTimerCallback(
 
 EVT_WDF_WORKITEM PtpFilterHapticWorkItemCallback;
 
+FORCEINLINE
+LONG
+PtpFilterAdvanceHapticGeneration(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    LONG generation = InterlockedIncrement(&DeviceContext->HapticGeneration);
+    if (generation == 0) {
+        generation = InterlockedIncrement(&DeviceContext->HapticGeneration);
+    }
+    return generation;
+}
+
 NTSTATUS
 PtpFilterSetHapticFeedback(
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,
-    _In_ BOOLEAN UpdateClick,
-    _In_ ULONG FeedbackRelease,
-    _In_ BOOLEAN UpdateRelease
+    _In_ ULONG FeedbackRelease
 );
 
 NTSTATUS

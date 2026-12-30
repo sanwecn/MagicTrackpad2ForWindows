@@ -106,6 +106,7 @@ PtpFilterInputIssueTransportRequest(
 		// Typically this should not fail for USB transport.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
 		deviceContext->DeviceConfigured = FALSE;
+		PtpFilterAdvanceHapticGeneration(deviceContext);
 		WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 		return FALSE;
 	}
@@ -156,6 +157,7 @@ PtpFilterInputIssueTransportRequest(
 		// Retry after 3 seconds, in case this is a transportation issue.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", WdfRequestGetStatus(hidReadRequest));
 		deviceContext->DeviceConfigured = FALSE;
+		PtpFilterAdvanceHapticGeneration(deviceContext);
 		WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 
 		if (hidReadOutputMemory != NULL) {
