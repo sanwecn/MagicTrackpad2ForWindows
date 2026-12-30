@@ -1,0 +1,627 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Threading;
+using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
+
+namespace AmtPtpControlPanel.Shared.Tests
+{
+    internal static class Program
+    {
+        private static async Task<int> Main()
+        {
+#if TEST_LEGACY
+            const string targetLabel = "Legacy (netstandard2.0 / C# 7.3)";
+#else
+            const string targetLabel = "Modern (net8.0 / C# 12 Nullable)";
+#endif
+            Console.WriteLine($"=== DeviceIpcClient Tests [{targetLabel}] ===");
+
+            var tests = new List<(string Name, Func<Task> Run)>
+            {
+                ("Bluetooth: cooperative delayed transport times out at deadline", TestBluetoothCooperativeTimeoutAsync),
+                ("Bluetooth: uncooperative stalled transport still honors deadline", TestBluetoothUncooperativeTimeoutAsync),
+                ("Bluetooth: caller cancellation aborts promptly before deadline", TestBluetoothCallerCancellationAsync),
+                ("Bluetooth: distinguishes disconnect, timeout, device error, and success", TestBluetoothFailureClassificationAsync),
+                ("USB: fake delayed stream times out on response and disposes stream", TestUsbDelayedStreamTimeoutAsync),
+                ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
+                ("USB: caller cancellation aborts delayed stream before read deadline", TestUsbCallerCancellationAsync),
+                ("USB: distinguishes disconnect, timeout, device error, and chunked success", TestUsbFailureClassificationAsync),
+                ("USB: real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
+                ("Combined ReloadSettings: stalled Bluetooth times out while USB succeeds", TestCombinedReloadWithStalledBluetoothAsync),
+                ("Combined GetBattery: stalled Bluetooth falls back to USB within deadline", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
+                ("Combined GetBattery: distinguishes Bluetooth timeout from disconnect", TestCombinedBatteryTimeoutVsDisconnectAsync),
+                ("Combined GetBattery: distinguishes USB timeout from disconnect", TestCombinedBatteryUsbTimeoutVsDisconnectAsync),
+                ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync)
+            };
+
+            int passed = 0;
+            int failed = 0;
+
+            foreach (var (name, run) in tests)
+            {
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    await run();
+                    sw.Stop();
+                    passed++;
+                    Console.WriteLine($"  [PASS] {name} ({sw.ElapsedMilliseconds} ms)");
+                }
+                catch (Exception ex)
+                {
+                    sw.Stop();
+                    failed++;
+                    Console.WriteLine($"  [FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.Message}");
+                }
+            }
+
+            Console.WriteLine($"Result [{targetLabel}]: {passed}/{tests.Count} passed, {failed} failed.");
+            return failed == 0 ? 0 : 1;
+        }
+
+        private static void Assert(bool condition, string message)
+        {
+            if (!condition)
+                throw new InvalidOperationException(message);
+        }
+
+        private sealed class FakeBluetoothExecutor : IBluetoothIoctlExecutor
+        {
+            private readonly Func<string, uint, bool, CancellationToken, Task<IoctlResult>> _handler;
+            public int CallCount { get; private set; }
+            public bool LastTokenWasCancelled { get; private set; }
+
+            public FakeBluetoothExecutor(Func<string, uint, bool, CancellationToken, Task<IoctlResult>> handler)
+            {
+                _handler = handler;
+            }
+
+            public async Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
+            {
+                CallCount++;
+                try
+                {
+                    return await _handler(devicePath, controlCode, expectData, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    LastTokenWasCancelled = cancellationToken.IsCancellationRequested;
+                }
+            }
+        }
+
+        private sealed class FakeUsbPipeConnector : IUsbPipeConnector
+        {
+            private readonly Func<string, TimeSpan, CancellationToken, Task<Stream>> _handler;
+            public int CallCount { get; private set; }
+
+            public FakeUsbPipeConnector(Func<string, TimeSpan, CancellationToken, Task<Stream>> handler)
+            {
+                _handler = handler;
+            }
+
+            public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
+            {
+                CallCount++;
+                return _handler(pipeName, connectTimeout, cancellationToken);
+            }
+        }
+
+        private sealed class FakeDelayedPipeStream : Stream
+        {
+            private readonly TimeSpan _readDelay;
+            private readonly byte[]? _responseBytes;
+            private readonly bool _honorCancellation;
+            private readonly bool _oneByteAtATime;
+            private int _readOffset;
+
+            public bool WasDisposed { get; private set; }
+            public byte? LastCommand { get; private set; }
+
+            public FakeDelayedPipeStream(
+                TimeSpan readDelay,
+                byte[]? responseBytes,
+                bool honorCancellation = true,
+                bool oneByteAtATime = false)
+            {
+                _readDelay = readDelay;
+                _responseBytes = responseBytes;
+                _honorCancellation = honorCancellation;
+                _oneByteAtATime = oneByteAtATime;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+            public override void Flush() { }
+            public override Task FlushAsync(CancellationToken cancellationToken)
+            {
+                if (_honorCancellation)
+                    cancellationToken.ThrowIfCancellationRequested();
+                return Task.CompletedTask;
+            }
+
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                if (_honorCancellation)
+                    cancellationToken.ThrowIfCancellationRequested();
+                if (count > 0)
+                    LastCommand = buffer[offset];
+                return Task.CompletedTask;
+            }
+
+            public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                if (_readDelay > TimeSpan.Zero)
+                {
+                    if (_honorCancellation)
+                        await Task.Delay(_readDelay, cancellationToken).ConfigureAwait(false);
+                    else
+                        await Task.Delay(_readDelay).ConfigureAwait(false);
+                }
+
+                if (_responseBytes == null || _readOffset >= _responseBytes.Length)
+                    return 0;
+
+                int toCopy = _oneByteAtATime ? 1 : Math.Min(count, _responseBytes.Length - _readOffset);
+                Array.Copy(_responseBytes, _readOffset, buffer, offset, toCopy);
+                _readOffset += toCopy;
+                return toCopy;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            protected override void Dispose(bool disposing)
+            {
+                WasDisposed = true;
+                base.Dispose(disposing);
+            }
+        }
+
+        private static async Task TestBluetoothCooperativeTimeoutAsync()
+        {
+            var executor = new FakeBluetoothExecutor(async (path, code, expectData, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 99u, 0, false);
+            });
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(150) };
+            var client = new BluetoothDeviceClient(options, executor);
+
+            var sw = Stopwatch.StartNew();
+            IoctlResult result = await client.GetBatteryAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Expected timeout < 600ms, took {sw.ElapsedMilliseconds}ms");
+            Assert(executor.LastTokenWasCancelled, "Expected deadline cancellation token to cancel in-flight IOCTL");
+            Assert(!result.Success, "Expected timeout failure");
+            Assert(result.TimedOut, "Expected TimedOut == true");
+            Assert(!result.IsDisconnected, "Expected IsDisconnected == false");
+            Assert(result.FailureKind == DeviceIpcFailureKind.TimedOut, $"Expected TimedOut, got {result.FailureKind}");
+        }
+
+        private static async Task TestBluetoothUncooperativeTimeoutAsync()
+        {
+            var executor = new FakeBluetoothExecutor(async (path, code, expectData, ct) =>
+            {
+                // Deliberately ignore ct to simulate a non-cooperative kernel stall.
+                await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+                return new IoctlResult(true, 55u, 0, false);
+            });
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(150) };
+            var client = new BluetoothDeviceClient(options, executor);
+
+            var sw = Stopwatch.StartNew();
+            IoctlResult result = await client.ReloadSettingsAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Expected bounded timeout < 600ms, took {sw.ElapsedMilliseconds}ms");
+            Assert(!result.Success, "Expected failure on uncooperative stall");
+            Assert(result.TimedOut, "Expected TimedOut == true");
+            Assert(!result.IsDisconnected, "Expected IsDisconnected == false");
+            Assert(result.FailureKind == DeviceIpcFailureKind.TimedOut, $"Expected TimedOut, got {result.FailureKind}");
+        }
+
+        private static async Task TestBluetoothCallerCancellationAsync()
+        {
+            var executor = new FakeBluetoothExecutor(async (path, code, expectData, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 50u, 0, false);
+            });
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromSeconds(2) };
+            var client = new BluetoothDeviceClient(options, executor);
+
+            using var callerCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
+            var sw = Stopwatch.StartNew();
+            bool caughtCancellation = false;
+
+            try
+            {
+                await client.GetBatteryAsync(callerCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                caughtCancellation = true;
+            }
+
+            sw.Stop();
+            Assert(caughtCancellation, "Expected OperationCanceledException on caller cancel");
+            Assert(sw.ElapsedMilliseconds < 500, $"Expected prompt cancellation < 500ms, took {sw.ElapsedMilliseconds}ms");
+        }
+
+        private static async Task TestBluetoothFailureClassificationAsync()
+        {
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(150) };
+
+            var openFailClient = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true))));
+            IoctlResult openFail = await openFailClient.GetBatteryAsync();
+            Assert(openFail.IsDisconnected && !openFail.TimedOut && openFail.FailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected Disconnected for open failure, got {openFail.FailureKind}");
+
+            var disconnectedClient = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false))));
+            IoctlResult disconnected = await disconnectedClient.GetBatteryAsync();
+            Assert(disconnected.IsDisconnected && !disconnected.TimedOut && disconnected.FailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected Disconnected for ERROR_DEVICE_NOT_CONNECTED, got {disconnected.FailureKind}");
+
+            var accessDeniedClient = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true))));
+            IoctlResult accessDenied = await accessDeniedClient.GetBatteryAsync();
+            Assert(!accessDenied.IsDisconnected && !accessDenied.TimedOut && accessDenied.FailureKind == DeviceIpcFailureKind.DeviceError,
+                $"Expected DeviceError for ERROR_ACCESS_DENIED, got {accessDenied.FailureKind}");
+
+            var okClient = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 83u, 0, false))));
+            IoctlResult ok = await okClient.GetBatteryAsync();
+            Assert(ok.Success && ok.Value == 83u && ok.FailureKind == DeviceIpcFailureKind.None,
+                $"Expected Success=83, got Success={ok.Success}, Value={ok.Value}, Kind={ok.FailureKind}");
+        }
+
+        private static async Task TestUsbDelayedStreamTimeoutAsync()
+        {
+            FakeDelayedPipeStream? createdStream = null;
+            var connector = new FakeUsbPipeConnector((name, timeout, ct) =>
+            {
+                createdStream = new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 88 }, honorCancellation: true);
+                return Task.FromResult<Stream>(createdStream);
+            });
+
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150)
+            };
+            var client = new UsbPipeClient(options, connector);
+
+            var sw = Stopwatch.StartNew();
+            UsbPipeResult result = await client.GetBatteryAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Expected USB read timeout < 600ms, took {sw.ElapsedMilliseconds}ms");
+            Assert(createdStream != null && createdStream.WasDisposed, "Expected delayed stream to be disposed on timeout");
+            Assert(!result.Success && result.TimedOut && !result.IsDisconnected && result.FailureKind == DeviceIpcFailureKind.TimedOut,
+                $"Expected USB TimedOut, got Success={result.Success}, Kind={result.FailureKind}, Msg={result.ErrorMessage}");
+        }
+
+        private static async Task TestUsbUncooperativeStreamTimeoutAsync()
+        {
+            var connector = new FakeUsbPipeConnector((name, timeout, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 77 }, honorCancellation: false)));
+
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150)
+            };
+            var client = new UsbPipeClient(options, connector);
+
+            var sw = Stopwatch.StartNew();
+            UsbPipeResult result = await client.ReloadSettingsAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Expected bounded USB timeout < 600ms, took {sw.ElapsedMilliseconds}ms");
+            Assert(!result.Success && result.TimedOut && !result.IsDisconnected,
+                $"Expected USB TimedOut, got Kind={result.FailureKind}, Msg={result.ErrorMessage}");
+        }
+
+        private static async Task TestUsbCallerCancellationAsync()
+        {
+            var connector = new FakeUsbPipeConnector((name, timeout, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 70 }, honorCancellation: true)));
+
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromSeconds(2),
+                ReadTimeout = TimeSpan.FromSeconds(2)
+            };
+            var client = new UsbPipeClient(options, connector);
+
+            using var callerCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
+            var sw = Stopwatch.StartNew();
+            bool caughtCancellation = false;
+
+            try
+            {
+                await client.GetBatteryAsync(callerCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                caughtCancellation = true;
+            }
+
+            sw.Stop();
+            Assert(caughtCancellation, "Expected OperationCanceledException on caller cancel");
+            Assert(sw.ElapsedMilliseconds < 500, $"Expected prompt cancellation < 500ms, took {sw.ElapsedMilliseconds}ms");
+        }
+
+        private static async Task TestUsbFailureClassificationAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var missingClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No pipe"))));
+            UsbPipeResult missing = await missingClient.GetBatteryAsync();
+            Assert(missing.IsDisconnected && !missing.TimedOut && missing.FailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected Disconnected for missing pipe, got {missing.FailureKind}");
+
+            var truncatedClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk }))));
+            UsbPipeResult truncated = await truncatedClient.GetBatteryAsync();
+            Assert(truncated.IsDisconnected && !truncated.TimedOut && truncated.FailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected Disconnected for prematurely closed pipe, got {truncated.FailureKind}");
+
+            var failClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusFail, 0 }))));
+            UsbPipeResult fail = await failClient.GetBatteryAsync();
+            Assert(!fail.IsDisconnected && !fail.TimedOut && fail.FailureKind == DeviceIpcFailureKind.DeviceError,
+                $"Expected DeviceError for StatusFail, got {fail.FailureKind}");
+
+            var chunkedClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(10), new byte[] { UsbPipeClient.StatusOk, 76 }, oneByteAtATime: true))));
+            UsbPipeResult chunked = await chunkedClient.GetBatteryAsync();
+            Assert(chunked.Success && chunked.Payload == 76u && chunked.FailureKind == DeviceIpcFailureKind.None,
+                $"Expected chunked success Payload=76, got Success={chunked.Success}, Payload={chunked.Payload}");
+        }
+
+        private static async Task TestUsbRealNamedPipeAsync()
+        {
+            string okPipe = "AmtPtpTestOk_" + Guid.NewGuid().ToString("N");
+            using (var server = new NamedPipeServerStream(okPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            {
+                Task serverTask = Task.Run(async () =>
+                {
+                    await server.WaitForConnectionAsync();
+                    byte[] cmd = new byte[1];
+                    int n = await server.ReadAsync(cmd, 0, 1);
+                    if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
+                    {
+                        await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                        await server.FlushAsync();
+                    }
+                });
+
+                var client = new UsbPipeClient(new DeviceIpcOptions
+                {
+                    PipeName = okPipe,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(500),
+                    ReadTimeout = TimeSpan.FromMilliseconds(500)
+                });
+
+                UsbPipeResult res = await client.GetBatteryAsync();
+                await serverTask;
+                Assert(res.Success && res.Payload == 66u, $"Expected real pipe battery 66, got Success={res.Success}, Payload={res.Payload}");
+            }
+
+            string stallPipe = "AmtPtpTestStall_" + Guid.NewGuid().ToString("N");
+            using (var server = new NamedPipeServerStream(stallPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            using (var stopServer = new CancellationTokenSource())
+            {
+                Task serverTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await server.WaitForConnectionAsync(stopServer.Token);
+                        await Task.Delay(TimeSpan.FromSeconds(5), stopServer.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                });
+
+                var client = new UsbPipeClient(new DeviceIpcOptions
+                {
+                    PipeName = stallPipe,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(500),
+                    ReadTimeout = TimeSpan.FromMilliseconds(150)
+                });
+
+                var sw = Stopwatch.StartNew();
+                UsbPipeResult res = await client.GetBatteryAsync();
+                sw.Stop();
+                stopServer.Cancel();
+                await serverTask;
+
+                Assert(sw.ElapsedMilliseconds < 700, $"Expected real stalled pipe timeout < 700ms, took {sw.ElapsedMilliseconds}ms");
+                Assert(!res.Success && res.TimedOut && !res.IsDisconnected,
+                    $"Expected real stalled pipe TimedOut, got Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+            }
+
+            string absentPipe = "AmtPtpTestAbsent_" + Guid.NewGuid().ToString("N");
+            var absentClient = new UsbPipeClient(new DeviceIpcOptions
+            {
+                PipeName = absentPipe,
+                ConnectTimeout = TimeSpan.FromMilliseconds(120),
+                ReadTimeout = TimeSpan.FromMilliseconds(150)
+            });
+            UsbPipeResult absent = await absentClient.GetBatteryAsync();
+            Assert(!absent.Success && absent.IsDisconnected && !absent.TimedOut,
+                $"Expected absent pipe Disconnected, got Kind={absent.FailureKind}, Msg={absent.ErrorMessage}");
+        }
+
+        private static async Task TestCombinedReloadWithStalledBluetoothAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(30), new byte[] { UsbPipeClient.StatusOk, 0 }))));
+
+            var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor(async (p, c, e, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 0u, 0, false);
+            }));
+
+            var combined = new DeviceIpcClient(usb, bt);
+
+            var sw = Stopwatch.StartNew();
+            DeviceReloadResult result = await combined.ReloadSettingsAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Combined reload hung for {sw.ElapsedMilliseconds}ms");
+            Assert(result.UsbSucceeded, "Expected USB reload to succeed");
+            Assert(!result.BluetoothSucceeded, "Expected stalled Bluetooth reload to fail");
+            Assert(result.AnySucceeded, "Expected AnySucceeded == true");
+            Assert(result.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {result.UsbFailureKind}");
+            Assert(result.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut, $"Expected BluetoothFailureKind=TimedOut, got {result.BluetoothFailureKind}");
+            Assert(result.AnyTimedOut, "Expected AnyTimedOut == true");
+        }
+
+        private static async Task TestCombinedBatteryFallbackOnBluetoothTimeoutAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor(async (p, c, e, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 99u, 0, false);
+            }));
+
+            var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(20), new byte[] { UsbPipeClient.StatusOk, 64 }))));
+
+            var combined = new DeviceIpcClient(usb, bt);
+
+            var sw = Stopwatch.StartNew();
+            BatteryQueryResult result = await combined.GetBatteryAsync();
+            sw.Stop();
+
+            Assert(sw.ElapsedMilliseconds < 600, $"Combined battery refresh hung for {sw.ElapsedMilliseconds}ms");
+            Assert(result.Success, "Expected USB fallback to succeed after BT timeout");
+            Assert(result.Source == DeviceBatterySource.Usb, $"Expected Usb source, got {result.Source}");
+            Assert(result.Level == 64u, $"Expected level 64, got {result.Level}");
+            Assert(result.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut, $"Expected BluetoothFailureKind=TimedOut, got {result.BluetoothFailureKind}");
+            Assert(result.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {result.UsbFailureKind}");
+        }
+
+        private static async Task TestCombinedBatteryTimeoutVsDisconnectAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var disconnectedUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
+
+            var timedOutBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor(async (p, c, e, ct) =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 80u, 0, false);
+            }));
+
+            BatteryQueryResult timedOutResult = await new DeviceIpcClient(disconnectedUsb, timedOutBt).GetBatteryAsync();
+            Assert(!timedOutResult.Success && timedOutResult.TimedOut && !timedOutResult.IsDisconnected,
+                $"Expected combined TimedOut, got Kind={timedOutResult.FailureKind}");
+            Assert(timedOutResult.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut,
+                $"Expected BT TimedOut, got {timedOutResult.BluetoothFailureKind}");
+            Assert(timedOutResult.UsbFailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected USB Disconnected, got {timedOutResult.UsbFailureKind}");
+
+            var disconnectedBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true))));
+
+            BatteryQueryResult disconnectedResult = await new DeviceIpcClient(disconnectedUsb, disconnectedBt).GetBatteryAsync();
+            Assert(!disconnectedResult.Success && disconnectedResult.IsDisconnected && !disconnectedResult.TimedOut,
+                $"Expected combined Disconnected, got Kind={disconnectedResult.FailureKind}");
+        }
+
+        private static async Task TestCombinedBatteryUsbTimeoutVsDisconnectAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var disconnectedBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false))));
+
+            var timedOutUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 50 }))));
+
+            BatteryQueryResult result = await new DeviceIpcClient(timedOutUsb, disconnectedBt).GetBatteryAsync();
+            Assert(!result.Success && result.TimedOut && !result.IsDisconnected,
+                $"Expected combined TimedOut when USB stalls, got Kind={result.FailureKind}");
+            Assert(result.BluetoothFailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected BT Disconnected, got {result.BluetoothFailureKind}");
+            Assert(result.UsbFailureKind == DeviceIpcFailureKind.TimedOut,
+                $"Expected USB TimedOut, got {result.UsbFailureKind}");
+        }
+
+        private static async Task TestCombinedBatteryBluetoothPriorityAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var usbConnector = new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 10 })));
+            var usb = new UsbPipeClient(options, usbConnector);
+
+            var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 91u, 0, false))));
+
+            var combined = new DeviceIpcClient(usb, bt);
+            BatteryQueryResult result = await combined.GetBatteryAsync();
+
+            Assert(result.Success && result.Source == DeviceBatterySource.Bluetooth && result.Level == 91u,
+                $"Expected BT 91%, got Success={result.Success}, Source={result.Source}, Level={result.Level}");
+            Assert(usbConnector.CallCount == 0, "Expected USB transport not to be called when Bluetooth succeeds");
+        }
+    }
+}

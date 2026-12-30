@@ -152,8 +152,11 @@ namespace AmtPtpControlPanel
                 }
                 else
                 {
+                    string message = result.TimedOut
+                        ? LocalizationManager.GetString("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                        : LocalizationManager.GetString("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found.");
                     MessageBox.Show(
-                        LocalizationManager.GetString("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."),
+                        message,
                         LocalizationManager.GetString("Message.Error", "Error"),
                         MessageBoxButtons.OK,
                         MessageBoxIcon.Error);

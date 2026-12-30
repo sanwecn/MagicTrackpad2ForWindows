@@ -589,7 +589,9 @@ namespace AmtPtpControlPanel.WinUI3
                 else if (showErrorOnFailure)
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
-                        T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+                        result.TimedOut
+                            ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                            : T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
             }
             catch (OperationCanceledException)
             {

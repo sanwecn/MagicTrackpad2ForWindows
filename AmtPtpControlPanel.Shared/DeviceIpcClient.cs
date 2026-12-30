@@ -15,18 +15,51 @@ namespace AmtPtpControlPanel.Shared
         Usb = 2
     }
 
+    public enum DeviceIpcFailureKind
+    {
+        None = 0,
+        Disconnected = 1,
+        TimedOut = 2,
+        DeviceError = 3
+    }
+
     public readonly struct BatteryQueryResult
     {
         public BatteryQueryResult(bool success, DeviceBatterySource source, uint level)
+            : this(
+                success,
+                source,
+                level,
+                success ? DeviceIpcFailureKind.None : DeviceIpcFailureKind.Disconnected,
+                DeviceIpcFailureKind.None,
+                DeviceIpcFailureKind.None)
+        {
+        }
+
+        public BatteryQueryResult(
+            bool success,
+            DeviceBatterySource source,
+            uint level,
+            DeviceIpcFailureKind failureKind,
+            DeviceIpcFailureKind bluetoothFailureKind,
+            DeviceIpcFailureKind usbFailureKind)
         {
             Success = success;
             Source = source;
             Level = level;
+            FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
+            BluetoothFailureKind = bluetoothFailureKind;
+            UsbFailureKind = usbFailureKind;
         }
 
         public bool Success { get; }
         public DeviceBatterySource Source { get; }
         public uint Level { get; }
+        public DeviceIpcFailureKind FailureKind { get; }
+        public DeviceIpcFailureKind BluetoothFailureKind { get; }
+        public DeviceIpcFailureKind UsbFailureKind { get; }
+        public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
+        public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
 
         public string SourceName
         {
@@ -48,44 +81,139 @@ namespace AmtPtpControlPanel.Shared
     public readonly struct DeviceReloadResult
     {
         public DeviceReloadResult(bool usbSucceeded, bool bluetoothSucceeded)
+            : this(
+                usbSucceeded,
+                bluetoothSucceeded,
+                usbSucceeded ? DeviceIpcFailureKind.None : DeviceIpcFailureKind.Disconnected,
+                bluetoothSucceeded ? DeviceIpcFailureKind.None : DeviceIpcFailureKind.Disconnected)
+        {
+        }
+
+        public DeviceReloadResult(
+            bool usbSucceeded,
+            bool bluetoothSucceeded,
+            DeviceIpcFailureKind usbFailureKind,
+            DeviceIpcFailureKind bluetoothFailureKind)
         {
             UsbSucceeded = usbSucceeded;
             BluetoothSucceeded = bluetoothSucceeded;
+            UsbFailureKind = usbSucceeded ? DeviceIpcFailureKind.None : usbFailureKind;
+            BluetoothFailureKind = bluetoothSucceeded ? DeviceIpcFailureKind.None : bluetoothFailureKind;
         }
 
         public bool UsbSucceeded { get; }
         public bool BluetoothSucceeded { get; }
         public bool AnySucceeded { get { return UsbSucceeded || BluetoothSucceeded; } }
+        public DeviceIpcFailureKind UsbFailureKind { get; }
+        public DeviceIpcFailureKind BluetoothFailureKind { get; }
+        public bool AnyTimedOut
+        {
+            get
+            {
+                return UsbFailureKind == DeviceIpcFailureKind.TimedOut ||
+                       BluetoothFailureKind == DeviceIpcFailureKind.TimedOut;
+            }
+        }
     }
 
     public readonly struct UsbPipeResult
     {
         public UsbPipeResult(bool success, uint payload, string errorMessage)
+            : this(success, payload, errorMessage, success ? DeviceIpcFailureKind.None : DeviceIpcFailureKind.DeviceError)
+        {
+        }
+
+        public UsbPipeResult(bool success, uint payload, string errorMessage, DeviceIpcFailureKind failureKind)
         {
             Success = success;
             Payload = payload;
             ErrorMessage = errorMessage ?? string.Empty;
+            FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
         }
 
         public bool Success { get; }
         public uint Payload { get; }
         public string ErrorMessage { get; }
+        public DeviceIpcFailureKind FailureKind { get; }
+        public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
+        public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
     }
 
     public readonly struct IoctlResult
     {
+        public const int ErrorFileNotFound = 2;
+        public const int ErrorPathNotFound = 3;
+        public const int ErrorAccessDenied = 5;
+        public const int ErrorInvalidHandle = 6;
+        public const int ErrorNotReady = 21;
+        public const int ErrorGenFailure = 31;
+        public const int ErrorBrokenPipe = 109;
+        public const int ErrorSemTimeout = 121;
+        public const int WaitTimeout = 258;
+        public const int ErrorNoSuchDevice = 433;
+        public const int ErrorOperationAborted = 995;
+        public const int ErrorDeviceNotConnected = 1167;
+
         public IoctlResult(bool success, uint value, int win32Error, bool openFailed)
+            : this(success, value, win32Error, openFailed, ClassifyWin32Failure(success, win32Error, openFailed))
+        {
+        }
+
+        public IoctlResult(bool success, uint value, int win32Error, bool openFailed, DeviceIpcFailureKind failureKind)
         {
             Success = success;
             Value = value;
             Win32Error = win32Error;
             OpenFailed = openFailed;
+            FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
         }
 
         public bool Success { get; }
         public uint Value { get; }
         public int Win32Error { get; }
         public bool OpenFailed { get; }
+        public DeviceIpcFailureKind FailureKind { get; }
+        public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
+        public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
+
+        public static IoctlResult CreateTimeout()
+        {
+            return new IoctlResult(false, 0u, ErrorSemTimeout, false, DeviceIpcFailureKind.TimedOut);
+        }
+
+        public static IoctlResult CreateDisconnected(int win32Error = ErrorDeviceNotConnected, bool openFailed = false)
+        {
+            return new IoctlResult(false, 0u, win32Error, openFailed, DeviceIpcFailureKind.Disconnected);
+        }
+
+        public static DeviceIpcFailureKind ClassifyWin32Failure(bool success, int win32Error, bool openFailed)
+        {
+            if (success)
+                return DeviceIpcFailureKind.None;
+
+            if (win32Error == ErrorSemTimeout || win32Error == WaitTimeout)
+                return DeviceIpcFailureKind.TimedOut;
+
+            if (openFailed)
+                return win32Error == ErrorAccessDenied
+                    ? DeviceIpcFailureKind.DeviceError
+                    : DeviceIpcFailureKind.Disconnected;
+
+            switch (win32Error)
+            {
+                case ErrorFileNotFound:
+                case ErrorPathNotFound:
+                case ErrorInvalidHandle:
+                case ErrorNotReady:
+                case ErrorGenFailure:
+                case ErrorBrokenPipe:
+                case ErrorNoSuchDevice:
+                case ErrorDeviceNotConnected:
+                    return DeviceIpcFailureKind.Disconnected;
+                default:
+                    return DeviceIpcFailureKind.DeviceError;
+            }
+        }
     }
 
     public sealed class DeviceIpcOptions
@@ -95,23 +223,131 @@ namespace AmtPtpControlPanel.Shared
 
         public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
         public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromMilliseconds(1000);
+        public static readonly TimeSpan DefaultBluetoothTimeout = TimeSpan.FromMilliseconds(1000);
 
         public string PipeName { get; set; } = DefaultPipeName;
         public string BluetoothDevicePath { get; set; } = DefaultBluetoothDevicePath;
         public TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
         public TimeSpan ReadTimeout { get; set; } = DefaultReadTimeout;
+        public TimeSpan BluetoothTimeout { get; set; } = DefaultBluetoothTimeout;
+    }
+
+    public interface IUsbPipeConnector
+    {
+        Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken);
+    }
+
+    public interface IBluetoothIoctlExecutor
+    {
+        Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken);
     }
 
     public interface IUsbDeviceTransport
     {
-        Task<bool> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
+        Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
         Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken));
     }
 
     public interface IBluetoothDeviceTransport
     {
-        Task<bool> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
+        Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
         Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken));
+    }
+
+    internal static class BoundedTaskHelper
+    {
+        public static async Task AwaitBoundedAsync(Task task, CancellationToken cancellationToken)
+        {
+            if (task.IsCompleted)
+            {
+                await task.ConfigureAwait(false);
+                return;
+            }
+
+            TaskCompletionSource<bool> cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelTcs.TrySetResult(true)))
+            {
+                Task completed = await Task.WhenAny(task, cancelTcs.Task).ConfigureAwait(false);
+                if (completed == task)
+                {
+                    await task.ConfigureAwait(false);
+                    return;
+                }
+            }
+
+            ObserveFault(task);
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        public static Task<T> AwaitBoundedAsync<T>(Task<T> task, CancellationToken cancellationToken)
+        {
+            return AwaitBoundedAsync(task, cancellationToken, NoOp<T>, false);
+        }
+
+        public static Task<T> AwaitBoundedAsync<T>(Task<T> task, CancellationToken cancellationToken, Action<T> onLateResult)
+        {
+            return AwaitBoundedAsync(task, cancellationToken, onLateResult, true);
+        }
+
+        private static void NoOp<T>(T value)
+        {
+        }
+
+        private static async Task<T> AwaitBoundedAsync<T>(Task<T> task, CancellationToken cancellationToken, Action<T> onLateResult, bool hasCleanup)
+        {
+            if (task.IsCompleted)
+                return await task.ConfigureAwait(false);
+
+            TaskCompletionSource<bool> cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using (cancellationToken.Register(() => cancelTcs.TrySetResult(true)))
+            {
+                Task completed = await Task.WhenAny(task, cancelTcs.Task).ConfigureAwait(false);
+                if (completed == task)
+                    return await task.ConfigureAwait(false);
+            }
+
+            ObserveFaultAndCleanup(task, onLateResult, hasCleanup);
+            throw new OperationCanceledException(cancellationToken);
+        }
+
+        private static void ObserveFault(Task task)
+        {
+            task.ContinueWith(
+                t =>
+                {
+                    if (t.Exception != null)
+                        GC.KeepAlive(t.Exception);
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
+
+        private static void ObserveFaultAndCleanup<T>(Task<T> task, Action<T> onLateResult, bool hasCleanup)
+        {
+            task.ContinueWith(
+                t =>
+                {
+                    if (t.IsFaulted)
+                    {
+                        if (t.Exception != null)
+                            GC.KeepAlive(t.Exception);
+                    }
+                    else if (t.Status == TaskStatus.RanToCompletion && hasCleanup && onLateResult != null)
+                    {
+                        try
+                        {
+                            onLateResult(t.Result);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+        }
     }
 
     /// <summary>
@@ -126,19 +362,53 @@ namespace AmtPtpControlPanel.Shared
         public const byte StatusFail = 0xFF;
         public const byte StatusUnknown = 0xFE;
 
+        private sealed class NamedPipeConnector : IUsbPipeConnector
+        {
+            public static readonly NamedPipeConnector Instance = new NamedPipeConnector();
+
+            public async Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
+            {
+                int connectTimeoutMs = Math.Max(1, (int)Math.Ceiling(connectTimeout.TotalMilliseconds));
+                NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous);
+
+                try
+                {
+                    await pipe.ConnectAsync(connectTimeoutMs, cancellationToken).ConfigureAwait(false);
+                    return pipe;
+                }
+                catch
+                {
+                    pipe.Dispose();
+                    throw;
+                }
+            }
+        }
+
         private readonly string _pipeName;
         private readonly TimeSpan _connectTimeout;
         private readonly TimeSpan _readTimeout;
+        private readonly IUsbPipeConnector _connector;
 
         public UsbPipeClient()
-            : this(new DeviceIpcOptions())
+            : this(new DeviceIpcOptions(), NamedPipeConnector.Instance)
         {
         }
 
         public UsbPipeClient(DeviceIpcOptions options)
+            : this(options, NamedPipeConnector.Instance)
+        {
+        }
+
+        public UsbPipeClient(DeviceIpcOptions options, IUsbPipeConnector connector)
         {
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
+            if (connector == null)
+                throw new ArgumentNullException(nameof(connector));
 
             _pipeName = string.IsNullOrEmpty(options.PipeName)
                 ? DeviceIpcOptions.DefaultPipeName
@@ -149,12 +419,12 @@ namespace AmtPtpControlPanel.Shared
             _readTimeout = options.ReadTimeout > TimeSpan.Zero
                 ? options.ReadTimeout
                 : DeviceIpcOptions.DefaultReadTimeout;
+            _connector = connector;
         }
 
-        public async Task<bool> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
+        public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            UsbPipeResult result = await SendCommandAsync(CmdReloadSettings, cancellationToken).ConfigureAwait(false);
-            return result.Success;
+            return SendCommandAsync(CmdReloadSettings, cancellationToken);
         }
 
         public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
@@ -166,72 +436,82 @@ namespace AmtPtpControlPanel.Shared
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            bool connected = false;
             bool ioTimedOut = false;
 
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
-                    ".",
-                    _pipeName,
-                    PipeDirection.InOut,
-                    PipeOptions.Asynchronous))
+                Stream pipe;
+                using (CancellationTokenSource connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
-                    int connectTimeoutMs = Math.Max(1, (int)Math.Ceiling(_connectTimeout.TotalMilliseconds));
-
-                    using (CancellationTokenSource connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-                    {
-                        connectCts.CancelAfter(_connectTimeout);
-                        await pipe.ConnectAsync(connectTimeoutMs, connectCts.Token).ConfigureAwait(false);
-                    }
-
-                    using (CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
-                    {
-                        ioCts.CancelAfter(_readTimeout);
-
-                        // Disposing the pipe on timeout/cancellation ensures an already-pending ReadAsync
-                        // unblocks promptly on both .NET Framework 4.7.2 and .NET 8.
-                        using (ioCts.Token.Register(() =>
+                    connectCts.CancelAfter(_connectTimeout);
+                    Task<Stream> connectTask = _connector.ConnectAsync(_pipeName, _connectTimeout, connectCts.Token);
+                    pipe = await BoundedTaskHelper.AwaitBoundedAsync(
+                        connectTask,
+                        connectCts.Token,
+                        lateStream =>
                         {
-                            if (!cancellationToken.IsCancellationRequested)
-                                ioTimedOut = true;
+                            if (lateStream != null)
+                                lateStream.Dispose();
+                        }).ConfigureAwait(false);
+                }
 
-                            try
-                            {
-                                pipe.Dispose();
-                            }
-                            catch
-                            {
-                            }
-                        }))
+                connected = true;
+
+                using (pipe)
+                using (CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    ioCts.CancelAfter(_readTimeout);
+
+                    // Disposing the pipe on timeout/cancellation ensures an already-pending ReadAsync
+                    // unblocks promptly on both .NET Framework 4.7.2 and .NET 8.
+                    using (ioCts.Token.Register(() =>
+                    {
+                        if (!cancellationToken.IsCancellationRequested)
+                            ioTimedOut = true;
+
+                        try
                         {
-                            byte[] commandBuffer = new byte[] { cmd };
-                            await pipe.WriteAsync(commandBuffer, 0, 1, ioCts.Token).ConfigureAwait(false);
-                            await pipe.FlushAsync(ioCts.Token).ConfigureAwait(false);
+                            pipe.Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    }))
+                    {
+                        byte[] commandBuffer = new byte[] { cmd };
+                        await BoundedTaskHelper.AwaitBoundedAsync(
+                            pipe.WriteAsync(commandBuffer, 0, 1, ioCts.Token),
+                            ioCts.Token).ConfigureAwait(false);
+                        await BoundedTaskHelper.AwaitBoundedAsync(
+                            pipe.FlushAsync(ioCts.Token),
+                            ioCts.Token).ConfigureAwait(false);
 
-                            byte[] response = new byte[2];
-                            int read = 0;
-                            while (read < response.Length)
-                            {
-                                int n = await pipe.ReadAsync(response, read, response.Length - read, ioCts.Token).ConfigureAwait(false);
-                                if (n <= 0)
-                                    throw new IOException("Pipe closed before full response.");
-                                read += n;
-                            }
+                        byte[] response = new byte[2];
+                        int read = 0;
+                        while (read < response.Length)
+                        {
+                            int n = await BoundedTaskHelper.AwaitBoundedAsync(
+                                pipe.ReadAsync(response, read, response.Length - read, ioCts.Token),
+                                ioCts.Token).ConfigureAwait(false);
+                            if (n <= 0)
+                                throw new IOException("Pipe closed before full response.");
+                            read += n;
+                        }
 
-                            byte status = response[0];
-                            byte payload = response[1];
+                        byte status = response[0];
+                        byte payload = response[1];
 
-                            switch (status)
-                            {
-                                case StatusOk:
-                                    return new UsbPipeResult(true, cmd == CmdGetBattery ? (uint)payload : 0u, string.Empty);
-                                case StatusFail:
-                                    return new UsbPipeResult(false, 0u, "Driver reported failure.");
-                                case StatusUnknown:
-                                    return new UsbPipeResult(false, 0u, "Driver reported unknown command.");
-                                default:
-                                    return new UsbPipeResult(false, 0u, string.Format("Unexpected status 0x{0:X2}.", status));
-                            }
+                        switch (status)
+                        {
+                            case StatusOk:
+                                return new UsbPipeResult(true, cmd == CmdGetBattery ? (uint)payload : 0u, string.Empty, DeviceIpcFailureKind.None);
+                            case StatusFail:
+                                return new UsbPipeResult(false, 0u, "Driver reported failure.", DeviceIpcFailureKind.DeviceError);
+                            case StatusUnknown:
+                                return new UsbPipeResult(false, 0u, "Driver reported unknown command.", DeviceIpcFailureKind.DeviceError);
+                            default:
+                                return new UsbPipeResult(false, 0u, string.Format("Unexpected status 0x{0:X2}.", status), DeviceIpcFailureKind.DeviceError);
                         }
                     }
                 }
@@ -241,14 +521,25 @@ namespace AmtPtpControlPanel.Shared
                 if (cancellationToken.IsCancellationRequested)
                     throw;
 
-                return new UsbPipeResult(
-                    false,
-                    0u,
-                    ioTimedOut ? "Timed out waiting for driver pipe response." : "Timed out waiting for driver pipe.");
+                if (connected || ioTimedOut)
+                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
+
+                return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe.", DeviceIpcFailureKind.Disconnected);
             }
             catch (TimeoutException)
             {
-                return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe.");
+                if (connected || ioTimedOut)
+                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
+
+                return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe.", DeviceIpcFailureKind.Disconnected);
+            }
+            catch (FileNotFoundException)
+            {
+                return new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected);
             }
             catch (ObjectDisposedException)
             {
@@ -256,9 +547,9 @@ namespace AmtPtpControlPanel.Shared
                     throw new OperationCanceledException(cancellationToken);
 
                 if (ioTimedOut)
-                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.");
+                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
 
-                return new UsbPipeResult(false, 0u, "Driver pipe was closed unexpectedly.");
+                return new UsbPipeResult(false, 0u, "Driver pipe was closed unexpectedly.", DeviceIpcFailureKind.Disconnected);
             }
             catch (IOException ex)
             {
@@ -266,22 +557,22 @@ namespace AmtPtpControlPanel.Shared
                     throw new OperationCanceledException(cancellationToken);
 
                 if (ioTimedOut)
-                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.");
+                    return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
 
-                return new UsbPipeResult(false, 0u, "Error: " + ex.Message);
+                return new UsbPipeResult(false, 0u, "Error: " + ex.Message, DeviceIpcFailureKind.Disconnected);
             }
             catch (Exception ex)
             {
                 if (cancellationToken.IsCancellationRequested)
                     throw new OperationCanceledException(cancellationToken);
 
-                return new UsbPipeResult(false, 0u, "Error: " + ex.Message);
+                return new UsbPipeResult(false, 0u, "Error: " + ex.Message, DeviceIpcFailureKind.DeviceError);
             }
         }
     }
 
     /// <summary>
-    /// Talks to the Bluetooth driver control device through DeviceIoControl off the UI thread.
+    /// Talks to the Bluetooth driver control device through overlapped DeviceIoControl with a cancellable deadline.
     /// </summary>
     public sealed class BluetoothDeviceClient : IBluetoothDeviceTransport
     {
@@ -305,22 +596,303 @@ namespace AmtPtpControlPanel.Shared
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+        private const int ERROR_IO_PENDING = 997;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeOverlappedData
+        {
+            public IntPtr Internal;
+            public IntPtr InternalHigh;
+            public uint Offset;
+            public uint OffsetHigh;
+            public IntPtr EventHandle;
+        }
+
+        private sealed class PendingOverlappedIoctl
+        {
+            private readonly object _sync = new object();
+            private readonly SafeFileHandle _hDevice;
+            private readonly ManualResetEvent _waitEvent;
+            private readonly IntPtr _pOverlapped;
+            private readonly IntPtr _pOutBuffer;
+            private readonly bool _expectData;
+            private readonly CancellationToken _cancellationToken;
+            private readonly TaskCompletionSource<IoctlResult> _tcs;
+            private readonly RegisteredWaitHandle _waitHandle;
+            private readonly CancellationTokenRegistration _cancelRegistration;
+            private bool _cleanedUp;
+
+            public PendingOverlappedIoctl(
+                SafeFileHandle hDevice,
+                ManualResetEvent waitEvent,
+                IntPtr pOverlapped,
+                IntPtr pOutBuffer,
+                bool expectData,
+                CancellationToken cancellationToken)
+            {
+                _hDevice = hDevice;
+                _waitEvent = waitEvent;
+                _pOverlapped = pOverlapped;
+                _pOutBuffer = pOutBuffer;
+                _expectData = expectData;
+                _cancellationToken = cancellationToken;
+                _tcs = new TaskCompletionSource<IoctlResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                lock (_sync)
+                {
+                    _waitHandle = ThreadPool.RegisterWaitForSingleObject(
+                        _waitEvent,
+                        (state, timedOut) => OnWaitCompleted(),
+                        null,
+                        Timeout.Infinite,
+                        true);
+                }
+
+                _cancelRegistration = _cancellationToken.Register(OnCancelled);
+            }
+
+            public Task<IoctlResult> Task { get { return _tcs.Task; } }
+
+            private void OnCancelled()
+            {
+                lock (_sync)
+                {
+                    if (!_cleanedUp && !_hDevice.IsClosed && !_hDevice.IsInvalid)
+                    {
+                        try
+                        {
+                            CancelIoEx(_hDevice, _pOverlapped);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                _tcs.TrySetCanceled(_cancellationToken);
+            }
+
+            private void OnWaitCompleted()
+            {
+                IoctlResult? result = null;
+                bool shouldSetCanceled = false;
+
+                lock (_sync)
+                {
+                    if (_cleanedUp)
+                        return;
+
+                    _cleanedUp = true;
+
+                    try
+                    {
+                        uint bytesReturned;
+                        if (GetOverlappedResult(_hDevice, _pOverlapped, out bytesReturned, false))
+                        {
+                            uint value = _expectData ? (uint)Marshal.ReadInt32(_pOutBuffer) : 0u;
+                            result = new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None);
+                        }
+                        else
+                        {
+                            int win32Error = Marshal.GetLastWin32Error();
+                            if (win32Error == IoctlResult.ErrorOperationAborted && _cancellationToken.IsCancellationRequested)
+                                shouldSetCanceled = true;
+                            else
+                                result = new IoctlResult(false, 0u, win32Error, false);
+                        }
+                    }
+                    catch
+                    {
+                        result = new IoctlResult(false, 0u, 0, false, DeviceIpcFailureKind.DeviceError);
+                    }
+                    finally
+                    {
+                        CleanupKernelResourcesLocked();
+                    }
+                }
+
+                // Dispose registration outside _sync to avoid lock-order deadlocks with OnCancelled.
+                try
+                {
+                    _cancelRegistration.Dispose();
+                }
+                catch
+                {
+                }
+
+                if (shouldSetCanceled)
+                    _tcs.TrySetCanceled(_cancellationToken);
+                else if (result.HasValue)
+                    _tcs.TrySetResult(result.Value);
+            }
+
+            private void CleanupKernelResourcesLocked()
+            {
+                try
+                {
+                    _waitHandle.Unregister(null);
+                }
+                catch
+                {
+                }
+
+                if (_pOutBuffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(_pOutBuffer);
+
+                if (_pOverlapped != IntPtr.Zero)
+                    Marshal.FreeHGlobal(_pOverlapped);
+
+                _waitEvent.Dispose();
+                _hDevice.Dispose();
+            }
+        }
+
+        private sealed class Win32BluetoothIoctlExecutor : IBluetoothIoctlExecutor
+        {
+            public static readonly Win32BluetoothIoctlExecutor Instance = new Win32BluetoothIoctlExecutor();
+
+            public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.Run(() => StartOverlappedIoctlAsync(devicePath, controlCode, expectData, cancellationToken), cancellationToken);
+            }
+
+            private static Task<IoctlResult> StartOverlappedIoctlAsync(
+                string devicePath,
+                uint controlCode,
+                bool expectData,
+                CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                SafeFileHandle hDevice = CreateFile(
+                    devicePath,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    IntPtr.Zero);
+
+                if (hDevice.IsInvalid)
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    hDevice.Dispose();
+                    return Task.FromResult(new IoctlResult(false, 0u, openError, true));
+                }
+
+                ManualResetEvent waitEvent = new ManualResetEvent(false);
+                IntPtr pOverlapped = IntPtr.Zero;
+                IntPtr pOutBuffer = IntPtr.Zero;
+                bool ownershipTransferred = false;
+
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    pOverlapped = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeOverlappedData)));
+                    NativeOverlappedData overlapped = new NativeOverlappedData
+                    {
+                        Internal = IntPtr.Zero,
+                        InternalHigh = IntPtr.Zero,
+                        Offset = 0u,
+                        OffsetHigh = 0u,
+                        EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
+                    };
+                    Marshal.StructureToPtr(overlapped, pOverlapped, false);
+
+                    uint outBufferSize = 0;
+                    if (expectData)
+                    {
+                        outBufferSize = sizeof(uint);
+                        pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
+                    }
+
+                    uint bytesReturned;
+                    bool success = DeviceIoControl(
+                        hDevice,
+                        controlCode,
+                        IntPtr.Zero,
+                        0,
+                        pOutBuffer,
+                        outBufferSize,
+                        out bytesReturned,
+                        pOverlapped);
+
+                    if (success)
+                    {
+                        uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0u;
+                        return Task.FromResult(new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None));
+                    }
+
+                    int win32Error = Marshal.GetLastWin32Error();
+                    if (win32Error == ERROR_IO_PENDING)
+                    {
+                        PendingOverlappedIoctl pending = new PendingOverlappedIoctl(
+                            hDevice,
+                            waitEvent,
+                            pOverlapped,
+                            pOutBuffer,
+                            expectData,
+                            cancellationToken);
+                        ownershipTransferred = true;
+                        return pending.Task;
+                    }
+
+                    return Task.FromResult(new IoctlResult(false, 0u, win32Error, false));
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    return Task.FromResult(new IoctlResult(false, 0u, 0, true, DeviceIpcFailureKind.Disconnected));
+                }
+                finally
+                {
+                    if (!ownershipTransferred)
+                    {
+                        if (pOutBuffer != IntPtr.Zero)
+                            Marshal.FreeHGlobal(pOutBuffer);
+                        if (pOverlapped != IntPtr.Zero)
+                            Marshal.FreeHGlobal(pOverlapped);
+                        waitEvent.Dispose();
+                        hDevice.Dispose();
+                    }
+                }
+            }
+        }
 
         private readonly string _devicePath;
+        private readonly TimeSpan _timeout;
+        private readonly IBluetoothIoctlExecutor _executor;
 
         public BluetoothDeviceClient()
-            : this(new DeviceIpcOptions())
+            : this(new DeviceIpcOptions(), Win32BluetoothIoctlExecutor.Instance)
         {
         }
 
         public BluetoothDeviceClient(DeviceIpcOptions options)
+            : this(options, Win32BluetoothIoctlExecutor.Instance)
+        {
+        }
+
+        public BluetoothDeviceClient(DeviceIpcOptions options, IBluetoothIoctlExecutor executor)
         {
             if (options == null)
                 throw new ArgumentNullException(nameof(options));
+            if (executor == null)
+                throw new ArgumentNullException(nameof(executor));
 
             _devicePath = string.IsNullOrEmpty(options.BluetoothDevicePath)
                 ? DeviceIpcOptions.DefaultBluetoothDevicePath
                 : options.BluetoothDevicePath;
+            _timeout = options.BluetoothTimeout > TimeSpan.Zero
+                ? options.BluetoothTimeout
+                : DeviceIpcOptions.DefaultBluetoothTimeout;
+            _executor = executor;
         }
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
@@ -344,10 +916,21 @@ namespace AmtPtpControlPanel.Shared
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
-        public async Task<bool> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            bool bWait);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CancelIoEx(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped);
+
+        public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            IoctlResult result = await SendIoctlAsync(IOCTL_RELOAD_SETTINGS, false, cancellationToken).ConfigureAwait(false);
-            return result.Success;
+            return SendIoctlAsync(IOCTL_RELOAD_SETTINGS, false, cancellationToken);
         }
 
         public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
@@ -355,73 +938,49 @@ namespace AmtPtpControlPanel.Shared
             return SendIoctlAsync(IOCTL_GET_BATTERY, true, cancellationToken);
         }
 
-        public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            return Task.Run(() => ExecuteIoctl(code, expectData, cancellationToken), cancellationToken);
-        }
-
-        private IoctlResult ExecuteIoctl(uint code, bool expectData, CancellationToken cancellationToken)
+        public async Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            IntPtr pOutBuffer = IntPtr.Zero;
-
-            try
+            using (CancellationTokenSource deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                using (SafeFileHandle hDevice = CreateFile(
-                    _devicePath,
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero))
+                deadlineCts.CancelAfter(_timeout);
+
+                try
                 {
-                    if (hDevice.IsInvalid)
-                        return new IoctlResult(false, 0u, Marshal.GetLastWin32Error(), true);
+                    Task<IoctlResult> ioctlTask = _executor.ExecuteAsync(_devicePath, code, expectData, deadlineCts.Token);
+                    IoctlResult result = await BoundedTaskHelper.AwaitBoundedAsync(ioctlTask, deadlineCts.Token).ConfigureAwait(false);
 
-                    cancellationToken.ThrowIfCancellationRequested();
-
-                    uint outBufferSize = 0;
-                    if (expectData)
+                    if (!result.Success &&
+                        result.Win32Error == IoctlResult.ErrorOperationAborted &&
+                        deadlineCts.IsCancellationRequested)
                     {
-                        outBufferSize = sizeof(uint);
-                        pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
+                        if (cancellationToken.IsCancellationRequested)
+                            throw new OperationCanceledException(cancellationToken);
+
+                        return IoctlResult.CreateTimeout();
                     }
 
-                    uint bytesReturned;
-                    bool success = DeviceIoControl(
-                        hDevice,
-                        code,
-                        IntPtr.Zero,
-                        0,
-                        pOutBuffer,
-                        outBufferSize,
-                        out bytesReturned,
-                        IntPtr.Zero);
-
-                    if (success)
-                    {
-                        uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0u;
-                        return new IoctlResult(true, value, 0, false);
-                    }
-
-                    return new IoctlResult(false, 0u, Marshal.GetLastWin32Error(), false);
+                    return result;
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch
-            {
-                return new IoctlResult(false, 0u, 0, true);
-            }
-            finally
-            {
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
+                catch (OperationCanceledException)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        throw;
+
+                    return IoctlResult.CreateTimeout();
+                }
+                catch (TimeoutException)
+                {
+                    return IoctlResult.CreateTimeout();
+                }
+                catch (Exception)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
+
+                    return new IoctlResult(false, 0u, 0, true, DeviceIpcFailureKind.Disconnected);
+                }
             }
         }
     }
@@ -464,12 +1023,19 @@ namespace AmtPtpControlPanel.Shared
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            Task<bool> usbTask = _usb.ReloadSettingsAsync(cancellationToken);
-            Task<bool> btTask = _bluetooth.ReloadSettingsAsync(cancellationToken);
+            Task<UsbPipeResult> usbTask = _usb.ReloadSettingsAsync(cancellationToken);
+            Task<IoctlResult> btTask = _bluetooth.ReloadSettingsAsync(cancellationToken);
 
             await Task.WhenAll(usbTask, btTask).ConfigureAwait(false);
 
-            return new DeviceReloadResult(usbTask.Result, btTask.Result);
+            UsbPipeResult usbResult = usbTask.Result;
+            IoctlResult btResult = btTask.Result;
+
+            return new DeviceReloadResult(
+                usbResult.Success,
+                btResult.Success,
+                usbResult.FailureKind,
+                btResult.FailureKind);
         }
 
         /// <summary>
@@ -481,15 +1047,52 @@ namespace AmtPtpControlPanel.Shared
 
             IoctlResult btResult = await _bluetooth.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
             if (btResult.Success)
-                return new BatteryQueryResult(true, DeviceBatterySource.Bluetooth, btResult.Value);
+            {
+                return new BatteryQueryResult(
+                    true,
+                    DeviceBatterySource.Bluetooth,
+                    btResult.Value,
+                    DeviceIpcFailureKind.None,
+                    DeviceIpcFailureKind.None,
+                    DeviceIpcFailureKind.None);
+            }
 
             cancellationToken.ThrowIfCancellationRequested();
 
             UsbPipeResult usbResult = await _usb.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
             if (usbResult.Success)
-                return new BatteryQueryResult(true, DeviceBatterySource.Usb, usbResult.Payload);
+            {
+                return new BatteryQueryResult(
+                    true,
+                    DeviceBatterySource.Usb,
+                    usbResult.Payload,
+                    DeviceIpcFailureKind.None,
+                    btResult.FailureKind,
+                    DeviceIpcFailureKind.None);
+            }
 
-            return new BatteryQueryResult(false, DeviceBatterySource.None, 0u);
+            DeviceIpcFailureKind combinedFailure;
+            if (btResult.TimedOut || usbResult.TimedOut)
+            {
+                combinedFailure = DeviceIpcFailureKind.TimedOut;
+            }
+            else if (btResult.FailureKind == DeviceIpcFailureKind.DeviceError ||
+                     usbResult.FailureKind == DeviceIpcFailureKind.DeviceError)
+            {
+                combinedFailure = DeviceIpcFailureKind.DeviceError;
+            }
+            else
+            {
+                combinedFailure = DeviceIpcFailureKind.Disconnected;
+            }
+
+            return new BatteryQueryResult(
+                false,
+                DeviceBatterySource.None,
+                0u,
+                combinedFailure,
+                btResult.FailureKind,
+                usbResult.FailureKind);
         }
     }
 }
