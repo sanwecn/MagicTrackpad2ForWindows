@@ -27,17 +27,130 @@ namespace AmtPtpControlPanel.WinUI3
         public bool Failed => Status == DeviceOperationStatus.Failed;
     }
 
+    public sealed record TransportReloadResults(
+        DeviceOperationResult Usb,
+        DeviceOperationResult Bluetooth);
+
     /// <summary>
-    /// Talks to the USB UMDF driver through a named pipe.
+    /// Reusable bounded IPC coordinator that executes USB and Bluetooth operations with
+    /// per-transport timeouts, structured per-transport results, and cooperative cancellation.
+    /// </summary>
+    public sealed class DeviceIpcCoordinator
+    {
+        private readonly Func<CancellationToken, Task<DeviceOperationResult>> _usbReloadAsync;
+        private readonly Func<CancellationToken, Task<DeviceOperationResult>> _btReloadAsync;
+        private readonly Func<CancellationToken, Task<DeviceOperationResult>> _usbBatteryAsync;
+        private readonly Func<CancellationToken, Task<DeviceOperationResult>> _btBatteryAsync;
+        private readonly TimeSpan _transportTimeout;
+
+        public static DeviceIpcCoordinator Default { get; } = new DeviceIpcCoordinator(
+            ct => UsbDevice.ReloadSettingsAsync(ct),
+            ct => BtDevice.ReloadSettingsAsync(ct),
+            ct => UsbDevice.GetBatteryAsync(ct),
+            ct => BtDevice.GetBatteryAsync(ct));
+
+        public DeviceIpcCoordinator(
+            Func<CancellationToken, Task<DeviceOperationResult>> usbReloadAsync,
+            Func<CancellationToken, Task<DeviceOperationResult>> btReloadAsync,
+            Func<CancellationToken, Task<DeviceOperationResult>> usbBatteryAsync,
+            Func<CancellationToken, Task<DeviceOperationResult>> btBatteryAsync,
+            TimeSpan? transportTimeout = null)
+        {
+            _usbReloadAsync = usbReloadAsync ?? throw new ArgumentNullException(nameof(usbReloadAsync));
+            _btReloadAsync = btReloadAsync ?? throw new ArgumentNullException(nameof(btReloadAsync));
+            _usbBatteryAsync = usbBatteryAsync ?? throw new ArgumentNullException(nameof(usbBatteryAsync));
+            _btBatteryAsync = btBatteryAsync ?? throw new ArgumentNullException(nameof(btBatteryAsync));
+            _transportTimeout = transportTimeout ?? TimeSpan.FromSeconds(3);
+        }
+
+        public async Task<TransportReloadResults> ReloadAllAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            Task<DeviceOperationResult> usbTask = ExecuteTransportBoundedAsync(
+                UsbDevice.TransportName,
+                _usbReloadAsync,
+                cancellationToken);
+
+            Task<DeviceOperationResult> btTask = ExecuteTransportBoundedAsync(
+                BtDevice.TransportName,
+                _btReloadAsync,
+                cancellationToken);
+
+            await Task.WhenAll(usbTask, btTask).ConfigureAwait(false);
+            return new TransportReloadResults(usbTask.Result, btTask.Result);
+        }
+
+        public async Task<DeviceOperationResult?> GetBatteryAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            DeviceOperationResult btResult = await ExecuteTransportBoundedAsync(
+                BtDevice.TransportName,
+                _btBatteryAsync,
+                cancellationToken).ConfigureAwait(false);
+
+            if (btResult.Succeeded && btResult.Value.HasValue)
+                return btResult;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            DeviceOperationResult usbResult = await ExecuteTransportBoundedAsync(
+                UsbDevice.TransportName,
+                _usbBatteryAsync,
+                cancellationToken).ConfigureAwait(false);
+
+            if (usbResult.Succeeded && usbResult.Value.HasValue)
+                return usbResult;
+
+            return null;
+        }
+
+        private async Task<DeviceOperationResult> ExecuteTransportBoundedAsync(
+            string transport,
+            Func<CancellationToken, Task<DeviceOperationResult>> operation,
+            CancellationToken cancellationToken)
+        {
+            using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            linkedCts.CancelAfter(_transportTimeout);
+
+            try
+            {
+                return await operation(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (OperationCanceledException)
+            {
+                return new DeviceOperationResult(
+                    transport,
+                    DeviceOperationStatus.Failed,
+                    ErrorMessage: $"Timed out waiting for {transport} driver response.");
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                return new DeviceOperationResult(
+                    transport,
+                    DeviceOperationStatus.Failed,
+                    ErrorMessage: $"Error: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Talks to the USB UMDF driver through an overlapped, bounded named pipe.
     /// </summary>
     public static class UsbDevice
     {
-        private const string TransportName = "USB";
+        internal const string TransportName = "USB";
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
-        private const int ConnectTimeoutMs = 250;
+        internal static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
+        internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromSeconds(2);
 
-        private const byte CmdReloadSettings = 0x00;
-        private const byte CmdGetBattery = 0x01;
+        internal const byte CmdReloadSettings = 0x00;
+        internal const byte CmdGetBattery = 0x01;
 
         private const byte StatusOk = 0x00;
         private const byte StatusFail = 0xFF;
@@ -45,48 +158,35 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static Task<DeviceOperationResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
         {
-            return SendAsync(CmdReloadSettings, cancellationToken);
+            return SendAsync(CmdReloadSettings, DefaultConnectTimeout, DefaultIoTimeout, cancellationToken);
         }
 
         public static Task<DeviceOperationResult> GetBatteryAsync(CancellationToken cancellationToken = default)
         {
-            return SendAsync(CmdGetBattery, cancellationToken);
+            return SendAsync(CmdGetBattery, DefaultConnectTimeout, DefaultIoTimeout, cancellationToken);
         }
 
-        private static Task<DeviceOperationResult> SendAsync(byte cmd, CancellationToken cancellationToken)
+        internal static async Task<DeviceOperationResult> SendAsync(
+            byte cmd,
+            TimeSpan connectTimeout,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken,
+            string pipeName = PipeName)
         {
-            return Task.Run(() => SendCore(cmd, cancellationToken), cancellationToken);
-        }
+            cancellationToken.ThrowIfCancellationRequested();
 
-        private static DeviceOperationResult SendCore(byte cmd, CancellationToken cancellationToken)
-        {
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                using NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous);
 
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
-                {
-                    pipe.Connect(ConnectTimeoutMs);
-                    cancellationToken.ThrowIfCancellationRequested();
+                int connectTimeoutMs = Math.Max(1, (int)Math.Ceiling(connectTimeout.TotalMilliseconds));
+                await pipe.ConnectAsync(connectTimeoutMs, cancellationToken).ConfigureAwait(false);
 
-                    // Send command byte.
-                    pipe.WriteByte(cmd);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
-
-                    return InterpretResponse(cmd, response[0], response[1]);
-                }
+                return await SendOverStreamAsync(pipe, cmd, ioTimeout, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
@@ -102,7 +202,7 @@ namespace AmtPtpControlPanel.WinUI3
                     DeviceOperationStatus.NotConnected,
                     ErrorMessage: ex.Message);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -113,6 +213,88 @@ namespace AmtPtpControlPanel.WinUI3
                     DeviceOperationStatus.Failed,
                     ErrorMessage: $"Error: {ex.Message}");
             }
+        }
+
+        internal static async Task<DeviceOperationResult> SendOverStreamAsync(
+            Stream stream,
+            byte cmd,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            ioCts.CancelAfter(ioTimeout);
+
+            // Disposing the stream on timeout or cancellation aborts any pending read/write
+            // promptly even if the underlying stream does not immediately honor the token.
+            using CancellationTokenRegistration abortRegistration = ioCts.Token.Register(
+                static state =>
+                {
+                    try
+                    {
+                        ((Stream)state!).Dispose();
+                    }
+                    catch
+                    {
+                    }
+                },
+                stream);
+
+            try
+            {
+                byte[] request = { cmd };
+                await stream.WriteAsync(request.AsMemory(), ioCts.Token).ConfigureAwait(false);
+                await stream.FlushAsync(ioCts.Token).ConfigureAwait(false);
+
+                // Read 2-byte response [status][payload].
+                byte[] response = new byte[2];
+                int read = 0;
+                while (read < response.Length)
+                {
+                    int n = await stream.ReadAsync(
+                        response.AsMemory(read, response.Length - read),
+                        ioCts.Token).ConfigureAwait(false);
+
+                    if (n <= 0)
+                        throw new IOException("Pipe closed before full response.");
+
+                    read += n;
+                }
+
+                return InterpretResponse(cmd, response[0], response[1]);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception) when (cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+            catch (OperationCanceledException) when (ioCts.IsCancellationRequested)
+            {
+                return CreateResponseTimeoutResult();
+            }
+            catch (Exception) when (ioCts.IsCancellationRequested)
+            {
+                return CreateResponseTimeoutResult();
+            }
+            catch (Exception ex)
+            {
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.Failed,
+                    ErrorMessage: $"Error: {ex.Message}");
+            }
+        }
+
+        internal static DeviceOperationResult CreateResponseTimeoutResult()
+        {
+            return new DeviceOperationResult(
+                TransportName,
+                DeviceOperationStatus.Failed,
+                ErrorMessage: "Timed out waiting for USB driver response.");
         }
 
         internal static DeviceOperationResult InterpretResponse(byte cmd, byte status, byte payload)
@@ -144,13 +326,17 @@ namespace AmtPtpControlPanel.WinUI3
     }
 
     /// <summary>
-    /// Talks to the Bluetooth driver control device through DeviceIoControl.
+    /// Talks to the Bluetooth driver control device through overlapped, cancellable DeviceIoControl.
     /// </summary>
     public static class BtDevice
     {
-        private const string TransportName = "Bluetooth";
+        internal const string TransportName = "Bluetooth";
+        internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromSeconds(2);
+        private const int CancelDrainTimeoutMs = 500;
+
         private const int ErrorFileNotFound = 2;
         private const int ErrorPathNotFound = 3;
+        private const int ErrorIoPending = 997;
 
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
@@ -172,6 +358,17 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeOverlappedStruct
+        {
+            public IntPtr InternalLow;
+            public IntPtr InternalHigh;
+            public int OffsetLow;
+            public int OffsetHigh;
+            public IntPtr EventHandle;
+        }
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern SafeFileHandle CreateFile(
@@ -184,6 +381,7 @@ namespace AmtPtpControlPanel.WinUI3
             IntPtr hTemplateFile);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DeviceIoControl(
             SafeFileHandle hDevice,
             uint dwIoControlCode,
@@ -194,14 +392,28 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CancelIoEx(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
         public static Task<DeviceOperationResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
         {
-            return SendIoctlAsync(IOCTL_RELOAD_SETTINGS, expectData: false, cancellationToken);
+            return SendIoctlAsync(IOCTL_RELOAD_SETTINGS, expectData: false, DefaultIoTimeout, cancellationToken);
         }
 
         public static Task<DeviceOperationResult> GetBatteryAsync(CancellationToken cancellationToken = default)
         {
-            return SendIoctlAsync(IOCTL_GET_BATTERY, expectData: true, cancellationToken);
+            return SendIoctlAsync(IOCTL_GET_BATTERY, expectData: true, DefaultIoTimeout, cancellationToken);
         }
 
         public static Task<DeviceOperationResult> SendIoctlAsync(
@@ -209,15 +421,32 @@ namespace AmtPtpControlPanel.WinUI3
             bool expectData = false,
             CancellationToken cancellationToken = default)
         {
-            return Task.Run(() => ExecuteIoctl(code, expectData, cancellationToken), cancellationToken);
+            return SendIoctlAsync(code, expectData, DefaultIoTimeout, cancellationToken);
         }
 
-        private static DeviceOperationResult ExecuteIoctl(uint code, bool expectData, CancellationToken cancellationToken)
+        internal static Task<DeviceOperationResult> SendIoctlAsync(
+            uint code,
+            bool expectData,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken)
+        {
+            return Task.Run(() => ExecuteIoctl(code, expectData, ioTimeout, cancellationToken), cancellationToken);
+        }
+
+        private static DeviceOperationResult ExecuteIoctl(
+            uint code,
+            bool expectData,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
             SafeFileHandle? hDevice = null;
+            ManualResetEvent? ioEvent = null;
+            bool eventRefAdded = false;
             IntPtr pOutBuffer = IntPtr.Zero;
+            IntPtr pOverlapped = IntPtr.Zero;
+            bool safeToFreeBuffers = true;
 
             try
             {
@@ -227,7 +456,7 @@ namespace AmtPtpControlPanel.WinUI3
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     IntPtr.Zero,
                     OPEN_EXISTING,
-                    0,
+                    FILE_FLAG_OVERLAPPED,
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
@@ -243,6 +472,16 @@ namespace AmtPtpControlPanel.WinUI3
                     pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
                 }
 
+                ioEvent = new ManualResetEvent(false);
+                ioEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
+
+                pOverlapped = Marshal.AllocHGlobal(Marshal.SizeOf<NativeOverlappedStruct>());
+                NativeOverlappedStruct overlapped = new NativeOverlappedStruct
+                {
+                    EventHandle = ioEvent.SafeWaitHandle.DangerousGetHandle()
+                };
+                Marshal.StructureToPtr(overlapped, pOverlapped, fDeleteOld: false);
+
                 bool success = DeviceIoControl(
                     hDevice,
                     code,
@@ -251,19 +490,54 @@ namespace AmtPtpControlPanel.WinUI3
                     pOutBuffer,
                     outBufferSize,
                     out _,
-                    IntPtr.Zero);
+                    pOverlapped);
 
-                if (!success)
+                if (success)
                 {
-                    int ioctlError = Marshal.GetLastWin32Error();
-                    return CreateIoctlFailureResult(ioctlError);
+                    uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
+                    return new DeviceOperationResult(
+                        TransportName,
+                        DeviceOperationStatus.Succeeded,
+                        Value: value);
                 }
 
-                uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
-                return new DeviceOperationResult(
-                    TransportName,
-                    DeviceOperationStatus.Succeeded,
-                    Value: value);
+                int ioctlError = Marshal.GetLastWin32Error();
+                if (ioctlError != ErrorIoPending)
+                    return CreateIoctlFailureResult(ioctlError);
+
+                // The IRP is pending in the driver; do not free buffers until it completes or drains.
+                safeToFreeBuffers = false;
+
+                return WaitPendingOverlapped(
+                    ioEvent,
+                    ioTimeout,
+                    cancellationToken,
+                    onCancel: () => CancelIoEx(hDevice, pOverlapped),
+                    onDrainComplete: () =>
+                    {
+                        if (hDevice != null && !hDevice.IsClosed)
+                            GetOverlappedResult(hDevice, pOverlapped, out _, bWait: false);
+                        safeToFreeBuffers = true;
+                    },
+                    onForceClose: () =>
+                    {
+                        hDevice.Dispose();
+                        hDevice = null;
+                    },
+                    onCompleted: () =>
+                    {
+                        bool ovSuccess = GetOverlappedResult(hDevice, pOverlapped, out _, bWait: true);
+                        safeToFreeBuffers = true;
+
+                        if (!ovSuccess)
+                            return CreateIoctlFailureResult(Marshal.GetLastWin32Error());
+
+                        uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
+                        return new DeviceOperationResult(
+                            TransportName,
+                            DeviceOperationStatus.Succeeded,
+                            Value: value);
+                    });
             }
             catch (OperationCanceledException)
             {
@@ -278,11 +552,67 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
+                if (safeToFreeBuffers)
+                {
+                    if (pOverlapped != IntPtr.Zero)
+                        Marshal.FreeHGlobal(pOverlapped);
+
+                    if (pOutBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(pOutBuffer);
+
+                    if (eventRefAdded && ioEvent != null)
+                        ioEvent.SafeWaitHandle.DangerousRelease();
+
+                    ioEvent?.Dispose();
+                }
 
                 hDevice?.Dispose();
             }
+        }
+
+        internal static DeviceOperationResult WaitPendingOverlapped(
+            WaitHandle ioEvent,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken,
+            Action onCancel,
+            Action onDrainComplete,
+            Action onForceClose,
+            Func<DeviceOperationResult> onCompleted,
+            int cancelDrainTimeoutMs = CancelDrainTimeoutMs)
+        {
+            using CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            ioCts.CancelAfter(ioTimeout);
+
+            int signaled = WaitHandle.WaitAny(new[] { ioEvent, ioCts.Token.WaitHandle });
+            if (signaled == 0)
+                return onCompleted();
+
+            // Either caller cancelled or ioTimeout elapsed: cancel the pending IRP and drain.
+            onCancel();
+
+            if (ioEvent.WaitOne(cancelDrainTimeoutMs))
+            {
+                onDrainComplete();
+            }
+            else
+            {
+                onForceClose();
+                if (ioEvent.WaitOne(100))
+                    onDrainComplete();
+            }
+
+            if (cancellationToken.IsCancellationRequested)
+                throw new OperationCanceledException(cancellationToken);
+
+            return CreateResponseTimeoutResult();
+        }
+
+        internal static DeviceOperationResult CreateResponseTimeoutResult()
+        {
+            return new DeviceOperationResult(
+                TransportName,
+                DeviceOperationStatus.Failed,
+                ErrorMessage: "Timed out waiting for Bluetooth driver response.");
         }
 
         internal static DeviceOperationResult CreateOpenDeviceFailureResult(int win32ErrorCode)

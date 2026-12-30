@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -20,6 +21,8 @@ namespace AmtPtpControlPanel.WinUI3
             bool AllowNonAdminChanged,
             string? RegistryError);
 
+        private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
+        private bool _isClosed;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
@@ -81,7 +84,12 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            Closed += (s, e) =>
+            {
+                _isClosed = true;
+                _windowCts.Cancel();
+                LiveView.Shutdown();
+            };
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -91,20 +99,27 @@ namespace AmtPtpControlPanel.WinUI3
             PopulateLanguageCombo();
             LoadLiveViewOptions();
 
-            // Installing or updating the driver empties the USB driver's settings, so it
-            // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up off the UI thread.
-            bool synced = await Task.Run(SettingsService.SyncMissingValues);
-            if (synced)
+            CancellationToken ct = _windowCts.Token;
+            try
             {
-                await Task.WhenAll(
-                    UsbDevice.ReloadSettingsAsync(),
-                    BtDevice.ReloadSettingsAsync());
+                // Installing or updating the driver empties the USB driver's settings, so it
+                // falls back to its defaults while Bluetooth keeps the user's settings. Copy
+                // anything missing across and let the drivers pick it up off the UI thread.
+                bool synced = await Task.Run(SettingsService.SyncMissingValues, ct);
+                if (synced)
+                    await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
+
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                LoadSettings();
+
+                await UpdateBatteryAsync(showErrorOnFailure: false);
             }
-
-            LoadSettings();
-
-            await UpdateBatteryAsync(showErrorOnFailure: false);
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while startup sync or driver IPC was in flight.
+            }
         }
 
         private static readonly SolidColorBrush NavIconLightBrush = new SolidColorBrush(Colors.Black);
@@ -634,7 +649,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task ApplySettingsAsync()
         {
-            if (_isApplying)
+            if (_isApplying || _isClosed)
                 return;
 
             if (!TryBuildSettingsFromControls(out TrackpadSettings current))
@@ -657,55 +672,91 @@ namespace AmtPtpControlPanel.WinUI3
             bool allowNonAdminChanged = _savedSettings != null
                 && current.AllowNonAdminAccess != _savedSettings.AllowNonAdminAccess;
 
+            CancellationToken ct = _windowCts.Token;
             SetApplyingState(true);
             try
             {
                 try
                 {
-                    await Task.Run(() => SettingsService.Save(current));
+                    await Task.Run(() => SettingsService.Save(current), ct);
+                }
+                catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+                {
+                    return;
                 }
                 catch (Exception ex)
                 {
+                    if (_isClosed)
+                        return;
+
                     _lastApplyContext = new LastApplyContext(null, null, allowNonAdminChanged, ex.Message);
                     RenderApplyFeedback(_lastApplyContext);
                     return;
                 }
 
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
                 _savedSettings = current.Clone();
                 UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                 UpdateDirtyState();
 
-                Task<DeviceOperationResult> usbTask = UsbDevice.ReloadSettingsAsync();
-                Task<DeviceOperationResult> btTask = BtDevice.ReloadSettingsAsync();
-                await Task.WhenAll(usbTask, btTask);
+                TransportReloadResults reloadResults = await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
 
-                _lastApplyContext = new LastApplyContext(usbTask.Result, btTask.Result, allowNonAdminChanged, null);
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                _lastApplyContext = new LastApplyContext(
+                    reloadResults.Usb,
+                    reloadResults.Bluetooth,
+                    allowNonAdminChanged,
+                    null);
                 RenderApplyFeedback(_lastApplyContext);
+            }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while Apply was in flight.
             }
             finally
             {
-                SetApplyingState(false);
+                if (!_isClosed)
+                    SetApplyingState(false);
+                else
+                    _isApplying = false;
             }
         }
 
         private async Task ReloadDriversAndShowStatusAsync(bool allowNonAdminChanged)
         {
-            if (_isApplying)
+            if (_isApplying || _isClosed)
                 return;
 
+            CancellationToken ct = _windowCts.Token;
             SetApplyingState(true);
             try
             {
-                Task<DeviceOperationResult> usbTask = UsbDevice.ReloadSettingsAsync();
-                Task<DeviceOperationResult> btTask = BtDevice.ReloadSettingsAsync();
-                await Task.WhenAll(usbTask, btTask);
+                TransportReloadResults reloadResults = await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
 
-                _lastApplyContext = new LastApplyContext(usbTask.Result, btTask.Result, allowNonAdminChanged, null);
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                _lastApplyContext = new LastApplyContext(
+                    reloadResults.Usb,
+                    reloadResults.Bluetooth,
+                    allowNonAdminChanged,
+                    null);
                 RenderApplyFeedback(_lastApplyContext);
+            }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while Retry reload was in flight.
             }
             finally
             {
-                SetApplyingState(false);
+                if (!_isClosed)
+                    SetApplyingState(false);
+                else
+                    _isApplying = false;
             }
         }
 
@@ -782,9 +833,10 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task UpdateBatteryAsync(bool showErrorOnFailure)
         {
-            if (_isUpdatingBattery)
+            if (_isUpdatingBattery || _isClosed)
                 return;
 
+            CancellationToken ct = _windowCts.Token;
             _isUpdatingBattery = true;
             UpdateBatteryButton.IsEnabled = false;
             BatteryProgressRing.IsActive = true;
@@ -792,17 +844,14 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                DeviceOperationResult btResult = await BtDevice.GetBatteryAsync();
-                if (btResult.Succeeded && btResult.Value is uint btLevel)
-                {
-                    ShowBattery("Bluetooth", btLevel);
-                    return;
-                }
+                DeviceOperationResult? result = await DeviceIpcCoordinator.Default.GetBatteryAsync(ct);
 
-                DeviceOperationResult usbResult = await UsbDevice.GetBatteryAsync();
-                if (usbResult.Succeeded && usbResult.Value is uint usbLevel)
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                if (result is { Succeeded: true, Value: uint level })
                 {
-                    ShowBattery("USB", usbLevel);
+                    ShowBattery(result.Transport, level);
                     return;
                 }
 
@@ -813,11 +862,18 @@ namespace AmtPtpControlPanel.WinUI3
                         T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
                 }
             }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while battery refresh was in flight.
+            }
             finally
             {
-                BatteryProgressRing.IsActive = false;
-                BatteryProgressRing.Visibility = Visibility.Collapsed;
-                UpdateBatteryButton.IsEnabled = true;
+                if (!_isClosed)
+                {
+                    BatteryProgressRing.IsActive = false;
+                    BatteryProgressRing.Visibility = Visibility.Collapsed;
+                    UpdateBatteryButton.IsEnabled = true;
+                }
                 _isUpdatingBattery = false;
             }
         }
