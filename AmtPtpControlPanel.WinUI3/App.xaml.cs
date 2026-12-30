@@ -1,9 +1,15 @@
+using System;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Windows.Graphics;
 
 namespace AmtPtpControlPanel.WinUI3
 {
     public partial class App : Application
     {
+        private const double DefaultWidthDip = 1121;
+        private const double DefaultHeightDip = 774;
+
         private Window? _window;
 
         public App()
@@ -17,8 +23,26 @@ namespace AmtPtpControlPanel.WinUI3
             var window = new MainWindow();
 
             // Set the size before activation so the window does not visibly
-            // resize shortly after it appears.
-            window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1121, 774));
+            // resize shortly after it appears. Under PerMonitorV2 awareness,
+            // AppWindow.Resize takes physical pixels, so scale from DIPs by the
+            // active monitor DPI and clamp to the monitor work area.
+            double scale = window.GetDpiScale();
+            int width = (int)Math.Round(DefaultWidthDip * scale);
+            int height = (int)Math.Round(DefaultHeightDip * scale);
+
+            DisplayArea? displayArea = DisplayArea.GetFromWindowId(
+                window.AppWindow.Id,
+                DisplayAreaFallback.Nearest);
+            if (displayArea != null)
+            {
+                RectInt32 workArea = displayArea.WorkArea;
+                if (workArea.Width > 0)
+                    width = Math.Min(width, workArea.Width);
+                if (workArea.Height > 0)
+                    height = Math.Min(height, workArea.Height);
+            }
+
+            window.AppWindow.Resize(new SizeInt32(width, height));
 
             _window = window;
             window.Activate();
