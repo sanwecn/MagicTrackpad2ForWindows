@@ -56,6 +56,30 @@ jobs:
           cp AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-arm64.exe
           mv disk1/*.cab result/
 
+      - name: Build Unified Windows Installer
+        shell: cmd
+        env:
+          SIGN_SHA1: ${{ secrets.INSTALLER_SIGN_SHA1 }}
+        run: |
+          if not exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" (
+            choco install innosetup -y --no-progress
+          )
+          mkdir installer_stage\AMD64
+          mkdir installer_stage\ARM64
+          copy build\AmtPtpDevice_AMD64.inf installer_stage\AMD64\AmtPtpDevice.inf
+          copy AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll installer_stage\AMD64\
+          copy AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.sys installer_stage\AMD64\
+          copy build\AmtPtpDevice_ARM64.inf installer_stage\ARM64\AmtPtpDevice.inf
+          copy AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll installer_stage\ARM64\
+          copy AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release\AmtPtpHidFilter.sys installer_stage\ARM64\
+          set "AMD64_DRIVER_DIR=%cd%\installer_stage\AMD64"
+          set "ARM64_DRIVER_DIR=%cd%\installer_stage\ARM64"
+          set "AMD64_CONTROL_PANEL=%cd%\result\AmtPtpControlPanel.WinUI3-amd64.exe"
+          set "ARM64_CONTROL_PANEL=%cd%\result\AmtPtpControlPanel.WinUI3-arm64.exe"
+          set "OUTPUT_DIR=%cd%\result"
+          set "OUTPUT_BASENAME=MagicTrackpad2ForWindows-Setup"
+          call installer\build_installer.bat
+
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:

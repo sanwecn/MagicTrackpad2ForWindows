@@ -33,6 +33,12 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 msbuild ..\AmtPtpControlPanel\AmtPtpControlPanel.csproj /p:Configuration=Release /p:Platform=AnyCPU
 if %errorlevel% neq 0 exit /b %errorlevel%
 
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+dotnet publish ..\AmtPtpControlPanel.WinUI3\AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
+if %errorlevel% neq 0 exit /b %errorlevel%
+
 rmdir result /S /Q
 mkdir result
 mkdir result\AMD64
@@ -40,6 +46,8 @@ mkdir result\ARM64
 copy AmtPtpDevice_AMD64.inf result\AMD64\AmtPtpDevice.inf
 copy AmtPtpDevice_ARM64.inf result\ARM64\AmtPtpDevice.inf
 copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-x64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-amd64.exe
+copy ..\AmtPtpControlPanel.WinUI3\bin\publish\win-arm64\AmtPtpControlPanel.WinUI3.exe result\AmtPtpControlPanel.WinUI3-arm64.exe
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll result\ARM64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.sys result\AMD64
@@ -52,6 +60,12 @@ copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.pdb re
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release\AmtPtpHidFilter.pdb result\pdb\ARM64
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-amd64.exe
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.WinUI3-arm64.exe
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDeviceUsbUm.dll
@@ -76,6 +90,16 @@ signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com 
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\ARM64\AmtPtpDevice.cat
+if %errorlevel% neq 0 exit /b %errorlevel%
+
+set "AMD64_DRIVER_DIR=%cd%\result\AMD64"
+set "ARM64_DRIVER_DIR=%cd%\result\ARM64"
+set "AMD64_CONTROL_PANEL=%cd%\result\AmtPtpControlPanel.WinUI3-amd64.exe"
+set "ARM64_CONTROL_PANEL=%cd%\result\AmtPtpControlPanel.WinUI3-arm64.exe"
+set "OUTPUT_DIR=%cd%\result"
+set "OUTPUT_BASENAME=MagicTrackpad2ForWindows-Setup"
+set "SIGN_SHA1=%sha1TpCp%"
+call ..\installer\build_installer.bat
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo ---------

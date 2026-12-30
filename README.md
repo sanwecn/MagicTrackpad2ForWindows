@@ -14,15 +14,16 @@ The previous version of this project used a hack to install itself in the Driver
 
 ## Installation on Windows 11
 
-0) Uninstall any previous versions of this driver, imbushuo or `official 2021 Apple driver`. Personally I use [DriverStore Explorer](https://github.com/lostindark/DriverStoreExplorer) for that, alternatively you can use Windows Device Manager. Also, **it's especially important to uninstall `Magic Utilities` and `Trackpad++`** before continuing with the installation!
+Download and run **`MagicTrackpad2ForWindows-Setup.exe`** from the [Releases](https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases) page:
 
-1) Select your architecture (AMD64 or ARM64) and download the corresponding zip file from the [Releases](https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases) of this repo and unzip it.
-
-2) Right-click on the INF file and click "Install".
+- Automatically detects **AMD64** or **ARM64** and installs both the Microsoft-signed driver and the **Magic Trackpad 2 Control Panel** into `%ProgramFiles%\MagicTrackpad2ForWindows`.
+- Scans for conflicting software (`Magic Utilities`, `Trackpad++`) and stale Driver Store packages (`imbushuo`, older `AmtPtpDevice.inf`, or the official 2021 Apple driver) before installation, guiding you through vendor uninstallation and Driver Store cleanup without needing third-party tools.
+- Creates a **Start Menu** shortcut for the Control Panel and registers a clean uninstaller in **Windows Settings → Apps → Installed apps** (which also removes the staged driver package).
+- Enterprise/unattended installs support `/VERYSILENT` (aborts automatically if `Magic Utilities` or `Trackpad++` is detected).
 
 ### Note about Windows 10
 
-Windows 10 AMD64 is supported through a self-signed driver package.
+Windows 10 AMD64 is supported through the self-signed Windows 10 installer (`MagicTrackpad2ForWindows-Win10-AMD64-Setup.exe`), which explains and prompts for explicit confirmation before importing `MagicTrackpad2ForWindows.cer`.
 
 Windows 10 ARM64 is not supported.
 
