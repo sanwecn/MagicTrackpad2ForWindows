@@ -102,6 +102,18 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	);
 
 	device = WdfObjectContextGetObject(pDeviceContext);
+
+	if (!pDeviceContext->IsWellspringModeOn) {
+
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! Routine is called without enabling Wellspring mode"
+		);
+
+		return;
+	}
+
 	size_t headerSize = (unsigned int) pDeviceContext->DeviceInfo->tp_header;
 	size_t fingerprintSize = (unsigned int) pDeviceContext->DeviceInfo->tp_fsize;
 
@@ -114,28 +126,10 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 			NumBytesTransferred
 		);
 
-		status = AmtPtpEmergResetDevice(pDeviceContext);
-		if (!NT_SUCCESS(status)) {
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! AmtPtpEmergResetDevice failed with %!STATUS!",
-				status
-			);
-
+		if (pDeviceContext->EmergResetWorkItem != NULL &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+			WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
 		}
-
-		return;
-	}
-
-	if (!pDeviceContext->IsWellspringModeOn) {
-
-		TraceEvents(
-			TRACE_LEVEL_WARNING,
-			TRACE_DRIVER,
-			"%!FUNC! Routine is called without enabling Wellspring mode"
-		);
 
 		return;
 	}

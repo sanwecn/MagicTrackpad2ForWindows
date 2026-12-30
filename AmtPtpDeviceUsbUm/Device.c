@@ -31,6 +31,8 @@ AmtPtpCreateDevice(
 	WDF_PNPPOWER_EVENT_CALLBACKS		pnpPowerCallbacks;
 	WDF_DEVICE_PNP_CAPABILITIES         pnpCaps;
 	WDF_OBJECT_ATTRIBUTES				deviceAttributes;
+	WDF_WORKITEM_CONFIG					workitemConfig;
+	WDF_OBJECT_ATTRIBUTES				workitemAttributes;
 	PDEVICE_CONTEXT						deviceContext;
 	WDFDEVICE							device;
 	NTSTATUS							status;
@@ -78,6 +80,25 @@ AmtPtpCreateDevice(
 	// run under framework verifier mode.
 	//
 	deviceContext = DeviceGetContext(device);
+
+	//
+	// Create work item to handle emergency device resets off the interrupt callback.
+	//
+	WDF_WORKITEM_CONFIG_INIT(&workitemConfig, AmtPtpEvtEmergResetWorkItem);
+	WDF_OBJECT_ATTRIBUTES_INIT(&workitemAttributes);
+	workitemAttributes.ParentObject = device;
+
+	status = WdfWorkItemCreate(
+		&workitemConfig,
+		&workitemAttributes,
+		&deviceContext->EmergResetWorkItem
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfWorkItemCreate failed with Status code %!STATUS!", status);
+		return status;
+	}
 
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
@@ -263,6 +284,7 @@ AmtPtpGetWellspringMode(
 	NTSTATUS						status;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	WDFMEMORY						bufHandle = NULL;
 	unsigned char*					buffer;
@@ -317,10 +339,13 @@ AmtPtpGetWellspringMode(
 	// Set stuffs right
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -453,6 +478,7 @@ AmtPtpSetWellspringMode(
 	NTSTATUS						status;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	WDFMEMORY						bufHandle = NULL;
 	unsigned char*					buffer;
@@ -516,10 +542,13 @@ AmtPtpSetWellspringMode(
 	// Set stuffs right
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice, 
 		WDF_NO_HANDLE, 
-		NULL, 
+		&sendOptions, 
 		&setupPacket, 
 		&memoryDescriptor, 
 		&cbTransferred
@@ -570,7 +599,7 @@ AmtPtpSetWellspringMode(
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice, 
 		WDF_NO_HANDLE, 
-		NULL, 
+		&sendOptions, 
 		&setupPacket, 
 		&memoryDescriptor, 
 		&cbTransferred
@@ -628,6 +657,7 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 	PBYTE							buffer;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	CONST BYTE						mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
 	CONST BYTE						mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 }; // WARNING: sizeof(mt2Release) MUST BE == TO sizeof(mt2Click)!
@@ -687,10 +717,13 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -730,7 +763,7 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -899,6 +932,13 @@ AmtPtpEvtDeviceD0Exit(
 		pDeviceContext->InterruptPipe),
 		WdfIoTargetCancelSentIo
 	);
+
+	// Prevent a queued emergency reset from re-enabling Wellspring mode and
+	// wait for any in-flight reset work item to finish before power-down.
+	pDeviceContext->IsWellspringModeOn = FALSE;
+	if (pDeviceContext->EmergResetWorkItem != NULL) {
+		WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+	}
 
 	// Cancel Wellspring mode.
 	TraceEvents(
@@ -1090,6 +1130,53 @@ AmtPtpEmergResetDevice(
 
 }
 
+VOID
+AmtPtpEvtEmergResetWorkItem(
+	_In_ WDFWORKITEM WorkItem
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+	NTSTATUS        status;
+
+	PAGED_CODE();
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
+
+	if (!pDeviceContext->IsWellspringModeOn) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Wellspring mode is disabled, skipping emergency reset"
+		);
+		goto exit;
+	}
+
+	status = AmtPtpEmergResetDevice(pDeviceContext);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! AmtPtpEmergResetDevice failed with %!STATUS!",
+			status
+		);
+	}
+
+exit:
+	InterlockedExchange(&pDeviceContext->EmergResetInProgress, 0);
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (haptic output report 0x53)
@@ -1141,7 +1228,7 @@ AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (hapt
 
 	// A click that comes seconds late is useless; don't let an unresponsive device hold the pipe.
 	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, WDF_REL_TIMEOUT_IN_SEC(3));
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
 
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,

@@ -44,6 +44,12 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        InvertMovement;
 
 	//
+	// Emergency reset work item
+	//
+	WDFWORKITEM                 EmergResetWorkItem;
+	volatile LONG               EmergResetInProgress;
+
+	//
 	// Battery-level named-pipe server
 	//
 	HANDLE                      ControlPanelPipeThread;
@@ -64,6 +70,11 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 // Pool tags
 //
 #define POOL_TAG_PTP_CONTROL 'PTPC'
+
+//
+// Timeout for synchronous USB control transfers
+//
+#define AMT_PTP_USB_CONTROL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(3)
 
 //
 // Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
@@ -89,6 +100,7 @@ AmtPtpCreateDevice(
 EVT_WDF_DEVICE_PREPARE_HARDWARE AmtPtpEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_D0_ENTRY AmtPtpEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AmtPtpEvtDeviceD0Exit;
+EVT_WDF_WORKITEM AmtPtpEvtEmergResetWorkItem;
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS

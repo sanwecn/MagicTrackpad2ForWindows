@@ -50,6 +50,7 @@ AmtPtpReadBatteryLevel(
 	NTSTATUS                        status;
 	WDF_USB_CONTROL_SETUP_PACKET    setupPacket;
 	WDF_MEMORY_DESCRIPTOR           memoryDescriptor;
+	WDF_REQUEST_SEND_OPTIONS        sendOptions;
 	ULONG                           cbTransferred = 0;
 	UCHAR                           buffer[128];
 
@@ -92,10 +93,13 @@ AmtPtpReadBatteryLevel(
 	);
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
