@@ -94,12 +94,15 @@ namespace AmtPtpControlPanel.WinUI3
         {
             try
             {
+                // Use Identification (not Anonymous) so the driver can verify caller
+                // privilege for admin commands (PR #9) while still preventing the
+                // server from impersonating the client to access securable objects.
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(
                     ".",
                     PipeName,
                     PipeDirection.InOut,
                     PipeOptions.None,
-                    TokenImpersonationLevel.Anonymous))
+                    TokenImpersonationLevel.Identification))
                 {
                     pipe.Connect(250);
 

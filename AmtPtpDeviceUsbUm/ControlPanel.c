@@ -7,8 +7,9 @@
 //
 // Named pipe exposed to user mode. Client connects with just "AmtPtpControlPanelUsbUmInterface".
 //
-#define CONTROLPANEL_PIPE_NAME      L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
-#define CONTROLPANEL_PIPE_BUFFER    64
+#define CONTROLPANEL_PIPE_NAME          L"\\\\.\\pipe\\AmtPtpControlPanelUsbUmInterface"
+#define CONTROLPANEL_PIPE_BUFFER        64
+#define CONTROLPANEL_PIPE_IO_TIMEOUT_MS 1000
 
 //
 // Command bytes that a client may send.
@@ -148,17 +149,26 @@ AmtPtpMilliseconds(VOID)
     return (ULONGLONG)(counter.QuadPart / (frequency.QuadPart / 1000));
 }
 
+typedef enum _AMTPTP_PIPE_WAIT_RESULT {
+    AmtPtpPipeWaitCompleted = 0,
+    AmtPtpPipeWaitStopped,
+    AmtPtpPipeWaitTimedOut,
+    AmtPtpPipeWaitError
+} AMTPTP_PIPE_WAIT_RESULT;
+
 //
-// Waits on either the overlapped I/O event or the stop event.
-// Returns TRUE if the I/O completed (caller must call GetOverlappedResult),
-// FALSE if stop was requested (caller must CancelIoEx + GetOverlappedResult).
+// Waits on either the overlapped I/O event or the stop event, up to timeoutMs.
+// Returns AmtPtpPipeWaitCompleted if the I/O completed (caller must call
+// GetOverlappedResult). Otherwise cancels and reaps the pending I/O and
+// returns why the wait ended (stopped, timed out, or wait error).
 //
 static
-BOOL
+AMTPTP_PIPE_WAIT_RESULT
 AmtPtpWaitForOverlappedIoOrStop(
-    _In_  HANDLE    hPipe,
+    _In_  HANDLE          hPipe,
     _In_  PDEVICE_CONTEXT devCtx,
-    _In_  LPOVERLAPPED pov
+    _In_  LPOVERLAPPED    pov,
+    _In_  DWORD           timeoutMs
 )
 {
     HANDLE waitHandles[2];
@@ -167,22 +177,36 @@ AmtPtpWaitForOverlappedIoOrStop(
     waitHandles[0] = pov->hEvent;
     waitHandles[1] = devCtx->ControlPanelStopEvent;
 
-    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
+    waitResult = WaitForMultipleObjects(2, waitHandles, FALSE, timeoutMs);
 
-    if (waitResult == WAIT_OBJECT_0 + 1) {
-        //
-        // Stop requested. Cancel the pending I/O and reap it so the
-        // OVERLAPPED is no longer in use before we return.
-        //
-        CancelIoEx(hPipe, pov);
-        {
-            DWORD dummy = 0;
-            GetOverlappedResult(hPipe, pov, &dummy, TRUE);
-        }
-        return FALSE;
+    if (waitResult == WAIT_OBJECT_0) {
+        return AmtPtpPipeWaitCompleted;
     }
 
-    return TRUE;
+    //
+    // Stop requested, timed out, or wait failed. Cancel the pending I/O and
+    // reap it so the OVERLAPPED is no longer in use before we return.
+    //
+    CancelIoEx(hPipe, pov);
+    {
+        DWORD dummy = 0;
+        GetOverlappedResult(hPipe, pov, &dummy, TRUE);
+    }
+
+    if (waitResult == WAIT_OBJECT_0 + 1) {
+        return AmtPtpPipeWaitStopped;
+    }
+
+    if (waitResult == WAIT_TIMEOUT) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! overlapped pipe I/O timed out after %lu ms", timeoutMs);
+        return AmtPtpPipeWaitTimedOut;
+    }
+
+    TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+        "%!FUNC! WaitForMultipleObjects returned %lu (err=%lu)",
+        waitResult, GetLastError());
+    return AmtPtpPipeWaitError;
 }
 
 static
@@ -271,7 +295,7 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                if (AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov, INFINITE) != AmtPtpPipeWaitCompleted) {
                     break;
                 }
                 {
@@ -329,9 +353,15 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                AMTPTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                    hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS);
+
+                if (waitRes == AmtPtpPipeWaitStopped) {
                     DisconnectNamedPipe(hPipe);
                     break;
+                }
+                if (waitRes != AmtPtpPipeWaitCompleted) {
+                    goto disconnect_pipe;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &bytesRead, FALSE)) {
                     goto disconnect_pipe;
@@ -415,21 +445,56 @@ AmtPtpControlPanelPipeThread(
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {
-                if (!AmtPtpWaitForOverlappedIoOrStop(hPipe, devCtx, &ov)) {
+                AMTPTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                    hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS);
+
+                if (waitRes == AmtPtpPipeWaitStopped) {
                     DisconnectNamedPipe(hPipe);
                     break;
+                }
+                if (waitRes != AmtPtpPipeWaitCompleted) {
+                    goto disconnect_pipe;
                 }
                 if (!GetOverlappedResult(hPipe, &ov, &bytesWritten, FALSE)) {
                     goto disconnect_pipe;
                 }
             }
             else {
-                // Best-effort; skip flush and disconnect.
+                // Best-effort; skip drain and disconnect.
                 goto disconnect_pipe;
             }
         }
 
-        FlushFileBuffers(hPipe);
+        //
+        // Wait bounded and stop-aware for the client to finish reading the
+        // response and close its handle before DisconnectNamedPipe discards
+        // any unread pipe buffer contents (replacing blocking FlushFileBuffers).
+        //
+        {
+            UCHAR drainByte = 0;
+            DWORD drainRead = 0;
+
+            RtlZeroMemory(&ov, sizeof(ov));
+            ov.hEvent = ioEvent;
+            ResetEvent(ioEvent);
+
+            if (!ReadFile(hPipe, &drainByte, sizeof(drainByte), &drainRead, &ov)) {
+                DWORD err = GetLastError();
+
+                if (err == ERROR_IO_PENDING) {
+                    AMTPTP_PIPE_WAIT_RESULT waitRes = AmtPtpWaitForOverlappedIoOrStop(
+                        hPipe, devCtx, &ov, CONTROLPANEL_PIPE_IO_TIMEOUT_MS);
+
+                    if (waitRes == AmtPtpPipeWaitStopped) {
+                        DisconnectNamedPipe(hPipe);
+                        break;
+                    }
+                    if (waitRes == AmtPtpPipeWaitCompleted) {
+                        GetOverlappedResult(hPipe, &ov, &drainRead, FALSE);
+                    }
+                }
+            }
+        }
 
 disconnect_pipe:
         DisconnectNamedPipe(hPipe);
