@@ -56,29 +56,10 @@ jobs:
       - name: Build
         shell: bash
         run: |
-          FAILED=0
-          run_build() {
-            local label="$1"
-            local proj="$2"
-            local plat="$3"
-            local logfile="msbuild_${label}.log"
-            if ! msbuild.exe "$proj" -p:Configuration=Release -p:Platform="$plat" > "$logfile" 2>&1; then
-              FAILED=1
-              local summary
-              summary=$(tail -n 25 "$logfile" | tr '\r\n' ' | ' | cut -c1-1500)
-              echo "::error title=${label}::${summary}"
-            else
-              local av
-              av=$(grep -i -E "apivalidator|ApiValidation" "$logfile" | head -n 10 | tr '\r\n' ' | ' | cut -c1-1000)
-              echo "::notice title=${label} PASSED::${av:-ok}"
-            fi
-            cat "$logfile"
-          }
-          run_build "UsbUm_x64" ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj x64
-          run_build "HidFilter_x64" ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj x64
-          run_build "UsbUm_ARM64" ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj ARM64
-          run_build "HidFilter_ARM64" ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj ARM64
-          if [ "$FAILED" -ne 0 ]; then exit 1; fi
+          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=x64
+          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=x64
+          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=ARM64
+          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
           dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64
           dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64
 

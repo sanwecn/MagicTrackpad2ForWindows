@@ -16,7 +16,7 @@ CI builds run on `windows-2022` (`.github/workflows/build.yml`). To build locall
 1. **Windows 10 / 11** (or Windows Server 2022).
 2. **Visual Studio 2022** with:
    - *Desktop development with C++* workload (including MSVC x64 and ARM64 build tools and Spectre-mitigated libraries).
-   - **MSBuild** (`msbuild.exe`) available on `PATH` (for example, via *Developer Command Prompt for VS 2022* or *Developer PowerShell for VS 2022*).
+   - **64-bit MSBuild** (`msbuild.exe` from `MSBuild\Current\Bin\amd64`, e.g. via *x64 Native Tools Command Prompt for VS 2022*) available on `PATH`. Running 32-bit MSBuild under WOW64 sets `PROCESSOR_ARCHITECTURE=x86`, causing WDK `10.0.26100.6584` `ApiValidator` to look for a non-existent `bin\10.0.26100.0\x86\ApiValidator.exe`.
    - Windows Driver Kit (WDK) / Windows SDK C++ NuGet packages (`10.0.26100.6584`) are restored into `.\packages` by `nuget restore`.
 3. **NuGet CLI** (`nuget`) available on `PATH`.
 4. **.NET 8 SDK** (`dotnet`) with Windows App SDK / WinUI 3 support targeting `net8.0-windows10.0.19041.0`.
