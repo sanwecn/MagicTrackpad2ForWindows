@@ -1,7 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
@@ -19,6 +19,9 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _showingGitHubDialog;
         private bool _btBatteryAccessDenied;
         private ApplyFeedback? _applyFeedback;
+        private bool _isWindowVisible = true;
+        private bool _liveViewRunning;
+        private bool _windowClosed;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -50,20 +53,24 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             // Use the Magic Trackpad icon for the window (Alt+Tab, Task View,
-            // taskbar) instead of the default generated WinUI icon. The .ico is
-            // embedded so it also works in single-file deployments.
+            // taskbar) instead of the default generated WinUI icon. Load it
+            // directly from the executable's embedded Win32 icon resource so we
+            // never write to %TEMP% from an elevated process.
             try
             {
-                string iconPath = Path.Combine(Path.GetTempPath(), "AmtPtpControlPanel.WinUI3.Icon1.ico");
-                using (Stream? stream = typeof(MainWindow).Assembly.GetManifestResourceStream("AmtPtpControlPanel.WinUI3.Icon1.ico"))
+                IntPtr hModule = GetModuleHandleW(null);
+                if (hModule != IntPtr.Zero)
                 {
-                    if (stream != null)
+                    IntPtr hIcon = LoadImageW(
+                        hModule,
+                        IDI_APPLICATION,
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE | LR_SHARED);
+                    if (hIcon != IntPtr.Zero)
                     {
-                        using (FileStream file = File.Create(iconPath))
-                        {
-                            stream.CopyTo(file);
-                        }
-                        AppWindow.SetIcon(iconPath);
+                        AppWindow.SetIcon(Win32Interop.GetIconIdFromIcon(hIcon));
                     }
                 }
             }
@@ -74,7 +81,10 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            VisibilityChanged += MainWindow_VisibilityChanged;
+            Activated += MainWindow_Activated;
+            AppWindow.Changed += AppWindow_Changed;
+            Closed += MainWindow_Closed;
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -369,17 +379,74 @@ namespace AmtPtpControlPanel.WinUI3
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void MainWindow_VisibilityChanged(object sender, WindowVisibilityChangedEventArgs args)
+        {
+            _isWindowVisible = args.Visible;
+            UpdateLiveViewState();
+        }
+
+        private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
+                UpdateLiveViewState();
+        }
+
+        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (args.DidPresenterChange || args.DidVisibilityChange)
+                UpdateLiveViewState();
+        }
+
+        private void MainWindow_Closed(object sender, WindowEventArgs args)
+        {
+            _windowClosed = true;
+            _liveViewRunning = false;
+            VisibilityChanged -= MainWindow_VisibilityChanged;
+            Activated -= MainWindow_Activated;
+            AppWindow.Changed -= AppWindow_Changed;
+            LiveView.Shutdown();
+        }
+
+        private bool ShouldRunLiveView()
+        {
+            if (_windowClosed || !ReferenceEquals(NavView.SelectedItem, NavLiveViewItem))
+                return false;
+
+            if (!_isWindowVisible || !AppWindow.IsVisible)
+                return false;
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+                return false;
+
+            return true;
+        }
+
+        private void UpdateLiveViewState()
+        {
+            if (ShouldRunLiveView())
+            {
+                if (!_liveViewRunning)
+                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            }
+            else if (_liveViewRunning)
+            {
+                _liveViewRunning = false;
+                LiveView.Stop();
+            }
+        }
+
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
         {
             if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
             {
                 MainPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
-                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+                UpdateLiveViewState();
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
-                LiveView.Stop();
+                UpdateLiveViewState();
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
@@ -390,6 +457,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
+            if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
+            {
+                UpdateLiveViewState();
+                return;
+            }
+
             if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 
@@ -748,5 +821,22 @@ namespace AmtPtpControlPanel.WinUI3
 
             await dialog.ShowAsync();
         }
+
+        private const uint IMAGE_ICON = 1;
+        private const uint LR_DEFAULTSIZE = 0x00000040;
+        private const uint LR_SHARED = 0x00008000;
+        private static readonly IntPtr IDI_APPLICATION = new IntPtr(32512);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr LoadImageW(
+            IntPtr hInst,
+            IntPtr lpszName,
+            uint uType,
+            int cxDesired,
+            int cyDesired,
+            uint fuLoad);
     }
 }
