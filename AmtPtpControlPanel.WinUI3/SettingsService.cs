@@ -1,3 +1,4 @@
+using System;
 using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -16,7 +17,8 @@ namespace AmtPtpControlPanel.WinUI3
         public int StopSize = -1;
         public int IgnoreButtonFinger;
         public int IgnoreNearFingers = 1;
-        public int PalmRejection = 0;
+        public int PalmRejection = 1;
+        public int BottomDeadZonePercent = 15;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
     }
@@ -45,6 +47,7 @@ namespace AmtPtpControlPanel.WinUI3
             "IgnoreButtonFinger",
             "IgnoreNearFingers",
             "PalmRejection",
+            "BottomDeadZonePercent",
             "InvertMovement",
             "AllowNonAdminAccess",
         };
@@ -71,6 +74,7 @@ namespace AmtPtpControlPanel.WinUI3
                     s.IgnoreButtonFinger = Get("IgnoreButtonFinger", s.IgnoreButtonFinger);
                     s.IgnoreNearFingers = Get("IgnoreNearFingers", s.IgnoreNearFingers);
                     s.PalmRejection = Get("PalmRejection", s.PalmRejection);
+                    s.BottomDeadZonePercent = Math.Clamp(Get("BottomDeadZonePercent", s.BottomDeadZonePercent), 0, 40);
                     s.InvertMovement = Get("InvertMovement", s.InvertMovement);
                     s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
                 }
@@ -175,6 +179,7 @@ namespace AmtPtpControlPanel.WinUI3
                     parameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
                     parameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
                     parameters.SetValue("PalmRejection", s.PalmRejection);
+                    parameters.SetValue("BottomDeadZonePercent", Math.Clamp(s.BottomDeadZonePercent, 0, 40));
                     parameters.SetValue("InvertMovement", s.InvertMovement);
                     parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
                 }

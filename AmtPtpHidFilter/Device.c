@@ -87,9 +87,13 @@ PtpFilterCreateDevice(
         goto exit;
     }
 	
-	// Initialize pointer lock vars
-	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
-	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+	// Initialize pointer lock and per-slot origin tracking vars
+	for (size_t i = 0; i < PTP_MAX_CONTACT_POINTS; i++) {
+		deviceContext->PrevPtpReportAux[i].Id = (UINT32)-1;
+		deviceContext->PrevPtpReportAux[i].TipSwitch = 0;
+		deviceContext->PrevPtpReportAux[i].StartedInBottomZone = 0;
+		deviceContext->PrevPtpReportAux[i].LockArmed = 0;
+	}
 
     // Initialize read buffer. Parent the lookaside to the device so it goes away with
     // the device instance; a driver-parented list leaked once per reconnect.

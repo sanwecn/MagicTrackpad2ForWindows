@@ -23,6 +23,8 @@
     <String id="ctlIgnoreNearFingers">Ignore input from fingers not touching the trackpad surface</String>
     <String id="ctlIgnoreButtonFinger">Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)</String>
     <String id="ctlPalmRejection">Palm Rejection</String>
+    <String id="ctlBottomDeadZone">Ignore resting thumb in bottom zone</String>
+    <String id="ctlBottomDeadZoneHeight">Bottom thumb-zone height: {0}%</String>
     <String id="ctlInvertMovement">Invert up/down and left/right (for upside-down use)</String>
     <String id="ctlAllowNonAdminAccess">ADVANCED: Let non-admin apps communicate with the drivers</String>
     <String id="Section.Battery">Battery</String>
@@ -52,6 +54,8 @@
     <String id="LiveView.StopWarning">Fingers may look stuck as they lift, because "{0}" is not set to "{1}".</String>
     <String id="LiveView.Finger">Finger</String>
     <String id="LiveView.Palm">Palm</String>
+    <String id="LiveView.ThumbRejected">Thumb (ignored)</String>
+    <String id="LiveView.BottomZone">Bottom thumb zone</String>
     <String id="LiveView.Pressure">pressure</String>
     <String id="LiveView.Hovering">hovering</String>
   </Language>
@@ -79,6 +83,8 @@
     <String id="ctlIgnoreNearFingers">Ignora l'input delle dita che non toccano la superficie del trackpad</String>
     <String id="ctlIgnoreButtonFinger">Ignora l'input del dito usato per fare clic sul pulsante Force Touch (utile per il trascinamento, ad esempio se usi il pollice per fare clic sul pulsante e l'indice per muovere il puntatore)</String>
     <String id="ctlPalmRejection">Rifiuto del palmo</String>
+    <String id="ctlBottomDeadZone">Ignora il pollice appoggiato nella zona inferiore</String>
+    <String id="ctlBottomDeadZoneHeight">Altezza zona inferiore per il pollice: {0}%</String>
     <String id="ctlInvertMovement">Inverti su/giù e sinistra/destra (per uso capovolto)</String>
     <String id="ctlAllowNonAdminAccess">AVANZATO: Consenti alle app non amministratore di comunicare con i driver</String>
     <String id="Section.Battery">Batteria</String>
@@ -108,6 +114,8 @@
     <String id="LiveView.StopWarning">Le dita possono sembrare bloccate mentre si sollevano, perché "{0}" non è impostato su "{1}".</String>
     <String id="LiveView.Finger">Dito</String>
     <String id="LiveView.Palm">Palmo</String>
+    <String id="LiveView.ThumbRejected">Pollice (ignorato)</String>
+    <String id="LiveView.BottomZone">Zona inferiore pollice</String>
     <String id="LiveView.Pressure">pressione</String>
     <String id="LiveView.Hovering">sospeso</String>
   </Language>
@@ -135,6 +143,8 @@
     <String id="ctlIgnoreNearFingers">Ignorar la entrada de dedos que no tocan la superficie del trackpad</String>
     <String id="ctlIgnoreButtonFinger">Ignorar la entrada del dedo usado para hacer clic en el botón Force Touch (útil para arrastrar si, por ejemplo, usas el pulgar para hacer clic y el índice para mover el puntero)</String>
     <String id="ctlPalmRejection">Rechazo de palma</String>
+    <String id="ctlBottomDeadZone">Ignorar el pulgar apoyado en la zona inferior</String>
+    <String id="ctlBottomDeadZoneHeight">Altura de la zona inferior del pulgar: {0}%</String>
     <String id="ctlInvertMovement">Invertir arriba/abajo e izquierda/derecha (para uso boca abajo)</String>
     <String id="ctlAllowNonAdminAccess">AVANZADO: Permitir que aplicaciones no administrador se comuniquen con los controladores</String>
     <String id="Section.Battery">Batería</String>
@@ -164,6 +174,8 @@
     <String id="LiveView.StopWarning">Los dedos pueden parecer atascados al levantarlos, porque "{0}" no está en "{1}".</String>
     <String id="LiveView.Finger">Dedo</String>
     <String id="LiveView.Palm">Palma</String>
+    <String id="LiveView.ThumbRejected">Pulgar (ignorado)</String>
+    <String id="LiveView.BottomZone">Zona inferior del pulgar</String>
     <String id="LiveView.Pressure">presión</String>
     <String id="LiveView.Hovering">flotando</String>
   </Language>
@@ -191,6 +203,8 @@
     <String id="ctlIgnoreNearFingers">Ignorer les entrées des doigts qui ne touchent pas la surface du trackpad</String>
     <String id="ctlIgnoreButtonFinger">Ignorer l'entrée du doigt utilisé pour cliquer sur le bouton Force Touch (utile pour le glisser-déposer si, par exemple, vous utilisez le pouce pour cliquer et l'index pour déplacer le pointeur)</String>
     <String id="ctlPalmRejection">Rejet de la paume</String>
+    <String id="ctlBottomDeadZone">Ignorer le pouce posé dans la zone inférieure</String>
+    <String id="ctlBottomDeadZoneHeight">Hauteur de la zone inférieure du pouce : {0} %</String>
     <String id="ctlInvertMovement">Inverser haut/bas et gauche/droite (pour une utilisation à l'envers)</String>
     <String id="ctlAllowNonAdminAccess">AVANCÉ : Autoriser les applications non administrateur à communiquer avec les pilotes</String>
     <String id="Section.Battery">Batterie</String>
@@ -220,6 +234,8 @@
     <String id="LiveView.StopWarning">Les doigts peuvent sembler bloqués lorsqu'ils se lèvent, car « {0} » n'est pas réglé sur « {1} ».</String>
     <String id="LiveView.Finger">Doigt</String>
     <String id="LiveView.Palm">Paume</String>
+    <String id="LiveView.ThumbRejected">Pouce (ignoré)</String>
+    <String id="LiveView.BottomZone">Zone inférieure du pouce</String>
     <String id="LiveView.Pressure">pression</String>
     <String id="LiveView.Hovering">au-dessus</String>
   </Language>
@@ -247,6 +263,8 @@
     <String id="ctlIgnoreNearFingers">Eingaben von Fingern ignorieren, die die Trackpad-Oberfläche nicht berühren</String>
     <String id="ctlIgnoreButtonFinger">Eingabe des Fingers ignorieren, der zum Klicken der Force-Touch-Taste verwendet wird (nützlich zum Ziehen, wenn Sie z. B. den Daumen zum Klicken und den Zeigefinger zum Bewegen des Zeigers verwenden)</String>
     <String id="ctlPalmRejection">Handballenerkennung</String>
+    <String id="ctlBottomDeadZone">Ruhenden Daumen im unteren Bereich ignorieren</String>
+    <String id="ctlBottomDeadZoneHeight">Höhe der unteren Daumenzone: {0}%</String>
     <String id="ctlInvertMovement">Oben/unten und links/rechts umkehren (für überkopf Verwendung)</String>
     <String id="ctlAllowNonAdminAccess">ERWEITERT: Nicht-Administrator-Apps die Kommunikation mit den Treibern erlauben</String>
     <String id="Section.Battery">Batterie</String>
@@ -276,6 +294,8 @@
     <String id="LiveView.StopWarning">Finger können beim Anheben hängen bleiben, weil „{0}“ nicht auf „{1}“ eingestellt ist.</String>
     <String id="LiveView.Finger">Finger</String>
     <String id="LiveView.Palm">Handballen</String>
+    <String id="LiveView.ThumbRejected">Daumen (ignoriert)</String>
+    <String id="LiveView.BottomZone">Untere Daumenzone</String>
     <String id="LiveView.Pressure">Druck</String>
     <String id="LiveView.Hovering">schwebend</String>
   </Language>
@@ -303,6 +323,8 @@
     <String id="ctlIgnoreNearFingers">Ignorar a entrada de dedos que não tocam a superfície do trackpad</String>
     <String id="ctlIgnoreButtonFinger">Ignorar a entrada do dedo usado para clicar no botão Force Touch (útil para arrastar se, por exemplo, você usa o polegar para clicar e o indicador para mover o ponteiro)</String>
     <String id="ctlPalmRejection">Rejeição de palma</String>
+    <String id="ctlBottomDeadZone">Ignorar polegar apoiado na zona inferior</String>
+    <String id="ctlBottomDeadZoneHeight">Altura da zona inferior do polegar: {0}%</String>
     <String id="ctlInvertMovement">Inverter cima/baixo e esquerda/direita (para uso de cabeça para baixo)</String>
     <String id="ctlAllowNonAdminAccess">AVANÇADO: Permitir que aplicativos não administradores se comuniquem com os drivers</String>
     <String id="Section.Battery">Bateria</String>
@@ -332,6 +354,8 @@
     <String id="LiveView.StopWarning">Os dedos podem parecer presos ao levantar, porque "{0}" não está definido como "{1}".</String>
     <String id="LiveView.Finger">Dedo</String>
     <String id="LiveView.Palm">Palma</String>
+    <String id="LiveView.ThumbRejected">Polegar (ignorado)</String>
+    <String id="LiveView.BottomZone">Zona inferior do polegar</String>
     <String id="LiveView.Pressure">pressão</String>
     <String id="LiveView.Hovering">pairando</String>
   </Language>
@@ -359,6 +383,8 @@
     <String id="ctlIgnoreNearFingers">Игнорировать ввод от пальцев, не касающихся поверхности трекпада</String>
     <String id="ctlIgnoreButtonFinger">Игнорировать ввод от пальца, которым нажимается кнопка Force Touch (удобно для перетаскивания, если, например, вы нажимаете большим пальцем, а указательным перемещаете указатель)</String>
     <String id="ctlPalmRejection">Отклонение ладони</String>
+    <String id="ctlBottomDeadZone">Игнорировать большой палец в нижней зоне</String>
+    <String id="ctlBottomDeadZoneHeight">Высота нижней зоны большого пальца: {0}%</String>
     <String id="ctlInvertMovement">Инвертировать вверх/вниз и влево/вправо (для перевёрнутого использования)</String>
     <String id="ctlAllowNonAdminAccess">РАСШИРЕННО: Разрешить приложениям без прав администратора общаться с драйверами</String>
     <String id="Section.Battery">Батарея</String>
@@ -388,6 +414,8 @@
     <String id="LiveView.StopWarning">Пальцы могут застывать при подъёме, потому что для «{0}» не выбрано «{1}».</String>
     <String id="LiveView.Finger">Палец</String>
     <String id="LiveView.Palm">Ладонь</String>
+    <String id="LiveView.ThumbRejected">Большой палец (игнорируется)</String>
+    <String id="LiveView.BottomZone">Нижняя зона большого пальца</String>
     <String id="LiveView.Pressure">давление</String>
     <String id="LiveView.Hovering">над поверхностью</String>
   </Language>
@@ -415,6 +443,8 @@
     <String id="ctlIgnoreNearFingers">忽略未接触触控板表面的手指输入</String>
     <String id="ctlIgnoreButtonFinger">忽略用于点按 Force Touch 按钮的手指输入（例如，如果您用拇指点按按钮并用食指移动指针，这在拖拽时很有用）</String>
     <String id="ctlPalmRejection">手掌误触</String>
+    <String id="ctlBottomDeadZone">忽略停放在底部区域的拇指</String>
+    <String id="ctlBottomDeadZoneHeight">底部拇指区域高度：{0}%</String>
     <String id="ctlInvertMovement">反转上/下和左/右（用于倒置使用）</String>
     <String id="ctlAllowNonAdminAccess">高级：允许非管理员应用与驱动程序通信</String>
     <String id="Section.Battery">电池</String>
@@ -444,6 +474,8 @@
     <String id="LiveView.StopWarning">手指抬起时可能看起来卡住，因为“{0}”未设置为“{1}”。</String>
     <String id="LiveView.Finger">手指</String>
     <String id="LiveView.Palm">手掌</String>
+    <String id="LiveView.ThumbRejected">拇指（已忽略）</String>
+    <String id="LiveView.BottomZone">底部拇指区域</String>
     <String id="LiveView.Pressure">压力</String>
     <String id="LiveView.Hovering">悬停</String>
   </Language>
@@ -471,6 +503,8 @@
     <String id="ctlIgnoreNearFingers">トラックパッドの表面に触れていない指の入力を無視する</String>
     <String id="ctlIgnoreButtonFinger">Force Touch ボタンをクリックするために使用する指の入力を無視する（たとえば親指でボタンをクリックし人差し指でポインターを動かす場合、ドラッグに便利です）</String>
     <String id="ctlPalmRejection">手のひらの拒否</String>
+    <String id="ctlBottomDeadZone">下部ゾーンに置いた親指を無視する</String>
+    <String id="ctlBottomDeadZoneHeight">下部の親指ゾーンの高さ: {0}%</String>
     <String id="ctlInvertMovement">上下と左右を反転する（逆さまにして使用する場合）</String>
     <String id="ctlAllowNonAdminAccess">詳細設定: 管理者以外のアプリがドライバーと通信できるようにする</String>
     <String id="Section.Battery">バッテリー</String>
@@ -500,6 +534,8 @@
     <String id="LiveView.StopWarning">「{0}」が「{1}」に設定されていないため、指を離すときに止まって見えることがあります。</String>
     <String id="LiveView.Finger">指</String>
     <String id="LiveView.Palm">手のひら</String>
+    <String id="LiveView.ThumbRejected">親指（無視）</String>
+    <String id="LiveView.BottomZone">下部の親指ゾーン</String>
     <String id="LiveView.Pressure">圧力</String>
     <String id="LiveView.Hovering">ホバー中</String>
   </Language>
@@ -527,6 +563,8 @@
     <String id="ctlIgnoreNearFingers">트랙패드 표면에 닿지 않는 손가락 입력 무시</String>
     <String id="ctlIgnoreButtonFinger">Force Touch 버튼을 클릭하는 데 사용하는 손가락 입력 무시(예: 엄지로 버튼을 클릭하고 검지로 포인터를 움직이는 경우 드래그에 유용)</String>
     <String id="ctlPalmRejection">손바닥 거부</String>
+    <String id="ctlBottomDeadZone">하단 영역에 올려둔 엄지 무시</String>
+    <String id="ctlBottomDeadZoneHeight">하단 엄지 영역 높이: {0}%</String>
     <String id="ctlInvertMovement">위/아래 및 왼쪽/오른쪽 반전(거꾸로 사용 시)</String>
     <String id="ctlAllowNonAdminAccess">고급: 관리자가 아닌 앱이 드라이버와 통신하도록 허용</String>
     <String id="Section.Battery">배터리</String>
@@ -556,6 +594,8 @@
     <String id="LiveView.StopWarning">"{0}"이(가) "{1}"(으)로 설정되어 있지 않아 손가락을 뗄 때 멈춘 것처럼 보일 수 있습니다.</String>
     <String id="LiveView.Finger">손가락</String>
     <String id="LiveView.Palm">손바닥</String>
+    <String id="LiveView.ThumbRejected">엄지(무시됨)</String>
+    <String id="LiveView.BottomZone">하단 엄지 영역</String>
     <String id="LiveView.Pressure">압력</String>
     <String id="LiveView.Hovering">떠 있음</String>
   </Language>

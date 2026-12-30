@@ -6,6 +6,8 @@ typedef struct _PTP_REPORT_AUX {
 	USHORT      X, Y;
 	UINT32      Id;
 	UCHAR		TipSwitch;
+	UCHAR		StartedInBottomZone;
+	UCHAR		LockArmed;
 } PTP_REPORT_AUX, * PPTP_REPORT_AUX;
 
 // Device context struct
@@ -32,7 +34,7 @@ typedef struct _DEVICE_CONTEXT
 
 	LARGE_INTEGER				PerfCounter;
 
-	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
+	PTP_REPORT_AUX              PrevPtpReportAux[PTP_MAX_CONTACT_POINTS];
 	BOOL						PrevPtpReportAuxAndSettingsInited;
 	UCHAR                       PrevIsButtonClicked;
 	BOOL                        ButtonDisabled;
@@ -41,6 +43,7 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IgnoreButtonFinger;
 	BOOL                        IgnoreNearFingers;
 	BOOL                        PalmRejection;
+	ULONG                       BottomDeadZonePercent;
 	BOOL                        InvertMovement;
 
 	//

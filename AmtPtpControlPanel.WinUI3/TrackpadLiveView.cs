@@ -29,11 +29,19 @@ namespace AmtPtpControlPanel.WinUI3
         private const double MinContactMm = 9;
         private const double GlowMm = 8;
 
-        // A fixed blue for fingers and orange for palms, so the two are always easy to
-        // tell apart, whatever the accent color is.
+        // A fixed blue for fingers, orange for palms, and coral-red for rejected thumb
+        // touches in the bottom dead zone, so all three are easy to tell apart.
         private static readonly Color FingerColorOnWhite = Color.FromArgb(255, 0x0A, 0x84, 0xFF);
         private static readonly Color FingerColorOnBlack = Color.FromArgb(255, 0x40, 0x9C, 0xFF);
         private static readonly Color PalmColor = Color.FromArgb(255, 0xFF, 0x9F, 0x0A);
+        private static readonly Color RejectedThumbColor = Color.FromArgb(255, 0xFF, 0x45, 0x3A);
+
+        private enum ContactVisualKind
+        {
+            Finger,
+            Palm,
+            RejectedThumb,
+        }
 
         private readonly TouchpadReader _reader = new TouchpadReader();
         private readonly Grid _stage = new Grid();
@@ -41,6 +49,7 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly Border _pad = new Border();
         private readonly Border _highlight = new Border();
         private readonly Canvas _touchLayer = new Canvas();
+        private readonly Border _bottomZoneOverlay = new Border();
         private readonly Border _clickGlow = new Border();
         private readonly TextBlock _hint = new TextBlock();
         private readonly TextBlock _details = new TextBlock();
@@ -61,6 +70,7 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _readError;
         private bool _darkPad;
         private bool _showDetails;
+        private int _bottomDeadZonePercent = 15;
         private Color _fingerColor;
 
         public TrackpadLiveView()
@@ -96,6 +106,12 @@ namespace AmtPtpControlPanel.WinUI3
 
             _highlight.IsHitTestVisible = false;
             _highlight.BorderThickness = new Thickness(1);
+
+            _bottomZoneOverlay.IsHitTestVisible = false;
+            _bottomZoneOverlay.BorderThickness = new Thickness(0, 1.5, 0, 0);
+            _bottomZoneOverlay.Visibility = Visibility.Collapsed;
+            Canvas.SetZIndex(_bottomZoneOverlay, -1);
+            _touchLayer.Children.Add(_bottomZoneOverlay);
 
             _clickGlow.IsHitTestVisible = false;
             _clickGlow.BorderThickness = new Thickness(2);
@@ -157,6 +173,31 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        /// <summary>Height of the bottom thumb-rejection dead zone as a percentage (0..40).</summary>
+        public int BottomDeadZonePercent
+        {
+            get => _bottomDeadZonePercent;
+            set
+            {
+                int clamped = Math.Clamp(value, 0, 40);
+                if (_bottomDeadZonePercent == clamped)
+                    return;
+
+                _bottomDeadZonePercent = clamped;
+                UpdateBottomZoneOverlay();
+
+                foreach (Spot spot in _spots.Values)
+                {
+                    if (spot.Seen && spot.Target.Tip)
+                        spot.StartedInBottomZone = IsInBottomZone(spot.Target.Y);
+                    spot.VisualKind = null;
+                }
+            }
+        }
+
+        private bool IsInBottomZone(double normalizedY) =>
+            _bottomDeadZonePercent > 0 && normalizedY >= 1.0 - _bottomDeadZonePercent / 100.0;
+
         private double Now => _clock.Elapsed.TotalSeconds;
 
         private static string T(string key, string fallback) =>
@@ -186,6 +227,7 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             _touchLayer.Children.Clear();
+            _touchLayer.Children.Add(_bottomZoneOverlay);
             _spots.Clear();
             _buttonDown = false;
             _click = 0;
@@ -233,8 +275,19 @@ namespace AmtPtpControlPanel.WinUI3
                     _touchLayer.Children.Add(spot.Shape);
                 }
 
+                bool wasTip = spot.WasTip;
                 spot.Target = contact;
                 spot.Seen = true;
+                spot.WasTip = contact.Tip;
+                if (contact.Tip)
+                {
+                    if (!wasTip)
+                        spot.StartedInBottomZone = IsInBottomZone(contact.Y);
+                }
+                else if (!wasTip)
+                {
+                    spot.StartedInBottomZone = false;
+                }
             }
 
             // The trackpad gives every new touch a new ID, so number the contacts on the
@@ -332,11 +385,17 @@ namespace AmtPtpControlPanel.WinUI3
                     continue;
                 }
 
-                bool palm = c.IsPalm;
-                if (s.Palm != palm)
+                ContactVisualKind kind = ClassifyContact(s);
+                if (s.VisualKind != kind)
                 {
-                    s.SetColor(palm ? PalmColor : _fingerColor);
-                    s.Palm = palm;
+                    Color color = kind switch
+                    {
+                        ContactVisualKind.Palm => PalmColor,
+                        ContactVisualKind.RejectedThumb => RejectedThumbColor,
+                        _ => _fingerColor,
+                    };
+                    s.SetColor(color);
+                    s.VisualKind = kind;
                 }
 
                 double width = s.Minor * pxPerMm;
@@ -388,7 +447,14 @@ namespace AmtPtpControlPanel.WinUI3
                 if (text.Length > 0)
                     text.AppendLine();
 
-                text.Append(c.IsPalm ? T("LiveView.Palm", "Palm") : T("LiveView.Finger", "Finger"));
+                ContactVisualKind kind = ClassifyContact(spot);
+                string label = kind switch
+                {
+                    ContactVisualKind.Palm => T("LiveView.Palm", "Palm"),
+                    ContactVisualKind.RejectedThumb => T("LiveView.ThumbRejected", "Thumb (ignored)"),
+                    _ => T("LiveView.Finger", "Finger"),
+                };
+                text.Append(label);
                 text.Append(' ').Append(spot.Number.ToString(CultureInfo.CurrentCulture));
 
                 if (c.Pressure >= 0)
@@ -441,6 +507,43 @@ namespace AmtPtpControlPanel.WinUI3
 
             _clipGeometry.Size = new Vector2((float)width, (float)height);
             _clipGeometry.CornerRadius = new Vector2((float)radius, (float)radius);
+            UpdateBottomZoneOverlay();
+        }
+
+        private void UpdateBottomZoneOverlay()
+        {
+            if (_padWidth <= 0 || _padHeight <= 0 || _bottomDeadZonePercent <= 0)
+            {
+                _bottomZoneOverlay.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            double zoneHeight = _padHeight * (_bottomDeadZonePercent / 100.0);
+            _bottomZoneOverlay.Width = _padWidth;
+            _bottomZoneOverlay.Height = zoneHeight;
+            Canvas.SetLeft(_bottomZoneOverlay, 0);
+            Canvas.SetTop(_bottomZoneOverlay, _padHeight - zoneHeight);
+            _bottomZoneOverlay.Visibility = Visibility.Visible;
+        }
+
+        private ContactVisualKind ClassifyContact(Spot spot)
+        {
+            TouchContact c = spot.Target;
+            if (c.FingerType == 6)
+                return ContactVisualKind.Palm;
+
+            if (_bottomDeadZonePercent > 0 && spot.StartedInBottomZone)
+                return ContactVisualKind.RejectedThumb;
+
+            if (!c.Confidence)
+            {
+                if (_bottomDeadZonePercent > 0 && IsInBottomZone(c.Y))
+                    return ContactVisualKind.RejectedThumb;
+
+                return ContactVisualKind.Palm;
+            }
+
+            return ContactVisualKind.Finger;
         }
 
         private void ApplyPadStyle()
@@ -480,9 +583,11 @@ namespace AmtPtpControlPanel.WinUI3
             _fingerColor = dark ? FingerColorOnBlack : FingerColorOnWhite;
             _clickGlow.BorderBrush = new SolidColorBrush(WithAlpha(_fingerColor, 0.55));
             _clickGlow.Background = new SolidColorBrush(WithAlpha(_fingerColor, dark ? 0.12 : 0.07));
+            _bottomZoneOverlay.Background = new SolidColorBrush(WithAlpha(RejectedThumbColor, dark ? 0.16 : 0.12));
+            _bottomZoneOverlay.BorderBrush = new SolidColorBrush(WithAlpha(RejectedThumbColor, dark ? 0.65 : 0.55));
 
             foreach (Spot spot in _spots.Values)
-                spot.Palm = null; // recolor on the next frame
+                spot.VisualKind = null; // recolor on the next frame
         }
 
         private static Color WithAlpha(Color color, double alpha) =>
@@ -495,8 +600,10 @@ namespace AmtPtpControlPanel.WinUI3
 
             public TouchContact Target;
             public bool Seen;
+            public bool WasTip;
+            public bool StartedInBottomZone;
             public bool Initialized;
-            public bool? Palm;
+            public ContactVisualKind? VisualKind;
             public int Number;
             public double X;
             public double Y;

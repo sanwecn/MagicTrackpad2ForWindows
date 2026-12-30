@@ -27,11 +27,13 @@ typedef struct _BCM5974_PARAM {
     int max;			/* device maximum reading */
 } BCM5974_PARAM, *PBCM5974_PARAM;
 
-// for locking the pointer:
+// for locking the pointer and tracking per-slot origin zone:
 typedef struct _PTP_REPORT_AUX {
 	USHORT      X, Y;
 	UINT32      Id;
 	UCHAR		TipSwitch;
+	UCHAR		StartedInBottomZone;
+	UCHAR		LockArmed;
 } PTP_REPORT_AUX, * PPTP_REPORT_AUX;
 
 // Only one battery sample (including its property write) can be in flight.
@@ -91,8 +93,8 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN         PtpReportTouch;
     BOOLEAN         PtpReportButton;
 	
-	// for locking the pointer
-	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
+	// for locking the pointer and tracking per-slot origin zone (matches PTP_REPORT.Contacts[5])
+	PTP_REPORT_AUX  PrevPtpReportAux[5];
 	UCHAR           PrevIsButtonClicked;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;

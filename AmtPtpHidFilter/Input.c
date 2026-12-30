@@ -282,12 +282,13 @@ PtpFilterInputParseMT2Report(
 	// Touch
 	raw_n = (BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) / sizeof(TRACKPAD_FINGER_TYPE5);
 
-	// Release pointer-lock state for slots that are not in this frame. A locked slot
-	// (Id with the MSB set) is normally released by a later frame that still carries
-	// the slot with TipSwitch clear. If the contact simply disappears (Bluetooth packet
-	// loss, or the pad dropping the slot) the entry would stay locked forever and the
-	// next finger reusing that slot id would be reported at the stale X/Y until lifted.
-	// A frame with no contacts therefore releases both entries.
+	// Release pointer-lock and origin-zone state for slots that are not in this frame. A
+	// locked slot (Id with the MSB set) is normally released by a later frame that still
+	// carries the slot with TipSwitch clear. If the contact simply disappears (Bluetooth
+	// packet loss, or the pad dropping the slot) the entry would stay stuck forever and
+	// the next finger reusing that slot id would inherit stale X/Y or origin state.
+	// A frame with no contacts therefore releases all 5 entries.
+	C_ASSERT(RTL_NUMBER_OF(DeviceContext->PrevPtpReportAux) == PTP_MAX_CONTACT_POINTS);
 	{
 		USHORT presentSlots = 0;
 		size_t k;
@@ -296,16 +297,31 @@ PtpFilterInputParseMT2Report(
 			presentSlots |= (USHORT)(1u << mt_report->Fingers[k].Id);
 		}
 
-		for (k = 0; k < 2; k++) {
-			PPTP_REPORT_AUX aux = !k ? &DeviceContext->PrevPtpReportAux1 : &DeviceContext->PrevPtpReportAux2;
+		for (k = 0; k < PTP_MAX_CONTACT_POINTS; k++) {
+			PPTP_REPORT_AUX aux = &DeviceContext->PrevPtpReportAux[k];
 
 			if (aux->Id != (UINT32)-1 && (presentSlots & (USHORT)(1u << (aux->Id & 0xF))) == 0) {
 				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(aux->Id & 0xF), (ULONG)aux->Id);
 				aux->Id = (UINT32)-1;
 				aux->TipSwitch = 0;
+				aux->StartedInBottomZone = 0;
+				aux->LockArmed = 0;
 			}
 		}
 	}
+
+	// Calibrated upper bound for Magic Trackpad 2 raw TouchMajor / TouchMinor (0..255).
+	// On MT2 (PIDs 0x0265 and 0x0324), raw units << 2 map 1020 logical units to 21.4 mm
+	// (~0.084 mm per raw unit). 220 raw units (~18.5 mm) stays safely above normal index
+	// and flat thumb contacts while rejecting oversized palm contacts.
+#define MT2_PALM_TOUCH_AXIS_MAX 220
+#define UINT32_SET_MSB(v) ((UINT32)(v) | ((UINT32)1 << 31))
+
+	INT yRange = DeviceContext->Y.max - DeviceContext->Y.min;
+	ULONG bottomDeadZonePercent = driverContext->BottomDeadZonePercent > 40 ? 40 : driverContext->BottomDeadZonePercent;
+	INT bottomThreshold = (yRange > 0 && bottomDeadZonePercent > 0)
+		? (yRange * (100 - (INT)bottomDeadZonePercent)) / 100
+		: yRange + 1;
 
 	if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
 	ptpOutputReport.ContactCount = (UCHAR) raw_n;
@@ -334,66 +350,114 @@ PtpFilterInputParseMT2Report(
 		// 0x4 = Contact/Valid
 		// I've gotten 0x6 if I press on the trackpad and then keep my finger close
 		// Note: These values come from my MBP9,2. These also are valid on my MT2
-		ptpOutputReport.Contacts[i].TipSwitch = driverContext->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5);
+		UCHAR tipSwitch = driverContext->IgnoreNearFingers == FALSE ? ((f->State & 0x4) != 0 ? 1 : 0) : ((f->State >= 3 && f->State <= 5) ? 1 : 0);
+		ptpOutputReport.Contacts[i].TipSwitch = tipSwitch;
 
-		// The Microsoft spec says reject any input larger than 25mm. This is not ideal
-		// for Magic Trackpad 2 - so we raised the threshold a bit higher.
-		// Or maybe I used the wrong unit? IDK
-		//CHAR valid_size = ((SHORT)(f->TouchMinor) << 1) < 345 && ((SHORT)(f->TouchMinor) << 1) < 345;
+		// Find existing slot for f->Id or allocate a free slot among the 5 tracked slots.
+		PPTP_REPORT_AUX slot = NULL;
+		PPTP_REPORT_AUX freeSlot = NULL;
+		PPTP_REPORT_AUX inactiveSlot = NULL;
+		for (size_t j = 0; j < PTP_MAX_CONTACT_POINTS; j++) {
+			PPTP_REPORT_AUX candidate = &DeviceContext->PrevPtpReportAux[j];
+			if (candidate->Id == f->Id || candidate->Id == UINT32_SET_MSB(f->Id)) {
+				slot = candidate;
+				break;
+			}
+			if (freeSlot == NULL && candidate->Id == (UINT32)-1) {
+				freeSlot = candidate;
+			}
+			if (inactiveSlot == NULL && !candidate->TipSwitch) {
+				inactiveSlot = candidate;
+			}
+		}
 
-		// 1 = thumb, 2 = index, etc etc
-		// 6 = palm on MT2, 7 = palm on my MBP9,2 (why are these different?)
-		//CHAR valid_finger = f->Finger != 6;
-		ptpOutputReport.Contacts[i].Confidence = driverContext->PalmRejection == FALSE ? TRUE : f->Finger != 6; // valid_size && valid_finger;
+		BOOLEAN isLocked = (slot != NULL && slot->Id == UINT32_SET_MSB(f->Id)) ? TRUE : FALSE;
+		BOOLEAN wasActive = (slot != NULL && slot->TipSwitch != 0) ? TRUE : FALSE;
+		if (slot == NULL) {
+			slot = freeSlot != NULL ? freeSlot : (inactiveSlot != NULL ? inactiveSlot : &DeviceContext->PrevPtpReportAux[i]);
+		}
 
-#define UINT32_SET_MSB(v) ((UINT32)v | ((UINT32)1 << 31))
+		// Evaluate bottom-zone membership after InvertMovement coordinate mirroring.
+		// Contacts that originate in the bottom dead zone stay low confidence until lift;
+		// contacts that start above the zone remain high confidence if they slide into it.
+		BOOLEAN inBottomZone = (bottomDeadZonePercent > 0 && yRange > 0 && y >= bottomThreshold) ? TRUE : FALSE;
+		BOOLEAN startedInBottomZone;
+		if (tipSwitch) {
+			startedInBottomZone = wasActive ? (slot->StartedInBottomZone != 0) : inBottomZone;
+		} else {
+			startedInBottomZone = wasActive ? (slot->StartedInBottomZone != 0) : FALSE;
+		}
+
+		// Size-based and firmware-based palm rejection:
+		// 1 = thumb, 2 = index, 6 = palm on MT2.
+		BOOLEAN validPalm = TRUE;
+		if (driverContext->PalmRejection != FALSE) {
+			BOOLEAN validSize = (f->TouchMajor < MT2_PALM_TOUCH_AXIS_MAX) &&
+								(f->TouchMinor < MT2_PALM_TOUCH_AXIS_MAX);
+			BOOLEAN validFinger = (f->Finger != 6);
+			validPalm = validSize && validFinger;
+		}
+		ptpOutputReport.Contacts[i].Confidence = (validPalm && !startedInBottomZone) ? 1 : 0;
 
 		PPTP_REPORT_AUX prev_contact = NULL;
 		if (
-			DeviceContext->PrevPtpReportAux1.Id != UINT32_SET_MSB(f->Id) &&
-			DeviceContext->PrevPtpReportAux2.Id != UINT32_SET_MSB(f->Id) &&
+			!isLocked &&
 			(driverContext->IgnoreButtonFinger == FALSE ? TRUE : (!DeviceContext->PrevIsButtonClicked || !ptpOutputReport.IsButtonClicked)) &&
 			(driverContext->StopPressure == 0xffffffff ? TRUE : f->Pressure > driverContext->StopPressure) &&
 			(driverContext->StopSize == 0xffffffff ? TRUE : f->Size > driverContext->StopSize)
 		)
 		{
-			PPTP_REPORT_AUX contact;
-
-			if (DeviceContext->PrevPtpReportAux1.Id == f->Id)
-				contact = &DeviceContext->PrevPtpReportAux1;
-			else if (DeviceContext->PrevPtpReportAux2.Id == f->Id)
-				contact = &DeviceContext->PrevPtpReportAux2;
-			else if (!DeviceContext->PrevPtpReportAux1.TipSwitch)
-				contact = &DeviceContext->PrevPtpReportAux1;
-			else
-				contact = &DeviceContext->PrevPtpReportAux2;
-
-			contact->X = (USHORT)x;
-			contact->Y = (USHORT)y;
-			contact->Id = f->Id;
-			contact->TipSwitch = ptpOutputReport.Contacts[i].TipSwitch;
+			if (tipSwitch) {
+				slot->X = (USHORT)x;
+				slot->Y = (USHORT)y;
+				slot->Id = f->Id;
+				slot->TipSwitch = tipSwitch;
+				slot->StartedInBottomZone = startedInBottomZone ? 1 : 0;
+				slot->LockArmed = 1;
+			} else {
+				slot->Id = (UINT32)-1;
+				slot->TipSwitch = 0;
+				slot->StartedInBottomZone = 0;
+				slot->LockArmed = 0;
+			}
 		}
 		else // lock the pointer:
 		{
-			size_t j;
-			for (j = 0; j < 2; j++)
+			if ((slot->Id == f->Id && slot->LockArmed) || isLocked)
 			{
-				PPTP_REPORT_AUX contact = !j ? &DeviceContext->PrevPtpReportAux1 : &DeviceContext->PrevPtpReportAux2;
+				slot->TipSwitch = tipSwitch;
 
-				if (contact->Id == f->Id || contact->Id == UINT32_SET_MSB(f->Id))
+				if (tipSwitch)
 				{
-					contact->TipSwitch = ptpOutputReport.Contacts[i].TipSwitch;
-
-					if (contact->TipSwitch)
-					{
-						prev_contact = contact;
-						contact->Id = UINT32_SET_MSB(contact->Id);
-					}
-					else
-					{
-						contact->Id = (UINT32)-1;
-					}
+					prev_contact = slot;
+					slot->Id = UINT32_SET_MSB(f->Id);
+					slot->StartedInBottomZone = startedInBottomZone ? 1 : 0;
 				}
+				else
+				{
+					slot->Id = (UINT32)-1;
+					slot->StartedInBottomZone = 0;
+					slot->LockArmed = 0;
+				}
+			}
+			else if (tipSwitch)
+			{
+				// Contact arrived while pointer-lock condition is already active (e.g.
+				// dragging with an index finger while the button is held). Track its
+				// origin-zone state without arming pointer-lock on it.
+				slot->X = (USHORT)x;
+				slot->Y = (USHORT)y;
+				slot->Id = f->Id;
+				slot->TipSwitch = tipSwitch;
+				slot->StartedInBottomZone = startedInBottomZone ? 1 : 0;
+				slot->LockArmed = 0;
+			}
+			else if (slot->Id == f->Id)
+			{
+				slot->Id = (UINT32)-1;
+				slot->TipSwitch = 0;
+				slot->StartedInBottomZone = 0;
+				slot->LockArmed = 0;
 			}
 		}
 		ptpOutputReport.Contacts[i].X = prev_contact ? prev_contact->X : (USHORT)x;
@@ -415,9 +479,9 @@ PtpFilterInputParseMT2Report(
 		ptpOutputReport.Contacts[i].Orientation = (UCHAR)f->Orientation;
 		ptpOutputReport.Contacts[i].Finger = (UCHAR)f->Finger;
 		ptpOutputReport.Contacts[i].State = (UCHAR)f->State;
-
-#undef UINT32_SET_MSB
 	}
+#undef UINT32_SET_MSB
+#undef MT2_PALM_TOUCH_AXIS_MAX
 	
 	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 

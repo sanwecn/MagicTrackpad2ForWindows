@@ -144,7 +144,11 @@ PtpFilterReadSettings(
 	DriverContext->StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
 	DriverContext->IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
 	DriverContext->IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	DriverContext->PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
+	DriverContext->PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 1) ? TRUE : FALSE;
+	{
+		ULONG bottomDeadZonePercent = PtpFilterReadSettingValue(L"BottomDeadZonePercent", 15);
+		DriverContext->BottomDeadZonePercent = bottomDeadZonePercent > 40 ? 40 : bottomDeadZonePercent;
+	}
 	DriverContext->InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
 	DriverContext->FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
 	DriverContext->FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);

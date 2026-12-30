@@ -7,6 +7,7 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -15,6 +16,8 @@ namespace AmtPtpControlPanel.WinUI3
     {
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
+        private bool _updatingBottomDeadZone;
+        private int _lastNonZeroDeadZonePercent = 15;
         private bool _showingGitHubDialog;
         private uint? _batteryLevel;
         private string? _batterySource;
@@ -252,6 +255,8 @@ namespace AmtPtpControlPanel.WinUI3
             IgnoreNearFingers.Content = T("ctlIgnoreNearFingers", "Ignore input from fingers not touching the trackpad surface");
             IgnoreButtonFingerText.Text = T("ctlIgnoreButtonFinger", "Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)");
             PalmRejection.Content = T("ctlPalmRejection", "Palm Rejection");
+            BottomDeadZoneEnabled.Content = T("ctlBottomDeadZone", "Ignore resting thumb in bottom zone");
+            UpdateBottomDeadZoneLabels(GetEffectiveBottomDeadZonePercent());
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
@@ -270,6 +275,7 @@ namespace AmtPtpControlPanel.WinUI3
             PadColorBlack.Content = T("LiveView.PadBlack", "Black");
             ShowHoverCheckBox.Content = T("LiveView.ShowHover", "Show fingers hovering over the surface");
             ShowDetailsCheckBox.Content = T("LiveView.ShowDetails", "Show touch details");
+            LiveViewBottomZoneLabel.Text = T("LiveView.BottomZone", "Bottom thumb zone");
             LiveViewStopWarning.Text = string.Format(
                 T("LiveView.StopWarning", "Fingers may look stuck as they lift, because \"{0}\" is not set to \"{1}\"."),
                 T("groupBox3", "When you lift your finger from the trackpad"),
@@ -325,6 +331,7 @@ namespace AmtPtpControlPanel.WinUI3
             IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
             IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
             PalmRejection.IsChecked = s.PalmRejection != 0;
+            SetBottomDeadZonePercent(s.BottomDeadZonePercent);
             InvertMovement.IsChecked = s.InvertMovement != 0;
             AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
 
@@ -428,6 +435,113 @@ namespace AmtPtpControlPanel.WinUI3
             LiveView.ShowDetails = showDetails;
             LiveViewSettings.ShowHover = showHover;
             LiveViewSettings.ShowDetails = showDetails;
+        }
+
+        private int GetEffectiveBottomDeadZonePercent()
+        {
+            if (BottomDeadZoneEnabled == null || BottomDeadZoneSlider == null)
+                return 15;
+
+            return BottomDeadZoneEnabled.IsChecked == true
+                ? Math.Clamp((int)Math.Round(BottomDeadZoneSlider.Value), 0, 40)
+                : 0;
+        }
+
+        private void SetBottomDeadZonePercent(int percent)
+        {
+            int clamped = Math.Clamp(percent, 0, 40);
+            if (clamped > 0)
+                _lastNonZeroDeadZonePercent = clamped;
+
+            _updatingBottomDeadZone = true;
+            try
+            {
+                BottomDeadZoneEnabled.IsChecked = clamped > 0;
+                BottomDeadZoneSlider.Value = clamped > 0 ? clamped : _lastNonZeroDeadZonePercent;
+                BottomDeadZoneSlider.IsEnabled = clamped > 0;
+                LiveViewDeadZoneSlider.Value = clamped;
+                LiveView.BottomDeadZonePercent = clamped;
+                UpdateBottomDeadZoneLabels(clamped);
+            }
+            finally
+            {
+                _updatingBottomDeadZone = false;
+            }
+        }
+
+        private void UpdateBottomDeadZoneLabels(int effectivePercent)
+        {
+            if (BottomDeadZoneHeightLabel != null)
+            {
+                BottomDeadZoneHeightLabel.Text = string.Format(
+                    CultureInfo.CurrentCulture,
+                    T("ctlBottomDeadZoneHeight", "Bottom thumb-zone height: {0}%"),
+                    effectivePercent);
+            }
+
+            if (LiveViewDeadZoneValueText != null)
+            {
+                LiveViewDeadZoneValueText.Text = string.Format(CultureInfo.CurrentCulture, "{0}%", effectivePercent);
+            }
+        }
+
+        private void BottomDeadZoneEnabled_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_updatingBottomDeadZone || BottomDeadZoneSlider == null || LiveViewDeadZoneSlider == null || LiveView == null)
+                return;
+
+            bool enabled = BottomDeadZoneEnabled.IsChecked == true;
+            int sliderValue = Math.Clamp((int)Math.Round(BottomDeadZoneSlider.Value), 0, 40);
+            int effective = enabled ? (sliderValue > 0 ? sliderValue : _lastNonZeroDeadZonePercent) : 0;
+
+            _updatingBottomDeadZone = true;
+            try
+            {
+                if (enabled && sliderValue == 0)
+                    BottomDeadZoneSlider.Value = effective;
+
+                BottomDeadZoneSlider.IsEnabled = enabled;
+                LiveViewDeadZoneSlider.Value = effective;
+                LiveView.BottomDeadZonePercent = effective;
+                UpdateBottomDeadZoneLabels(effective);
+            }
+            finally
+            {
+                _updatingBottomDeadZone = false;
+            }
+        }
+
+        private void BottomDeadZoneSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_updatingBottomDeadZone || BottomDeadZoneEnabled == null || LiveViewDeadZoneSlider == null || LiveView == null)
+                return;
+
+            int value = Math.Clamp((int)Math.Round(e.NewValue), 0, 40);
+            if (value > 0)
+                _lastNonZeroDeadZonePercent = value;
+
+            int effective = BottomDeadZoneEnabled.IsChecked == true ? value : 0;
+
+            _updatingBottomDeadZone = true;
+            try
+            {
+                LiveViewDeadZoneSlider.Value = effective;
+                LiveView.BottomDeadZonePercent = effective;
+                UpdateBottomDeadZoneLabels(effective);
+            }
+            finally
+            {
+                _updatingBottomDeadZone = false;
+            }
+        }
+
+        private void LiveViewDeadZoneSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_updatingBottomDeadZone || BottomDeadZoneEnabled == null || BottomDeadZoneSlider == null || LiveView == null)
+                return;
+
+            int value = Math.Clamp((int)Math.Round(e.NewValue), 0, 40);
+            SetBottomDeadZonePercent(value);
         }
 
         private void ClickOptions_Checked(object sender, RoutedEventArgs e)
@@ -626,6 +740,7 @@ namespace AmtPtpControlPanel.WinUI3
             s.IgnoreButtonFinger = IgnoreButtonFinger.IsChecked == true ? 1 : 0;
             s.IgnoreNearFingers = IgnoreNearFingers.IsChecked == true ? 1 : 0;
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
+            s.BottomDeadZonePercent = GetEffectiveBottomDeadZonePercent();
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
