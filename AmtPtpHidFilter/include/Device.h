@@ -72,6 +72,7 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
+    WDFWORKITEM HapticFeedbackWorkItem;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
     // right before WdfRequestSend, decremented when the send fails or the request
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
@@ -79,6 +80,8 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG OutstandingTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
+    // Set while HapticFeedbackWorkItem is queued or running.
+    volatile LONG HapticFeedbackInProgress;
 
     // Device State. TRUE while transport reads may be issued. Set when self-managed I/O starts
     // or restarts, before the multitouch configuration has run; cleared on D0 exit and on a
@@ -133,11 +136,15 @@ PtpFilterRecoveryTimerCallback(
     WDFTIMER Timer
 );
 
+EVT_WDF_WORKITEM PtpFilterHapticWorkItemCallback;
+
 NTSTATUS
 PtpFilterSetHapticFeedback(
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,
-    _In_ ULONG FeedbackRelease
+    _In_ BOOLEAN UpdateClick,
+    _In_ ULONG FeedbackRelease,
+    _In_ BOOLEAN UpdateRelease
 );
 
 NTSTATUS

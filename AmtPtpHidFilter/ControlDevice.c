@@ -85,8 +85,24 @@ PtpFilterEvtIoDeviceControl(
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! CDFirstDevice == NULL");
 			status = STATUS_INVALID_DEVICE_STATE;
 		} else {
+			ULONG prevFeedbackClick = driverContext->FeedbackClick;
+			ULONG prevFeedbackRelease = driverContext->FeedbackRelease;
+			BOOLEAN clickChanged;
+			BOOLEAN releaseChanged;
+
 			PtpFilterReadSettings(driverContext);
-			PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
+
+			clickChanged = (driverContext->FeedbackClick != prevFeedbackClick);
+			releaseChanged = (driverContext->FeedbackRelease != prevFeedbackRelease);
+			if (clickChanged || releaseChanged) {
+				PtpFilterSetHapticFeedback(
+					driverContext->CDFirstDevice,
+					driverContext->FeedbackClick,
+					clickChanged,
+					driverContext->FeedbackRelease,
+					releaseChanged
+				);
+			}
 		}
         break;
 		

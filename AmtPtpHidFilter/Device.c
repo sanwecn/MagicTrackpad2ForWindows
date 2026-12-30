@@ -126,6 +126,17 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize deferred haptic feedback workitem
+    WDF_WORKITEM_CONFIG_INIT(&workitemConfig, PtpFilterHapticWorkItemCallback);
+    workitemConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfWorkItemCreate(&workitemConfig, &deviceAttributes, &deviceContext->HapticFeedbackWorkItem);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfWorkItemCreate (haptic) failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Set initial state
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
@@ -322,8 +333,15 @@ PtpFilterSelfManagedIoCleanup(
     _In_ WDFDEVICE Device
 )
 {
+    PDEVICE_CONTEXT deviceContext;
+
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    deviceContext = PtpFilterGetContext(Device);
+    if (deviceContext->HapticFeedbackWorkItem != NULL) {
+        WdfWorkItemFlush(deviceContext->HapticFeedbackWorkItem);
+    }
 
     (void)PtpBatterySuspend(Device);
     // Before the device and its I/O target are deleted.
@@ -524,7 +542,9 @@ NTSTATUS
 PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,
-    _In_ ULONG FeedbackRelease
+    _In_ BOOLEAN UpdateClick,
+    _In_ ULONG FeedbackRelease,
+    _In_ BOOLEAN UpdateRelease
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
@@ -534,24 +554,28 @@ PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    mt2Click[2] = (BYTE)(FeedbackClick >> 0);
-    mt2Click[5] = (BYTE)(FeedbackClick >> 8);
-    mt2Click[10] = (BYTE)(FeedbackClick >> 16);
+    if (UpdateClick) {
+        mt2Click[2] = (BYTE)(FeedbackClick >> 0);
+        mt2Click[5] = (BYTE)(FeedbackClick >> 8);
+        mt2Click[10] = (BYTE)(FeedbackClick >> 16);
 
-    status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
-        goto Exit;
+        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
+            goto Exit;
+        }
     }
 
-    mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
-    mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
-    mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
+    if (UpdateRelease) {
+        mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
+        mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
+        mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
 
-    status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
-        goto Exit;
+        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
+            goto Exit;
+        }
     }
 
 Exit:
@@ -720,12 +744,6 @@ PtpFilterConfigureMultiTouch(
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Changed trackpad status to multitouch mode");
 
-    // Haptics after the mode switch, so a slow or failed haptic report cannot hold up
-    // multitouch. Not fatal. driverContext is only set for Bluetooth.
-    if (driverContext != NULL) {
-        PtpFilterSetHapticFeedback(Device, driverContext->FeedbackClick, driverContext->FeedbackRelease);
-    }
-
 cleanup:
     if (configRequest != NULL) {
         WdfObjectDelete(configRequest);
@@ -733,6 +751,34 @@ cleanup:
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
+}
+
+VOID
+PtpFilterHapticWorkItemCallback(
+    _In_ WDFWORKITEM WorkItem
+)
+{
+    WDFDEVICE device;
+    PDEVICE_CONTEXT deviceContext;
+    PDRIVER_CONTEXT driverContext;
+
+    PAGED_CODE();
+
+    device = WdfWorkItemGetParentObject(WorkItem);
+    deviceContext = PtpFilterGetContext(device);
+
+    if (deviceContext->DeviceConfigured && deviceContext->VendorID == HID_VID_APPLE_BT) {
+        driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(device));
+        PtpFilterSetHapticFeedback(
+            device,
+            driverContext->FeedbackClick,
+            TRUE,
+            driverContext->FeedbackRelease,
+            TRUE
+        );
+    }
+
+    InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
 }
 
 VOID
@@ -775,4 +821,13 @@ PtpFilterRecoveryTimerCallback(
 
     // Bring the transport reads back up to one per queued HID read (a no-op while not configured).
     PtpFilterInputReplenishTransportRequests(device);
+
+    // Defer Bluetooth haptic writes until after multitouch input is flowing again.
+    if (NT_SUCCESS(status) &&
+        deviceContext->VendorID == HID_VID_APPLE_BT &&
+        deviceContext->HapticFeedbackWorkItem != NULL) {
+        if (InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
+            WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+        }
+    }
 }

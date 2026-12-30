@@ -82,8 +82,11 @@ namespace AmtPtpControlPanel.WinUI3
             // anything missing across and let the drivers pick it up.
             if (SettingsService.SyncMissingValues())
             {
-                UsbDevice.ReloadSettings();
-                BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                await Task.Run(() =>
+                {
+                    UsbDevice.ReloadSettings();
+                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                });
             }
 
             LoadSettings();
@@ -488,8 +491,11 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (await SaveSettingsAsync())
                 {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                    await Task.Run(() =>
+                    {
+                        UsbDevice.ReloadSettings();
+                        BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
+                    });
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
                 }
             }
