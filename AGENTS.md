@@ -85,3 +85,4 @@ build\make_win10.bat -Win10SourceDir "C:\path\to\win10-inputs" -SignedSourceDir 
 - Never hardcode certificate thumbprints, signing secrets, or dated local folder names in scripts.
 - Never reference or package the legacy WinForms `AmtPtpControlPanel.exe`; always publish and stage `AmtPtpControlPanel.WinUI3`.
 - Keep `-DisableApiValidator` opt-in via MSBuild properties so `.vcxproj` files stay clean in local working trees.
+- Never recursively delete `-OutputDir` in `build/build.ps1`; always reject unsafe destinations (filesystem roots, repository root/ancestors, protected repo directories, overlapping inputs) and stage into a fresh owned temporary directory before publishing artifacts.

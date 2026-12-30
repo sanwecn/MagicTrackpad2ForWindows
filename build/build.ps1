@@ -328,15 +328,127 @@ function Test-PathsOverlap {
     return $fullChild.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
 }
 
+function Test-IsFilesystemRoot {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $fullPath = [System.IO.Path]::GetFullPath($Path)
+    $normalized = $fullPath.TrimEnd('\', '/')
+    $root = [System.IO.Path]::GetPathRoot($fullPath)
+    if ($null -eq $root) {
+        return $false
+    }
+
+    $normalizedRoot = $root.TrimEnd('\', '/')
+    return ([string]::IsNullOrEmpty($normalized) -or $normalized.Equals($normalizedRoot, [System.StringComparison]::OrdinalIgnoreCase))
+}
+
+function Resolve-OutputDirectoryPath {
+    param(
+        [string]$ProvidedPath,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ProvidedPath)) {
+        return (Join-Path $RepoRoot 'result')
+    }
+
+    $unresolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ProvidedPath.Trim())
+    return [System.IO.Path]::GetFullPath($unresolved)
+}
+
+function Assert-SafeOutputDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$OutputPath,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+
+    if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
+        throw "Output directory '$OutputPath' points to an existing file. Specify a directory path."
+    }
+
+    $candidatePaths = New-Object System.Collections.Generic.List[string]
+    $candidatePaths.Add([System.IO.Path]::GetFullPath($OutputPath))
+
+    if (Test-Path -LiteralPath $OutputPath) {
+        $item = Get-Item -LiteralPath $OutputPath -Force
+        if ($null -ne $item.PSObject.Properties['Target'] -and $null -ne $item.Target) {
+            $parentDir = Split-Path -Path $OutputPath -Parent
+            foreach ($targetEntry in @($item.Target)) {
+                if (-not [string]::IsNullOrWhiteSpace($targetEntry)) {
+                    $resolvedTarget = if ([System.IO.Path]::IsPathRooted($targetEntry)) {
+                        [System.IO.Path]::GetFullPath($targetEntry)
+                    } elseif (-not [string]::IsNullOrWhiteSpace($parentDir)) {
+                        [System.IO.Path]::GetFullPath((Join-Path $parentDir $targetEntry))
+                    } else {
+                        [System.IO.Path]::GetFullPath($targetEntry)
+                    }
+                    $candidatePaths.Add($resolvedTarget)
+                }
+            }
+        }
+    }
+
+    $protectedRepoDirs = @(
+        '.git',
+        '.github',
+        'AmtPtpControlPanel',
+        'AmtPtpControlPanel.WinUI3',
+        'AmtPtpDeviceUsbUm',
+        'AmtPtpHidFilter',
+        'assets',
+        'build',
+        'packages',
+        'tools'
+    )
+
+    foreach ($candidate in $candidatePaths) {
+        if (Test-IsFilesystemRoot -Path $candidate) {
+            throw "Refusing to use filesystem or drive root as -OutputDir: '$OutputPath'."
+        }
+
+        if (Test-PathsOverlap -ParentPath $candidate -ChildPath $RepoRoot) {
+            throw "Refusing to use the repository root or an ancestor directory as -OutputDir: '$OutputPath'."
+        }
+
+        foreach ($protectedName in $protectedRepoDirs) {
+            $protectedPath = Join-Path $RepoRoot $protectedName
+            if ((Test-PathsOverlap -ParentPath $protectedPath -ChildPath $candidate) -or
+                (Test-PathsOverlap -ParentPath $candidate -ChildPath $protectedPath)) {
+                throw "Refusing to use protected repository directory '$protectedName' as -OutputDir: '$OutputPath'."
+            }
+        }
+    }
+}
+
+function New-OwnedStagingDirectory {
+    $stagingRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mt2fw-stage-" + [System.Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
+    return (Resolve-Path -LiteralPath $stagingRoot).Path
+}
+
+function Publish-StagedDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$StagingDir,
+        [Parameter(Mandatory = $true)][string]$DestinationDir
+    )
+
+    Initialize-Directory -Path $DestinationDir
+
+    $stagingPrefix = [System.IO.Path]::GetFullPath($StagingDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $stagedFiles = @(Get-ChildItem -LiteralPath $StagingDir -Recurse -File)
+    foreach ($file in $stagedFiles) {
+        $relativePath = $file.FullName.Substring($stagingPrefix.Length)
+        $destPath = Join-Path $DestinationDir $relativePath
+        Copy-RequiredFile -Source $file.FullName -Destination $destPath
+    }
+}
+
 try {
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
     $buildDir = Join-Path $repoRoot 'build'
 
-    if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-        $resolvedOutputDir = Join-Path $repoRoot 'result'
-    } else {
-        $resolvedOutputDir = [System.IO.Path]::GetFullPath($OutputDir)
-    }
+    $resolvedOutputDir = Resolve-OutputDirectoryPath -ProvidedPath $OutputDir -RepoRoot $repoRoot
+    Assert-SafeOutputDirectory -OutputPath $resolvedOutputDir -RepoRoot $repoRoot
 
     if ($Win10) {
         Write-Step 'Validating Windows 10 repackaging inputs'
@@ -359,7 +471,9 @@ try {
         $resolvedSignedDir = (Resolve-Path -LiteralPath $SignedSourceDir).Path
 
         if ((Test-PathsOverlap -ParentPath $resolvedOutputDir -ChildPath $resolvedWin10Dir) -or
-            (Test-PathsOverlap -ParentPath $resolvedOutputDir -ChildPath $resolvedSignedDir)) {
+            (Test-PathsOverlap -ParentPath $resolvedWin10Dir -ChildPath $resolvedOutputDir) -or
+            (Test-PathsOverlap -ParentPath $resolvedOutputDir -ChildPath $resolvedSignedDir) -or
+            (Test-PathsOverlap -ParentPath $resolvedSignedDir -ChildPath $resolvedOutputDir)) {
             throw "Output directory '$resolvedOutputDir' overlaps with an input directory. Specify a distinct -OutputDir."
         }
 
@@ -385,34 +499,40 @@ try {
             -PromptMessage 'Please enter the SHA1 Thumbprint for signing the driver package' `
             -ParameterName 'DriverCertThumbprint'
 
-        Write-Step "Staging Windows 10 package into $resolvedOutputDir"
-        if (Test-Path -LiteralPath $resolvedOutputDir) {
-            Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
+        $stagingDir = New-OwnedStagingDirectory
+        try {
+            Write-Step "Staging Windows 10 package into $stagingDir"
+            $outAmd64Dir = Join-Path $stagingDir 'AMD64'
+            Initialize-Directory -Path $outAmd64Dir
+
+            Copy-RequiredFile -Source $win10InfSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDevice.inf')
+            Copy-RequiredFile -Source $win10CerSrc -Destination (Join-Path $stagingDir 'MagicTrackpad2ForWindows.cer')
+            Copy-RequiredFile -Source $win10CpSrc -Destination (Join-Path $stagingDir 'AmtPtpControlPanel.WinUI3-amd64.exe')
+            Copy-RequiredFile -Source $win10DllSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll')
+            Copy-RequiredFile -Source $win10SysSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys')
+
+            Write-Step 'Generating Windows 10 AMD64 catalog'
+            Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
+
+            $win10CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
+            if (-not (Test-Path -LiteralPath $win10CatPath -PathType Leaf)) {
+                throw "Expected catalog file was not created by inf2cat: $win10CatPath"
+            }
+
+            Write-Step 'Signing Windows 10 AMD64 catalog'
+            Invoke-SignFile `
+                -SignToolPath $resolvedSignTool `
+                -Thumbprint $resolvedDriverThumbprint `
+                -TimestampServer $TimestampUrl `
+                -FilePath $win10CatPath
+
+            Write-Step "Publishing Windows 10 package to $resolvedOutputDir"
+            Publish-StagedDirectory -StagingDir $stagingDir -DestinationDir $resolvedOutputDir
+        } finally {
+            if (Test-Path -LiteralPath $stagingDir) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
-
-        $outAmd64Dir = Join-Path $resolvedOutputDir 'AMD64'
-        Initialize-Directory -Path $outAmd64Dir
-
-        Copy-RequiredFile -Source $win10InfSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDevice.inf')
-        Copy-RequiredFile -Source $win10CerSrc -Destination (Join-Path $resolvedOutputDir 'MagicTrackpad2ForWindows.cer')
-        Copy-RequiredFile -Source $win10CpSrc -Destination (Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-amd64.exe')
-        Copy-RequiredFile -Source $win10DllSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll')
-        Copy-RequiredFile -Source $win10SysSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys')
-
-        Write-Step 'Generating Windows 10 AMD64 catalog'
-        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
-
-        $win10CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
-        if (-not (Test-Path -LiteralPath $win10CatPath -PathType Leaf)) {
-            throw "Expected catalog file was not created by inf2cat: $win10CatPath"
-        }
-
-        Write-Step 'Signing Windows 10 AMD64 catalog'
-        Invoke-SignFile `
-            -SignToolPath $resolvedSignTool `
-            -Thumbprint $resolvedDriverThumbprint `
-            -TimestampServer $TimestampUrl `
-            -FilePath $win10CatPath
 
         Write-Step "Windows 10 package succeeded: $resolvedOutputDir"
         exit 0
@@ -490,108 +610,115 @@ try {
     Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-x64') -Description 'dotnet publish win-x64'
     Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-arm64') -Description 'dotnet publish win-arm64'
 
-    Write-Step "Staging build outputs into $resolvedOutputDir"
-    if (Test-Path -LiteralPath $resolvedOutputDir) {
-        Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
-    }
+    $stagingDir = New-OwnedStagingDirectory
+    try {
+        Write-Step "Staging build outputs into $stagingDir"
 
-    $outAmd64Dir = Join-Path $resolvedOutputDir 'AMD64'
-    $outArm64Dir = Join-Path $resolvedOutputDir 'ARM64'
-    $outPdbAmd64Dir = Join-Path (Join-Path $resolvedOutputDir 'pdb') 'AMD64'
-    $outPdbArm64Dir = Join-Path (Join-Path $resolvedOutputDir 'pdb') 'ARM64'
+        $outAmd64Dir = Join-Path $stagingDir 'AMD64'
+        $outArm64Dir = Join-Path $stagingDir 'ARM64'
+        $outPdbAmd64Dir = Join-Path (Join-Path $stagingDir 'pdb') 'AMD64'
+        $outPdbArm64Dir = Join-Path (Join-Path $stagingDir 'pdb') 'ARM64'
 
-    Initialize-Directory -Path $outAmd64Dir
-    Initialize-Directory -Path $outArm64Dir
-    Initialize-Directory -Path $outPdbAmd64Dir
-    Initialize-Directory -Path $outPdbArm64Dir
+        Initialize-Directory -Path $outAmd64Dir
+        Initialize-Directory -Path $outArm64Dir
+        Initialize-Directory -Path $outPdbAmd64Dir
+        Initialize-Directory -Path $outPdbArm64Dir
 
-    $usbUmX64Out = Join-Path $repoRoot 'AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release'
-    $usbUmArm64Out = Join-Path $repoRoot 'AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release'
-    $hidFilterX64Out = Join-Path $repoRoot 'AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release'
-    $hidFilterArm64Out = Join-Path $repoRoot 'AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release'
-    $cpX64Out = Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3\bin\publish\win-x64\AmtPtpControlPanel.WinUI3.exe'
-    $cpArm64Out = Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3\bin\publish\win-arm64\AmtPtpControlPanel.WinUI3.exe'
+        $usbUmX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'x64', 'Release'))
+        $usbUmArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'ARM64', 'Release'))
+        $hidFilterX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'x64', 'Release'))
+        $hidFilterArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'ARM64', 'Release'))
+        $cpX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-x64', 'AmtPtpControlPanel.WinUI3.exe'))
+        $cpArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-arm64', 'AmtPtpControlPanel.WinUI3.exe'))
 
-    $stagedAmd64Inf = Join-Path $outAmd64Dir 'AmtPtpDevice.inf'
-    $stagedArm64Inf = Join-Path $outArm64Dir 'AmtPtpDevice.inf'
-    $stagedAmd64Dll = Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll'
-    $stagedArm64Dll = Join-Path $outArm64Dir 'AmtPtpDeviceUsbUm.dll'
-    $stagedAmd64Sys = Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys'
-    $stagedArm64Sys = Join-Path $outArm64Dir 'AmtPtpHidFilter.sys'
-    $stagedAmd64DllPdb = Join-Path $outPdbAmd64Dir 'AmtPtpDeviceUsbUm.pdb'
-    $stagedArm64DllPdb = Join-Path $outPdbArm64Dir 'AmtPtpDeviceUsbUm.pdb'
-    $stagedAmd64SysPdb = Join-Path $outPdbAmd64Dir 'AmtPtpHidFilter.pdb'
-    $stagedArm64SysPdb = Join-Path $outPdbArm64Dir 'AmtPtpHidFilter.pdb'
-    $stagedCpAmd64 = Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-amd64.exe'
-    $stagedCpArm64 = Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-arm64.exe'
+        $stagedAmd64Inf = Join-Path $outAmd64Dir 'AmtPtpDevice.inf'
+        $stagedArm64Inf = Join-Path $outArm64Dir 'AmtPtpDevice.inf'
+        $stagedAmd64Dll = Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll'
+        $stagedArm64Dll = Join-Path $outArm64Dir 'AmtPtpDeviceUsbUm.dll'
+        $stagedAmd64Sys = Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys'
+        $stagedArm64Sys = Join-Path $outArm64Dir 'AmtPtpHidFilter.sys'
+        $stagedAmd64DllPdb = Join-Path $outPdbAmd64Dir 'AmtPtpDeviceUsbUm.pdb'
+        $stagedArm64DllPdb = Join-Path $outPdbArm64Dir 'AmtPtpDeviceUsbUm.pdb'
+        $stagedAmd64SysPdb = Join-Path $outPdbAmd64Dir 'AmtPtpHidFilter.pdb'
+        $stagedArm64SysPdb = Join-Path $outPdbArm64Dir 'AmtPtpHidFilter.pdb'
+        $stagedCpAmd64 = Join-Path $stagingDir 'AmtPtpControlPanel.WinUI3-amd64.exe'
+        $stagedCpArm64 = Join-Path $stagingDir 'AmtPtpControlPanel.WinUI3-arm64.exe'
 
-    Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_AMD64.inf') -Destination $stagedAmd64Inf
-    Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_ARM64.inf') -Destination $stagedArm64Inf
-    Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedAmd64Dll
-    Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedArm64Dll
-    Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.sys') -Destination $stagedAmd64Sys
-    Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.sys') -Destination $stagedArm64Sys
-    Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedAmd64DllPdb
-    Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedArm64DllPdb
-    Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.pdb') -Destination $stagedAmd64SysPdb
-    Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.pdb') -Destination $stagedArm64SysPdb
-    Copy-RequiredFile -Source $cpX64Out -Destination $stagedCpAmd64
-    Copy-RequiredFile -Source $cpArm64Out -Destination $stagedCpArm64
+        Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_AMD64.inf') -Destination $stagedAmd64Inf
+        Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_ARM64.inf') -Destination $stagedArm64Inf
+        Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedAmd64Dll
+        Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedArm64Dll
+        Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.sys') -Destination $stagedAmd64Sys
+        Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.sys') -Destination $stagedArm64Sys
+        Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedAmd64DllPdb
+        Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedArm64DllPdb
+        Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.pdb') -Destination $stagedAmd64SysPdb
+        Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.pdb') -Destination $stagedArm64SysPdb
+        Copy-RequiredFile -Source $cpX64Out -Destination $stagedCpAmd64
+        Copy-RequiredFile -Source $cpArm64Out -Destination $stagedCpArm64
 
-    if ($Sign) {
-        Write-Step 'Signing WinUI 3 Control Panel executables'
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpAmd64
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpArm64
+        if ($Sign) {
+            Write-Step 'Signing WinUI 3 Control Panel executables'
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpAmd64
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpArm64
 
-        Write-Step 'Signing driver binaries'
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Dll
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Dll
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Sys
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Sys
+            Write-Step 'Signing driver binaries'
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Dll
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Dll
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Sys
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Sys
 
-        Write-Step 'Generating driver catalogs'
-        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
-        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outArm64Dir", '/os:10_RS3_ARM64') -Description 'inf2cat ARM64'
+            Write-Step 'Generating driver catalogs'
+            Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
+            Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outArm64Dir", '/os:10_RS3_ARM64') -Description 'inf2cat ARM64'
 
-        $amd64CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
-        $arm64CatPath = Join-Path $outArm64Dir 'AmtPtpDevice.cat'
-        if (-not (Test-Path -LiteralPath $amd64CatPath -PathType Leaf)) {
-            throw "Expected catalog file was not created by inf2cat: $amd64CatPath"
+            $amd64CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
+            $arm64CatPath = Join-Path $outArm64Dir 'AmtPtpDevice.cat'
+            if (-not (Test-Path -LiteralPath $amd64CatPath -PathType Leaf)) {
+                throw "Expected catalog file was not created by inf2cat: $amd64CatPath"
+            }
+            if (-not (Test-Path -LiteralPath $arm64CatPath -PathType Leaf)) {
+                throw "Expected catalog file was not created by inf2cat: $arm64CatPath"
+            }
+
+            Write-Step 'Signing driver catalogs'
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $amd64CatPath
+            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $arm64CatPath
         }
-        if (-not (Test-Path -LiteralPath $arm64CatPath -PathType Leaf)) {
-            throw "Expected catalog file was not created by inf2cat: $arm64CatPath"
+
+        if ($CreateCabs) {
+            Write-Step 'Creating driver CAB archives'
+            $makeCabPath = Resolve-ToolPath -ToolName 'makecab.exe'
+
+            Invoke-CreateDriverCab `
+                -MakeCabPath $makeCabPath `
+                -CabFileName 'drivers_x64.cab' `
+                -DestinationSubDir 'AMD64' `
+                -InfPath $stagedAmd64Inf `
+                -DllPath $stagedAmd64Dll `
+                -SysPath $stagedAmd64Sys `
+                -DllPdbPath $stagedAmd64DllPdb `
+                -SysPdbPath $stagedAmd64SysPdb `
+                -OutputDirectory $stagingDir
+
+            Invoke-CreateDriverCab `
+                -MakeCabPath $makeCabPath `
+                -CabFileName 'drivers_arm64.cab' `
+                -DestinationSubDir 'ARM64' `
+                -InfPath $stagedArm64Inf `
+                -DllPath $stagedArm64Dll `
+                -SysPath $stagedArm64Sys `
+                -DllPdbPath $stagedArm64DllPdb `
+                -SysPdbPath $stagedArm64SysPdb `
+                -OutputDirectory $stagingDir
         }
 
-        Write-Step 'Signing driver catalogs'
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $amd64CatPath
-        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $arm64CatPath
-    }
-
-    if ($CreateCabs) {
-        Write-Step 'Creating driver CAB archives'
-        $makeCabPath = Resolve-ToolPath -ToolName 'makecab.exe'
-
-        Invoke-CreateDriverCab `
-            -MakeCabPath $makeCabPath `
-            -CabFileName 'drivers_x64.cab' `
-            -DestinationSubDir 'AMD64' `
-            -InfPath $stagedAmd64Inf `
-            -DllPath $stagedAmd64Dll `
-            -SysPath $stagedAmd64Sys `
-            -DllPdbPath $stagedAmd64DllPdb `
-            -SysPdbPath $stagedAmd64SysPdb `
-            -OutputDirectory $resolvedOutputDir
-
-        Invoke-CreateDriverCab `
-            -MakeCabPath $makeCabPath `
-            -CabFileName 'drivers_arm64.cab' `
-            -DestinationSubDir 'ARM64' `
-            -InfPath $stagedArm64Inf `
-            -DllPath $stagedArm64Dll `
-            -SysPath $stagedArm64Sys `
-            -DllPdbPath $stagedArm64DllPdb `
-            -SysPdbPath $stagedArm64SysPdb `
-            -OutputDirectory $resolvedOutputDir
+        Write-Step "Publishing build outputs to $resolvedOutputDir"
+        Publish-StagedDirectory -StagingDir $stagingDir -DestinationDir $resolvedOutputDir
+    } finally {
+        if (Test-Path -LiteralPath $stagingDir) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Step "Build succeeded: $resolvedOutputDir"
