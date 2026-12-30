@@ -1,0 +1,603 @@
+<#
+.SYNOPSIS
+    Shared build, packaging, and signing script for MagicTrackpad2ForWindows.
+
+.DESCRIPTION
+    Consolidates local maintainer builds and GitHub Actions CI builds into a single
+    PowerShell script compatible with Windows PowerShell 5.1 and PowerShell 7+.
+
+    Default mode restores NuGet packages, builds the x64 and ARM64 drivers, publishes
+    the WinUI 3 Control Panel for win-x64 and win-arm64, and stages all artifacts in
+    the output directory (default: <repo-root>\result).
+
+    Optional switches:
+      -Sign                 Sign Control Panel executables, driver binaries, and CAT files.
+      -CreateCabs           Generate drivers_x64.cab and drivers_arm64.cab for CI upload.
+      -DisableApiValidator  Pass /p:ApiValidator_Enable=false to MSBuild (for CI runners).
+      -SkipRestore          Skip NuGet package restore before building drivers.
+      -Win10                Repackage a Windows 10 AMD64 release from explicit source folders.
+
+.EXAMPLE
+    .\build\build.ps1
+    Builds unsigned drivers and WinUI 3 Control Panel into .\result.
+
+.EXAMPLE
+    .\build\build.ps1 -CreateCabs -DisableApiValidator
+    Runs the CI-parity unsigned build and generates CAB archives in .\result.
+
+.EXAMPLE
+    .\build\build.ps1 -Sign -ControlPanelCertThumbprint <THUMBPRINT> -DriverCertThumbprint <THUMBPRINT>
+    Builds and signs a full Windows 11 release into .\result.
+
+.EXAMPLE
+    .\build\build.ps1 -Win10 -Win10SourceDir C:\path\to\win10 -SignedSourceDir C:\path\to\signed -DriverCertThumbprint <THUMBPRINT>
+    Repackages a signed Windows 10 AMD64 driver package with the WinUI 3 Control Panel.
+#>
+[CmdletBinding(DefaultParameterSetName = 'Build')]
+param(
+    [Parameter(ParameterSetName = 'Build')]
+    [switch]$Sign,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [switch]$CreateCabs,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [switch]$DisableApiValidator,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [switch]$SkipRestore,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [string]$ControlPanelCertThumbprint,
+
+    [Parameter(ParameterSetName = 'Win10', Mandatory = $true)]
+    [switch]$Win10,
+
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$Win10SourceDir,
+
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$SignedSourceDir,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$DriverCertThumbprint,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$Inf2CatPath,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+
+    [Parameter(ParameterSetName = 'Build')]
+    [Parameter(ParameterSetName = 'Win10')]
+    [string]$OutputDir
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$script:LastNativeExitCode = 1
+
+function Write-Step {
+    param([Parameter(Mandatory = $true)][string]$Message)
+    Write-Host "==> $Message"
+}
+
+function Invoke-NativeTool {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [string]$Description
+    )
+
+    $label = if ([string]::IsNullOrWhiteSpace($Description)) { $FilePath } else { $Description }
+    Write-Host "Running: $FilePath $($Arguments -join ' ')"
+
+    $global:LASTEXITCODE = 0
+    & $FilePath @Arguments
+    $exitCode = $LASTEXITCODE
+    if ($null -eq $exitCode) {
+        $exitCode = 0
+    }
+    if ($exitCode -ne 0) {
+        $script:LastNativeExitCode = $exitCode
+        throw "$label failed with exit code $exitCode."
+    }
+}
+
+function Initialize-Directory {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    }
+}
+
+function Copy-RequiredFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) {
+        throw "Required file not found: $Source"
+    }
+
+    $destParent = Split-Path -Path $Destination -Parent
+    if (-not [string]::IsNullOrWhiteSpace($destParent)) {
+        Initialize-Directory -Path $destParent
+    }
+
+    Copy-Item -LiteralPath $Source -Destination $Destination -Force -ErrorAction Stop
+
+    if (-not (Test-Path -LiteralPath $Destination -PathType Leaf)) {
+        throw "Failed to verify copied file at destination: $Destination"
+    }
+}
+
+function Resolve-ToolPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$ToolName,
+        [string[]]$FallbackPatterns = @()
+    )
+
+    $cmd = Get-Command -Name $ToolName -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+
+    foreach ($pattern in $FallbackPatterns) {
+        $candidates = @(Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
+        if ($candidates.Count -gt 0) {
+            return $candidates[0].FullName
+        }
+    }
+
+    throw "Required tool '$ToolName' was not found on PATH or in standard installation locations."
+}
+
+function Resolve-Inf2CatPath {
+    param([string]$ProvidedPath)
+
+    $defaultPath = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x86\inf2cat.exe'
+
+    if (-not [string]::IsNullOrWhiteSpace($ProvidedPath)) {
+        $trimmed = $ProvidedPath.Trim()
+        if (-not (Test-Path -LiteralPath $trimmed -PathType Leaf)) {
+            throw "Specified inf2cat.exe not found: $trimmed"
+        }
+        return (Resolve-Path -LiteralPath $trimmed).Path
+    }
+
+    $cmd = Get-Command -Name 'inf2cat.exe' -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) {
+        return $cmd.Source
+    }
+
+    if (Test-Path -LiteralPath $defaultPath -PathType Leaf) {
+        return $defaultPath
+    }
+
+    $kitMatches = @(Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x86\inf2cat.exe' -ErrorAction SilentlyContinue | Sort-Object FullName -Descending)
+    if ($kitMatches.Count -gt 0) {
+        return $kitMatches[0].FullName
+    }
+
+    if ([Environment]::UserInteractive) {
+        $entered = Read-Host "Please enter the full path to inf2cat.exe (defaults to $defaultPath)"
+        if ([string]::IsNullOrWhiteSpace($entered)) {
+            $entered = $defaultPath
+        }
+        $entered = $entered.Trim()
+        if (-not (Test-Path -LiteralPath $entered -PathType Leaf)) {
+            throw "inf2cat.exe not found at: $entered"
+        }
+        return (Resolve-Path -LiteralPath $entered).Path
+    }
+
+    throw "inf2cat.exe was not found. Pass -Inf2CatPath with the full path to inf2cat.exe."
+}
+
+function Resolve-Thumbprint {
+    param(
+        [string]$ProvidedThumbprint,
+        [Parameter(Mandatory = $true)][string]$PromptMessage,
+        [Parameter(Mandatory = $true)][string]$ParameterName
+    )
+
+    $value = $ProvidedThumbprint
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        if ([Environment]::UserInteractive) {
+            $value = Read-Host $PromptMessage
+        } else {
+            throw "Missing required parameter -$ParameterName in non-interactive mode."
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($value)) {
+        throw "Certificate thumbprint for -$ParameterName cannot be empty."
+    }
+
+    return $value.Trim()
+}
+
+function Invoke-SignFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$SignToolPath,
+        [Parameter(Mandatory = $true)][string]$Thumbprint,
+        [Parameter(Mandatory = $true)][string]$TimestampServer,
+        [Parameter(Mandatory = $true)][string]$FilePath
+    )
+
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw "Cannot sign missing file: $FilePath"
+    }
+
+    Invoke-NativeTool -FilePath $SignToolPath -Arguments @(
+        'sign',
+        '/v',
+        '/fd', 'sha256',
+        '/sha1', $Thumbprint,
+        '/t', $TimestampServer,
+        $FilePath
+    ) -Description "signtool sign $FilePath"
+}
+
+function Invoke-CreateDriverCab {
+    param(
+        [Parameter(Mandatory = $true)][string]$MakeCabPath,
+        [Parameter(Mandatory = $true)][string]$CabFileName,
+        [Parameter(Mandatory = $true)][string]$DestinationSubDir,
+        [Parameter(Mandatory = $true)][string]$InfPath,
+        [Parameter(Mandatory = $true)][string]$DllPath,
+        [Parameter(Mandatory = $true)][string]$SysPath,
+        [Parameter(Mandatory = $true)][string]$DllPdbPath,
+        [Parameter(Mandatory = $true)][string]$SysPdbPath,
+        [Parameter(Mandatory = $true)][string]$OutputDirectory
+    )
+
+    foreach ($requiredPath in @($InfPath, $DllPath, $SysPath, $DllPdbPath, $SysPdbPath)) {
+        if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+            throw "Cannot create $CabFileName because required file is missing: $requiredPath"
+        }
+    }
+
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("mt2fw-cab-" + [System.Guid]::NewGuid().ToString('N'))
+    Initialize-Directory -Path $tempRoot
+
+    try {
+        $ddfPath = Join-Path $tempRoot "$CabFileName.ddf"
+        $ddfLines = @(
+            '.OPTION EXPLICIT'
+            '.Set CabinetFileCountThreshold=0'
+            '.Set FolderFileCountThreshold=0'
+            '.Set FolderSizeThreshold=0'
+            '.Set MaxCabinetSize=0'
+            '.Set MaxDiskFileCount=0'
+            '.Set MaxDiskSize=0'
+            '.Set CompressionType=MSZIP'
+            '.Set Cabinet=on'
+            '.Set Compress=on'
+            '.Set DiskDirectoryTemplate=disk1'
+            ".Set CabinetNameTemplate=$CabFileName"
+            ".Set DestinationDir=$DestinationSubDir"
+            "`"$InfPath`" `"AmtPtpDevice.inf`""
+            "`"$DllPath`""
+            "`"$SysPath`""
+            "`"$DllPdbPath`""
+            "`"$SysPdbPath`""
+        )
+
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllLines($ddfPath, $ddfLines, $utf8NoBom)
+
+        Push-Location -LiteralPath $tempRoot
+        try {
+            Invoke-NativeTool -FilePath $MakeCabPath -Arguments @('/F', $ddfPath) -Description "makecab $CabFileName"
+        } finally {
+            Pop-Location
+        }
+
+        $generatedCab = Join-Path (Join-Path $tempRoot 'disk1') $CabFileName
+        $destinationCab = Join-Path $OutputDirectory $CabFileName
+        Copy-RequiredFile -Source $generatedCab -Destination $destinationCab
+    } finally {
+        if (Test-Path -LiteralPath $tempRoot) {
+            Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-PathsOverlap {
+    param(
+        [Parameter(Mandatory = $true)][string]$ParentPath,
+        [Parameter(Mandatory = $true)][string]$ChildPath
+    )
+
+    $fullParent = [System.IO.Path]::GetFullPath($ParentPath).TrimEnd('\', '/')
+    $fullChild = [System.IO.Path]::GetFullPath($ChildPath).TrimEnd('\', '/')
+
+    if ($fullParent.Equals($fullChild, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+
+    $prefix = $fullParent + [System.IO.Path]::DirectorySeparatorChar
+    return $fullChild.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+try {
+    $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    $buildDir = Join-Path $repoRoot 'build'
+
+    if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+        $resolvedOutputDir = Join-Path $repoRoot 'result'
+    } else {
+        $resolvedOutputDir = [System.IO.Path]::GetFullPath($OutputDir)
+    }
+
+    if ($Win10) {
+        Write-Step 'Validating Windows 10 repackaging inputs'
+
+        if ([string]::IsNullOrWhiteSpace($Win10SourceDir)) {
+            throw 'Missing required parameter -Win10SourceDir for -Win10 mode. Provide the directory containing AMD64\AmtPtpDevice.inf and MagicTrackpad2ForWindows.cer.'
+        }
+        if ([string]::IsNullOrWhiteSpace($SignedSourceDir)) {
+            throw 'Missing required parameter -SignedSourceDir for -Win10 mode. Provide the directory containing AmtPtpControlPanel.WinUI3-amd64.exe and signed AMD64 driver binaries.'
+        }
+
+        if (-not (Test-Path -LiteralPath $Win10SourceDir -PathType Container)) {
+            throw "Windows 10 source directory does not exist: $Win10SourceDir"
+        }
+        if (-not (Test-Path -LiteralPath $SignedSourceDir -PathType Container)) {
+            throw "Signed source directory does not exist: $SignedSourceDir"
+        }
+
+        $resolvedWin10Dir = (Resolve-Path -LiteralPath $Win10SourceDir).Path
+        $resolvedSignedDir = (Resolve-Path -LiteralPath $SignedSourceDir).Path
+
+        if ((Test-PathsOverlap -ParentPath $resolvedOutputDir -ChildPath $resolvedWin10Dir) -or
+            (Test-PathsOverlap -ParentPath $resolvedOutputDir -ChildPath $resolvedSignedDir)) {
+            throw "Output directory '$resolvedOutputDir' overlaps with an input directory. Specify a distinct -OutputDir."
+        }
+
+        $win10InfSrc = Join-Path (Join-Path $resolvedWin10Dir 'AMD64') 'AmtPtpDevice.inf'
+        $win10CerSrc = Join-Path $resolvedWin10Dir 'MagicTrackpad2ForWindows.cer'
+        $win10CpSrc = Join-Path $resolvedSignedDir 'AmtPtpControlPanel.WinUI3-amd64.exe'
+        $win10DllSrc = Join-Path (Join-Path $resolvedSignedDir 'AMD64') 'AmtPtpDeviceUsbUm.dll'
+        $win10SysSrc = Join-Path (Join-Path $resolvedSignedDir 'AMD64') 'AmtPtpHidFilter.sys'
+
+        foreach ($requiredInput in @($win10InfSrc, $win10CerSrc, $win10CpSrc, $win10DllSrc, $win10SysSrc)) {
+            if (-not (Test-Path -LiteralPath $requiredInput -PathType Leaf)) {
+                throw "Required Windows 10 repackaging input file not found: $requiredInput"
+            }
+        }
+
+        $resolvedInf2Cat = Resolve-Inf2CatPath -ProvidedPath $Inf2CatPath
+        $resolvedSignTool = Resolve-ToolPath -ToolName 'signtool.exe' -FallbackPatterns @(
+            'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe',
+            'C:\Program Files (x86)\Windows Kits\10\bin\*\x86\signtool.exe'
+        )
+        $resolvedDriverThumbprint = Resolve-Thumbprint `
+            -ProvidedThumbprint $DriverCertThumbprint `
+            -PromptMessage 'Please enter the SHA1 Thumbprint for signing the driver package' `
+            -ParameterName 'DriverCertThumbprint'
+
+        Write-Step "Staging Windows 10 package into $resolvedOutputDir"
+        if (Test-Path -LiteralPath $resolvedOutputDir) {
+            Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
+        }
+
+        $outAmd64Dir = Join-Path $resolvedOutputDir 'AMD64'
+        Initialize-Directory -Path $outAmd64Dir
+
+        Copy-RequiredFile -Source $win10InfSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDevice.inf')
+        Copy-RequiredFile -Source $win10CerSrc -Destination (Join-Path $resolvedOutputDir 'MagicTrackpad2ForWindows.cer')
+        Copy-RequiredFile -Source $win10CpSrc -Destination (Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-amd64.exe')
+        Copy-RequiredFile -Source $win10DllSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll')
+        Copy-RequiredFile -Source $win10SysSrc -Destination (Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys')
+
+        Write-Step 'Generating Windows 10 AMD64 catalog'
+        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
+
+        $win10CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
+        if (-not (Test-Path -LiteralPath $win10CatPath -PathType Leaf)) {
+            throw "Expected catalog file was not created by inf2cat: $win10CatPath"
+        }
+
+        Write-Step 'Signing Windows 10 AMD64 catalog'
+        Invoke-SignFile `
+            -SignToolPath $resolvedSignTool `
+            -Thumbprint $resolvedDriverThumbprint `
+            -TimestampServer $TimestampUrl `
+            -FilePath $win10CatPath
+
+        Write-Step "Windows 10 package succeeded: $resolvedOutputDir"
+        exit 0
+    }
+
+    # Resolve signing inputs up front so missing tools/thumbprints fail fast before a long build.
+    $resolvedInf2Cat = $null
+    $resolvedSignTool = $null
+    $resolvedCpThumbprint = $null
+    $resolvedDriverThumbprint = $null
+
+    if ($Sign) {
+        Write-Step 'Resolving signing tools and certificate thumbprints'
+        $resolvedInf2Cat = Resolve-Inf2CatPath -ProvidedPath $Inf2CatPath
+        $resolvedSignTool = Resolve-ToolPath -ToolName 'signtool.exe' -FallbackPatterns @(
+            'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe',
+            'C:\Program Files (x86)\Windows Kits\10\bin\*\x86\signtool.exe'
+        )
+        $resolvedCpThumbprint = Resolve-Thumbprint `
+            -ProvidedThumbprint $ControlPanelCertThumbprint `
+            -PromptMessage 'Please enter the SHA1 Thumbprint for signing the Control Panel executables' `
+            -ParameterName 'ControlPanelCertThumbprint'
+        $resolvedDriverThumbprint = Resolve-Thumbprint `
+            -ProvidedThumbprint $DriverCertThumbprint `
+            -PromptMessage 'Please enter the SHA1 Thumbprint for signing the drivers' `
+            -ParameterName 'DriverCertThumbprint'
+    }
+
+    $usbUmProject = Join-Path (Join-Path $repoRoot 'AmtPtpDeviceUsbUm') 'MagicTrackpad2PtpDevice.vcxproj'
+    $hidFilterProject = Join-Path (Join-Path $repoRoot 'AmtPtpHidFilter') 'AmtPtpHidFilter.vcxproj'
+    $controlPanelProject = Join-Path (Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3') 'AmtPtpControlPanel.WinUI3.csproj'
+    $packagesDir = Join-Path $repoRoot 'packages'
+
+    if (-not $SkipRestore) {
+        Write-Step 'Restoring NuGet packages for driver projects'
+        $nugetCmd = Get-Command -Name 'nuget.exe' -ErrorAction SilentlyContinue
+        if ($null -eq $nugetCmd) {
+            $nugetCmd = Get-Command -Name 'nuget' -ErrorAction SilentlyContinue
+        }
+
+        if ($null -ne $nugetCmd) {
+            Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $usbUmProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpDeviceUsbUm'
+            Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $hidFilterProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpHidFilter'
+        } elseif (Test-Path -LiteralPath $packagesDir -PathType Container) {
+            Write-Warning "nuget.exe was not found on PATH; continuing with existing packages directory at $packagesDir."
+        } else {
+            throw "nuget.exe was not found on PATH and '$packagesDir' does not exist. Install nuget.exe or restore packages before building."
+        }
+    }
+
+    $msbuildPath = Resolve-ToolPath -ToolName 'msbuild.exe'
+    $dotnetPath = Resolve-ToolPath -ToolName 'dotnet.exe'
+
+    Write-Step 'Building drivers (Release | x64 and ARM64)'
+    $driverBuilds = @(
+        @{ Project = $usbUmProject;     Platform = 'x64';   Label = 'AmtPtpDeviceUsbUm (x64)' }
+        @{ Project = $hidFilterProject; Platform = 'x64';   Label = 'AmtPtpHidFilter (x64)' }
+        @{ Project = $usbUmProject;     Platform = 'ARM64'; Label = 'AmtPtpDeviceUsbUm (ARM64)' }
+        @{ Project = $hidFilterProject; Platform = 'ARM64'; Label = 'AmtPtpHidFilter (ARM64)' }
+    )
+
+    foreach ($driverBuild in $driverBuilds) {
+        $msbuildArgs = @(
+            $driverBuild.Project,
+            '/p:Configuration=Release',
+            "/p:Platform=$($driverBuild.Platform)"
+        )
+        if ($DisableApiValidator) {
+            $msbuildArgs += '/p:ApiValidator_Enable=false'
+        }
+        Invoke-NativeTool -FilePath $msbuildPath -Arguments $msbuildArgs -Description "msbuild $($driverBuild.Label)"
+    }
+
+    Write-Step 'Publishing WinUI 3 Control Panel (win-x64 and win-arm64)'
+    Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-x64') -Description 'dotnet publish win-x64'
+    Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-arm64') -Description 'dotnet publish win-arm64'
+
+    Write-Step "Staging build outputs into $resolvedOutputDir"
+    if (Test-Path -LiteralPath $resolvedOutputDir) {
+        Remove-Item -LiteralPath $resolvedOutputDir -Recurse -Force
+    }
+
+    $outAmd64Dir = Join-Path $resolvedOutputDir 'AMD64'
+    $outArm64Dir = Join-Path $resolvedOutputDir 'ARM64'
+    $outPdbAmd64Dir = Join-Path (Join-Path $resolvedOutputDir 'pdb') 'AMD64'
+    $outPdbArm64Dir = Join-Path (Join-Path $resolvedOutputDir 'pdb') 'ARM64'
+
+    Initialize-Directory -Path $outAmd64Dir
+    Initialize-Directory -Path $outArm64Dir
+    Initialize-Directory -Path $outPdbAmd64Dir
+    Initialize-Directory -Path $outPdbArm64Dir
+
+    $usbUmX64Out = Join-Path $repoRoot 'AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release'
+    $usbUmArm64Out = Join-Path $repoRoot 'AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release'
+    $hidFilterX64Out = Join-Path $repoRoot 'AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release'
+    $hidFilterArm64Out = Join-Path $repoRoot 'AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release'
+    $cpX64Out = Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3\bin\publish\win-x64\AmtPtpControlPanel.WinUI3.exe'
+    $cpArm64Out = Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3\bin\publish\win-arm64\AmtPtpControlPanel.WinUI3.exe'
+
+    $stagedAmd64Inf = Join-Path $outAmd64Dir 'AmtPtpDevice.inf'
+    $stagedArm64Inf = Join-Path $outArm64Dir 'AmtPtpDevice.inf'
+    $stagedAmd64Dll = Join-Path $outAmd64Dir 'AmtPtpDeviceUsbUm.dll'
+    $stagedArm64Dll = Join-Path $outArm64Dir 'AmtPtpDeviceUsbUm.dll'
+    $stagedAmd64Sys = Join-Path $outAmd64Dir 'AmtPtpHidFilter.sys'
+    $stagedArm64Sys = Join-Path $outArm64Dir 'AmtPtpHidFilter.sys'
+    $stagedAmd64DllPdb = Join-Path $outPdbAmd64Dir 'AmtPtpDeviceUsbUm.pdb'
+    $stagedArm64DllPdb = Join-Path $outPdbArm64Dir 'AmtPtpDeviceUsbUm.pdb'
+    $stagedAmd64SysPdb = Join-Path $outPdbAmd64Dir 'AmtPtpHidFilter.pdb'
+    $stagedArm64SysPdb = Join-Path $outPdbArm64Dir 'AmtPtpHidFilter.pdb'
+    $stagedCpAmd64 = Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-amd64.exe'
+    $stagedCpArm64 = Join-Path $resolvedOutputDir 'AmtPtpControlPanel.WinUI3-arm64.exe'
+
+    Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_AMD64.inf') -Destination $stagedAmd64Inf
+    Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_ARM64.inf') -Destination $stagedArm64Inf
+    Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedAmd64Dll
+    Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedArm64Dll
+    Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.sys') -Destination $stagedAmd64Sys
+    Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.sys') -Destination $stagedArm64Sys
+    Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedAmd64DllPdb
+    Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedArm64DllPdb
+    Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.pdb') -Destination $stagedAmd64SysPdb
+    Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.pdb') -Destination $stagedArm64SysPdb
+    Copy-RequiredFile -Source $cpX64Out -Destination $stagedCpAmd64
+    Copy-RequiredFile -Source $cpArm64Out -Destination $stagedCpArm64
+
+    if ($Sign) {
+        Write-Step 'Signing WinUI 3 Control Panel executables'
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpAmd64
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpArm64
+
+        Write-Step 'Signing driver binaries'
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Dll
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Dll
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Sys
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Sys
+
+        Write-Step 'Generating driver catalogs'
+        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
+        Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outArm64Dir", '/os:10_RS3_ARM64') -Description 'inf2cat ARM64'
+
+        $amd64CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
+        $arm64CatPath = Join-Path $outArm64Dir 'AmtPtpDevice.cat'
+        if (-not (Test-Path -LiteralPath $amd64CatPath -PathType Leaf)) {
+            throw "Expected catalog file was not created by inf2cat: $amd64CatPath"
+        }
+        if (-not (Test-Path -LiteralPath $arm64CatPath -PathType Leaf)) {
+            throw "Expected catalog file was not created by inf2cat: $arm64CatPath"
+        }
+
+        Write-Step 'Signing driver catalogs'
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $amd64CatPath
+        Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $arm64CatPath
+    }
+
+    if ($CreateCabs) {
+        Write-Step 'Creating driver CAB archives'
+        $makeCabPath = Resolve-ToolPath -ToolName 'makecab.exe'
+
+        Invoke-CreateDriverCab `
+            -MakeCabPath $makeCabPath `
+            -CabFileName 'drivers_x64.cab' `
+            -DestinationSubDir 'AMD64' `
+            -InfPath $stagedAmd64Inf `
+            -DllPath $stagedAmd64Dll `
+            -SysPath $stagedAmd64Sys `
+            -DllPdbPath $stagedAmd64DllPdb `
+            -SysPdbPath $stagedAmd64SysPdb `
+            -OutputDirectory $resolvedOutputDir
+
+        Invoke-CreateDriverCab `
+            -MakeCabPath $makeCabPath `
+            -CabFileName 'drivers_arm64.cab' `
+            -DestinationSubDir 'ARM64' `
+            -InfPath $stagedArm64Inf `
+            -DllPath $stagedArm64Dll `
+            -SysPath $stagedArm64Sys `
+            -DllPdbPath $stagedArm64DllPdb `
+            -SysPdbPath $stagedArm64SysPdb `
+            -OutputDirectory $resolvedOutputDir
+    }
+
+    Write-Step "Build succeeded: $resolvedOutputDir"
+    exit 0
+} catch {
+    Write-Error $_.Exception.Message
+    $exitCode = if ($script:LastNativeExitCode -ne 0) { $script:LastNativeExitCode } else { 1 }
+    exit $exitCode
+}
