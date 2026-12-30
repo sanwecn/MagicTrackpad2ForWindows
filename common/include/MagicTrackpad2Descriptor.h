@@ -1,5 +1,7 @@
-// MagicTrackpad2.h: Magic Trackpad 2 specific HID information
+// MagicTrackpad2Descriptor.h: Magic Trackpad 2 Precision Touchpad HID report descriptor
 #pragma once
+
+#include "HidCommon.h"
 
 /* Per-contact extras appended to every finger collection, right after Y (12 bytes).
    Width (0x48) / Height (0x49): X/Y extent of the touch ellipse's bounding box, computed
@@ -40,7 +42,7 @@
 		USAGE, 0x07, /* State */ \
 		INPUT, 0x02, /* Input: (Data, Var, Abs) */ \
 		REPORT_SIZE, 0x10, /* Report Size: 16 (as before this block) */ \
-		REPORT_COUNT, 0x01 /* Report Count: 1 (as before this block) */ \
+		REPORT_COUNT, 0x01 /* Report Count: 1 (as before this block) */
 
 #define AAPL_MAGIC_TRACKPAD2_PTP_FINGER_COLLECTION_1 \
 	BEGIN_COLLECTION, 0x02, /* Begin Collection: Logical */ \
