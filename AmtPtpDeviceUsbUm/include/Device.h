@@ -40,6 +40,11 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IsWellspringModeOn;
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
+	volatile LONG               RequestedCollection;
+	// Serializes Wellspring mode queries/writes and RequestedCollection transitions
+	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.
+	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	WDFWAITLOCK                 WellspringModeLock;
 
 	LARGE_INTEGER				PerfCounter;
 
@@ -68,6 +73,9 @@ typedef struct _DEVICE_CONTEXT
 	volatile LONG               IsDeviceActive;
 	volatile LONG               EmergResetRecoveryPending;
 	volatile LONG               EmergResetRetryCount;
+	volatile LONG               EmergResetGeneration;
+	volatile LONG               EmergResetQueuedGeneration;
+	volatile LONG               EmergResetQueuedFromRetry;
 
 	//
 	// Control panel and read-only battery named-pipe servers
