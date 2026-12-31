@@ -375,6 +375,7 @@ PtpFilterSelfManagedIoInit(
     deviceContext->DeviceConfigured = TRUE;
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -389,6 +390,7 @@ PtpFilterSelfManagedIoSuspend(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
     PtpFilterHapticTrackpadStopped(Device);
 
@@ -404,6 +406,7 @@ PtpFilterSelfManagedIoCleanup(
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
     // Before the device and its I/O target are deleted.
     PtpFilterHapticTrackpadStopped(Device);
@@ -444,6 +447,7 @@ PtpFilterSelfManagedIoRestart(
         PtpFilterHapticTrackpadStarted(Device);
     }
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);

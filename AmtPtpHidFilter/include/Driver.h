@@ -25,7 +25,8 @@ typedef struct _DRIVER_CONTEXT {
 	WDFDEVICE HapticDevice;
 	LONG HapticHandles;           // open file objects on HapticDevice
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
-	WDFDEVICE HapticTrackpad;     // started trackpad that IOCTL_PTPFILTER_ACTUATE sends to
+	WDFDEVICE HapticTrackpad;     // started trackpad with an active haptic target for IOCTL_PTPFILTER_ACTUATE
+	WDFDEVICE BatteryTrackpad;    // started trackpad that IOCTL_PTPFILTER_GET_BATTERY reads cached battery from
 	ULONGLONG LastActuateTime;    // KeQueryInterruptTime() of the last actuation
 	BOOLEAN HapticActuateInProgress; // TRUE while an actuation HID report is in flight
 	

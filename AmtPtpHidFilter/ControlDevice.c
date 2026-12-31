@@ -114,8 +114,8 @@ PtpFilterEvtIoDeviceControl(
     case IOCTL_PTPFILTER_GET_BATTERY:
         WdfWaitLockAcquire(driverContext->HapticLock, NULL);
         status = STATUS_DEVICE_NOT_CONNECTED;
-        if (driverContext->HapticTrackpad != NULL) {
-            BATTERY_CONTEXT* battery = &PtpFilterGetContext(driverContext->HapticTrackpad)->Battery;
+        if (driverContext->BatteryTrackpad != NULL) {
+            BATTERY_CONTEXT* battery = &PtpFilterGetContext(driverContext->BatteryTrackpad)->Battery;
             LONG64 sample = InterlockedCompareExchange64(&battery->Cached, 0, 0);
             LONG epoch = battery->Epoch;
             status = STATUS_DEVICE_NOT_READY;
@@ -511,10 +511,41 @@ PtpFilterHapticTrackpadRemoved(
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
     }
+    if (driverContext->BatteryTrackpad == Device) {
+        driverContext->BatteryTrackpad = NULL;
+    }
     driverContext->Trackpads--;
     // With a handle still open the device stays, and the last close deletes it.
     PtpFilterDeleteHapticDeviceIfUnused(driverContext);
     WdfWaitLockRelease(driverContext->HapticLock);
 
     PtpFilterHapticTrackpadQuiesce(Device);
+}
+
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+)
+{
+    PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (driverContext->BatteryTrackpad == NULL) {
+        driverContext->BatteryTrackpad = Device;
+    }
+    WdfWaitLockRelease(driverContext->HapticLock);
+}
+
+VOID
+PtpFilterBatteryTrackpadStopped(
+    _In_ WDFDEVICE Device
+)
+{
+    PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (driverContext->BatteryTrackpad == Device) {
+        driverContext->BatteryTrackpad = NULL;
+    }
+    WdfWaitLockRelease(driverContext->HapticLock);
 }

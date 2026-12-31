@@ -37,6 +37,19 @@ PtpFilterHapticTrackpadRemoved(
     _In_ WDFDEVICE Device
 );
 
+// Trackpad battery source lifetime for IOCTL_PTPFILTER_GET_BATTERY, independent of haptic
+// target readiness: Started after PtpBatteryStart in self-managed I/O init/restart,
+// Stopped in self-managed I/O suspend/cleanup (and defensively cleared on device cleanup).
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+);
+
+VOID
+PtpFilterBatteryTrackpadStopped(
+    _In_ WDFDEVICE Device
+);
+
 //
 // IOCTLs
 //
