@@ -11,11 +11,15 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
+using Windows.Graphics;
 
 namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private const double MainPaneNarrowThresholdDip = 680;
+        private const double LiveViewToolbarStackThresholdDip = 920;
+
         private sealed record LastApplyContext(
             DeviceOperationResult? UsbResult,
             DeviceOperationResult? BtResult,
@@ -40,6 +44,10 @@ namespace AmtPtpControlPanel.WinUI3
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
+        private IntPtr _hwnd;
+        private WindowMinSizeSubclass? _minSizeSubclass;
+        private bool? _mainPaneNarrow;
+        private bool? _liveViewToolbarStacked;
 
         public MainWindow()
         {
@@ -90,17 +98,96 @@ namespace AmtPtpControlPanel.WinUI3
                 // The icon is cosmetic; keep the default if anything fails.
             }
 
+            InstallMinSizeSubclass();
+
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
+            MainPane.SizeChanged += (s, e) => UpdateMainPaneLayout(e.NewSize.Width);
+            LiveViewPane.SizeChanged += (s, e) => UpdateLiveViewLayout(e.NewSize.Width);
             VisibilityChanged += MainWindow_VisibilityChanged;
             Activated += MainWindow_Activated;
             AppWindow.Changed += AppWindow_Changed;
             Closed += MainWindow_Closed;
         }
 
+        internal double GetDpiScale()
+        {
+            IntPtr hwnd = _hwnd != IntPtr.Zero ? _hwnd : WinRT.Interop.WindowNative.GetWindowHandle(this);
+            return GetDpiScale(hwnd);
+        }
+
+        private static double GetDpiScale(IntPtr hwnd)
+        {
+            uint dpi = hwnd != IntPtr.Zero ? GetDpiForWindow(hwnd) : WindowSizing.DefaultDpi;
+            return WindowSizing.DpiToScale(dpi);
+        }
+
+        internal static (int Width, int Height) CalculateClampedPixelSize(
+            double widthDip,
+            double heightDip,
+            double dpiScale,
+            int workAreaWidth,
+            int workAreaHeight)
+        {
+            return WindowSizing.CalculateClampedPixelSize(
+                widthDip,
+                heightDip,
+                dpiScale,
+                workAreaWidth,
+                workAreaHeight);
+        }
+
+        private void InstallMinSizeSubclass()
+        {
+            _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (_hwnd == IntPtr.Zero)
+                return;
+
+            _minSizeSubclass ??= new WindowMinSizeSubclass(GetMinimumWindowSizePx);
+            _minSizeSubclass.Install(_hwnd);
+        }
+
+        private void UninstallMinSizeSubclass()
+        {
+            _minSizeSubclass?.Dispose();
+        }
+
+        private (int Width, int Height) GetMinimumWindowSizePx(IntPtr hwnd)
+        {
+            double scale = GetDpiScale(hwnd);
+            int workAreaWidth = 0;
+            int workAreaHeight = 0;
+
+            try
+            {
+                DisplayArea? displayArea = DisplayArea.GetFromWindowId(
+                    AppWindow.Id,
+                    DisplayAreaFallback.Nearest);
+                if (displayArea != null)
+                {
+                    RectInt32 workArea = displayArea.WorkArea;
+                    workAreaWidth = workArea.Width;
+                    workAreaHeight = workArea.Height;
+                }
+            }
+            catch
+            {
+                // Fall back to unclamped DPI-scaled minimum size if DisplayArea is unavailable.
+            }
+
+            return WindowSizing.CalculateClampedPixelSize(
+                WindowSizing.MinWindowWidthDip,
+                WindowSizing.MinWindowHeightDip,
+                scale,
+                workAreaWidth,
+                workAreaHeight);
+        }
+
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
             UpdateTitleBarButtonColors();
+            UpdateMainPaneLayout(MainPane.ActualWidth);
+            UpdateLiveViewLayout(LiveViewPane.ActualWidth);
             ApplyLocalization();
             PopulateLanguageCombo();
             LoadLiveViewOptions();
@@ -128,57 +215,89 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private static readonly SolidColorBrush NavIconLightBrush = new SolidColorBrush(Colors.Black);
-        private static readonly SolidColorBrush NavIconDarkBrush = new SolidColorBrush(Colors.White);
-
-        private void OutlinedPathIcon_Loaded(object sender, RoutedEventArgs e)
+        private void UpdateMainPaneLayout(double availableWidth)
         {
-            if (sender is not PathIcon icon)
+            if (availableWidth <= 0)
                 return;
 
-            ApplyOutlinedPathIconStyle(icon);
-            icon.ActualThemeChanged += (s, e) =>
-                icon.DispatcherQueue.TryEnqueue(() => ApplyOutlinedPathIconStyle(icon));
-        }
-
-        private static void ApplyOutlinedPathIconStyle(PathIcon icon)
-        {
-            Microsoft.UI.Xaml.Shapes.Path? path = FindDescendantPath(icon);
-            if (path == null)
+            bool narrow = availableWidth < MainPaneNarrowThresholdDip;
+            if (_mainPaneNarrow == narrow)
                 return;
 
-            // PathIcon only draws a filled shape. Clear the fill and stroke the same
-            // geometry so the navigation icons match the outlined icons in the app.
-            // Reapply whenever the template may have rebuilt its Path (theme changes).
-            path.Fill = null;
-            path.StrokeThickness = 1.0;
-            path.StrokeLineJoin = PenLineJoin.Round;
-            path.StrokeStartLineCap = PenLineCap.Round;
-            path.StrokeEndLineCap = PenLineCap.Round;
-            path.Stroke = icon.ActualTheme == ElementTheme.Dark ? NavIconDarkBrush : NavIconLightBrush;
-        }
+            _mainPaneNarrow = narrow;
 
-        private void RestyleNavIcons()
-        {
-            ApplyOutlinedPathIconStyle(LiveViewNavIcon);
-            ApplyOutlinedPathIconStyle(GitHubNavIcon);
-        }
-
-        private static Microsoft.UI.Xaml.Shapes.Path? FindDescendantPath(DependencyObject root)
-        {
-            int count = VisualTreeHelper.GetChildrenCount(root);
-            for (int i = 0; i < count; i++)
+            if (narrow)
             {
-                DependencyObject child = VisualTreeHelper.GetChild(root, i);
-                if (child is Microsoft.UI.Xaml.Shapes.Path path)
-                    return path;
+                MacOSOptionsPanel.ColumnSpacing = 0;
+                Grid.SetRow(SilentClicking, 1);
+                Grid.SetColumn(SilentClicking, 0);
+                Grid.SetColumnSpan(SilentClicking, 2);
+                SilentClicking.VerticalAlignment = VerticalAlignment.Top;
 
-                Microsoft.UI.Xaml.Shapes.Path? descendant = FindDescendantPath(child);
-                if (descendant != null)
-                    return descendant;
+                SetThresholdRowStacked(StopPressureGrid, StopPressureText, StopPressureInputGrid, StopPressureValue, stacked: true);
+                SetThresholdRowStacked(StopSizeGrid, StopSizeText, StopSizeInputGrid, StopSizeValue, stacked: true);
             }
+            else
+            {
+                MacOSOptionsPanel.ColumnSpacing = 48;
+                Grid.SetRow(SilentClicking, 0);
+                Grid.SetColumn(SilentClicking, 1);
+                Grid.SetColumnSpan(SilentClicking, 1);
+                SilentClicking.VerticalAlignment = VerticalAlignment.Center;
 
-            return null;
+                SetThresholdRowStacked(StopPressureGrid, StopPressureText, StopPressureInputGrid, StopPressureValue, stacked: false);
+                SetThresholdRowStacked(StopSizeGrid, StopSizeText, StopSizeInputGrid, StopSizeValue, stacked: false);
+            }
+        }
+
+        private static void SetThresholdRowStacked(
+            Grid rowGrid,
+            TextBlock labelText,
+            Grid inputGrid,
+            NumberBox valueBox,
+            bool stacked)
+        {
+            if (stacked)
+            {
+                rowGrid.ColumnSpacing = 0;
+                Grid.SetColumnSpan(labelText, 2);
+                Grid.SetRow(inputGrid, 1);
+                Grid.SetColumn(inputGrid, 0);
+                Grid.SetColumnSpan(inputGrid, 2);
+                valueBox.Margin = new Thickness(0);
+            }
+            else
+            {
+                rowGrid.ColumnSpacing = 12;
+                Grid.SetColumnSpan(labelText, 1);
+                Grid.SetRow(inputGrid, 0);
+                Grid.SetColumn(inputGrid, 1);
+                Grid.SetColumnSpan(inputGrid, 1);
+                valueBox.Margin = new Thickness(0, -6, 0, 0);
+            }
+        }
+
+        private void UpdateLiveViewLayout(double availableWidth)
+        {
+            if (availableWidth <= 0)
+                return;
+
+            bool stacked = availableWidth < LiveViewToolbarStackThresholdDip;
+            if (_liveViewToolbarStacked == stacked)
+                return;
+
+            _liveViewToolbarStacked = stacked;
+
+            if (stacked)
+            {
+                LiveViewToolbarPanel.Orientation = Orientation.Vertical;
+                LiveViewToolbarPanel.Spacing = 12;
+            }
+            else
+            {
+                LiveViewToolbarPanel.Orientation = Orientation.Horizontal;
+                LiveViewToolbarPanel.Spacing = 24;
+            }
         }
 
         private void NavView_Loaded(object sender, RoutedEventArgs e)
@@ -469,6 +588,7 @@ namespace AmtPtpControlPanel.WinUI3
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
+            UninstallMinSizeSubclass();
             LiveView.Shutdown();
         }
 
@@ -524,9 +644,6 @@ namespace AmtPtpControlPanel.WinUI3
                 SettingsPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
-
-            // Selection visual states can reapply PathIcon's fill; restore the outline.
-            DispatcherQueue.TryEnqueue(RestyleNavIcons);
         }
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
@@ -1170,6 +1287,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr GetModuleHandleW(string? lpModuleName);
+
+        [LibraryImport("user32.dll")]
+        private static partial uint GetDpiForWindow(IntPtr hwnd);
 
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr LoadImageW(
