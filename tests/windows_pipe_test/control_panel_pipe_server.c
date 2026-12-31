@@ -10,8 +10,10 @@ static volatile LONG  g_allowNonAdminAccess = 1;
 static volatile LONG  g_batteryLevel = 77;
 static volatile LONG  g_reloadCount = 0;
 static volatile LONG  g_batteryCount = 0;
-static volatile LONG  g_actuateCount = 0;
-static volatile LONG  g_lastActuateFeedback = 0;
+static volatile LONG   g_actuateCount = 0;
+static volatile LONG   g_lastActuateFeedback = 0;
+static volatile LONG   g_lastBatteryTransferFlags = 0;
+static volatile LONG64 g_lastBatteryTransferTimeout = 0;
 
 BOOL AmtPtpIsMagicTrackpad2(_In_ PDEVICE_CONTEXT DeviceContext)
 {
@@ -22,7 +24,7 @@ BOOL AmtPtpIsMagicTrackpad2(_In_ PDEVICE_CONTEXT DeviceContext)
 NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     _In_      WDFUSBDEVICE UsbDevice,
     _In_opt_  PVOID Request,
-    _In_opt_  PVOID RequestOptions,
+    _In_opt_  PWDF_REQUEST_SEND_OPTIONS RequestOptions,
     _In_      PWDF_USB_CONTROL_SETUP_PACKET SetupPacket,
     _Inout_   PWDF_MEMORY_DESCRIPTOR MemoryDescriptor,
     _Out_opt_ PULONG BytesTransferred
@@ -30,13 +32,21 @@ NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 {
     (void)UsbDevice;
     (void)Request;
-    (void)RequestOptions;
     (void)SetupPacket;
+
+    if (RequestOptions == NULL ||
+        RequestOptions->Size != sizeof(WDF_REQUEST_SEND_OPTIONS) ||
+        (RequestOptions->Flags & WDF_REQUEST_SEND_OPTION_TIMEOUT) == 0 ||
+        RequestOptions->Timeout != AMT_PTP_USB_CONTROL_TIMEOUT) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     if (MemoryDescriptor == NULL || MemoryDescriptor->Buffer == NULL || MemoryDescriptor->BufferLength < 3) {
         return STATUS_DEVICE_DATA_ERROR;
     }
 
+    InterlockedExchange(&g_lastBatteryTransferFlags, (LONG)RequestOptions->Flags);
+    InterlockedExchange64(&g_lastBatteryTransferTimeout, RequestOptions->Timeout);
     InterlockedIncrement(&g_batteryCount);
     ((UCHAR*)MemoryDescriptor->Buffer)[2] = (UCHAR)InterlockedCompareExchange(&g_batteryLevel, 0, 0);
     if (BytesTransferred != NULL) {
@@ -88,6 +98,8 @@ __declspec(dllexport) BOOL __cdecl PipeTest_StartServer(ULONG allowNonAdminAcces
     InterlockedExchange(&g_batteryCount, 0);
     InterlockedExchange(&g_actuateCount, 0);
     InterlockedExchange(&g_lastActuateFeedback, 0);
+    InterlockedExchange(&g_lastBatteryTransferFlags, 0);
+    InterlockedExchange64(&g_lastBatteryTransferTimeout, 0);
 
     status = AmtPtpControlPanelPipeStart(&g_devCtx);
     if (!NT_SUCCESS(status)) {
@@ -139,6 +151,19 @@ __declspec(dllexport) void __cdecl PipeTest_GetStats(
     }
     if (lastActuateFeedback != NULL) {
         *lastActuateFeedback = (ULONG)InterlockedCompareExchange(&g_lastActuateFeedback, 0, 0);
+    }
+}
+
+__declspec(dllexport) void __cdecl PipeTest_GetLastBatteryTransferOptions(
+    ULONG* flags,
+    LONGLONG* timeout
+)
+{
+    if (flags != NULL) {
+        *flags = (ULONG)InterlockedCompareExchange(&g_lastBatteryTransferFlags, 0, 0);
+    }
+    if (timeout != NULL) {
+        *timeout = (LONGLONG)InterlockedCompareExchange64(&g_lastBatteryTransferTimeout, 0, 0);
     }
 }
 
