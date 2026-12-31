@@ -103,6 +103,18 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 	);
 
 	device = WdfObjectContextGetObject(pDeviceContext);
+
+	if (!pDeviceContext->IsWellspringModeOn) {
+
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! Routine is called without enabling Wellspring mode"
+		);
+
+		return;
+	}
+
 	size_t headerSize = (unsigned int) pDeviceContext->DeviceInfo->tp_header;
 	size_t fingerprintSize = (unsigned int) pDeviceContext->DeviceInfo->tp_fsize;
 
@@ -115,28 +127,13 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 			NumBytesTransferred
 		);
 
-		status = AmtPtpEmergResetDevice(pDeviceContext);
-		if (!NT_SUCCESS(status)) {
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! AmtPtpEmergResetDevice failed with %!STATUS!",
-				status
-			);
-
+		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0 &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetRetryCount, 0, 0) <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
+			pDeviceContext->EmergResetWorkItem != NULL &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+			WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
 		}
-
-		return;
-	}
-
-	if (!pDeviceContext->IsWellspringModeOn) {
-
-		TraceEvents(
-			TRACE_LEVEL_WARNING,
-			TRACE_DRIVER,
-			"%!FUNC! Routine is called without enabling Wellspring mode"
-		);
 
 		return;
 	}
@@ -567,6 +564,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	WDFREQUEST Request;
 	WDFMEMORY  RequestMemory;
 	PTP_REPORT_MT2 PtpReport;
+	PTP_SETTINGS settings;
 
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
 	const struct TRACKPAD_COMBINED_REPORT_TYPE5* full_report;
@@ -630,31 +628,25 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
 
-	if (!DeviceContext->PrevPtpReportAuxAndSettingsInited)
+	AmtPtpGetSettings(DeviceContext, &settings);
+
+	if (DeviceContext->InputSettingsGeneration != settings.Generation)
 	{
-		DeviceContext->PrevPtpReportAuxAndSettingsInited = TRUE;
 		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
+		DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
 		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
-		DeviceContext->ButtonDisabled = ReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-		DeviceContext->StopPressure = ReadSettingValue(L"StopPressure", 0xffffffff);
-		DeviceContext->StopSize = ReadSettingValue(L"StopSize", 0xffffffff);
-		DeviceContext->IgnoreButtonFinger = ReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-		DeviceContext->IgnoreNearFingers = ReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-		DeviceContext->PalmRejection = ReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-		DeviceContext->InvertMovement = ReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-		DeviceContext->ThreeFingerDrag = ReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
-		DeviceContext->ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
-			ReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
-		);
+		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
+		DeviceContext->PrevIsButtonClicked = 0;
+		DeviceContext->InputSettingsGeneration = settings.Generation;
 	}
 
-	if (DeviceContext->ButtonDisabled)
+	if (settings.ButtonDisabled)
 		PtpReport.IsButtonClicked = 0;
 
 	// Type 5 finger report
 	if (DeviceContext->IsSurfaceReportOn) {
 		AMT_MT2_AXIS_BOUNDS bounds;
-		AMT_MT2_DECODER_SETTINGS settings;
+		AMT_MT2_DECODER_SETTINGS decoderSettings;
 		AMT_MT2_RELEASED_SLOTS releasedSlots;
 		size_t k;
 
@@ -665,18 +657,18 @@ AmtPtpServiceTouchInputInterruptType5(
 		bounds.YMin = DeviceContext->DeviceInfo->y.min;
 		bounds.YMax = DeviceContext->DeviceInfo->y.max;
 
-		settings.StopPressure = DeviceContext->StopPressure;
-		settings.StopSize = DeviceContext->StopSize;
-		settings.IgnoreButtonFinger = DeviceContext->IgnoreButtonFinger ? TRUE : FALSE;
-		settings.IgnoreNearFingers = DeviceContext->IgnoreNearFingers ? TRUE : FALSE;
-		settings.PalmRejection = DeviceContext->PalmRejection ? TRUE : FALSE;
-		settings.InvertMovement = DeviceContext->InvertMovement ? TRUE : FALSE;
+		decoderSettings.StopPressure = settings.StopPressure;
+		decoderSettings.StopSize = settings.StopSize;
+		decoderSettings.IgnoreButtonFinger = settings.IgnoreButtonFinger ? TRUE : FALSE;
+		decoderSettings.IgnoreNearFingers = settings.IgnoreNearFingers ? TRUE : FALSE;
+		decoderSettings.PalmRejection = settings.PalmRejection ? TRUE : FALSE;
+		decoderSettings.InvertMovement = settings.InvertMovement ? TRUE : FALSE;
 
 		AmtPtpMt2DecodeContacts(
 			mt_report->Fingers,
 			raw_n,
 			&bounds,
-			&settings,
+			&decoderSettings,
 			&DeviceContext->PrevPtpReportAux1,
 			&DeviceContext->PrevPtpReportAux2,
 			DeviceContext->PrevIsButtonClicked,
@@ -733,8 +725,8 @@ AmtPtpServiceTouchInputInterruptType5(
 		TFD_ACTION tfdAction;
 		UCHAR c;
 
-		tfdConfig.Enabled = DeviceContext->ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
-		tfdConfig.ReleaseDelayMs = DeviceContext->ThreeFingerDragReleaseDelayMs;
+		tfdConfig.Enabled = settings.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.ReleaseDelayMs = settings.ThreeFingerDragReleaseDelayMs;
 		tfdConfig.MaxX = (TFD_U16)(DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min);
 		tfdConfig.MaxY = (TFD_U16)(DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min);
 

@@ -1,17 +1,23 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 WDK_HDR_FLAGS := -Wno-unknown-pragmas -Wno-missing-braces
+POOL_WDK_FLAGS := $(WDK_HDR_FLAGS) -Wno-multichar -Wno-unused-variable
 
 COMMON_INC := -I../common/include -Iwin_shims
 USB_INC    := -I../AmtPtpDeviceUsbUm/include $(COMMON_INC)
 BT_INC     := -I../AmtPtpHidFilter/include $(COMMON_INC)
+POOL_INC   := -Iwdf_shims -I../AmtPtpHidFilter/include -I../common/include
 
 TARGET := mt2_protocol_test
 OBJS   := usb_descriptor_tu.o bt_descriptor_tu.o mt2_protocol_test.o
 
+POOL_TARGET := hid_read_pool_test
+POOL_OBJS   := hid_pool_device.o hid_pool_input.o hid_read_pool_test.o
+POOL_SHIMS  := $(wildcard wdf_shims/*.h)
+
 .PHONY: all test clean
 
-all: $(TARGET)
+all: $(TARGET) $(POOL_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -34,8 +40,23 @@ mt2_protocol_test.o: mt2_protocol_test.c golden_descriptors.h win_shims/win_comp
 $(TARGET): $(OBJS)
 	$(CC) $(CFLAGS) $(OBJS) -o $@
 
-test: $(TARGET)
+hid_pool_device.o: ../AmtPtpHidFilter/Device.c ../AmtPtpHidFilter/include/Device.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Device.c -o $@
+
+hid_pool_input.o: ../AmtPtpHidFilter/Input.c ../AmtPtpHidFilter/include/Device.h \
+	../AmtPtpHidFilter/include/Input.h ../common/include/Mt2Decoder.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Input.c -o $@
+
+hid_read_pool_test.o: hid_read_pool_test.c ../AmtPtpHidFilter/include/Device.h \
+	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -pthread -c hid_read_pool_test.c -o $@
+
+$(POOL_TARGET): $(POOL_OBJS)
+	$(CC) $(CFLAGS) -pthread $(POOL_OBJS) -o $@
+
+test: $(TARGET) $(POOL_TARGET)
 	./$(TARGET)
+	./$(POOL_TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe *.obj
