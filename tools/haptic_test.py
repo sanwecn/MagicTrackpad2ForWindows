@@ -27,6 +27,8 @@ CMD_ACTUATE = 0x02
 
 GENERIC_READ, GENERIC_WRITE = 0x80000000, 0x40000000
 OPEN_EXISTING = 3
+SECURITY_SQOS_PRESENT = 0x00100000
+SECURITY_ANONYMOUS = 0x00000000
 ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_ACCESS_DENIED = 2, 231, 5
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
@@ -58,7 +60,8 @@ k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 
 def open_file(path, access):
-    handle = k32.CreateFileW(path, access, 3, None, OPEN_EXISTING, 0, None)
+    flags = (SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS) if path == USB_PIPE else 0
+    handle = k32.CreateFileW(path, access, 3, None, OPEN_EXISTING, flags, None)
     if handle == INVALID_HANDLE_VALUE:
         return None, ctypes.get_last_error()
     return handle, 0
