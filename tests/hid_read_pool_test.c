@@ -171,8 +171,12 @@ static struct {
     WDFIOTARGET LastFeatureReportTarget;
     ULONG RegistryFeedbackClick;
     ULONG RegistryFeedbackRelease;
+    BOOLEAN RegistryThreeFingerDrag;
     NTSTATUS (*OnSyncFeatureReport)(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd);
     LOCK_PAUSE_STATE LockPause;
+    BOOLEAN CapturePtpReports;
+    PTP_REPORT CapturedPtpReports[32];
+    LONG CapturedPtpReportCount;
 } gMock;
 
 static VOID InitMockOnce(VOID)
@@ -235,6 +239,9 @@ static VOID ResetMockCounters(VOID)
     gMock.LockPause.Paused = FALSE;
     gMock.LockPause.AllowProceed = FALSE;
     pthread_mutex_unlock(&gMock.LockPause.Lock);
+    gMock.CapturePtpReports = FALSE;
+    gMock.CapturedPtpReportCount = 0;
+    gMock.RegistryThreeFingerDrag = FALSE;
 }
 
 static VOID CheckPoolIdle(PDEVICE_CONTEXT ctx)
@@ -602,8 +609,18 @@ VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info)
 
 VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
 {
-    UNREFERENCED_PARAMETER(req);
-    UNREFERENCED_PARAMETER(status);
+    if (gMock.CapturePtpReports &&
+        NT_SUCCESS(status) &&
+        req != NULL &&
+        req->OutMemory != NULL &&
+        req->OutMemory->Buffer != NULL &&
+        req->Information == sizeof(PTP_REPORT) &&
+        gMock.CapturedPtpReportCount < (LONG)(sizeof(gMock.CapturedPtpReports) / sizeof(gMock.CapturedPtpReports[0]))) {
+        memcpy(&gMock.CapturedPtpReports[gMock.CapturedPtpReportCount],
+               req->OutMemory->Buffer,
+               sizeof(PTP_REPORT));
+        gMock.CapturedPtpReportCount++;
+    }
     if (gMock.ReenterOnUpstreamComplete) {
         gMock.ReenterOnUpstreamComplete = FALSE;
         gMock.SyncCompleteInSend = FALSE;
@@ -645,10 +662,13 @@ NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
 
 NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes)
 {
-    UNREFERENCED_PARAMETER(mem);
-    UNREFERENCED_PARAMETER(offset);
-    UNREFERENCED_PARAMETER(buf);
-    UNREFERENCED_PARAMETER(numBytes);
+    if (mem == NULL || mem->Buffer == NULL || buf == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (offset > mem->BufferSize || numBytes > mem->BufferSize - offset) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    memcpy(mem->Buffer + offset, buf, numBytes);
     return STATUS_SUCCESS;
 }
 
@@ -793,6 +813,7 @@ NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE queue, WDFREQUEST *req)
     tUpstreamMem.BufferSize = sizeof(tUpstreamBuf);
     tUpstreamReq.Type = OBJ_REQUEST;
     tUpstreamReq.OutMemory = &tUpstreamMem;
+    tUpstreamReq.Information = 0;
     *req = &tUpstreamReq;
     return STATUS_SUCCESS;
 }
@@ -1247,6 +1268,7 @@ VOID PtpFilterReadSettings(PDRIVER_CONTEXT c)
     snapshot.IgnoreNearFingers = TRUE;
     snapshot.FeedbackClick = __atomic_load_n(&gMock.RegistryFeedbackClick, __ATOMIC_SEQ_CST);
     snapshot.FeedbackRelease = __atomic_load_n(&gMock.RegistryFeedbackRelease, __ATOMIC_SEQ_CST);
+    snapshot.ThreeFingerDrag = __atomic_load_n(&gMock.RegistryThreeFingerDrag, __ATOMIC_SEQ_CST);
     snapshot.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
     (void)PtpFilterPublishSettingsSnapshot(c, readSequence, &snapshot);
 }
@@ -2489,6 +2511,188 @@ static VOID TestGuardedReloadTransactionBatteryAndSuspendCancellation(VOID)
     printf("PASS: TestGuardedReloadTransactionBatteryAndSuspendCancellation\n");
 }
 
+static size_t BuildMt2BtReport(
+    UCHAR *buf,
+    size_t bufCap,
+    UINT32 timestamp,
+    UCHAR button,
+    const INT *xs,
+    const INT *ys,
+    size_t count)
+{
+    size_t totalLen = sizeof(TRACKPAD_REPORT_TYPE5) + count * sizeof(TRACKPAD_FINGER_TYPE5);
+    CHECK(totalLen <= bufCap);
+    memset(buf, 0, totalLen);
+
+    TRACKPAD_REPORT_TYPE5 *hdr = (TRACKPAD_REPORT_TYPE5 *)buf;
+    hdr->ReportId = 0x31;
+    hdr->Button = button & 1U;
+    hdr->TimestampLow = (UINT8)(timestamp & 0x1FU);
+    hdr->TimestampHigh = (UINT16)(timestamp >> 5);
+
+    for (size_t i = 0; i < count; i++) {
+        TRACKPAD_FINGER_TYPE5 f;
+        memset(&f, 0, sizeof(f));
+        f.AbsoluteX = (UINT32)(xs[i] & 0x1FFF);
+        f.AbsoluteY = (UINT32)(ys[i] & 0x1FFF);
+        f.TouchMajor = 40;
+        f.TouchMinor = 30;
+        f.Size = 10;
+        f.Pressure = 20;
+        f.Id = (UCHAR)((i + 1) & 0xFU);
+        f.Orientation = 4;
+        f.Finger = 2;
+        f.State = 4;
+        memcpy(buf + sizeof(TRACKPAD_REPORT_TYPE5) + i * sizeof(TRACKPAD_FINGER_TYPE5), &f, sizeof(f));
+    }
+
+    return totalLen;
+}
+
+/* Test 12: Three-finger drag is immediately released when Bluetooth transport recovery
+ * starts, and remains clear across PtpFilterRecoveryTimerCallback before reads resume. */
+static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    ctx->VendorID = HID_VID_APPLE_BT;
+    ctx->X.min = -3678;
+    ctx->X.max = 3934;
+    ctx->Y.min = -2478;
+    ctx->Y.max = 2587;
+    drvCtx->ThreeFingerDrag = TRUE;
+    drvCtx->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    gMock.RegistryThreeFingerDrag = TRUE;
+    gMock.CapturePtpReports = TRUE;
+
+    UCHAR pkt[sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+    INT x3Start[3] = { 0, 100, 200 };
+    INT y3Start[3] = { 0, 0, 0 };
+    INT x3Moved[3] = { 200, 300, 400 };
+    INT y3Moved[3] = { 0, 0, 0 };
+    INT x1[1] = { 50 };
+    INT y1[1] = { 50 };
+
+    /* Sub-case A: Active drag fails transport read while an upstream HID read is queued. */
+    gMock.QueuedUpstreamReads = 3;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->OutstandingTransportReads == 3);
+
+    size_t len = BuildMt2BtReport(pkt, sizeof(pkt), 10, 0, x3Start, y3Start, 3);
+    WDFREQUEST req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_ARMED);
+    CHECK(gMock.CapturedPtpReportCount == 1);
+    CHECK(gMock.CapturedPtpReports[0].IsButtonClicked == 0);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 20, 0, x3Moved, y3Moved, 3);
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+    CHECK(gMock.CapturedPtpReports[1].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[1].IsButtonClicked == 1);
+
+    /* Fail the remaining in-flight transport read with 1 upstream read still queued. */
+    CHECK(gMock.QueuedUpstreamReads == 1);
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_DEVICE_NOT_CONNECTED, NULL, 0);
+
+    /* Recovery must have cleared DeviceConfigured and delivered synthetic button-up immediately. */
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
+    CHECK(gMock.CapturedPtpReportCount == 3);
+    CHECK(gMock.CapturedPtpReports[2].ReportID == REPORTID_MULTITOUCH);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Reconnect via recovery timer callback and verify subsequent 1-finger contact has button up. */
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(drvCtx->ThreeFingerDrag == TRUE);
+    CHECK(ctx->OutstandingTransportReads == 1);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 30, 0, x1, y1, 1);
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, pkt, len);
+    CHECK(gMock.CapturedPtpReportCount == 4);
+    CHECK(gMock.CapturedPtpReports[3].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[3].IsButtonClicked == 0);
+    CheckPoolIdle(ctx);
+
+    /* Sub-case B: Active drag fails transport read while HidReadQueue is empty -> PendingRelease
+     * is retained and delivered immediately on the next PtpFilterInputProcessRequest. */
+    gMock.CapturedPtpReportCount = 0;
+    gMock.QueuedUpstreamReads = 3;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->OutstandingTransportReads == 3);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 40, 0, x3Start, y3Start, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 50, 0, x3Moved, y3Moved, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+    CHECK(gMock.CapturedPtpReports[1].IsButtonClicked == 1);
+
+    /* Drain upstream read queue so HidReadQueue is empty when transport fails. */
+    gMock.QueuedUpstreamReads = 0;
+    CompleteTransportRequest(DequeueInFlight(), STATUS_DEVICE_NOT_CONNECTED, NULL, 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_TRUE);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+
+    /* Next upstream read arrives and immediately receives the pending synthetic button-up. */
+    MOCK_OBJECT dummyUpstreamReq;
+    memset(&dummyUpstreamReq, 0, sizeof(dummyUpstreamReq));
+    PtpFilterInputProcessRequest(dev, &dummyUpstreamReq);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
+    CHECK(gMock.CapturedPtpReportCount == 3);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
+
+    /* Sub-case C: Simulate concurrent drag state present right before PtpFilterRecoveryTimerCallback
+     * completes -> callback must reset drag before replenishing transport reads. */
+    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
+    ctx->ThreeFingerDragState.Phase = TFD_STATE_DRAGGING;
+    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
+
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
+    CHECK(gMock.CapturedPtpReportCount == 4);
+    CHECK(gMock.CapturedPtpReports[3].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[3].IsButtonClicked == 0);
+    CHECK(ctx->OutstandingTransportReads == 1);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 60, 0, x1, y1, 1);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(gMock.CapturedPtpReportCount == 5);
+    CHECK(gMock.CapturedPtpReports[4].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[4].IsButtonClicked == 0);
+    CheckPoolIdle(ctx);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestThreeFingerDragResetOnTransportRecovery\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -2502,6 +2706,7 @@ int main(void)
     TestHapticTargetRestartFailureBatteryAndRecovery();
     TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
     TestGuardedReloadTransactionBatteryAndSuspendCancellation();
+    TestThreeFingerDragResetOnTransportRecovery();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

@@ -34,6 +34,8 @@ PtpFilterScheduleTransportRecovery(
 	_In_ LONG ExpectedEpoch
 )
 {
+	BOOLEAN shouldResetDrag = FALSE;
+
 	if ((ExpectedEpoch & 1) == 0) {
 		return;
 	}
@@ -44,8 +46,15 @@ PtpFilterScheduleTransportRecovery(
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+		shouldResetDrag = TRUE;
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+
+	if (shouldResetDrag) {
+		// Release any active three-finger drag immediately so the left button
+		// never sticks down during a Bluetooth transport outage.
+		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
+	}
 }
 
 static VOID

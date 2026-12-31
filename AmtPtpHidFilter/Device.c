@@ -1252,6 +1252,10 @@ PtpFilterRecoveryTimerCallback(
     }
 
     if (shouldReplenish) {
+        // Clear any drag state created by a concurrent in-flight report completion
+        // before new multitouch packets arrive after transport recovery.
+        PtpFilterResetThreeFingerDrag(device);
+
         // Bring the transport reads back up to one per queued HID read (a no-op while not configured).
         PtpFilterInputReplenishTransportRequests(device);
 
