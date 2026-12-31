@@ -16,23 +16,21 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Build Driver Package and Control Panel
-    permissions:
-      contents: read
+  source-tarball:
+    name: Create Source Tarball
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: windows-2022
     steps:
-
       - name: Checkout Code
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-        #  repository: vitoplantamura/MagicTrackpad2ForWindows
-        #  ref: master
 
       - name: Create Source Tarball
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         shell: bash
         id: create_tarball
         run: |
@@ -42,31 +40,109 @@ jobs:
           tar -czf .tarball/source-${COMMIT_SHA}.tar.gz --exclude='.git' --exclude='.tarball' .
 
       - name: Upload Source Tarball
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source-code-${{ steps.create_tarball.outputs.commit_sha }}
           path: .tarball/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz
 
+  build-drivers:
+    name: Build Drivers (${{ matrix.platform }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            arch_dir: AMD64
+            cab_name: drivers_x64.cab
+            ddf_name: x64.ddf
+            artifact_name: drivers-x64
+          - platform: ARM64
+            arch_dir: ARM64
+            cab_name: drivers_arm64.cab
+            ddf_name: arm64.ddf
+            artifact_name: drivers-arm64
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+        with:
+          msbuild-architecture: x64
+
+      - name: Cache NuGet Packages
+        id: cache-nuget
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ github.workspace }}\packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/packages.config') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
 
       - name: Restore NuGet Packages
+        if: steps.cache-nuget.outputs.cache-hit != 'true'
         run: |
           nuget restore ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -PackagesDirectory ${{ github.workspace }}\packages
           nuget restore ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -PackagesDirectory ${{ github.workspace }}\packages
 
-      - name: Build
+      - name: Build Drivers
+        shell: bash
+        run: |
+          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=${{ matrix.platform }}
+          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=${{ matrix.platform }}
+
+      - name: Package Driver CAB
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        shell: bash
+        run: |
+          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=${{ matrix.cab_name }}\n.Set DestinationDir=${{ matrix.arch_dir }}\nbuild\\AmtPtpDevice_${{ matrix.arch_dir }}.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.pdb\n' > ${{ matrix.ddf_name }}
+          makecab -f ${{ matrix.ddf_name }}
+
+      - name: Upload Driver Package
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: disk1/${{ matrix.cab_name }}
+
+  build-control-panel:
+    name: Build Control Panel (${{ matrix.publish_profile }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - publish_profile: win-x64
+            output_arch: amd64
+            artifact_name: control-panel-amd64
+          - publish_profile: win-arm64
+            output_arch: arm64
+            artifact_name: control-panel-arm64
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Cache .NET NuGet Packages
+        id: cache-dotnet
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-dotnet-${{ matrix.publish_profile }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-dotnet-${{ matrix.publish_profile }}-
+            ${{ runner.os }}-dotnet-
+
+      - name: Publish Control Panel
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          sed -i 's|</TimeStampServer>|</TimeStampServer><ApiValidator_Enable>false</ApiValidator_Enable>|g' ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj
-          sed -i 's|</TimeStampServer>|</TimeStampServer><ApiValidator_Enable>false</ApiValidator_Enable>|g' ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj
-          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=x64
-          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=x64
-          msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=ARM64
-          msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
           RAW_VERSION="${INPUT_VERSION:-}"
           if [ -z "$RAW_VERSION" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
             RAW_VERSION="${GITHUB_REF#refs/tags/}"
@@ -83,27 +159,70 @@ jobs:
             echo "::error::Invalid version '${APP_VERSION}'. Expected SemVer format such as 2.3.0 or 2.3.0-beta.1." >&2
             exit 1
           fi
+          UPDATE_CHANNEL="${RELEASE_REPOSITORY:-sanwecn/MagicTrackpad2ForWindows}"
+          if [[ ! "$UPDATE_CHANNEL" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid release repository '${UPDATE_CHANNEL}'. Expected 'owner/repo'." >&2
+            exit 1
+          fi
           CORE_VERSION="${APP_VERSION%%[-+]*}"
           IFS='.' read -r V_MAJ V_MIN V_PAT V_REV <<< "$CORE_VERSION"
           NUMERIC_VERSION="${V_MAJ}.${V_MIN:-0}.${V_PAT:-0}.${V_REV:-0}"
-          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-x64 -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}"
-          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=win-arm64 -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}"
+          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=${{ matrix.publish_profile }} -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}" -p:UpdateChannelRepository="${UPDATE_CHANNEL}"
 
-      - name: Package Build Artifacts
+      - name: Stage Control Panel Artifact
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         shell: bash
         run: |
-          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_x64.cab\n.Set DestinationDir=AMD64\nbuild\\AmtPtpDevice_AMD64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\x64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\x64\\Release\\AmtPtpHidFilter.pdb\n' > x64.ddf
-          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=drivers_arm64.cab\n.Set DestinationDir=ARM64\nbuild\\AmtPtpDevice_ARM64.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\ARM64\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\ARM64\\Release\\AmtPtpHidFilter.pdb\n' > arm64.ddf
-          makecab -f x64.ddf && makecab -f arm64.ddf
-          mkdir result
-          cp AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-amd64.exe
-          cp AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-arm64.exe
-          mv disk1/*.cab result/
+          mkdir -p result
+          cp AmtPtpControlPanel.WinUI3/bin/publish/${{ matrix.publish_profile }}/AmtPtpControlPanel.WinUI3.exe result/AmtPtpControlPanel.WinUI3-${{ matrix.output_arch }}.exe
 
-      - name: Upload Build Artifacts
+      - name: Upload Control Panel Artifact
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: result/AmtPtpControlPanel.WinUI3-${{ matrix.output_arch }}.exe
+
+  package-result:
+    name: Package Result Archive
+    needs: [build-drivers, build-control-panel]
+    if: success() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download x64 Driver Package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: drivers-x64
+          path: result
+
+      - name: Download ARM64 Driver Package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: drivers-arm64
+          path: result
+
+      - name: Download amd64 Control Panel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: control-panel-amd64
+          path: result
+
+      - name: Download arm64 Control Panel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: control-panel-arm64
+          path: result
+
+      - name: Verify Result Contents
+        run: |
+          for f in drivers_x64.cab drivers_arm64.cab AmtPtpControlPanel.WinUI3-amd64.exe AmtPtpControlPanel.WinUI3-arm64.exe; do
+            test -f "result/$f"
+          done
+          ls -la result/
+
+      - name: Upload Combined Result Artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: result
           path: result/
+          if-no-files-found: error

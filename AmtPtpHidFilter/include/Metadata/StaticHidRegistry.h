@@ -4,8 +4,8 @@
 #include <hidport.h>
 
 #include <HidCommon.h>
-#include <Metadata/WindowsHID.h>
-#include <Metadata/MagicTrackpad2.h>
+#include <WindowsHidCommon.h>
+#include <MagicTrackpad2Descriptor.h>
 
 typedef UCHAR HID_REPORT_DESCRIPTOR, *PHID_REPORT_DESCRIPTOR;
 

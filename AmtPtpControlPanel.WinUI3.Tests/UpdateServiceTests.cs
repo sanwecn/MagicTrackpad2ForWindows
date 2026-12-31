@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,6 +19,24 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         {
             public bool CheckUpdatesOnStartup { get; set; }
             public string? DismissedUpdateTag { get; set; }
+        }
+
+        private sealed class StubMetadataAssembly : Assembly
+        {
+            private readonly Attribute[] _attributes;
+
+            public StubMetadataAssembly(params Attribute[] attributes)
+            {
+                _attributes = attributes;
+            }
+
+            public override object[] GetCustomAttributes(Type attributeType, bool inherit)
+            {
+                Attribute[] matched = _attributes.Where(a => attributeType.IsInstanceOfType(a)).ToArray();
+                Array typed = Array.CreateInstance(attributeType, matched.Length);
+                Array.Copy(matched, typed, matched.Length);
+                return (object[])typed;
+            }
         }
 
         private sealed class StubHttpMessageHandler : HttpMessageHandler
@@ -46,6 +65,61 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json")
             };
+        }
+
+        [Theory]
+        [InlineData("sanwecn/MagicTrackpad2ForWindows", "sanwecn", "MagicTrackpad2ForWindows")]
+        [InlineData("vitoplantamura/MagicTrackpad2ForWindows", "vitoplantamura", "MagicTrackpad2ForWindows")]
+        [InlineData("my-fork.org/MT2_Win", "my-fork.org", "MT2_Win")]
+        public void UpdateChannel_TryParse_AcceptsValidSlugs(string slug, string expectedOwner, string expectedRepo)
+        {
+            Assert.True(UpdateChannel.TryParse(slug, out UpdateChannel? channel));
+            Assert.NotNull(channel);
+            Assert.Equal(expectedOwner, channel!.Owner);
+            Assert.Equal(expectedRepo, channel.Repository);
+            Assert.Equal($"{expectedOwner}/{expectedRepo}", channel.RepositorySlug);
+            Assert.Equal(
+                $"https://api.github.com/repos/{expectedOwner}/{expectedRepo}/releases/latest",
+                channel.LatestReleaseApiUrl);
+            Assert.Equal(
+                $"https://github.com/{expectedOwner}/{expectedRepo}/releases",
+                channel.ReleasesUrl);
+        }
+
+        [Theory]
+        [InlineData(null)]
+        [InlineData("")]
+        [InlineData("   ")]
+        [InlineData("sanwecn")]
+        [InlineData("sanwecn/")]
+        [InlineData("/MagicTrackpad2ForWindows")]
+        [InlineData("a/b/c")]
+        [InlineData("../MagicTrackpad2ForWindows")]
+        [InlineData("sanwecn/..")]
+        [InlineData("sanwecn/repo?foo=bar")]
+        [InlineData("sanwecn/repo#frag")]
+        [InlineData("sanwecn/repo name")]
+        public void UpdateChannel_TryParse_RejectsInvalidSlugs(string? slug)
+        {
+            Assert.False(UpdateChannel.TryParse(slug, out UpdateChannel? channel));
+            Assert.Null(channel);
+        }
+
+        [Fact]
+        public void GetBuildChannel_ReadsAssemblyMetadataAndFallsBackToForkDefault()
+        {
+            Assembly forkAssembly = new StubMetadataAssembly(
+                new AssemblyMetadataAttribute(UpdateChannel.MetadataKey, "custom-fork/MagicTrackpad2ForWindows"));
+            UpdateChannel resolved = UpdateService.GetBuildChannel(forkAssembly);
+            Assert.Equal("custom-fork/MagicTrackpad2ForWindows", resolved.RepositorySlug);
+
+            Assembly invalidAssembly = new StubMetadataAssembly(
+                new AssemblyMetadataAttribute(UpdateChannel.MetadataKey, "invalid/slug/extra"));
+            Assert.Equal(UpdateChannel.Default, UpdateService.GetBuildChannel(invalidAssembly));
+
+            Assembly emptyAssembly = new StubMetadataAssembly();
+            Assert.Equal(UpdateChannel.Default, UpdateService.GetBuildChannel(emptyAssembly));
+            Assert.Equal("sanwecn/MagicTrackpad2ForWindows", UpdateChannel.Default.RepositorySlug);
         }
 
         [Theory]
@@ -110,65 +184,138 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         }
 
         [Fact]
-        public void TryParseReleaseJson_ParsesValidGitHubReleasePayload()
+        public void TryParseReleaseJson_ParsesValidGitHubReleasePayloadForChannel()
         {
             const string payload = """
                 {
                   "tag_name": "v2.3.1",
-                  "html_url": "https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"
+                  "html_url": "https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"
                 }
                 """;
 
-            Assert.True(UpdateService.TryParseReleaseJson(payload, out ReleaseInfo? release));
+            Assert.True(UpdateService.TryParseReleaseJson(payload, UpdateChannel.Default, out ReleaseInfo? release));
             Assert.NotNull(release);
             Assert.Equal("v2.3.1", release!.TagName);
             Assert.Equal(new SemVer(2, 3, 1), release.Version);
-            Assert.Equal("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1", release.HtmlUrl);
+            Assert.Equal("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1", release.HtmlUrl);
         }
 
         [Theory]
         [InlineData("""{"tag_name":"v2.3.1","html_url":"javascript:alert(1)"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"http://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://evil.example.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/other-owner/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/OtherRepo/releases/tag/v2.3.1"}""")]
-        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/issues/1"}""")]
-        [InlineData("""{"tag_name":"invalid","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"http://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://evil.example.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/sanwecn/OtherRepo/releases/tag/v2.3.1"}""")]
+        [InlineData("""{"tag_name":"v2.3.1","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/issues/1"}""")]
+        [InlineData("""{"tag_name":"invalid","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")]
         [InlineData("""{"tag_name":"v2.3.1"}""")]
         [InlineData("{not valid json")]
-        public void TryParseReleaseJson_RejectsMalformedOrUnsafePayloads(string payload)
+        public void TryParseReleaseJson_RejectsMalformedOrOffChannelPayloads(string payload)
         {
-            Assert.False(UpdateService.TryParseReleaseJson(payload, out ReleaseInfo? release));
+            Assert.False(UpdateService.TryParseReleaseJson(payload, UpdateChannel.Default, out ReleaseInfo? release));
             Assert.Null(release);
         }
 
         [Theory]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/latest")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases")]
-        public void IsSafeReleaseUrl_AcceptsExpectedGitHubRepositoryReleaseLinks(string url)
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/latest")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases")]
+        public void IsSafeReleaseUrl_AcceptsExpectedChannelReleaseLinks(string url)
         {
-            Assert.True(UpdateService.IsSafeReleaseUrl(url));
+            Assert.True(UpdateService.IsSafeReleaseUrl(url, UpdateChannel.Default));
         }
 
         [Theory]
         [InlineData(null)]
         [InlineData("")]
         [InlineData("   ")]
-        [InlineData("http://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://evil.example.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://github.com.evil.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("http://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://evil.example.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com.evil.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
         [InlineData("https://github.com/other/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://github.com/vitoplantamura/OtherRepo/releases/tag/v2.3.1")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows-fork/releases/tag/v2.3.1")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/issues/1")]
-        [InlineData("https://github.com:8443/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://user:pass@github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/../../../other/repo")]
-        [InlineData("https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/%2e%2e/other")]
-        public void IsSafeReleaseUrl_RejectsOffRepositoryAndUnsafeLinks(string? url)
+        [InlineData("https://github.com/sanwecn/OtherRepo/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows-fork/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/issues/1")]
+        [InlineData("https://github.com:8443/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://user:pass@github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/../../../other/repo")]
+        [InlineData("https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/%2e%2e/other")]
+        public void IsSafeReleaseUrl_RejectsOffChannelAndUnsafeLinks(string? url)
         {
-            Assert.False(UpdateService.IsSafeReleaseUrl(url));
+            Assert.False(UpdateService.IsSafeReleaseUrl(url, UpdateChannel.Default));
+        }
+
+        [Fact]
+        public async Task CheckForUpdatesAsync_ForkChannel_QueriesForkEndpointAndRejectsUpstreamLinks()
+        {
+            UpdateChannel forkChannel = new UpdateChannel("sanwecn", "MagicTrackpad2ForWindows");
+            string responsePayload =
+                """{"tag_name":"v2.3.1","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""";
+
+            StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(JsonResponse(HttpStatusCode.OK, responsePayload)));
+
+            using HttpClient client = new HttpClient(handler);
+            UpdateService service = new UpdateService(
+                client,
+                new InMemoryPreferences(),
+                currentVersionOverride: "2.2.0",
+                channel: forkChannel);
+
+            UpdateCheckResult forkResult = await service.CheckForUpdatesAsync(isStartupCheck: false);
+            Assert.Equal(UpdateCheckStatus.UpdateAvailable, forkResult.Status);
+            Assert.Equal(forkChannel, forkResult.Channel);
+            Assert.NotNull(handler.LastRequest);
+            Assert.Equal(
+                "https://api.github.com/repos/sanwecn/MagicTrackpad2ForWindows/releases/latest",
+                handler.LastRequest!.RequestUri!.ToString());
+            Assert.True(service.IsSafeReleaseUrl(forkResult.LatestRelease!.HtmlUrl));
+
+            // A fork build must reject an upstream vitoplantamura release URL rather than
+            // silently presenting upstream releases as updates for the fork build.
+            responsePayload =
+                """{"tag_name":"v2.4.0","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.4.0"}""";
+
+            UpdateCheckResult upstreamLinkResult = await service.CheckForUpdatesAsync(isStartupCheck: false);
+            Assert.Equal(UpdateCheckStatus.ParseError, upstreamLinkResult.Status);
+            Assert.Equal(forkChannel, upstreamLinkResult.Channel);
+            Assert.Null(upstreamLinkResult.LatestRelease);
+            Assert.False(service.IsSafeReleaseUrl(
+                "https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.4.0"));
+        }
+
+        [Fact]
+        public async Task CheckForUpdatesAsync_UpstreamChannel_QueriesUpstreamEndpointAndRejectsForkLinks()
+        {
+            UpdateChannel upstreamChannel = new UpdateChannel("vitoplantamura", "MagicTrackpad2ForWindows");
+            string responsePayload =
+                """{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""";
+
+            StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(JsonResponse(HttpStatusCode.OK, responsePayload)));
+
+            using HttpClient client = new HttpClient(handler);
+            UpdateService service = new UpdateService(
+                client,
+                new InMemoryPreferences(),
+                currentVersionOverride: "2.2.0",
+                channel: upstreamChannel);
+
+            UpdateCheckResult upstreamResult = await service.CheckForUpdatesAsync(isStartupCheck: false);
+            Assert.Equal(UpdateCheckStatus.UpdateAvailable, upstreamResult.Status);
+            Assert.Equal(upstreamChannel, upstreamResult.Channel);
+            Assert.Equal(
+                "https://api.github.com/repos/vitoplantamura/MagicTrackpad2ForWindows/releases/latest",
+                handler.LastRequest!.RequestUri!.ToString());
+
+            // An upstream build must reject fork release URLs.
+            responsePayload =
+                """{"tag_name":"v2.4.0","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.4.0"}""";
+
+            UpdateCheckResult forkLinkResult = await service.CheckForUpdatesAsync(isStartupCheck: false);
+            Assert.Equal(UpdateCheckStatus.ParseError, forkLinkResult.Status);
+            Assert.Null(forkLinkResult.LatestRelease);
         }
 
         [Theory]
@@ -183,7 +330,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
                 Task.FromResult(JsonResponse(
                     HttpStatusCode.OK,
-                    """{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")));
+                    """{"tag_name":"v2.3.1","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")));
 
             using HttpClient client = new HttpClient(handler);
             UpdateService service = new UpdateService(client, new InMemoryPreferences(), currentVersionOverride: malformedCurrentVersion);
@@ -218,7 +365,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
                 Task.FromResult(JsonResponse(
                     HttpStatusCode.OK,
-                    """{"tag_name":"v2.3.1","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")));
+                    """{"tag_name":"v2.3.1","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.3.1"}""")));
 
             using HttpClient client = new HttpClient(handler);
             InMemoryPreferences prefs = new InMemoryPreferences { CheckUpdatesOnStartup = true };
@@ -244,7 +391,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
                 Task.FromResult(JsonResponse(
                     HttpStatusCode.OK,
-                    $$"""{"tag_name":"{{currentTag}}","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/{{currentTag}}"}""")));
+                    $$"""{"tag_name":"{{currentTag}}","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/{{currentTag}}"}""")));
 
             using HttpClient client = new HttpClient(handler);
             InMemoryPreferences prefs = new InMemoryPreferences();
@@ -270,7 +417,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
                 Task.FromResult(JsonResponse(
                     HttpStatusCode.OK,
-                    """{"tag_name":"v2.2","html_url":"https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases/tag/v2.2"}""")));
+                    """{"tag_name":"v2.2","html_url":"https://github.com/sanwecn/MagicTrackpad2ForWindows/releases/tag/v2.2"}""")));
 
             using HttpClient client = new HttpClient(handler);
             UpdateService service = new UpdateService(client, new InMemoryPreferences(), currentVersionOverride: "2.2.0");
@@ -327,6 +474,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "About.AppVersion",
                 "About.DriverVersion",
                 "About.DriverNotInstalled",
+                "About.UpdateChannel",
                 "About.CheckUpdates",
                 "About.CheckOnStartup",
                 "About.Checking",
@@ -343,15 +491,21 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             foreach (XElement lang in languages)
             {
                 string? langId = (string?)lang.Attribute("id");
-                var keys = lang.Elements("String")
-                    .Select(e => (string?)e.Attribute("id"))
-                    .Where(id => !string.IsNullOrEmpty(id))
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var strings = lang.Elements("String")
+                    .Where(e => !string.IsNullOrEmpty((string?)e.Attribute("id")))
+                    .ToDictionary(
+                        e => (string)e.Attribute("id")!,
+                        e => e.Value,
+                        StringComparer.OrdinalIgnoreCase);
 
                 foreach (string key in requiredKeys)
                 {
-                    Assert.True(keys.Contains(key), $"Language '{langId}' is missing key '{key}'.");
+                    Assert.True(strings.ContainsKey(key), $"Language '{langId}' is missing key '{key}'.");
                 }
+
+                string bannerMessage = strings["About.UpdateBannerMessage"];
+                Assert.Contains("{0}", bannerMessage);
+                Assert.Contains("{1}", bannerMessage);
             }
         }
     }
