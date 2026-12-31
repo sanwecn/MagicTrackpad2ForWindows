@@ -2,12 +2,6 @@
 
 EXTERN_C_START
 
-typedef struct _PTP_REPORT_AUX {
-	USHORT      X, Y;
-	UINT32      Id;
-	UCHAR		TipSwitch;
-} PTP_REPORT_AUX, * PPTP_REPORT_AUX;
-
 typedef struct _PTP_SETTINGS {
 	BOOL                        ButtonDisabled;
 	ULONG                       StopPressure;
