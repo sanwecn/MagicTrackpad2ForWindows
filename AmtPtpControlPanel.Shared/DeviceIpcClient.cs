@@ -221,14 +221,18 @@ namespace AmtPtpControlPanel.Shared
     public sealed class DeviceIpcOptions
     {
         public const string DefaultPipeName = "AmtPtpControlPanelUsbUmInterface";
+        public const string DefaultBatteryPipeName = "AmtPtpBatteryUsbUmInterface";
         public const string DefaultBluetoothDevicePath = @"\\.\AmtPtpControlDeviceUm";
+        public const string DefaultBluetoothBatteryDevicePath = @"\\.\AmtPtpBatteryDeviceUm";
 
         public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
         public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromMilliseconds(1000);
         public static readonly TimeSpan DefaultBluetoothTimeout = TimeSpan.FromMilliseconds(1000);
 
         public string PipeName { get; set; } = DefaultPipeName;
+        public string BatteryPipeName { get; set; } = string.Empty;
         public string BluetoothDevicePath { get; set; } = DefaultBluetoothDevicePath;
+        public string BluetoothBatteryDevicePath { get; set; } = string.Empty;
         public TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
         public TimeSpan ReadTimeout { get; set; } = DefaultReadTimeout;
         public TimeSpan BluetoothTimeout { get; set; } = DefaultBluetoothTimeout;
@@ -476,6 +480,7 @@ namespace AmtPtpControlPanel.Shared
         }
 
         private readonly string _pipeName;
+        private readonly string _batteryPipeName;
         private readonly TimeSpan _connectTimeout;
         private readonly TimeSpan _readTimeout;
         private readonly IUsbPipeConnector _connector;
@@ -500,6 +505,18 @@ namespace AmtPtpControlPanel.Shared
             _pipeName = string.IsNullOrEmpty(options.PipeName)
                 ? DeviceIpcOptions.DefaultPipeName
                 : options.PipeName;
+            if (!string.IsNullOrEmpty(options.BatteryPipeName))
+            {
+                _batteryPipeName = options.BatteryPipeName;
+            }
+            else if (string.Equals(_pipeName, DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase))
+            {
+                _batteryPipeName = DeviceIpcOptions.DefaultBatteryPipeName;
+            }
+            else
+            {
+                _batteryPipeName = _pipeName;
+            }
             _connectTimeout = options.ConnectTimeout > TimeSpan.Zero
                 ? options.ConnectTimeout
                 : DeviceIpcOptions.DefaultConnectTimeout;
@@ -511,15 +528,38 @@ namespace AmtPtpControlPanel.Shared
 
         public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendCommandAsync(CmdReloadSettings, cancellationToken);
+            return SendCommandAsync(_pipeName, CmdReloadSettings, cancellationToken);
         }
 
-        public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
+        public async Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendCommandAsync(CmdGetBattery, cancellationToken);
+            // Prefer the dedicated read-only interactive-user battery pipe so standard
+            // users can read battery without elevation or AllowNonAdminAccess. Fall back
+            // to the control pipe for compatibility with older driver versions.
+            UsbPipeResult primary = await SendCommandAsync(_batteryPipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
+            if (primary.Success || string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
+                return primary;
+
+            UsbPipeResult fallback = await SendCommandAsync(_pipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
+            if (fallback.Success)
+                return fallback;
+
+            if (fallback.TimedOut)
+                return fallback;
+            if (primary.TimedOut)
+                return primary;
+            if (fallback.FailureKind == DeviceIpcFailureKind.DeviceError)
+                return fallback;
+
+            return primary;
         }
 
-        public async Task<UsbPipeResult> SendCommandAsync(byte cmd, CancellationToken cancellationToken = default(CancellationToken))
+        public Task<UsbPipeResult> SendCommandAsync(byte cmd, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendCommandAsync(_pipeName, cmd, cancellationToken);
+        }
+
+        private async Task<UsbPipeResult> SendCommandAsync(string pipeName, byte cmd, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -532,7 +572,7 @@ namespace AmtPtpControlPanel.Shared
                 using (CancellationTokenSource connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
                 {
                     connectCts.CancelAfter(_connectTimeout);
-                    Task<Stream> connectTask = _connector.ConnectAsync(_pipeName, _connectTimeout, connectCts.Token);
+                    Task<Stream> connectTask = _connector.ConnectAsync(pipeName, _connectTimeout, connectCts.Token);
                     pipe = await BoundedTaskHelper.AwaitBoundedAsync(
                         connectTask,
                         connectCts.Token,
@@ -1004,10 +1044,16 @@ namespace AmtPtpControlPanel.Shared
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
+                uint desiredAccess =
+                    controlCode == IOCTL_GET_BATTERY &&
+                    string.Equals(devicePath, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? GENERIC_READ
+                        : (GENERIC_READ | GENERIC_WRITE);
+
                 int openError;
                 SafeFileHandle hDevice = _nativeApi.CreateFile(
                     devicePath,
-                    GENERIC_READ | GENERIC_WRITE,
+                    desiredAccess,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     IntPtr.Zero,
                     OPEN_EXISTING,
@@ -1105,6 +1151,7 @@ namespace AmtPtpControlPanel.Shared
         }
 
         private readonly string _devicePath;
+        private readonly string _batteryDevicePath;
         private readonly TimeSpan _timeout;
         private readonly IBluetoothIoctlExecutor _executor;
 
@@ -1128,6 +1175,18 @@ namespace AmtPtpControlPanel.Shared
             _devicePath = string.IsNullOrEmpty(options.BluetoothDevicePath)
                 ? DeviceIpcOptions.DefaultBluetoothDevicePath
                 : options.BluetoothDevicePath;
+            if (!string.IsNullOrEmpty(options.BluetoothBatteryDevicePath))
+            {
+                _batteryDevicePath = options.BluetoothBatteryDevicePath;
+            }
+            else if (string.Equals(_devicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _batteryDevicePath = DeviceIpcOptions.DefaultBluetoothBatteryDevicePath;
+            }
+            else
+            {
+                _batteryDevicePath = _devicePath;
+            }
             _timeout = options.BluetoothTimeout > TimeSpan.Zero
                 ? options.BluetoothTimeout
                 : DeviceIpcOptions.DefaultBluetoothTimeout;
@@ -1169,15 +1228,41 @@ namespace AmtPtpControlPanel.Shared
 
         public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendIoctlAsync(IOCTL_RELOAD_SETTINGS, false, cancellationToken);
+            return SendIoctlAsync(_devicePath, IOCTL_RELOAD_SETTINGS, false, cancellationToken);
         }
 
-        public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
+        public async Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendIoctlAsync(IOCTL_GET_BATTERY, true, cancellationToken);
+            // Prefer the read-only interactive-user battery device so standard users can
+            // query Bluetooth battery without elevation; fall back to the admin control
+            // device for compatibility with older driver versions.
+            IoctlResult primary = await SendIoctlAsync(_batteryDevicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
+            if (primary.Success ||
+                primary.TimedOut ||
+                string.Equals(_batteryDevicePath, _devicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return primary;
+            }
+
+            IoctlResult fallback = await SendIoctlAsync(_devicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
+            if (fallback.Success)
+                return fallback;
+
+            if (primary.OpenFailed &&
+                (primary.Win32Error == IoctlResult.ErrorFileNotFound || primary.Win32Error == IoctlResult.ErrorPathNotFound))
+            {
+                return fallback;
+            }
+
+            return primary;
         }
 
-        public async Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
+        public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendIoctlAsync(_devicePath, code, expectData, cancellationToken);
+        }
+
+        private async Task<IoctlResult> SendIoctlAsync(string devicePath, uint code, bool expectData, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -1187,7 +1272,7 @@ namespace AmtPtpControlPanel.Shared
 
                 try
                 {
-                    Task<IoctlResult> ioctlTask = _executor.ExecuteAsync(_devicePath, code, expectData, deadlineCts.Token);
+                    Task<IoctlResult> ioctlTask = _executor.ExecuteAsync(devicePath, code, expectData, deadlineCts.Token);
                     IoctlResult result = await BoundedTaskHelper.AwaitBoundedAsync(ioctlTask, deadlineCts.Token).ConfigureAwait(false);
 
                     if (!result.Success &&

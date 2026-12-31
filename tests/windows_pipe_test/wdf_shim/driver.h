@@ -140,6 +140,8 @@ typedef struct _DEVICE_CONTEXT {
     PTP_SETTINGS  Settings;
     HANDLE        ControlPanelPipeThread;
     HANDLE        ControlPanelPipeHandle;
+    HANDLE        BatteryPipeThread;
+    HANDLE        BatteryPipeHandle;
     HANDLE        ControlPanelStopEvent;
     volatile LONG ControlPanelPipeRunning;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
