@@ -10,6 +10,15 @@ using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public sealed class DriverSettingsSnapshot
+    {
+        public bool UsbParametersKeyPresent { get; init; }
+        public bool BluetoothParametersKeyPresent { get; init; }
+        public Dictionary<string, int?> UsbValues { get; init; } = new Dictionary<string, int?>();
+        public Dictionary<string, int?> BluetoothValues { get; init; } = new Dictionary<string, int?>();
+        public TrackpadSettings Effective { get; init; } = new TrackpadSettings();
+    }
+
     public sealed class TrackpadSettings
     {
         // These defaults are only used when a value is missing from the registry, so they
@@ -602,6 +611,43 @@ namespace AmtPtpControlPanel.WinUI3
                 || (click == 0x000017 && release == 0x000014)
                 || (click == 0x08081E && release == 0x020218)
                 || (click == 0x00001E && release == 0x000018);
+        }
+
+        /// <summary>
+        /// Reads only the known Magic Trackpad 2 driver parameters from both USB and Bluetooth
+        /// registry keys for diagnostic export, excluding any unrelated registry data.
+        /// </summary>
+        public static DriverSettingsSnapshot LoadDiagnosticSnapshot()
+        {
+            if (!OperatingSystem.IsWindows())
+                return new DriverSettingsSnapshot();
+
+            return LoadDiagnosticSnapshot(WindowsSettingsRegistry.LocalMachine);
+        }
+
+        internal static DriverSettingsSnapshot LoadDiagnosticSnapshot(ISettingsRegistry registry)
+        {
+            var usbValues = new Dictionary<string, int?>();
+            var btValues = new Dictionary<string, int?>();
+            var errors = new List<string>();
+            using var usb = TryOpenSubKey(registry, UmdfParametersPath, false, "USB", errors);
+            using var bt = TryOpenSubKey(registry, FilterParametersPath, false, "Bluetooth", errors);
+            foreach (string name in ValueNames)
+            {
+                var usbRead = TryGetInt32(usb, name, "USB", errors);
+                var btRead = TryGetInt32(bt, name, "Bluetooth", errors);
+                usbValues[name] = usbRead.Status == RegistryReadStatus.Success ? usbRead.Value : null;
+                btValues[name] = btRead.Status == RegistryReadStatus.Success ? btRead.Value : null;
+            }
+
+            return new DriverSettingsSnapshot
+            {
+                UsbParametersKeyPresent = usb != null,
+                BluetoothParametersKeyPresent = bt != null,
+                UsbValues = usbValues,
+                BluetoothValues = btValues,
+                Effective = ReadValues(name => usbValues[name], name => btValues[name])
+            };
         }
 
         /// <summary>

@@ -169,7 +169,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         private static int _passed;
         private static int _failed;
 
-        private static int Main()
+        private static async Task<int> Main()
         {
             Run("Load_ReadsUsbFallsBackToBtAndDefaults", Load_ReadsUsbFallsBackToBtAndDefaults);
             Run("Load_ReportsConflictingUsbAndBluetoothValues", Load_ReportsConflictingUsbAndBluetoothValues);
@@ -198,8 +198,9 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Console.WriteLine($"Total: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
 
             Console.WriteLine();
+            int diagnosticsExitCode = await DiagnosticsTests.RunAllAsync();
             int touchpadExitCode = TouchpadReaderTests.RunAll();
-            return (_failed == 0 && touchpadExitCode == 0) ? 0 : 1;
+            return (_failed == 0 && diagnosticsExitCode == 0 && touchpadExitCode == 0) ? 0 : 1;
         }
 
         private static void Save_PreservesUnsupportedValues()
