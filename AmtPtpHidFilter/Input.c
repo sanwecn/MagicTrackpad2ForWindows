@@ -526,6 +526,7 @@ PtpFilterInputParseMT2Report(
 	const TRACKPAD_REPORT_TYPE5* mt_report;
 	UINT32 timestamp;
 	LONG settingsGeneration;
+	BOOLEAN isSurfaceReportOn;
 	BOOLEAN syntheticDownInFlight = FALSE;
 	
 	driver = WdfGetDriver();
@@ -590,7 +591,8 @@ PtpFilterInputParseMT2Report(
 
 	// Report required content
 	// Touch
-	if (DeviceContext->IsSurfaceReportOn) {
+	isSurfaceReportOn = DeviceContext->IsSurfaceReportOn;
+	if (isSurfaceReportOn) {
 		SIZE_T raw_n;
 		AMT_MT2_AXIS_BOUNDS bounds;
 		AMT_MT2_DECODER_SETTINGS settings;
@@ -633,7 +635,7 @@ PtpFilterInputParseMT2Report(
 	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 
 	// Run shared three-finger drag state machine (dispatch-safe, no allocations).
-	if (DeviceContext->IsSurfaceReportOn) {
+	if (isSurfaceReportOn) {
 		TFD_CONFIG tfdConfig;
 		TFD_INPUT_FRAME tfdInput;
 		TFD_ACTION tfdAction;

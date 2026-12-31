@@ -65,6 +65,8 @@ static struct _MOCK_OBJECT g_DummyQueue;
 
 static WDFREQUEST g_NextHidReadRequest = NULL;
 static int g_CompletedCount = 0;
+static ULONGLONG g_MockNowMs = 100ULL;
+static int g_TimerStopCount = 0;
 
 PVOID MockGetContext(WDFOBJECT obj)
 {
@@ -165,6 +167,7 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 {
 	UNREFERENCED_PARAMETER(timer);
 	UNREFERENCED_PARAMETER(wait);
+	g_TimerStopCount++;
 	return TRUE;
 }
 
@@ -306,8 +309,8 @@ VOID WdfRequestCompleteWithInformation(WDFREQUEST req, NTSTATUS status, SIZE_T i
 
 NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST r, WDFQUEUE q)
 {
-	UNREFERENCED_PARAMETER(r);
 	UNREFERENCED_PARAMETER(q);
+	g_NextHidReadRequest = r;
 	return STATUS_SUCCESS;
 }
 
@@ -393,7 +396,7 @@ LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq)
 	return v;
 }
 
-ULONGLONG KeQueryInterruptTime(VOID) { return 10000ULL; }
+ULONGLONG KeQueryInterruptTime(VOID) { return g_MockNowMs * 10000ULL; }
 
 NTSTATUS WdfIoTargetCreate(WDFDEVICE d, PWDF_OBJECT_ATTRIBUTES a, WDFIOTARGET *t)
 {
@@ -532,6 +535,9 @@ static VOID SetupBluetoothDevice(VOID)
 
 	memset(&g_DriverObj, 0, sizeof(g_DriverObj));
 	memset(&g_DriverCtx, 0, sizeof(g_DriverCtx));
+	g_NextHidReadRequest = NULL;
+	g_MockNowMs = 100ULL;
+	g_TimerStopCount = 0;
 	g_DriverObj.context = &g_DriverCtx;
 	g_DriverCtx.HapticLock = &g_DummyLock;
 	g_DriverCtx.StopPressure = 0xffffffffu;
@@ -737,16 +743,224 @@ static VOID TestSettingsReloadResetsPointerLock(VOID)
 	CHECK_EQ_U32(g_DeviceCtx.InputSettingsGeneration, g_DriverCtx.SettingsPublishedSequence, "InputSettingsGeneration synced");
 }
 
+static VOID TestHidFeaturePacketValidation(VOID)
+{
+	SetupBluetoothDevice();
+
+	// 1. PtpFilterGetHidFeatures: NULL reportBuffer -> STATUS_INVALID_PARAMETER, info == 0
+	{
+		HID_XFER_PACKET pkt;
+		memset(&pkt, 0, sizeof(pkt));
+		pkt.reportId = REPORTID_DEVICE_CAPS;
+		pkt.reportBuffer = NULL;
+		pkt.reportBufferLen = sizeof(PTP_DEVICE_CAPS_FEATURE_REPORT);
+
+		struct _MOCK_OBJECT req;
+		memset(&req, 0, sizeof(req));
+		req.irp.UserBuffer = &pkt;
+		req.params.Parameters.DeviceIoControl.OutputBufferLength = sizeof(HID_XFER_PACKET);
+
+		NTSTATUS status = PtpFilterGetHidFeatures(&g_DeviceObj, &req);
+		CHECK_EQ_U32(status, STATUS_INVALID_PARAMETER, "GetHidFeatures NULL reportBuffer");
+		CHECK_EQ_U32(req.info, 0, "GetHidFeatures NULL reportBuffer info == 0");
+	}
+
+	// 2. PtpFilterSetHidFeatures: NULL reportBuffer -> STATUS_INVALID_PARAMETER, info == 0
+	{
+		HID_XFER_PACKET pkt;
+		memset(&pkt, 0, sizeof(pkt));
+		pkt.reportId = REPORTID_FUNCSWITCH;
+		pkt.reportBuffer = NULL;
+		pkt.reportBufferLen = sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT);
+
+		struct _MOCK_OBJECT req;
+		memset(&req, 0, sizeof(req));
+		req.irp.UserBuffer = &pkt;
+		req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+
+		NTSTATUS status = PtpFilterSetHidFeatures(&g_DeviceObj, &req);
+		CHECK_EQ_U32(status, STATUS_INVALID_PARAMETER, "SetHidFeatures NULL reportBuffer");
+		CHECK_EQ_U32(req.info, 0, "SetHidFeatures NULL reportBuffer info == 0");
+		CHECK_EQ_U32(g_DeviceCtx.IsButtonReportOn, TRUE, "NULL reportBuffer keeps IsButtonReportOn");
+		CHECK_EQ_U32(g_DeviceCtx.IsSurfaceReportOn, TRUE, "NULL reportBuffer keeps IsSurfaceReportOn");
+	}
+
+	// 3. PtpFilterSetHidFeatures: short REPORTID_REPORTMODE -> STATUS_INVALID_BUFFER_SIZE, info == 0
+	{
+		PTP_DEVICE_INPUT_MODE_REPORT modeRep;
+		memset(&modeRep, 0, sizeof(modeRep));
+		modeRep.ReportID = REPORTID_REPORTMODE;
+		modeRep.Mode = PTP_COLLECTION_WINDOWS;
+
+		HID_XFER_PACKET pkt;
+		memset(&pkt, 0, sizeof(pkt));
+		pkt.reportId = REPORTID_REPORTMODE;
+		pkt.reportBuffer = (PUCHAR)&modeRep;
+		pkt.reportBufferLen = sizeof(PTP_DEVICE_INPUT_MODE_REPORT) - 1;
+
+		struct _MOCK_OBJECT req;
+		memset(&req, 0, sizeof(req));
+		req.irp.UserBuffer = &pkt;
+		req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+
+		NTSTATUS status = PtpFilterSetHidFeatures(&g_DeviceObj, &req);
+		CHECK_EQ_U32(status, STATUS_INVALID_BUFFER_SIZE, "SetHidFeatures short REPORTMODE");
+		CHECK_EQ_U32(req.info, 0, "SetHidFeatures short REPORTMODE info == 0");
+	}
+}
+
+static VOID StartActiveBtThreeFingerDrag(VOID)
+{
+	PTP_REPORT rep;
+
+	// Enable three-finger drag
+	g_DriverCtx.ThreeFingerDrag = TRUE;
+	g_DriverCtx.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+	// Frame 1: 3 fingers land -> TFD_STATE_ARMED
+	g_MockNowMs = 100ULL;
+	TRACKPAD_FINGER_TYPE5 f1[3] = {
+		MakeFinger(-2678, 1479, 1, 4, 80), // (1000, 1000)
+		MakeFinger(-2478, 1479, 2, 4, 80), // (1200, 1000)
+		MakeFinger(-2278, 1479, 3, 4, 80), // (1400, 1000)
+	};
+	CHECK(FeedBtMt2Frame(0x100, 0, f1, 3, &rep), "TFD frame1 armed");
+	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "TFD entered ARMED");
+
+	// Frame 2: 3 fingers move > deadzone (100 units) -> TFD_STATE_DRAGGING with synthetic button-down
+	g_MockNowMs = 110ULL;
+	TRACKPAD_FINGER_TYPE5 f2[3] = {
+		MakeFinger(-2578, 1479, 1, 4, 80), // (1100, 1000)
+		MakeFinger(-2378, 1479, 2, 4, 80), // (1300, 1000)
+		MakeFinger(-2178, 1479, 3, 4, 80), // (1500, 1000)
+	};
+	CHECK(FeedBtMt2Frame(0x110, 0, f2, 3, &rep), "TFD frame2 dragging");
+	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "TFD entered DRAGGING");
+	CHECK_EQ_U32(rep.IsButtonClicked, 1, "TFD active drag sets synthetic IsButtonClicked == 1");
+	CHECK_EQ_U32(rep.ContactCount, 1, "TFD active drag synthesizes 1-finger contact");
+}
+
+static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
+{
+	// Subtest A: HidReadQueue has a queued read request when surface turns off ->
+	// release is delivered immediately, and after surface turns back on a 1-finger
+	// frame passes through cleanly with IsButtonClicked == 0.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+
+		PTP_REPORT releaseRep;
+		struct _MOCK_OBJECT releaseReq;
+		memset(&releaseReq, 0, sizeof(releaseReq));
+		memset(&releaseRep, 0xCC, sizeof(releaseRep));
+		releaseReq.buffer = &releaseRep;
+		releaseReq.bufferSize = sizeof(releaseRep);
+		g_NextHidReadRequest = &releaseReq;
+
+		int stopsBefore = g_TimerStopCount;
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest A: Surface OFF");
+		CHECK(g_TimerStopCount > stopsBefore, "Subtest A: WdfTimerStop called on surface off");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest A: pending release immediately delivered");
+		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest A: queued read completed with button-up");
+		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest A: delivered release has IsButtonClicked == 0");
+		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest A: delivered release has ContactCount == 0");
+
+		// Re-enable surface and send a 1-finger frame
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest A: Surface ON");
+		g_MockNowMs = 500ULL;
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest A: 1-finger frame after surface ON");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD stays IDLE");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest A: 1-finger frame has IsButtonClicked == 0 (no stale drag)");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest A: 1-finger frame ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Subtest A: 1-finger frame X passthrough");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1600, "Subtest A: 1-finger frame Y passthrough");
+	}
+
+	// Subtest B: HidReadQueue is empty when surface turns off -> release is queued,
+	// flushed by the next upstream HID read (PtpFilterInputProcessRequest), and a
+	// subsequent 1-finger frame after surface-on passes through cleanly.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+		g_NextHidReadRequest = NULL;
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest B: Surface OFF with empty queue");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Subtest B: release queued while queue empty");
+
+		// Next upstream HID read flushes the queued synthetic button-up
+		PTP_REPORT releaseRep;
+		struct _MOCK_OBJECT releaseReq;
+		memset(&releaseReq, 0, sizeof(releaseReq));
+		memset(&releaseRep, 0xCC, sizeof(releaseRep));
+		releaseReq.buffer = &releaseRep;
+		releaseReq.bufferSize = sizeof(releaseRep);
+		PtpFilterInputProcessRequest(&g_DeviceObj, &releaseReq);
+
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest B: pending release flushed on next HID read");
+		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest B: next HID read completed with button-up");
+		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest B: flushed release IsButtonClicked == 0");
+		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest B: flushed release ContactCount == 0");
+
+		// Re-enable surface and send a 1-finger frame
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest B: Surface ON");
+		g_MockNowMs = 500ULL;
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest B: 1-finger frame after surface ON");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD stays IDLE");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest B: 1-finger frame IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest B: 1-finger frame ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Subtest B: 1-finger frame X passthrough");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1600, "Subtest B: 1-finger frame Y passthrough");
+	}
+
+	// Subtest C: HidReadQueue is empty at surface-off, surface turns back ON before
+	// any read arrives, then a 1-finger hardware frame arrives -> PtpFilterInputParseMT2Report
+	// delivers the queued synthetic button-up first, and the next 1-finger frame passes through.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+		g_NextHidReadRequest = NULL;
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest C: Surface OFF");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest C: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Subtest C: release queued");
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest C: Surface ON");
+
+		g_MockNowMs = 500ULL;
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest C: first frame delivers queued release");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest C: pending release cleared");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest C: queued release IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Subtest C: queued release ContactCount == 0");
+
+		g_MockNowMs = 510ULL;
+		CHECK(FeedBtMt2Frame(0x510, 0, oneFinger, 1, &rep), "Subtest C: subsequent 1-finger frame passes through");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest C: 1-finger frame IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest C: 1-finger frame ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Subtest C: 1-finger frame X passthrough");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1600, "Subtest C: 1-finger frame Y passthrough");
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
 	TestSettingsReloadResetsPointerLock();
+	TestHidFeaturePacketValidation();
+	TestSurfaceOffResetsActiveThreeFingerDrag();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);
 		return 1;
 	}
 
-	printf("PASSED: %d checks across Bluetooth Hid.c/Input.c selective reporting and settings reload parity.\n", g_Checks);
+	printf("PASSED: %d checks across Bluetooth Hid.c/Input.c selective reporting, TFD reset, and settings reload parity.\n", g_Checks);
 	return 0;
 }
