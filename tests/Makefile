@@ -18,9 +18,12 @@ POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 RELOAD_TARGET := haptic_reload_test
 RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 
+BT_PARITY_TARGET := bt_parity_test
+BT_PARITY_OBJS   := hid_pool_device.o hid_pool_input.o bt_parity_hid.o bt_parity_test.o
+
 .PHONY: all test clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(BT_PARITY_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -76,10 +79,23 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+bt_parity_hid.o: ../AmtPtpHidFilter/Hid.c ../AmtPtpHidFilter/include/Device.h \
+	../AmtPtpHidFilter/include/HidMiniport.h $(POOL_SHIMS) wdf_shims/Hid.tmh
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-incompatible-pointer-types -Wno-unused-but-set-variable $(POOL_INC) -c ../AmtPtpHidFilter/Hid.c -o $@
+
+bt_parity_test.o: bt_parity_test.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/Device.h ../AmtPtpHidFilter/include/HidMiniport.h \
+	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c bt_parity_test.c -o $@
+
+$(BT_PARITY_TARGET): $(BT_PARITY_OBJS)
+	$(CC) $(CFLAGS) $(BT_PARITY_OBJS) -o $@
+
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(BT_PARITY_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
+	./$(BT_PARITY_TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(BT_PARITY_OBJS) $(BT_PARITY_TARGET) $(BT_PARITY_TARGET).exe *.obj

@@ -147,9 +147,12 @@ PtpFilterCreateDevice(
         goto exit;
     }
 	
-	// Initialize pointer lock vars
+	// Initialize selective reporting defaults and pointer lock vars
+	deviceContext->IsSurfaceReportOn = TRUE;
+	deviceContext->IsButtonReportOn = TRUE;
 	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+	deviceContext->InputSettingsGeneration = 0;
 
 	// Initialize three-finger drag state machine, lock, and release timer
 	TfdInit(&deviceContext->ThreeFingerDragState);

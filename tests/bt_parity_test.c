@@ -1,0 +1,752 @@
+// bt_parity_test.c: Host-side tests exercising the real AmtPtpHidFilter
+// (Device.c, Hid.c, Input.c) under wdf_shims to verify Bluetooth parity with USB:
+//   - Default IsButtonReportOn/IsSurfaceReportOn = TRUE on device creation
+//   - REPORTID_FUNCSWITCH storage and buffer-size validation in PtpFilterSetHidFeatures
+//   - Selective button/surface reporting gating in PtpFilterInputParseMT2Report
+//   - Settings-generation pointer-lock reset in PtpFilterInputParseMT2Report (BUG-4)
+//   - End-to-end BUG-2 (upper X/Y clamp) and BUG-3a (3rd-finger lock protection) via BT Input.c
+
+#include <Driver.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ============================================================================
+// Minimal mock KMDF runtime for single-threaded Hid.c + Input.c + Device.c
+// ============================================================================
+
+struct _MOCK_OBJECT {
+	int kind;
+	PVOID context;
+	PVOID parent;
+	PVOID buffer;
+	SIZE_T bufferSize;
+	SIZE_T info;
+	NTSTATUS status;
+	IRP irp;
+	WDF_REQUEST_PARAMETERS params;
+	BOOLEAN completed;
+	BOOLEAN requeued;
+};
+
+static int g_Checks = 0;
+static int g_Failures = 0;
+
+#define CHECK(cond, ...) \
+	do { \
+		g_Checks++; \
+		if (!(cond)) { \
+			g_Failures++; \
+			fprintf(stderr, "FAIL [%s:%d]: ", __FILE__, __LINE__); \
+			fprintf(stderr, __VA_ARGS__); \
+			fprintf(stderr, "\n"); \
+		} \
+	} while (0)
+
+#define CHECK_EQ_U32(actual, expected, label) \
+	CHECK((UINT32)(actual) == (UINT32)(expected), \
+		"%s: actual=%u (0x%x), expected=%u (0x%x)", \
+		(label), (unsigned)(actual), (unsigned)(actual), \
+		(unsigned)(expected), (unsigned)(expected))
+
+const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, NULL };
+
+static struct _MOCK_OBJECT g_DriverObj;
+static DRIVER_CONTEXT g_DriverCtx;
+static struct _MOCK_OBJECT g_DeviceObj;
+static DEVICE_CONTEXT g_DeviceCtx;
+static DEVICE_OBJECT g_WdmDevObj;
+static struct _MOCK_OBJECT g_DummyLock;
+static struct _MOCK_OBJECT g_DummyTimer;
+static struct _MOCK_OBJECT g_DummyWorkItem;
+static struct _MOCK_OBJECT g_DummyLookaside;
+static struct _MOCK_OBJECT g_DummyQueue;
+
+static WDFREQUEST g_NextHidReadRequest = NULL;
+static int g_CompletedCount = 0;
+
+PVOID MockGetContext(WDFOBJECT obj)
+{
+	return obj ? obj->context : NULL;
+}
+
+WDFDRIVER WdfGetDriver(VOID) { return &g_DriverObj; }
+WDFDRIVER WdfDeviceGetDriver(WDFDEVICE dev) { UNREFERENCED_PARAMETER(dev); return &g_DriverObj; }
+WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); return &g_DeviceObj; }
+WDFDEVICE WdfTimerGetParentObject(WDFTIMER t) { UNREFERENCED_PARAMETER(t); return &g_DeviceObj; }
+WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE q) { UNREFERENCED_PARAMETER(q); return &g_DeviceObj; }
+WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT f) { UNREFERENCED_PARAMETER(f); return &g_DeviceObj; }
+
+VOID WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT init, WDF_PNPPOWER_EVENT_CALLBACKS *cb)
+{
+	UNREFERENCED_PARAMETER(init);
+	UNREFERENCED_PARAMETER(cb);
+}
+
+NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *init, PWDF_OBJECT_ATTRIBUTES attrs, WDFDEVICE *dev)
+{
+	UNREFERENCED_PARAMETER(init);
+	UNREFERENCED_PARAMETER(attrs);
+	memset(&g_DeviceObj, 0, sizeof(g_DeviceObj));
+	memset(&g_DeviceCtx, 0, sizeof(g_DeviceCtx));
+	g_DeviceObj.context = &g_DeviceCtx;
+	*dev = &g_DeviceObj;
+	return STATUS_SUCCESS;
+}
+
+PDEVICE_OBJECT WdfDeviceWdmGetDeviceObject(WDFDEVICE dev)
+{
+	UNREFERENCED_PARAMETER(dev);
+	return &g_WdmDevObj;
+}
+
+NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE dev, const int *guid, PVOID ref)
+{
+	UNREFERENCED_PARAMETER(dev);
+	UNREFERENCED_PARAMETER(guid);
+	UNREFERENCED_PARAMETER(ref);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfLookasideListCreate(PWDF_OBJECT_ATTRIBUTES attrs, SIZE_T bufSize, ULONG poolType, PWDF_OBJECT_ATTRIBUTES memAttrs, ULONG poolTag, WDFLOOKASIDE *list)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	UNREFERENCED_PARAMETER(bufSize);
+	UNREFERENCED_PARAMETER(poolType);
+	UNREFERENCED_PARAMETER(memAttrs);
+	UNREFERENCED_PARAMETER(poolTag);
+	*list = &g_DummyLookaside;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfSpinLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFSPINLOCK *lock)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	*lock = &g_DummyLock;
+	return STATUS_SUCCESS;
+}
+
+VOID WdfSpinLockAcquire(WDFSPINLOCK lock) { UNREFERENCED_PARAMETER(lock); }
+VOID WdfSpinLockRelease(WDFSPINLOCK lock) { UNREFERENCED_PARAMETER(lock); }
+
+NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	*lock = &g_DummyLock;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
+{
+	UNREFERENCED_PARAMETER(lock);
+	UNREFERENCED_PARAMETER(timeout);
+	return STATUS_SUCCESS;
+}
+
+VOID WdfWaitLockRelease(WDFWAITLOCK lock) { UNREFERENCED_PARAMETER(lock); }
+
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer)
+{
+	UNREFERENCED_PARAMETER(cfg);
+	UNREFERENCED_PARAMETER(attrs);
+	*timer = &g_DummyTimer;
+	return STATUS_SUCCESS;
+}
+
+BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
+{
+	UNREFERENCED_PARAMETER(timer);
+	UNREFERENCED_PARAMETER(dueTime);
+	return TRUE;
+}
+
+BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
+{
+	UNREFERENCED_PARAMETER(timer);
+	UNREFERENCED_PARAMETER(wait);
+	return TRUE;
+}
+
+NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFWORKITEM *wi)
+{
+	UNREFERENCED_PARAMETER(cfg);
+	UNREFERENCED_PARAMETER(attrs);
+	*wi = &g_DummyWorkItem;
+	return STATUS_SUCCESS;
+}
+
+VOID WdfWorkItemEnqueue(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
+VOID WdfWorkItemFlush(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
+
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { if (r) memset(r, 0, sizeof(*r)); }
+VOID ExReInitializeRundownProtection(PEX_RUNDOWN_REF r) { if (r) memset(r, 0, sizeof(*r)); }
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r) { UNREFERENCED_PARAMETER(r); return TRUE; }
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF r) { UNREFERENCED_PARAMETER(r); }
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF r) { UNREFERENCED_PARAMETER(r); }
+
+NTSTATUS WdfIoQueueCreate(WDFDEVICE dev, PWDF_IO_QUEUE_CONFIG cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFQUEUE *q)
+{
+	UNREFERENCED_PARAMETER(dev);
+	UNREFERENCED_PARAMETER(cfg);
+	UNREFERENCED_PARAMETER(attrs);
+	*q = &g_DummyQueue;
+	return STATUS_SUCCESS;
+}
+
+VOID WdfIoQueueGetState(WDFQUEUE q, ULONG *queueReqs, ULONG *driverReqs)
+{
+	UNREFERENCED_PARAMETER(q);
+	if (queueReqs) *queueReqs = 0;
+	if (driverReqs) *driverReqs = 0;
+}
+
+NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST *req)
+{
+	UNREFERENCED_PARAMETER(q);
+	if (g_NextHidReadRequest == NULL) {
+		return STATUS_NO_MORE_ENTRIES;
+	}
+	*req = g_NextHidReadRequest;
+	g_NextHidReadRequest = NULL;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFREQUEST *req)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	UNREFERENCED_PARAMETER(target);
+	UNREFERENCED_PARAMETER(req);
+	return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS WdfRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params)
+{
+	UNREFERENCED_PARAMETER(req);
+	UNREFERENCED_PARAMETER(params);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfMemoryCreate(PWDF_OBJECT_ATTRIBUTES attrs, ULONG poolType, ULONG poolTag, SIZE_T size, WDFMEMORY *mem, PVOID *buf)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	UNREFERENCED_PARAMETER(poolType);
+	UNREFERENCED_PARAMETER(poolTag);
+	UNREFERENCED_PARAMETER(size);
+	UNREFERENCED_PARAMETER(mem);
+	UNREFERENCED_PARAMETER(buf);
+	return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS WdfMemoryCreatePreallocated(PWDF_OBJECT_ATTRIBUTES attrs, PVOID buf, SIZE_T size, WDFMEMORY *mem)
+{
+	UNREFERENCED_PARAMETER(attrs);
+	UNREFERENCED_PARAMETER(buf);
+	UNREFERENCED_PARAMETER(size);
+	UNREFERENCED_PARAMETER(mem);
+	return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS WdfMemoryCreateFromLookaside(WDFLOOKASIDE l, WDFMEMORY *mem)
+{
+	UNREFERENCED_PARAMETER(l);
+	UNREFERENCED_PARAMETER(mem);
+	return STATUS_NOT_SUPPORTED;
+}
+
+NTSTATUS WdfIoTargetFormatRequestForInternalIoctl(WDFIOTARGET t, WDFREQUEST r, ULONG ioctl, WDFMEMORY inBuf, PVOID inOff, WDFMEMORY outBuf, PVOID outOff)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(ioctl);
+	UNREFERENCED_PARAMETER(inBuf);
+	UNREFERENCED_PARAMETER(inOff);
+	UNREFERENCED_PARAMETER(outBuf);
+	UNREFERENCED_PARAMETER(outOff);
+	return STATUS_SUCCESS;
+}
+
+VOID WdfRequestSetCompletionRoutine(WDFREQUEST r, PFN_WDF_REQUEST_COMPLETION_ROUTINE cb, WDFCONTEXT ctx)
+{
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(cb);
+	UNREFERENCED_PARAMETER(ctx);
+}
+
+BOOLEAN WdfRequestSend(WDFREQUEST r, WDFIOTARGET t, PWDF_REQUEST_SEND_OPTIONS opts)
+{
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(opts);
+	return FALSE;
+}
+
+NTSTATUS WdfRequestGetStatus(WDFREQUEST req) { return req ? req->status : STATUS_UNSUCCESSFUL; }
+SIZE_T WdfRequestGetInformation(WDFREQUEST req) { return req ? req->info : 0; }
+VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info) { if (req) req->info = info; }
+
+VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
+{
+	if (req) {
+		req->status = status;
+		req->completed = TRUE;
+	}
+	g_CompletedCount++;
+}
+
+VOID WdfRequestCompleteWithInformation(WDFREQUEST req, NTSTATUS status, SIZE_T info)
+{
+	if (req) {
+		req->info = info;
+		req->status = status;
+		req->completed = TRUE;
+	}
+	g_CompletedCount++;
+}
+
+NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST r, WDFQUEUE q)
+{
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(q);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRequeue(WDFREQUEST r)
+{
+	if (r) r->requeued = TRUE;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
+{
+	if (!req) return STATUS_INVALID_PARAMETER;
+	*mem = req;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST req, SIZE_T minLen, PVOID *buf, SIZE_T *len)
+{
+	if (!req || req->bufferSize < minLen) return STATUS_BUFFER_TOO_SMALL;
+	*buf = req->buffer;
+	if (len) *len = req->bufferSize;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST req, SIZE_T minLen, PVOID *buf, SIZE_T *len)
+{
+	if (!req || req->bufferSize < minLen) return STATUS_BUFFER_TOO_SMALL;
+	*buf = req->buffer;
+	if (len) *len = req->bufferSize;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes)
+{
+	if (!mem || !mem->buffer || offset + numBytes > mem->bufferSize) {
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	memcpy((UCHAR *)mem->buffer + offset, buf, numBytes);
+	return STATUS_SUCCESS;
+}
+
+PVOID WdfMemoryGetBuffer(WDFMEMORY mem, SIZE_T *size)
+{
+	if (!mem) return NULL;
+	if (size) *size = mem->bufferSize;
+	return mem->buffer;
+}
+
+VOID WdfObjectDelete(WDFOBJECT obj) { UNREFERENCED_PARAMETER(obj); }
+VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
+{
+	UNREFERENCED_PARAMETER(dev);
+	UNREFERENCED_PARAMETER(action);
+}
+
+NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(WDFIOTARGET t, WDFREQUEST r, ULONG ioctl, PWDF_MEMORY_DESCRIPTOR inDesc, PWDF_MEMORY_DESCRIPTOR outDesc, PWDF_REQUEST_SEND_OPTIONS opts, PULONG_PTR bytes)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(ioctl);
+	UNREFERENCED_PARAMETER(inDesc);
+	UNREFERENCED_PARAMETER(outDesc);
+	UNREFERENCED_PARAMETER(opts);
+	if (bytes) *bytes = 0;
+	return STATUS_SUCCESS;
+}
+
+PIRP WdfRequestWdmGetIrp(WDFREQUEST req) { return req ? &req->irp : NULL; }
+
+VOID WdfRequestGetParameters(WDFREQUEST req, PWDF_REQUEST_PARAMETERS params)
+{
+	if (req && params) {
+		*params = req->params;
+	}
+}
+
+VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST req) { UNREFERENCED_PARAMETER(req); }
+
+LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq)
+{
+	LARGE_INTEGER v = { 0 };
+	if (freq) freq->QuadPart = 1000;
+	return v;
+}
+
+ULONGLONG KeQueryInterruptTime(VOID) { return 10000ULL; }
+
+NTSTATUS WdfIoTargetCreate(WDFDEVICE d, PWDF_OBJECT_ATTRIBUTES a, WDFIOTARGET *t)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(a);
+	*t = NULL;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetOpen(WDFIOTARGET t, PWDF_IO_TARGET_OPEN_PARAMS p)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(p);
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetStart(WDFIOTARGET t) { UNREFERENCED_PARAMETER(t); return STATUS_SUCCESS; }
+VOID WdfIoTargetPurge(WDFIOTARGET t, WDF_IO_TARGET_PURGE_IO_ACTION a)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(a);
+}
+PDEVICE_OBJECT WdfIoTargetWdmGetTargetDeviceObject(WDFIOTARGET t) { UNREFERENCED_PARAMETER(t); return NULL; }
+VOID WdfObjectReference(WDFOBJECT o) { UNREFERENCED_PARAMETER(o); }
+VOID WdfObjectDereference(WDFOBJECT o) { UNREFERENCED_PARAMETER(o); }
+
+PWDFDEVICE_INIT WdfControlDeviceInitAllocate(WDFDRIVER d, PCUNICODE_STRING s)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(s);
+	return NULL;
+}
+NTSTATUS WdfDeviceInitAssignName(PWDFDEVICE_INIT i, PCUNICODE_STRING n)
+{
+	UNREFERENCED_PARAMETER(i);
+	UNREFERENCED_PARAMETER(n);
+	return STATUS_SUCCESS;
+}
+VOID WdfDeviceInitFree(PWDFDEVICE_INIT i) { UNREFERENCED_PARAMETER(i); }
+VOID WdfDeviceInitSetFileObjectConfig(PWDFDEVICE_INIT i, PWDF_FILEOBJECT_CONFIG c, PWDF_OBJECT_ATTRIBUTES a)
+{
+	UNREFERENCED_PARAMETER(i);
+	UNREFERENCED_PARAMETER(c);
+	UNREFERENCED_PARAMETER(a);
+}
+NTSTATUS WdfDeviceCreateSymbolicLink(WDFDEVICE d, PCUNICODE_STRING n)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(n);
+	return STATUS_SUCCESS;
+}
+VOID WdfControlFinishInitializing(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
+PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT d) { UNREFERENCED_PARAMETER(d); return NULL; }
+VOID IoQueueWorkItem(PIO_WORKITEM w, PIO_WORKITEM_ROUTINE r, WORK_QUEUE_TYPE t, PVOID c)
+{
+	UNREFERENCED_PARAMETER(w);
+	UNREFERENCED_PARAMETER(r);
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(c);
+}
+VOID IoFreeWorkItem(PIO_WORKITEM w) { UNREFERENCED_PARAMETER(w); }
+PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return NULL; }
+VOID ObReferenceObject(PVOID o) { UNREFERENCED_PARAMETER(o); }
+VOID ObDereferenceObject(PVOID o) { UNREFERENCED_PARAMETER(o); }
+NTSTATUS IoSetDevicePropertyData(PDEVICE_OBJECT p, const VOID *k, ULONG l, ULONG f, ULONG t, ULONG s, PVOID d)
+{
+	UNREFERENCED_PARAMETER(p);
+	UNREFERENCED_PARAMETER(k);
+	UNREFERENCED_PARAMETER(l);
+	UNREFERENCED_PARAMETER(f);
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(s);
+	UNREFERENCED_PARAMETER(d);
+	return STATUS_SUCCESS;
+}
+
+// Stubs for driver functions outside Device.c / Hid.c / Input.c
+NTSTATUS PtpFilterIoQueueInitialize(_In_ WDFDEVICE Device)
+{
+	PDEVICE_CONTEXT ctx = PtpFilterGetContext(Device);
+	ctx->HidReadQueue = &g_DummyQueue;
+	return STATUS_SUCCESS;
+}
+
+NTSTATUS PtpFilterCreateControlDevice(_In_ WDFDRIVER Driver)
+{
+	UNREFERENCED_PARAMETER(Driver);
+	return STATUS_SUCCESS;
+}
+
+VOID PtpFilterDeleteControlDevice(_In_ WDFOBJECT DriverObject)
+{
+	UNREFERENCED_PARAMETER(DriverObject);
+}
+
+VOID PtpFilterHapticTrackpadAdded(_In_ WDFDRIVER Driver) { UNREFERENCED_PARAMETER(Driver); }
+VOID PtpFilterHapticTrackpadRemoved(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpFilterHapticTrackpadStarted(_In_ WDFDEVICE Device)
+{
+	UNREFERENCED_PARAMETER(Device);
+}
+VOID PtpFilterHapticTrackpadStopped(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpFilterBatteryTrackpadStarted(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpFilterBatteryTrackpadStopped(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpBatteryInitialize(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpBatteryStart(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+NTSTATUS PtpBatterySuspend(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
+NTSTATUS PtpFilterDetourWindowsHIDStack(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
+VOID PtpFilterReadSettings(_Inout_ PDRIVER_CONTEXT DriverContext) { UNREFERENCED_PARAMETER(DriverContext); }
+
+// ============================================================================
+// Test helpers
+// ============================================================================
+
+static TRACKPAD_FINGER_TYPE5 MakeFinger(INT x13, INT y13, UCHAR id, UCHAR state, UCHAR pressure)
+{
+	TRACKPAD_FINGER_TYPE5 f;
+	memset(&f, 0, sizeof(f));
+	f.AbsoluteX = (UINT32)(x13 & 0x1FFF);
+	f.AbsoluteY = (UINT32)(y13 & 0x1FFF);
+	f.TouchMajor = 30;
+	f.TouchMinor = 15;
+	f.Size = 20;
+	f.Pressure = pressure;
+	f.Id = id & 0xF;
+	f.Orientation = 4;
+	f.Finger = 2;
+	f.State = state & 0x7;
+	return f;
+}
+
+static VOID SetupBluetoothDevice(VOID)
+{
+	struct _MOCK_OBJECT dummyInit;
+	memset(&dummyInit, 0, sizeof(dummyInit));
+
+	memset(&g_DriverObj, 0, sizeof(g_DriverObj));
+	memset(&g_DriverCtx, 0, sizeof(g_DriverCtx));
+	g_DriverObj.context = &g_DriverCtx;
+	g_DriverCtx.HapticLock = &g_DummyLock;
+	g_DriverCtx.StopPressure = 0xffffffffu;
+	g_DriverCtx.StopSize = 0xffffffffu;
+	g_DriverCtx.IgnoreNearFingers = TRUE;
+
+	NTSTATUS status = PtpFilterCreateDevice(&dummyInit, &g_DriverObj);
+	CHECK(NT_SUCCESS(status), "PtpFilterCreateDevice failed: 0x%x", (unsigned)status);
+
+	// Configure MT2 bounds and active Bluetooth power epoch (odd = active)
+	g_DeviceCtx.VendorID = HID_VID_APPLE_BT;
+	g_DeviceCtx.ProductID = HID_PID_MAGIC_TRACKPAD_2;
+	g_DeviceCtx.X.min = -3678;
+	g_DeviceCtx.X.max = 3934;
+	g_DeviceCtx.Y.min = -2479;
+	g_DeviceCtx.Y.max = 2586;
+	g_DeviceCtx.PowerEpoch = 1;
+	g_DeviceCtx.DeviceConfigured = FALSE; // prevent replenish loop during completion
+}
+
+static NTSTATUS SendFuncSwitch(UCHAR buttonReport, UCHAR surfaceReport, ULONG reportBufLen)
+{
+	PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT sel;
+	memset(&sel, 0, sizeof(sel));
+	sel.ReportID = REPORTID_FUNCSWITCH;
+	sel.ButtonReport = buttonReport ? 1 : 0;
+	sel.SurfaceReport = surfaceReport ? 1 : 0;
+
+	HID_XFER_PACKET pkt;
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.reportId = REPORTID_FUNCSWITCH;
+	pkt.reportBuffer = (PUCHAR)&sel;
+	pkt.reportBufferLen = reportBufLen;
+
+	struct _MOCK_OBJECT req;
+	memset(&req, 0, sizeof(req));
+	req.irp.UserBuffer = &pkt;
+	req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+
+	return PtpFilterSetHidFeatures(&g_DeviceObj, &req);
+}
+
+static BOOLEAN FeedBtMt2Frame(
+	UINT32 timestamp18,
+	UCHAR button,
+	const TRACKPAD_FINGER_TYPE5 *fingers,
+	size_t fingerCount,
+	PTP_REPORT *outReport
+)
+{
+	UCHAR rawBuf[sizeof(TRACKPAD_REPORT_TYPE5) + 8 * sizeof(TRACKPAD_FINGER_TYPE5)];
+	size_t rawLen = sizeof(TRACKPAD_REPORT_TYPE5) + fingerCount * sizeof(TRACKPAD_FINGER_TYPE5);
+	memset(rawBuf, 0, rawLen);
+
+	TRACKPAD_REPORT_TYPE5 *mt = (TRACKPAD_REPORT_TYPE5 *)rawBuf;
+	mt->ReportId = 0x31;
+	mt->Button = button & 1;
+	mt->TimestampLow = timestamp18 & 0x1F;
+	mt->TimestampHigh = (timestamp18 >> 5) & 0x1FFF;
+	if (fingerCount > 0) {
+		memcpy(rawBuf + sizeof(TRACKPAD_REPORT_TYPE5), fingers, fingerCount * sizeof(TRACKPAD_FINGER_TYPE5));
+	}
+
+	struct _MOCK_OBJECT outReq;
+	memset(&outReq, 0, sizeof(outReq));
+	memset(outReport, 0xCC, sizeof(*outReport));
+	outReq.buffer = outReport;
+	outReq.bufferSize = sizeof(*outReport);
+	g_NextHidReadRequest = &outReq;
+
+	struct _MOCK_OBJECT inMem;
+	memset(&inMem, 0, sizeof(inMem));
+	inMem.buffer = rawBuf;
+	inMem.bufferSize = rawLen;
+
+	struct _MOCK_OBJECT inReq;
+	memset(&inReq, 0, sizeof(inReq));
+	inReq.info = rawLen;
+	inReq.status = STATUS_SUCCESS;
+
+	HID_READ_REQUEST_SLOT slot;
+	memset(&slot, 0, sizeof(slot));
+	slot.OwnerMask = HID_READ_SLOT_COMPLETION_OWNED;
+
+	WORKER_REQUEST_CONTEXT workCtx;
+	memset(&workCtx, 0, sizeof(workCtx));
+	workCtx.DeviceContext = &g_DeviceCtx;
+	workCtx.RequestMemory = &inMem;
+	workCtx.PoolSlot = &slot;
+	workCtx.PowerEpoch = g_DeviceCtx.PowerEpoch;
+
+	WDF_REQUEST_COMPLETION_PARAMS params;
+	memset(&params, 0, sizeof(params));
+	params.IoStatus.Status = STATUS_SUCCESS;
+	params.Parameters.Ioctl.Output.Buffer = &inMem;
+
+	g_DeviceCtx.OutstandingTransportReads = 1;
+	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
+
+	return outReq.completed && NT_SUCCESS(outReq.status) && outReq.info == sizeof(PTP_REPORT);
+}
+
+static VOID PublishSettings(BOOLEAN invertMovement, ULONG stopPressure, BOOLEAN buttonDisabled)
+{
+	PTP_SETTINGS_SNAPSHOT snap;
+	memset(&snap, 0, sizeof(snap));
+	snap.ButtonDisabled = buttonDisabled;
+	snap.StopPressure = stopPressure;
+	snap.StopSize = 0xffffffffu;
+	snap.IgnoreNearFingers = TRUE;
+	snap.InvertMovement = invertMovement;
+	snap.FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
+	snap.FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+	snap.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+	LONG seq = PtpFilterBeginSettingsRead(&g_DriverCtx);
+	CHECK(PtpFilterPublishSettingsSnapshot(&g_DriverCtx, seq, &snap), "PublishSettingsSnapshot");
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+static VOID TestFuncSwitchSelectiveReporting(VOID)
+{
+	SetupBluetoothDevice();
+
+	// Defaults on device creation must both be TRUE
+	CHECK_EQ_U32(g_DeviceCtx.IsButtonReportOn, TRUE, "Default IsButtonReportOn == TRUE");
+	CHECK_EQ_U32(g_DeviceCtx.IsSurfaceReportOn, TRUE, "Default IsSurfaceReportOn == TRUE");
+
+	// Short buffer rejected cleanly without mutating flags
+	NTSTATUS shortStatus = SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT) - 1);
+	CHECK_EQ_U32(shortStatus, STATUS_INVALID_BUFFER_SIZE, "Short FUNCSWITCH buffer rejected");
+	CHECK_EQ_U32(g_DeviceCtx.IsButtonReportOn, TRUE, "Short buffer keeps IsButtonReportOn");
+	CHECK_EQ_U32(g_DeviceCtx.IsSurfaceReportOn, TRUE, "Short buffer keeps IsSurfaceReportOn");
+
+	TRACKPAD_FINGER_TYPE5 f[1] = { MakeFinger(0, 0, 1, 4, 80) }; // (3678, 2479)
+	PTP_REPORT rep;
+
+	// 1. Surface=TRUE, Button=TRUE -> both reported
+	CHECK(FeedBtMt2Frame(0x10, 1, f, 1, &rep), "Surface=1 Button=1 frame completed");
+	CHECK_EQ_U32(rep.ContactCount, 1, "Surface=1 ContactCount");
+	CHECK_EQ_U32(rep.Contacts[0].X, 3678, "Surface=1 X");
+	CHECK_EQ_U32(rep.IsButtonClicked, 1, "Button=1 IsButtonClicked");
+
+	// 2. Surface=FALSE, Button=TRUE -> button still reported with ContactCount=0
+	CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Set Button=1 Surface=0");
+	CHECK_EQ_U32(g_DeviceCtx.IsButtonReportOn, TRUE, "Stored IsButtonReportOn=TRUE");
+	CHECK_EQ_U32(g_DeviceCtx.IsSurfaceReportOn, FALSE, "Stored IsSurfaceReportOn=FALSE");
+	CHECK(FeedBtMt2Frame(0x20, 1, f, 1, &rep), "Surface=0 Button=1 frame completed");
+	CHECK_EQ_U32(rep.ContactCount, 0, "Surface=0 ContactCount == 0");
+	CHECK_EQ_U32(rep.IsButtonClicked, 1, "Surface=0 Button=1 still reports button click");
+	CHECK_EQ_U32(rep.ScanTime, (USHORT)(0x20 * 10), "Surface=0 ScanTime preserved");
+
+	// 3. Surface=TRUE, Button=FALSE -> contacts reported, button suppressed
+	CHECK(NT_SUCCESS(SendFuncSwitch(0, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Set Button=0 Surface=1");
+	CHECK(FeedBtMt2Frame(0x30, 1, f, 1, &rep), "Surface=1 Button=0 frame completed");
+	CHECK_EQ_U32(rep.ContactCount, 1, "Surface=1 ContactCount");
+	CHECK_EQ_U32(rep.Contacts[0].X, 3678, "Surface=1 X");
+	CHECK_EQ_U32(rep.IsButtonClicked, 0, "Button=0 suppresses button click");
+
+	// 4. Surface=FALSE, Button=FALSE -> neither reported
+	CHECK(NT_SUCCESS(SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Set Button=0 Surface=0");
+	CHECK(FeedBtMt2Frame(0x40, 1, f, 1, &rep), "Surface=0 Button=0 frame completed");
+	CHECK_EQ_U32(rep.ContactCount, 0, "Surface=0 Button=0 ContactCount == 0");
+	CHECK_EQ_U32(rep.IsButtonClicked, 0, "Surface=0 Button=0 IsButtonClicked == 0");
+}
+
+static VOID TestSettingsReloadResetsPointerLock(VOID)
+{
+	SetupBluetoothDevice();
+	PublishSettings(FALSE, 30, FALSE);
+
+	PTP_REPORT rep;
+
+	// Frame 1: Establish finger id=1 at (1000, 1000) with InvertMovement=FALSE
+	TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(-2678, 1479, 1, 4, 80) }; // (1000, 1000)
+	CHECK(FeedBtMt2Frame(0x100, 1, f1, 1, &rep), "Reload frame1");
+	CHECK_EQ_U32(rep.Contacts[0].X, 1000, "Initial X");
+	CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "Initial Y");
+	CHECK_EQ_U32(g_DeviceCtx.PrevIsButtonClicked, 1, "PrevIsButtonClicked recorded");
+
+	// Frame 2: Pressure drops below StopPressure -> locks id=1 at (1000, 1000)
+	TRACKPAD_FINGER_TYPE5 f2[1] = { MakeFinger(-2000, 1000, 1, 4, 10) };
+	CHECK(FeedBtMt2Frame(0x110, 1, f2, 1, &rep), "Reload frame2 lock");
+	CHECK_EQ_U32(rep.Contacts[0].X, 1000, "Locked X before reload");
+	CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "Locked Y before reload");
+	CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, 1u | (1u << 31), "PrevAux1 locked before reload");
+
+	// Live settings reload: flip InvertMovement = TRUE (advances SettingsPublishedSequence)
+	PublishSettings(TRUE, 30, FALSE);
+
+	// Frame 3: Next BT frame must reset PrevAux1/PrevAux2/PrevIsButtonClicked and report fresh
+	// inverted coordinates for raw (-2678, 1479) -> normal (1000, 1000) -> inverted (6612, 4065),
+	// NOT stale locked (1000, 1000)!
+	TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(-2678, 1479, 1, 4, 10) };
+	CHECK(FeedBtMt2Frame(0x120, 0, f3, 1, &rep), "Reload frame3 after InvertMovement flip");
+	CHECK_EQ_U32(rep.Contacts[0].X, 7612 - 1000, "Post-reload X uses fresh inverted coordinate (not stale 1000)");
+	CHECK_EQ_U32(rep.Contacts[0].Y, 5065 - 1000, "Post-reload Y uses fresh inverted coordinate (not stale 1000)");
+	CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, (UINT32)-1, "PrevAux1 reset on settings reload");
+	CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux2.Id, (UINT32)-1, "PrevAux2 reset on settings reload");
+	CHECK_EQ_U32(g_DeviceCtx.InputSettingsGeneration, g_DriverCtx.SettingsPublishedSequence, "InputSettingsGeneration synced");
+}
+
+int main(void)
+{
+	TestFuncSwitchSelectiveReporting();
+	TestSettingsReloadResetsPointerLock();
+
+	if (g_Failures != 0) {
+		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);
+		return 1;
+	}
+
+	printf("PASSED: %d checks across Bluetooth Hid.c/Input.c selective reporting and settings reload parity.\n", g_Checks);
+	return 0;
+}

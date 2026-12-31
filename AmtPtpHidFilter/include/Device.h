@@ -126,9 +126,14 @@ typedef struct _DEVICE_CONTEXT
     // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
 
+	// Selective reporting flags (REPORTID_FUNCSWITCH), defaulting to TRUE
+	BOOLEAN         IsSurfaceReportOn;
+	BOOLEAN         IsButtonReportOn;
+
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
+	LONG            InputSettingsGeneration;
 
 	// Three-finger drag state machine (non-paged, dispatch-safe)
 	TFD_STATE       ThreeFingerDragState;

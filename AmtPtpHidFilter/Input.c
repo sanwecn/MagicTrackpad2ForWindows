@@ -503,12 +503,8 @@ PtpFilterInputParseMT2Report(
 	WDFDRIVER driver;
 
 	const TRACKPAD_REPORT_TYPE5* mt_report;
-	SIZE_T raw_n;
 	UINT32 timestamp;
-	AMT_MT2_AXIS_BOUNDS bounds;
-	AMT_MT2_DECODER_SETTINGS settings;
-	AMT_MT2_RELEASED_SLOTS releasedSlots;
-	size_t k;
+	LONG settingsGeneration;
 	BOOLEAN syntheticDownInFlight = FALSE;
 	
 	driver = WdfGetDriver();
@@ -555,50 +551,68 @@ PtpFilterInputParseMT2Report(
 
 	// Report header
 	ptpOutputReport.ReportID = REPORTID_MULTITOUCH;
-	ptpOutputReport.IsButtonClicked = (UCHAR) mt_report->Button;
+	ptpOutputReport.IsButtonClicked = (DeviceContext->IsButtonReportOn && !driverContext->ButtonDisabled)
+		? (UCHAR)mt_report->Button
+		: 0;
 	ptpOutputReport.ScanTime = (USHORT) timestamp * 10;
 
-	if (driverContext->ButtonDisabled)
-		ptpOutputReport.IsButtonClicked = 0;
+	settingsGeneration = InterlockedCompareExchange(&driverContext->SettingsPublishedSequence, 0, 0);
+	if (DeviceContext->InputSettingsGeneration != settingsGeneration)
+	{
+		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
+		DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
+		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
+		DeviceContext->PrevIsButtonClicked = 0;
+		DeviceContext->InputSettingsGeneration = settingsGeneration;
+	}
 
 	// Report required content
 	// Touch
-	raw_n = (BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) / sizeof(TRACKPAD_FINGER_TYPE5);
+	if (DeviceContext->IsSurfaceReportOn) {
+		SIZE_T raw_n;
+		AMT_MT2_AXIS_BOUNDS bounds;
+		AMT_MT2_DECODER_SETTINGS settings;
+		AMT_MT2_RELEASED_SLOTS releasedSlots;
+		size_t k;
 
-	bounds.XMin = DeviceContext->X.min;
-	bounds.XMax = DeviceContext->X.max;
-	bounds.YMin = DeviceContext->Y.min;
-	bounds.YMax = DeviceContext->Y.max;
+		raw_n = (BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) / sizeof(TRACKPAD_FINGER_TYPE5);
 
-	settings.StopPressure = driverContext->StopPressure;
-	settings.StopSize = driverContext->StopSize;
-	settings.IgnoreButtonFinger = driverContext->IgnoreButtonFinger;
-	settings.IgnoreNearFingers = driverContext->IgnoreNearFingers;
-	settings.PalmRejection = driverContext->PalmRejection;
-	settings.InvertMovement = driverContext->InvertMovement;
+		bounds.XMin = DeviceContext->X.min;
+		bounds.XMax = DeviceContext->X.max;
+		bounds.YMin = DeviceContext->Y.min;
+		bounds.YMax = DeviceContext->Y.max;
 
-	AmtPtpMt2DecodeContacts(
-		mt_report->Fingers,
-		raw_n,
-		&bounds,
-		&settings,
-		&DeviceContext->PrevPtpReportAux1,
-		&DeviceContext->PrevPtpReportAux2,
-		DeviceContext->PrevIsButtonClicked,
-		&ptpOutputReport,
-		&releasedSlots
-	);
+		settings.StopPressure = driverContext->StopPressure;
+		settings.StopSize = driverContext->StopSize;
+		settings.IgnoreButtonFinger = driverContext->IgnoreButtonFinger;
+		settings.IgnoreNearFingers = driverContext->IgnoreNearFingers;
+		settings.PalmRejection = driverContext->PalmRejection;
+		settings.InvertMovement = driverContext->InvertMovement;
 
-	for (k = 0; k < releasedSlots.Count; k++) {
-		UINT32 releasedId = releasedSlots.ReleasedIds[k];
-		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
+		AmtPtpMt2DecodeContacts(
+			mt_report->Fingers,
+			raw_n,
+			&bounds,
+			&settings,
+			&DeviceContext->PrevPtpReportAux1,
+			&DeviceContext->PrevPtpReportAux2,
+			DeviceContext->PrevIsButtonClicked,
+			&ptpOutputReport,
+			&releasedSlots
+		);
+
+		for (k = 0; k < releasedSlots.Count; k++) {
+			UINT32 releasedId = releasedSlots.ReleasedIds[k];
+			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
+		}
 	}
 	
 	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
 	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 
 	// Run shared three-finger drag state machine (dispatch-safe, no allocations).
-	{
+	if (DeviceContext->IsSurfaceReportOn) {
 		TFD_CONFIG tfdConfig;
 		TFD_INPUT_FRAME tfdInput;
 		TFD_ACTION tfdAction;

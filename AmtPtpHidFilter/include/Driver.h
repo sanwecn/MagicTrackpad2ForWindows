@@ -51,7 +51,7 @@ typedef struct _DRIVER_CONTEXT {
 	// (e.g. from IOCTL_PTPFILTER_RELOAD_SETTINGS), without forcing recovery
 	// or initialization to block on ReloadLock / slow HID feature writes.
 	volatile LONG SettingsReadSequence;
-	LONG SettingsPublishedSequence; // guarded by HapticLock
+	volatile LONG SettingsPublishedSequence; // written under HapticLock, read atomically by input path
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
 
 typedef struct _PTP_SETTINGS_SNAPSHOT {
@@ -116,7 +116,7 @@ PtpFilterPublishSettingsSnapshot(
 		PtpFilterPublishHapticSettings(DriverContext, Snapshot->FeedbackClick, Snapshot->FeedbackRelease);
 		DriverContext->ThreeFingerDrag = Snapshot->ThreeFingerDrag;
 		DriverContext->ThreeFingerDragReleaseDelayMs = Snapshot->ThreeFingerDragReleaseDelayMs;
-		DriverContext->SettingsPublishedSequence = ReadSequence;
+		InterlockedExchange(&DriverContext->SettingsPublishedSequence, ReadSequence);
 		published = TRUE;
 	}
 	WdfWaitLockRelease(DriverContext->HapticLock);

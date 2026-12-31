@@ -114,6 +114,8 @@ typedef struct _HID_DESCRIPTOR {
 #define STATUS_DELETE_PENDING ((NTSTATUS)0xC0000056)
 #define STATUS_INVALID_STATE_TRANSITION ((NTSTATUS)0xC000A003)
 #define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023)
+#define STATUS_INVALID_BUFFER_SIZE ((NTSTATUS)0xC0000206)
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 
 #define RtlZeroMemory(dst, len) memset((dst), 0, (len))
@@ -562,4 +564,26 @@ NTSTATUS IoSetDevicePropertyData(
     ULONG Size,
     PVOID Data);
 
+typedef struct _WDF_REQUEST_PARAMETERS {
+    USHORT Size;
+    UCHAR MinorFunction;
+    union {
+        struct {
+            SIZE_T OutputBufferLength;
+            SIZE_T InputBufferLength;
+            ULONG IoControlCode;
+        } DeviceIoControl;
+    } Parameters;
+} WDF_REQUEST_PARAMETERS, *PWDF_REQUEST_PARAMETERS;
+
+static inline VOID WDF_REQUEST_PARAMETERS_INIT(PWDF_REQUEST_PARAMETERS p) {
+    memset(p, 0, sizeof(*p));
+    p->Size = (USHORT)sizeof(*p);
+}
+
+VOID WdfRequestGetParameters(WDFREQUEST Request, PWDF_REQUEST_PARAMETERS Parameters);
+VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST Request);
+
+#define WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET 0x00000010
+#define RTL_FIELD_SIZE(type, field) (sizeof(((type *)0)->field))
 #define C_ASSERT(e) _Static_assert((e), #e)
