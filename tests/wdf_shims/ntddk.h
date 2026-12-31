@@ -33,6 +33,9 @@
 #ifndef __inline
 #define __inline inline
 #endif
+#ifndef FORCEINLINE
+#define FORCEINLINE static inline
+#endif
 #ifndef __declspec
 #define __declspec(x)
 #endif
@@ -105,6 +108,7 @@ typedef struct _HID_DESCRIPTOR {
 #define STATUS_DEVICE_NOT_CONNECTED ((NTSTATUS)0xC000009D)
 #define STATUS_DEVICE_BUSY ((NTSTATUS)0x80000011)
 #define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5)
 #define STATUS_INVALID_DEVICE_STATE ((NTSTATUS)0xC0000184)
 #define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010)
 #define STATUS_DELETE_PENDING ((NTSTATUS)0xC0000056)
@@ -413,6 +417,7 @@ typedef struct _WDF_TIMER_CONFIG {
 typedef struct _WDF_WORKITEM_CONFIG {
     ULONG Size;
     EVT_WDF_WORKITEM *EvtWorkItemFunc;
+    BOOLEAN AutomaticSerialization;
 } WDF_WORKITEM_CONFIG;
 #define WDF_WORKITEM_CONFIG_INIT(c, fn) do { \
     memset((c), 0, sizeof(*(c))); \

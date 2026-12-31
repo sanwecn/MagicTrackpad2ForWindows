@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <DefineConstants>$(DefineConstants);SETTINGS_SERVICE_NO_WIN32_REGISTRY</DefineConstants>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
     <GenerateProgramFile>false</GenerateProgramFile>
@@ -23,9 +23,12 @@
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ApplyOutcome.cs" Link="ApplyOutcome.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/ElevationHelper.cs" Link="ElevationHelper.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="SettingsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceStatusLogic.cs" Link="DeviceStatusLogic.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceChangeWatcher.cs" Link="DeviceChangeWatcher.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/HapticPreviewController.cs" Link="HapticPreviewController.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />

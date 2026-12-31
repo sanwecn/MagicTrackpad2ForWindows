@@ -42,6 +42,37 @@ namespace AmtPtpControlPanel.WinUI3
                 ApplyRetryAction.RetryApply);
         }
 
+        public static ApplyFeedback EvaluateElevationCancelled(
+            Func<string, string, string> localize,
+            ApplyRetryAction retryAction = ApplyRetryAction.None)
+        {
+            string message = localize(
+                "Elevation.ApplyCancelled",
+                "Administrator approval was canceled. Your changes were not applied.");
+
+            return new ApplyFeedback(
+                ApplyStatusSeverity.Informational,
+                message,
+                null,
+                retryAction);
+        }
+
+        public static ApplyFeedback EvaluateElevationFailed(
+            string? errorMessage,
+            Func<string, string, string> localize,
+            ApplyRetryAction retryAction = ApplyRetryAction.RetryApply)
+        {
+            string message = localize(
+                "Elevation.ApplyFailed",
+                "Failed to apply driver settings with administrator privileges.");
+
+            return new ApplyFeedback(
+                ApplyStatusSeverity.Error,
+                message,
+                string.IsNullOrWhiteSpace(errorMessage) ? null : errorMessage,
+                retryAction);
+        }
+
         public static ApplyFeedback EvaluateReloadOutcome(
             DeviceReloadResult reloadResult,
             bool allowNonAdminChanged,

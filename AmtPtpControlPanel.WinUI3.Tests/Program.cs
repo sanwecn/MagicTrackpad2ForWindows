@@ -177,6 +177,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Run("SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting", SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting);
             Run("SyncMissingValues_SkipsWhenOnlyOneDriverInstalled", SyncMissingValues_SkipsWhenOnlyOneDriverInstalled);
             Run("SyncMissingValues_ReportsErrors", SyncMissingValues_ReportsErrors);
+            Run(nameof(Save_PreservesUnsupportedValues), Save_PreservesUnsupportedValues);
+            Run(nameof(Conflict_RequiresSuccessfulSave), Conflict_RequiresSuccessfulSave);
             Run("SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection", SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection);
             Run("SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection", SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection);
             Run("Save_UsbOnlyDoesNotCreateBluetoothServiceKey", Save_UsbOnlyDoesNotCreateBluetoothServiceKey);
@@ -198,6 +200,59 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Console.WriteLine();
             int touchpadExitCode = TouchpadReaderTests.RunAll();
             return (_failed == 0 && touchpadExitCode == 0) ? 0 : 1;
+        }
+
+        private static void Save_PreservesUnsupportedValues()
+        {
+            foreach (bool onUsb in new[] { true, false })
+            {
+                var registry = new InMemoryRegistry();
+                var usb = registry.EnsurePath(SettingsService.UmdfParametersPath);
+                var bt = registry.EnsurePath(SettingsService.FilterParametersPath);
+                var invalid = onUsb ? usb : bt;
+                invalid.RawValues["PalmRejection"] = "keep-me";
+                invalid.Values["Other"] = 15;
+                (onUsb ? bt : usb).Values["PalmRejection"] = 1;
+                bool rejected = false;
+                try
+                {
+                    SettingsService.Save(new TrackpadSettings(), registry);
+                }
+                catch (InvalidOperationException ex) when (ex.Message.Contains("PalmRejection"))
+                {
+                    rejected = true;
+                }
+                Assert(rejected, "Expected unsupported value to prevent save.");
+                AssertEqual("keep-me", invalid.RawValues["PalmRejection"], "Unexpected raw value change.");
+                AssertEqual(15, invalid.Values["Other"], "Unrelated setting changed.");
+                Assert(!usb.Values.ContainsKey("ButtonDisabled") && !bt.Values.ContainsKey("ButtonDisabled"),
+                    "Failed save left partial changes.");
+            }
+        }
+
+        private static void Conflict_RequiresSuccessfulSave()
+        {
+            var registry = new InMemoryRegistry();
+            registry.EnsurePath(SettingsService.UmdfParametersPath).Values["PalmRejection"] = 0;
+            registry.EnsurePath(SettingsService.FilterParametersPath).Values["PalmRejection"] = 1;
+            var loaded = SettingsService.Load(registry);
+            var state = new SettingsConflictState(loaded.HasConflicts);
+            Assert(state.RequiresApply(false), "Apply must allow unchanged USB values.");
+            registry.OnSetValue = (path, name, value) => path == SettingsService.FilterParametersPath
+                ? new IOException("BT write failed") : null;
+            try
+            {
+                SettingsService.Save(loaded.Settings, registry);
+                state.MarkSaved();
+            }
+            catch (IOException) { }
+            Assert(state.RequiresApply(false), "Failure must allow retry.");
+            registry.OnSetValue = null;
+            SettingsService.Save(loaded.Settings, registry);
+            state.MarkSaved();
+            Assert(!SettingsService.Load(registry).HasConflicts && !state.RequiresApply(false),
+                "Successful save should reconcile both stores.");
+            Assert(state.RequiresApply(true), "Subsequent edits should still enable Apply.");
         }
 
         private static void Run(string name, Action test)
@@ -469,7 +524,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             reg.EnsurePath(SettingsService.WudfServicesBase);
             reg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
 
-            TrackpadSettings settings = new TrackpadSettings { ButtonDisabled = 1 };
+            TrackpadSettings settings = new TrackpadSettings { ButtonDisabled = 1, FeedbackClick = 0, FeedbackRelease = 0 };
             SettingsService.Save(settings, reg);
 
             InMemoryRegistryNode? btParams = reg.FindPath(SettingsService.FilterParametersPath);
@@ -546,6 +601,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             TrackpadSettings updated = new TrackpadSettings
             {
                 PalmRejection = 0,
+                FeedbackRelease = 0x000010,
                 FeedbackClick = 0x040415,
                 InvertMovement = 1
             };
@@ -646,7 +702,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             bool threw = false;
             try
             {
-                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 1, PalmRejection = 1 }, reg);
+                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 1, FeedbackClick = 0, FeedbackRelease = 0, PalmRejection = 1 }, reg);
             }
             catch (IOException ex) when (ex.Message.Contains("Simulated BT failure after concurrent write"))
             {
@@ -688,7 +744,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             bool threw = false;
             try
             {
-                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 0, FeedbackClick = 0x040415, PalmRejection = 0 }, reg);
+                SettingsService.Save(new TrackpadSettings { ButtonDisabled = 0, FeedbackClick = 0x040415, FeedbackRelease = 0x000010, PalmRejection = 0 }, reg);
             }
             catch (IOException)
             {
@@ -754,11 +810,11 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
             TrackpadSettings baseline = new TrackpadSettings
             {
-                ButtonDisabled = 1,
+                ButtonDisabled = 0,
                 FeedbackClick = 0x060617,
-                FeedbackRelease = 0x010110,
+                FeedbackRelease = 0x000014,
                 StopPressure = 12,
-                StopSize = 24,
+                StopSize = -1,
                 IgnoreButtonFinger = 1,
                 IgnoreNearFingers = 0,
                 PalmRejection = 1,
@@ -958,7 +1014,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
             DeviceReloadResult combined = new DeviceIpcClient(
                 new StubUsbTransport(statusFail),
-                new StubBluetoothTransport(IoctlResult.CreateDisconnected()))
+                new StubBluetoothTransport(IoctlResult.CreateDisconnected(IoctlResult.ErrorFileNotFound, openFailed: true)))
                 .ReloadSettingsAsync().GetAwaiter().GetResult();
             Assert(combined.UsbFailed && !combined.BluetoothFailed && combined.AnyFailed,
                 "Expected USB failure and absent Bluetooth in combined reload diagnostics.");
@@ -1000,8 +1056,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 .ReloadSettingsAsync().GetAwaiter().GetResult();
             Assert(!combined.UsbFailed && combined.BluetoothFailed && combined.AnyFailed,
                 "Expected Bluetooth DeviceError and absent USB in combined reload diagnostics.");
-            AssertEqual(IoctlResult.ErrorGenFailure, combined.BluetoothWin32Error,
-                "Expected BluetoothWin32Error to be preserved.");
+            AssertEqual(IoctlResult.ErrorGenFailure, combined.BluetoothErrorCode,
+                "Expected BluetoothErrorCode to be preserved.");
             Assert(!string.IsNullOrWhiteSpace(combined.BluetoothErrorMessage),
                 "Expected non-empty BluetoothErrorMessage on failure.");
         }
