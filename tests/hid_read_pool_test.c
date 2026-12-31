@@ -1,8 +1,9 @@
 // hid_read_pool_test.c: Host-side KMDF unit and concurrency tests for the
-// preallocated HID read WDFREQUEST/WDFMEMORY pool in AmtPtpHidFilter.
+// preallocated HID read WDFREQUEST/WDFMEMORY pool and haptic/battery power
+// lifecycle in AmtPtpHidFilter.
 //
-// Compiles AmtPtpHidFilter/Device.c and AmtPtpHidFilter/Input.c directly
-// against tests/wdf_shims/ and exercises:
+// Compiles AmtPtpHidFilter/Device.c, Input.c, ControlDevice.c, and Battery.c
+// directly against tests/wdf_shims/ and exercises:
 //   1. Delayed completion (steady-state depth 2, 1,250 reports = 10s @ 125 Hz)
 //   2. Cross-thread delayed completion racing with WdfRequestSend unwind
 //   3. Inline (synchronous) completion, HIDCLASS re-entrancy, and immediate reuse
@@ -10,6 +11,8 @@
 //   5. Cancellation during device removal (pooled + overflow fallback + unwind race)
 //   6. Partial (2/4, 3/4) and zero (0/4) pool allocation fallback
 //   7. Multi-threaded concurrent issue + completion stress
+//   8. Haptic target restart failure with fresh battery sample, rejected actuation,
+//      and subsequent successful resume + actuation
 //
 // Every test case explicitly verifies OwnerMask across all pool slots and
 // OutstandingTransportReads after each transition and completion.
@@ -37,7 +40,8 @@ typedef enum _MOCK_OBJ_TYPE {
     OBJ_TIMER,
     OBJ_WORKITEM,
     OBJ_LOOKASIDE,
-    OBJ_SPINLOCK
+    OBJ_SPINLOCK,
+    OBJ_WAITLOCK
 } MOCK_OBJ_TYPE;
 
 typedef struct _MOCK_OBJECT {
@@ -46,20 +50,44 @@ typedef struct _MOCK_OBJECT {
     PVOID Context;
     PUCHAR Buffer;
     SIZE_T BufferSize;
+    BOOLEAN OwnsBuffer;
+    struct _MOCK_OBJECT *ChildMemory;
     volatile LONG RefCount;
     BOOLEAN Deleted;
     BOOLEAN Formatted;
     BOOLEAN Reused;
+    BOOLEAN TargetStarted;
+    ULONG Ioctl;
     volatile LONG InWdfRequestSend; /* Mock invariant: 1 while WdfRequestSend is on stack */
     volatile LONG InFlight;         /* Mock invariant: 1 while owned by lower target */
     NTSTATUS Status;
     SIZE_T Information;
+    BOOLEAN Completed;
+    PVOID InputBuffer;
+    SIZE_T InputBufferLen;
+    PVOID OutputBuffer;
+    SIZE_T OutputBufferLen;
     WDFMEMORY OutMemory;
     PFN_WDF_REQUEST_COMPLETION_ROUTINE CompletionCb;
     WDFCONTEXT CompletionCtx;
+    EVT_WDF_TIMER *TimerCb;
     IRP Irp;
     pthread_mutex_t SpinLock;
 } MOCK_OBJECT;
+
+struct _IO_WORKITEM {
+    PDEVICE_OBJECT DeviceObject;
+    PIO_WORKITEM_ROUTINE Routine;
+    PVOID Context;
+};
+
+const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = {
+    0,
+    0,
+    NULL
+};
+
+extern EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL PtpFilterEvtIoDeviceControl;
 
 #define MAX_INFLIGHT 65536
 
@@ -84,6 +112,9 @@ static struct {
     LONG TimerStartCalls;
     LONG WorkItemEnqueueCalls;
     LONG DeviceSetFailedCalls;
+    LONG TargetPurgeCalls;
+    LONG HapticSendCalls;
+    LONG PropertyWriteCalls;
     LONG LiveRequests;
     LONG LiveMemories;
 
@@ -96,10 +127,20 @@ static struct {
     BOOLEAN ReenterOnUpstreamComplete;
     volatile LONG QueuedUpstreamReads;
 
+    WDFIOTARGET FailTargetStartTarget;
+    ULONGLONG InterruptTime;
+    WDFREQUEST PendingBatteryReq;
+    PIO_WORKITEM PendingWorkItems[16];
+    LONG PendingWorkItemCount;
+    DEVICE_OBJECT DummyDeviceObject;
+    DEVICE_OBJECT DummyPdo;
+
     WDFDEVICE ActiveDevice;
     WDFDRIVER ActiveDriver;
 
     pthread_mutex_t InFlightLock;
+    pthread_mutex_t RundownLock;
+    pthread_cond_t RundownCond;
     WDFREQUEST InFlight[MAX_INFLIGHT];
     LONG InFlightHead;
     LONG InFlightTail;
@@ -116,6 +157,8 @@ static VOID InitMockOnce(VOID)
     static BOOLEAN initialized = FALSE;
     if (!initialized) {
         pthread_mutex_init(&gMock.InFlightLock, NULL);
+        pthread_mutex_init(&gMock.RundownLock, NULL);
+        pthread_cond_init(&gMock.RundownCond, NULL);
         pthread_mutex_init(&gMock.Race.Lock, NULL);
         pthread_cond_init(&gMock.Race.Cond, NULL);
         initialized = TRUE;
@@ -135,6 +178,9 @@ static VOID ResetMockCounters(VOID)
     gMock.TimerStartCalls = 0;
     gMock.WorkItemEnqueueCalls = 0;
     gMock.DeviceSetFailedCalls = 0;
+    gMock.TargetPurgeCalls = 0;
+    gMock.HapticSendCalls = 0;
+    gMock.PropertyWriteCalls = 0;
     gMock.FailRequestCreateAfter = -1;
     gMock.FailMemoryCreateAfter = -1;
     gMock.FailRequestReuse = FALSE;
@@ -142,6 +188,10 @@ static VOID ResetMockCounters(VOID)
     gMock.FailRequestSend = FALSE;
     gMock.SyncCompleteInSend = FALSE;
     gMock.ReenterOnUpstreamComplete = FALSE;
+    gMock.FailTargetStartTarget = NULL;
+    gMock.InterruptTime = 100ULL * 10000ULL;
+    gMock.PendingBatteryReq = NULL;
+    gMock.PendingWorkItemCount = 0;
     gMock.SawSlotReusedWhileParsing = FALSE;
     gMock.SawOwnerMaskNonZeroAfterInlineCompletion = FALSE;
     gMock.LastReusedRequest = NULL;
@@ -211,7 +261,7 @@ static VOID MockAddRef(MOCK_OBJECT *o)
 static VOID MockRelease(MOCK_OBJECT *o)
 {
     if (InterlockedDecrement(&o->RefCount) == 0) {
-        if (o->Type == OBJ_MEMORY) {
+        if (o->Type == OBJ_MEMORY && o->OwnsBuffer) {
             free(o->Buffer);
             o->Buffer = NULL;
         }
@@ -276,6 +326,10 @@ NTSTATUS WdfMemoryCreate(
     o->Buffer = (PUCHAR)calloc(1, size);
     CHECK(o->Buffer != NULL);
     o->BufferSize = size;
+    o->OwnsBuffer = TRUE;
+    if (o->Parent && o->Parent->Type == OBJ_REQUEST) {
+        o->Parent->ChildMemory = o;
+    }
     InterlockedIncrement(&gMock.LiveMemories);
     *mem = o;
     if (buf) {
@@ -293,6 +347,10 @@ NTSTATUS WdfMemoryCreatePreallocated(
     MOCK_OBJECT *o = AllocObj(OBJ_MEMORY, attrs ? attrs->ParentObject : NULL, 0);
     o->Buffer = (PUCHAR)buf;
     o->BufferSize = size;
+    o->OwnsBuffer = FALSE;
+    if (o->Parent && o->Parent->Type == OBJ_REQUEST) {
+        o->Parent->ChildMemory = o;
+    }
     *mem = o;
     return STATUS_SUCCESS;
 }
@@ -305,6 +363,7 @@ NTSTATUS WdfMemoryCreateFromLookaside(WDFLOOKASIDE lookaside, WDFMEMORY *mem)
     o->Buffer = (PUCHAR)calloc(1, REPORT_BUFFER_SIZE);
     CHECK(o->Buffer != NULL);
     o->BufferSize = REPORT_BUFFER_SIZE;
+    o->OwnsBuffer = TRUE;
     InterlockedIncrement(&gMock.LiveMemories);
     *mem = o;
     return STATUS_SUCCESS;
@@ -332,6 +391,7 @@ NTSTATUS WdfIoTargetFormatRequestForInternalIoctl(
         return STATUS_UNSUCCESSFUL;
     }
     req->Formatted = TRUE;
+    req->Ioctl = ioctl;
     req->OutMemory = outBuf;
     return STATUS_SUCCESS;
 }
@@ -372,11 +432,36 @@ static VOID CompleteTransportRequest(
 
 BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPTIONS opts)
 {
-    UNREFERENCED_PARAMETER(target);
-    UNREFERENCED_PARAMETER(opts);
     CHECK(req != NULL && !req->Deleted && req->Formatted);
     CHECK(InterlockedCompareExchange(&req->InWdfRequestSend, 1, 0) == 0);
     InterlockedIncrement(&gMock.RequestSendCalls);
+
+    if (opts != NULL && (opts->Flags & WDF_REQUEST_SEND_OPTION_SYNCHRONOUS)) {
+        if (target == NULL || !target->TargetStarted || gMock.FailRequestSend) {
+            req->Status = STATUS_CANCELLED;
+            InterlockedExchange(&req->InWdfRequestSend, 0);
+            return FALSE;
+        }
+        if (req->Ioctl == IOCTL_HID_WRITE_REPORT) {
+            InterlockedIncrement(&gMock.HapticSendCalls);
+        }
+        req->Status = STATUS_SUCCESS;
+        InterlockedExchange(&req->InWdfRequestSend, 0);
+        return TRUE;
+    }
+
+    if (req->Ioctl == IOCTL_HID_GET_INPUT_REPORT) {
+        if (target == NULL || !target->TargetStarted || gMock.FailRequestSend) {
+            req->Status = STATUS_CANCELLED;
+            InterlockedExchange(&req->InWdfRequestSend, 0);
+            return FALSE;
+        }
+        CHECK(InterlockedCompareExchange(&req->InFlight, 1, 0) == 0);
+        CHECK(gMock.PendingBatteryReq == NULL);
+        gMock.PendingBatteryReq = req;
+        InterlockedExchange(&req->InWdfRequestSend, 0);
+        return TRUE;
+    }
 
     if (gMock.FailRequestSend) {
         req->Status = STATUS_DEVICE_NOT_CONNECTED;
@@ -504,11 +589,19 @@ VOID WdfObjectDelete(WDFOBJECT obj)
     CHECK(obj != NULL);
     CHECK(!obj->Deleted);
     CHECK(__atomic_load_n(&obj->InFlight, __ATOMIC_SEQ_CST) == 0);
+    if (obj->Type == OBJ_REQUEST && obj->ChildMemory != NULL) {
+        WDFMEMORY child = obj->ChildMemory;
+        obj->ChildMemory = NULL;
+        WdfObjectDelete(child);
+    }
+    if (obj->Type == OBJ_MEMORY && obj->Parent && obj->Parent->ChildMemory == obj) {
+        obj->Parent->ChildMemory = NULL;
+    }
     obj->Deleted = TRUE;
     InterlockedIncrement(&gMock.ObjectDeleteCalls);
     if (obj->Type == OBJ_REQUEST) {
         InterlockedDecrement(&gMock.LiveRequests);
-    } else if (obj->Type == OBJ_MEMORY) {
+    } else if (obj->Type == OBJ_MEMORY && obj->OwnsBuffer) {
         InterlockedDecrement(&gMock.LiveMemories);
     }
     MockRelease(obj);
@@ -707,9 +800,13 @@ NTSTATUS WdfLookasideListCreate(
 
 NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer)
 {
-    UNREFERENCED_PARAMETER(cfg);
-    UNREFERENCED_PARAMETER(attrs);
-    UNREFERENCED_PARAMETER(timer);
+    MOCK_OBJECT *o = AllocObj(OBJ_TIMER, attrs ? attrs->ParentObject : NULL, 0);
+    if (cfg != NULL) {
+        o->TimerCb = cfg->EvtTimerFunc;
+    }
+    if (timer != NULL) {
+        *timer = o;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -721,34 +818,356 @@ NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attr
     return STATUS_SUCCESS;
 }
 
-/* Stubs for other AmtPtpHidFilter translation units referenced by Device.c */
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    RunRef->ActiveCount = 0;
+    RunRef->RundownActive = 0;
+    pthread_mutex_unlock(&gMock.RundownLock);
+}
+
+VOID ExReInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    ExInitializeRundownProtection(RunRef);
+}
+
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    BOOLEAN acquired = FALSE;
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    if (!RunRef->RundownActive) {
+        RunRef->ActiveCount++;
+        acquired = TRUE;
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
+    return acquired;
+}
+
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    CHECK(RunRef->ActiveCount > 0);
+    RunRef->ActiveCount--;
+    if (RunRef->ActiveCount == 0 && RunRef->RundownActive) {
+        pthread_cond_broadcast(&gMock.RundownCond);
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
+}
+
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    RunRef->RundownActive = 1;
+    while (RunRef->ActiveCount > 0) {
+        pthread_cond_wait(&gMock.RundownCond, &gMock.RundownLock);
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
+}
+
+NTSTATUS WdfIoTargetCreate(
+    WDFDEVICE Device,
+    PWDF_OBJECT_ATTRIBUTES IoTargetAttributes,
+    WDFIOTARGET *IoTarget)
+{
+    UNREFERENCED_PARAMETER(IoTargetAttributes);
+    MOCK_OBJECT *o = AllocObj(OBJ_TARGET, Device, 0);
+    o->TargetStarted = FALSE;
+    *IoTarget = o;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetOpen(WDFIOTARGET IoTarget, PWDF_IO_TARGET_OPEN_PARAMS OpenParams)
+{
+    CHECK(IoTarget != NULL && OpenParams != NULL);
+    IoTarget->TargetStarted = TRUE;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetStart(WDFIOTARGET IoTarget)
+{
+    CHECK(IoTarget != NULL);
+    if (gMock.FailTargetStartTarget != NULL && gMock.FailTargetStartTarget == IoTarget) {
+        IoTarget->TargetStarted = FALSE;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    IoTarget->TargetStarted = TRUE;
+    return STATUS_SUCCESS;
+}
+
+VOID WdfIoTargetPurge(WDFIOTARGET IoTarget, WDF_IO_TARGET_PURGE_IO_ACTION Action)
+{
+    UNREFERENCED_PARAMETER(Action);
+    CHECK(IoTarget != NULL);
+    IoTarget->TargetStarted = FALSE;
+    InterlockedIncrement(&gMock.TargetPurgeCalls);
+}
+
+PDEVICE_OBJECT WdfIoTargetWdmGetTargetDeviceObject(WDFIOTARGET IoTarget)
+{
+    UNREFERENCED_PARAMETER(IoTarget);
+    return &gMock.DummyDeviceObject;
+}
+
+NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES LockAttributes, WDFWAITLOCK *Lock)
+{
+    MOCK_OBJECT *o = AllocObj(OBJ_WAITLOCK, LockAttributes ? LockAttributes->ParentObject : NULL, 0);
+    CHECK(pthread_mutex_init(&o->SpinLock, NULL) == 0);
+    *Lock = o;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK Lock, LARGE_INTEGER *Timeout)
+{
+    UNREFERENCED_PARAMETER(Timeout);
+    CHECK(Lock != NULL);
+    CHECK(pthread_mutex_lock(&Lock->SpinLock) == 0);
+    return STATUS_SUCCESS;
+}
+
+VOID WdfWaitLockRelease(WDFWAITLOCK Lock)
+{
+    CHECK(Lock != NULL);
+    CHECK(pthread_mutex_unlock(&Lock->SpinLock) == 0);
+}
+
+VOID WdfObjectReference(WDFOBJECT Handle)
+{
+    CHECK(Handle != NULL);
+    MockAddRef(Handle);
+}
+
+VOID WdfObjectDereference(WDFOBJECT Handle)
+{
+    CHECK(Handle != NULL);
+    MockRelease(Handle);
+}
+
+ULONGLONG KeQueryInterruptTime(VOID)
+{
+    return gMock.InterruptTime;
+}
+
+NTSTATUS WdfRequestRetrieveInputBuffer(
+    WDFREQUEST Request,
+    SIZE_T MinimumRequiredLength,
+    PVOID *Buffer,
+    SIZE_T *Length)
+{
+    CHECK(Request != NULL && Buffer != NULL);
+    if (Request->InputBuffer == NULL || Request->InputBufferLen < MinimumRequiredLength) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Buffer = Request->InputBuffer;
+    if (Length != NULL) {
+        *Length = Request->InputBufferLen;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRetrieveOutputBuffer(
+    WDFREQUEST Request,
+    SIZE_T MinimumRequiredSize,
+    PVOID *Buffer,
+    SIZE_T *Length)
+{
+    CHECK(Request != NULL && Buffer != NULL);
+    if (Request->OutputBuffer == NULL || Request->OutputBufferLen < MinimumRequiredSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Buffer = Request->OutputBuffer;
+    if (Length != NULL) {
+        *Length = Request->OutputBufferLen;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID WdfRequestCompleteWithInformation(WDFREQUEST Request, NTSTATUS Status, SIZE_T Information)
+{
+    CHECK(Request != NULL);
+    Request->Status = Status;
+    Request->Information = Information;
+    Request->Completed = TRUE;
+}
+
+WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE Queue)
+{
+    CHECK(Queue != NULL);
+    return Queue->Parent;
+}
+
+NTSTATUS WdfIoQueueCreate(
+    WDFDEVICE Device,
+    PWDF_IO_QUEUE_CONFIG Config,
+    PWDF_OBJECT_ATTRIBUTES QueueAttributes,
+    WDFQUEUE *Queue)
+{
+    UNREFERENCED_PARAMETER(Config);
+    UNREFERENCED_PARAMETER(QueueAttributes);
+    MOCK_OBJECT *o = AllocObj(OBJ_QUEUE, Device, 0);
+    if (Queue != NULL) {
+        *Queue = o;
+    }
+    return STATUS_SUCCESS;
+}
+
+PWDFDEVICE_INIT WdfControlDeviceInitAllocate(WDFDRIVER Driver, PCUNICODE_STRING SDDLString)
+{
+    UNREFERENCED_PARAMETER(Driver);
+    UNREFERENCED_PARAMETER(SDDLString);
+    return AllocObj(OBJ_DEVICE, NULL, 0);
+}
+
+NTSTATUS WdfDeviceInitAssignName(PWDFDEVICE_INIT DeviceInit, PCUNICODE_STRING DeviceName)
+{
+    UNREFERENCED_PARAMETER(DeviceInit);
+    UNREFERENCED_PARAMETER(DeviceName);
+    return STATUS_SUCCESS;
+}
+
+VOID WdfDeviceInitFree(PWDFDEVICE_INIT DeviceInit)
+{
+    if (DeviceInit != NULL) {
+        MockRelease(DeviceInit);
+    }
+}
+
+VOID WdfDeviceInitSetFileObjectConfig(
+    PWDFDEVICE_INIT DeviceInit,
+    PWDF_FILEOBJECT_CONFIG FileObjectConfig,
+    PWDF_OBJECT_ATTRIBUTES FileObjectAttributes)
+{
+    UNREFERENCED_PARAMETER(DeviceInit);
+    UNREFERENCED_PARAMETER(FileObjectConfig);
+    UNREFERENCED_PARAMETER(FileObjectAttributes);
+}
+
+NTSTATUS WdfDeviceCreateSymbolicLink(WDFDEVICE Device, PCUNICODE_STRING SymbolicLinkName)
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(SymbolicLinkName);
+    return STATUS_SUCCESS;
+}
+
+VOID WdfControlFinishInitializing(WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Device);
+}
+
+WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT FileObject)
+{
+    CHECK(FileObject != NULL);
+    return FileObject->Parent;
+}
+
+PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT DeviceObject)
+{
+    PIO_WORKITEM wi = (PIO_WORKITEM)calloc(1, sizeof(struct _IO_WORKITEM));
+    CHECK(wi != NULL);
+    wi->DeviceObject = DeviceObject;
+    return wi;
+}
+
+VOID IoQueueWorkItem(
+    PIO_WORKITEM IoWorkItem,
+    PIO_WORKITEM_ROUTINE WorkerRoutine,
+    WORK_QUEUE_TYPE QueueType,
+    PVOID Context)
+{
+    UNREFERENCED_PARAMETER(QueueType);
+    CHECK(IoWorkItem != NULL && WorkerRoutine != NULL);
+    CHECK(gMock.PendingWorkItemCount < (LONG)(sizeof(gMock.PendingWorkItems) / sizeof(gMock.PendingWorkItems[0])));
+    IoWorkItem->Routine = WorkerRoutine;
+    IoWorkItem->Context = Context;
+    gMock.PendingWorkItems[gMock.PendingWorkItemCount++] = IoWorkItem;
+}
+
+VOID IoFreeWorkItem(PIO_WORKITEM IoWorkItem)
+{
+    free(IoWorkItem);
+}
+
+static VOID DrainIoWorkItems(VOID)
+{
+    while (gMock.PendingWorkItemCount > 0) {
+        PIO_WORKITEM wi = gMock.PendingWorkItems[0];
+        memmove(&gMock.PendingWorkItems[0], &gMock.PendingWorkItems[1],
+            (size_t)(gMock.PendingWorkItemCount - 1) * sizeof(PIO_WORKITEM));
+        gMock.PendingWorkItemCount--;
+        wi->Routine(wi->DeviceObject, wi->Context);
+    }
+}
+
+PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE Device)
+{
+    UNREFERENCED_PARAMETER(Device);
+    return &gMock.DummyPdo;
+}
+
+VOID ObReferenceObject(PVOID Object)
+{
+    UNREFERENCED_PARAMETER(Object);
+}
+
+VOID ObDereferenceObject(PVOID Object)
+{
+    UNREFERENCED_PARAMETER(Object);
+}
+
+NTSTATUS IoSetDevicePropertyData(
+    PDEVICE_OBJECT Pdo,
+    const VOID *PropertyKey,
+    ULONG Lcid,
+    ULONG Flags,
+    ULONG Type,
+    ULONG Size,
+    PVOID Data)
+{
+    UNREFERENCED_PARAMETER(Pdo);
+    UNREFERENCED_PARAMETER(PropertyKey);
+    UNREFERENCED_PARAMETER(Lcid);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(Type);
+    UNREFERENCED_PARAMETER(Size);
+    UNREFERENCED_PARAMETER(Data);
+    InterlockedIncrement(&gMock.PropertyWriteCalls);
+    return STATUS_SUCCESS;
+}
+
+/* Stubs for other AmtPtpHidFilter translation units referenced by Device.c / ControlDevice.c */
 NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE Device)
 {
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(Device);
     ctx->IsHidIoDetourCompleted = TRUE;
     ctx->HidIoTarget = AllocObj(OBJ_TARGET, Device, 0);
+    ctx->HidIoTarget->TargetStarted = TRUE;
     return STATUS_SUCCESS;
 }
 
-VOID PtpFilterHapticTrackpadAdded(WDFDRIVER d) { UNREFERENCED_PARAMETER(d); }
-VOID PtpFilterHapticTrackpadRemoved(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-VOID PtpFilterHapticTrackpadStarted(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-VOID PtpFilterHapticTrackpadStopped(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-NTSTATUS PtpFilterCreateControlDevice(WDFDRIVER d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
-VOID PtpFilterDeleteControlDevice(WDFOBJECT o) { UNREFERENCED_PARAMETER(o); }
 NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
 VOID PtpFilterReadSettings(PDRIVER_CONTEXT c) { UNREFERENCED_PARAMETER(c); }
-VOID PtpBatteryInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-VOID PtpBatteryStart(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-NTSTATUS PtpBatterySuspend(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
+ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
+{
+    UNREFERENCED_PARAMETER(SettingName);
+    return DefaultValue;
+}
 
 static WDFDEVICE CreateTestDevice(VOID)
 {
     InitMockOnce();
     WDFDRIVER drv = AllocObj(OBJ_DRIVER, NULL, sizeof(DRIVER_CONTEXT));
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(drv);
+    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &drvCtx->HapticLock)));
+    drvCtx->FeedbackClick = 0x060617;
+
     WDFDEVICE dev = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     ctx->Device = dev;
+    ctx->WdmDeviceObject = &gMock.DummyDeviceObject;
+    ExInitializeRundownProtection(&ctx->HapticRundown);
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
@@ -767,6 +1186,7 @@ static WDFDEVICE CreateTestDevice(VOID)
 static VOID DestroyTestDevice(WDFDEVICE dev)
 {
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
     CheckPoolIdle(ctx);
     for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
         if (ctx->HidReadRequestPool[i].Memory) {
@@ -779,6 +1199,9 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         }
     }
     free(ctx->HidIoTarget);
+    free(ctx->HapticIoTarget);
+    free(ctx->Battery.Target);
+    free(ctx->Battery.Timer);
     free(ctx->HidReadQueue);
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);
@@ -787,6 +1210,11 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
         free(ctx->RecoveryLock);
     }
+    if (drvCtx->HapticLock) {
+        pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
+        free(drvCtx->HapticLock);
+    }
+    CHECK(dev->RefCount == 1);
     free(dev->Context);
     free(dev);
     free(gMock.ActiveDriver->Context);
@@ -1317,6 +1745,157 @@ static VOID TestMultithreadedIssueAndCompletionStress(VOID)
     printf("PASS: TestMultithreadedIssueAndCompletionStress\n");
 }
 
+/* Test 8: Haptic target restart failure serves fresh battery sample, rejects
+ * actuation, and then resumes successfully on subsequent restart. */
+static NTSTATUS SendControlIoctl(
+    WDFQUEUE controlQueue,
+    ULONG ioctl,
+    PVOID inBuf,
+    SIZE_T inLen,
+    PVOID outBuf,
+    SIZE_T outLen,
+    SIZE_T *bytesReturned)
+{
+    MOCK_OBJECT req;
+    memset(&req, 0, sizeof(req));
+    req.Type = OBJ_REQUEST;
+    req.RefCount = 1;
+    req.InputBuffer = inBuf;
+    req.InputBufferLen = inLen;
+    req.OutputBuffer = outBuf;
+    req.OutputBufferLen = outLen;
+
+    PtpFilterEvtIoDeviceControl(controlQueue, &req, outLen, inLen, ioctl);
+    CHECK(req.Completed);
+    if (bytesReturned != NULL) {
+        *bytesReturned = req.Information;
+    }
+    return req.Status;
+}
+
+static VOID SampleBatteryReport(PDEVICE_CONTEXT ctx, UCHAR level)
+{
+    UCHAR report[3] = { 0x90, 0x00, level };
+    CHECK(ctx->Battery.Timer != NULL && ctx->Battery.Timer->TimerCb != NULL);
+    ctx->Battery.Timer->TimerCb(ctx->Battery.Timer);
+    CHECK(gMock.PendingBatteryReq != NULL);
+    WDFREQUEST req = gMock.PendingBatteryReq;
+    gMock.PendingBatteryReq = NULL;
+    CompleteTransportRequest(req, STATUS_SUCCESS, report, sizeof(report));
+    DrainIoWorkItems();
+    CHECK(ctx->Battery.Busy == 0);
+}
+
+static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    WDFDEVICE controlDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE controlQueue = AllocObj(OBJ_QUEUE, controlDev, 0);
+
+    /* Initial start: both battery and haptic targets initialize and publish. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->HapticIoTarget != NULL && ctx->HapticIoTarget->TargetStarted);
+    CHECK(ctx->Battery.Target != NULL && ctx->Battery.Target->TargetStarted);
+    CHECK(ctx->Battery.Timer != NULL);
+    CHECK(drvCtx->HapticTrackpad == dev);
+    CHECK(drvCtx->BatteryTrackpad == dev);
+    CHECK((ctx->Battery.Epoch & 1) == 1);
+
+    /* Baseline actuation and battery sample in epoch 1. */
+    ULONG batteryOut = 0;
+    SIZE_T bytesReturned = 0;
+    SampleBatteryReport(ctx, 80);
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 80);
+
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, NULL) == STATUS_SUCCESS);
+    CHECK(gMock.HapticSendCalls == 1);
+
+    /* Suspend: both battery and haptic sources unpublish and purge targets. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(drvCtx->BatteryTrackpad == NULL);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+    CHECK((ctx->Battery.Epoch & 1) == 0);
+    CHECK(ctx->HapticStopped == 1);
+    CHECK(!ctx->HapticIoTarget->TargetStarted);
+    CHECK(!ctx->Battery.Target->TargetStarted);
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
+
+    /* Restart with ONLY HapticIoTarget failing WdfIoTargetStart. */
+    gMock.FailTargetStartTarget = ctx->HapticIoTarget;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(ctx->DeviceConfigured == TRUE);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+    CHECK(ctx->HapticStopped == 1);
+    CHECK(!ctx->HapticIoTarget->TargetStarted);
+    CHECK(drvCtx->BatteryTrackpad == dev);
+    CHECK(ctx->Battery.Target->TargetStarted);
+    CHECK((ctx->Battery.Epoch & 1) == 1);
+
+    /* Stale battery sample from epoch 1 must not be served in the new epoch. */
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_READY);
+
+    /* Fresh battery sample in the new epoch is served while actuation stays rejected. */
+    SampleBatteryReport(ctx, 67);
+    batteryOut = 0;
+    bytesReturned = 0;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 67);
+
+    LONG hapticSendsBefore = gMock.HapticSendCalls;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(gMock.HapticSendCalls == hapticSendsBefore);
+
+    /* Clear the injected haptic target failure and resume cleanly. */
+    gMock.FailTargetStartTarget = NULL;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(drvCtx->HapticTrackpad == dev);
+    CHECK(ctx->HapticStopped == 0);
+    CHECK(ctx->HapticIoTarget->TargetStarted);
+    CHECK(drvCtx->BatteryTrackpad == dev);
+    CHECK(ctx->Battery.Target->TargetStarted);
+
+    /* Actuation succeeds after resume (>= 20 ms gap), and an immediate burst is rejected. */
+    gMock.InterruptTime += 25ULL * 10000ULL;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, NULL) == STATUS_SUCCESS);
+    CHECK(gMock.HapticSendCalls == hapticSendsBefore + 1);
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, NULL) == STATUS_DEVICE_BUSY);
+    CHECK(gMock.HapticSendCalls == hapticSendsBefore + 1);
+
+    /* Battery sampling also continues working after full resume. */
+    SampleBatteryReport(ctx, 66);
+    batteryOut = 0;
+    bytesReturned = 0;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 66);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+    CHECK(drvCtx->BatteryTrackpad == NULL);
+
+    free(controlQueue);
+    free(controlDev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestHapticTargetRestartFailureBatteryAndRecovery\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -1326,7 +1905,8 @@ int main(void)
     TestCancellationDuringRemoval();
     TestPartialPoolAllocation();
     TestMultithreadedIssueAndCompletionStress();
-    printf("PASSED: %ld checks across all HID read pool and fallback scenarios.\n",
+    TestHapticTargetRestartFailureBatteryAndRecovery();
+    printf("PASSED: %ld checks across all HID read pool and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
 }

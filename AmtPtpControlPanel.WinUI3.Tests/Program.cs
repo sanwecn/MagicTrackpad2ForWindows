@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
 
 internal static class Program
@@ -31,6 +34,9 @@ internal static class Program
         await RunAsync("Fake PnP backend: cancellation after confirmed disable does not stop bounded enable retry", TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery);
         await RunAsync("Fake PnP backend: post-disable recovery stops at its own bounded RecoveryBudget and reports ConfirmedDisabled", TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled);
         await RunAsync("Fake PnP backend: second click is rejected while hung worker is running and allowed after worker exits", TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit);
+        Run("DiagnosticRedactor redacts device-specific suffixes and profile segments including spaces", TestDiagnosticRedactorSyntheticData);
+        await RunAsync("Diagnostics TXT/JSON/ZIP exports redact fake device suffixes and spaced profile paths while local matching keeps full IDs", TestDiagnosticsExportsRedactFakeIdentifiers);
+        await RunAsync("TrackpadDeviceProbe delegates battery and reload probes to shared DeviceIpcClient", TestTrackpadDeviceProbeUsesSharedIpcClient);
 
         Console.WriteLine();
         Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
@@ -295,9 +301,10 @@ internal static class Program
             "     Unrelated Logitech HID mouse",
             "<<<  [Exit status: SUCCESS]",
             ">>>  [Device Install - USB\\VID_05AC&PID_0265&MI_01\\6&1111&0&0001]",
-            "     Installing driver from C:\\Users\\Alice\\Desktop\\AmtPtpDevice.inf",
+            "     Installing driver from C:\\Users\\Example User\\Desktop\\AmtPtpDevice.inf",
             "<<<  [Exit status: SUCCESS]",
-            ">>>  [Device Install - USB\\VID_05AC&PID_0324&MI_01\\6&2222&0&0001]",
+            ">>>  [Device Install - USB\\VID_05AC&PID_0324&MI_01\\DEMO123456]",
+            "     dvi: Device Interface: \\\\?\\USB#VID_05AC&PID_0324&MI_01#DEMO123456#{a5dcbf10-6530-11d2-901f-00c04fb951ed}",
             "     Installing USB-C model driver",
             "<<<  [Exit status: SUCCESS]"
         });
@@ -307,7 +314,13 @@ internal static class Program
         AssertTrue(excerpt.Contains("PID_0265"), "SetupAPI excerpt should include 0265 section.");
         AssertTrue(excerpt.Contains("PID_0324"), "SetupAPI excerpt should include 0324 section.");
         AssertFalse(excerpt.Contains("VID_046D"), "SetupAPI excerpt should exclude unrelated HID device.");
-        AssertFalse(excerpt.Contains("Alice"), "SetupAPI excerpt should redact username path.");
+        AssertFalse(excerpt.Contains("Example", StringComparison.OrdinalIgnoreCase), "SetupAPI excerpt should redact spaced username prefix.");
+        AssertFalse(excerpt.Contains("User", StringComparison.Ordinal) && excerpt.Contains(@"Users\<REDACTED> User", StringComparison.Ordinal), "SetupAPI excerpt must not retain trailing words of spaced profile segment.");
+        AssertTrue(excerpt.Contains(@"C:\Users\<REDACTED>\Desktop\AmtPtpDevice.inf", StringComparison.Ordinal), "SetupAPI excerpt should redact full profile segment including spaces.");
+        AssertFalse(excerpt.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "SetupAPI excerpt should redact USB device-specific instance suffix.");
+        AssertFalse(excerpt.Contains("6&1111&0&0001", StringComparison.OrdinalIgnoreCase), "SetupAPI excerpt should redact PnP instance suffix.");
+        AssertTrue(excerpt.Contains(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "SetupAPI excerpt should preserve USB VID/PID/MI_01 prefix.");
+        AssertTrue(excerpt.Contains(@"USB#VID_05AC&PID_0324&MI_01#<REDACTED>#", StringComparison.Ordinal), "SetupAPI excerpt should redact # interface path suffix.");
     }
 
     private static void TestShippingInfAlignment()
@@ -833,6 +846,279 @@ internal static class Program
         AssertTrue(thirdResult.AllSucceeded, "Restart after previous worker exited should succeed.");
         AssertFalse(thirdResult.AlreadyInProgress, "Restart after worker exit must not be marked AlreadyInProgress.");
         AssertEqual(2, fake.GetDisabledCount(), "Third click should execute a fresh PnP disable/enable cycle.");
+    }
+
+    private static void TestDiagnosticRedactorSyntheticData()
+    {
+        string usbId = @"USB\VID_05AC&PID_0324&MI_01\DEMO123456";
+        string redactedUsb = DiagnosticRedactor.Redact(usbId, userName: "Example User", machineName: "DEMO-HOST");
+        AssertEqual(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", redactedUsb, "USB instance suffix must be redacted while preserving VID/PID/MI_01.");
+        AssertFalse(redactedUsb.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "Synthetic USB suffix must not remain.");
+
+        string btId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\8&FAKEBT9988&0&0000";
+        string redactedBt = DiagnosticRedactor.Redact(btId, userName: "Example User", machineName: "DEMO-HOST");
+        AssertEqual(@"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\<REDACTED>", redactedBt, "BT instance suffix must be redacted while preserving Col01 prefix.");
+        AssertFalse(redactedBt.Contains("FAKEBT9988", StringComparison.OrdinalIgnoreCase), "Synthetic BT suffix must not remain.");
+
+        string bthenumId = @"BTHENUM\DEV_AABBCCDDEEFF\7&12345678&0&AABBCCDDEEFF_C00000000";
+        string redactedBthenum = DiagnosticRedactor.Redact(bthenumId, userName: "Example User", machineName: "DEMO-HOST");
+        AssertFalse(redactedBthenum.Contains("AABBCCDDEEFF", StringComparison.OrdinalIgnoreCase), "Bluetooth MAC must be redacted.");
+        AssertEqual(@"BTHENUM\DEV_<REDACTED>\<REDACTED>", redactedBthenum, "BTHENUM MAC and suffix must both be redacted.");
+
+        string spacedProfilePath = @"C:\Users\Example User\Documents";
+        string redactedProfile = DiagnosticRedactor.Redact(spacedProfilePath, userName: "OtherAccount", machineName: "DEMO-HOST");
+        AssertEqual(@"C:\Users\<REDACTED>\Documents", redactedProfile, "Full profile segment including spaces must be redacted.");
+        AssertFalse(redactedProfile.Contains("Example", StringComparison.OrdinalIgnoreCase), "Profile first token must not remain.");
+        AssertFalse(redactedProfile.Contains(" User", StringComparison.OrdinalIgnoreCase), "Profile trailing token after space must not remain.");
+
+        string uncSpacedProfilePath = @"\\WORKSTATION-01\Users\Example User\Desktop\AmtPtp.inf";
+        string redactedUnc = DiagnosticRedactor.Redact(uncSpacedProfilePath, userName: "OtherAccount", machineName: "DEMO-HOST");
+        AssertEqual(@"\\<REDACTED>\Users\<REDACTED>\Desktop\AmtPtp.inf", redactedUnc, "UNC host and full spaced profile segment must be redacted.");
+
+        string quotedProfilePath = "\"C:\\Users\\Example User\"";
+        AssertEqual("\"C:\\Users\\<REDACTED>\"", DiagnosticRedactor.Redact(quotedProfilePath, userName: "OtherAccount", machineName: "DEMO-HOST"), "Quoted profile path with spaces must be redacted.");
+
+        // 2-segment hardware IDs (no instance suffix) must remain intact.
+        string hwidOnly = @"USB\VID_05AC&PID_0324&MI_01";
+        AssertEqual(hwidOnly, DiagnosticRedactor.Redact(hwidOnly, userName: "OtherAccount", machineName: "DEMO-HOST"), "2-segment hardware ID must remain intact.");
+
+        // Redaction must be idempotent.
+        AssertEqual(redactedUsb, DiagnosticRedactor.Redact(redactedUsb, userName: "Example User", machineName: "DEMO-HOST"), "Redaction must be idempotent for PnP IDs.");
+        AssertEqual(redactedProfile, DiagnosticRedactor.Redact(redactedProfile, userName: "OtherAccount", machineName: "DEMO-HOST"), "Redaction must be idempotent for profile paths.");
+    }
+
+    private static async Task TestDiagnosticsExportsRedactFakeIdentifiers()
+    {
+        const string fakeUsbSuffix = "DEMO123456";
+        const string fakeBtSuffix = "8&FAKEBT9988&0&0000";
+        const string fakeBtMac = "AABBCCDDEEFF";
+        const string fakeProfile = "Example User";
+
+        var usbDevice = new PnpDeviceInfo
+        {
+            InstanceId = $@"USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            DriverVersion = "4.0.0.1",
+            DriverProvider = "Apple",
+            DriverInfPath = $@"C:\Users\{fakeProfile}\Downloads\AmtPtpDevice.inf",
+            IsPresent = true,
+            StatusSummary = "Started",
+            ProblemDescription = "None",
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var btDevice = new PnpDeviceInfo
+        {
+            InstanceId = $@"HID\{{00001124-0000-1000-8000-00805F9B34FB}}_VID&0001004C_PID&0324&COL01\{fakeBtSuffix}",
+            FriendlyName = "Apple Multi-touch Trackpad HID Filter",
+            Transport = "Bluetooth",
+            Service = "AmtPtpHidFilter",
+            DriverVersion = "4.0.0.1",
+            DriverProvider = "Apple",
+            DriverInfPath = "oem12.inf",
+            IsPresent = true,
+            StatusSummary = "Started",
+            ProblemDescription = "None",
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0324&Col01" }
+        };
+
+        // Verify local PnP device matching still retains and matches the full InstanceId.
+        IReadOnlyList<PnpDeviceInfo> localTargets = PnpHardwareIdMatcher.SelectRestartTargets(new[] { usbDevice, btDevice });
+        AssertEqual(2, localTargets.Count, "Local device matching must still match both devices.");
+        AssertEqual(usbDevice.InstanceId, localTargets[0].InstanceId, "Local target must keep full USB InstanceId.");
+        AssertEqual(btDevice.InstanceId, localTargets[1].InstanceId, "Local target must keep full BT InstanceId.");
+
+        string rawSetupApi = string.Join("\n", new[]
+        {
+            $@">>>  [Device Install - USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}]",
+            $@"     Installing from C:\Users\{fakeProfile}\Documents\AmtPtpDevice.inf",
+            $@"     Interface \\?\USB#VID_05AC&PID_0324&MI_01#{fakeUsbSuffix}#{{a5dcbf10-6530-11d2-901f-00c04fb951ed}}",
+            "<<<  [Exit status: SUCCESS]"
+        });
+        string setupApiExcerpt;
+        using (StringReader sr = new StringReader(rawSetupApi))
+            setupApiExcerpt = SetupApiLogExtractor.ExtractFromReader(sr);
+
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 12, 30, 12, 0, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11 (Build 26100)",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "1.0.0-test",
+            ConnectionProbe = new BatteryProbeResult
+            {
+                State = ConnectionState.Error,
+                Transport = "USB",
+                ErrorDetail = $@"Failed reading C:\Users\{fakeProfile}\Documents\state.txt for USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
+            },
+            Devices = new[] { usbDevice, btDevice },
+            Settings = new DriverSettingsSnapshot(),
+            SystemEventsExcerpt = $@"Kernel-PnP: BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents",
+            SetupApiExcerpt = setupApiExcerpt,
+            RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
+        };
+
+        void AssertNoLeaks(string label, string content)
+        {
+            AssertFalse(content.Contains(fakeUsbSuffix, StringComparison.OrdinalIgnoreCase), $"{label} must not leak USB instance suffix.");
+            AssertFalse(content.Contains(fakeBtSuffix, StringComparison.OrdinalIgnoreCase), $"{label} must not leak BT instance suffix.");
+            AssertFalse(content.Contains("FAKEBT9988", StringComparison.OrdinalIgnoreCase), $"{label} must not leak BT suffix token.");
+            AssertFalse(content.Contains(fakeBtMac, StringComparison.OrdinalIgnoreCase), $"{label} must not leak BT MAC.");
+            AssertFalse(content.Contains(fakeProfile, StringComparison.OrdinalIgnoreCase), $"{label} must not leak full spaced profile name.");
+            AssertFalse(content.Contains("Example", StringComparison.OrdinalIgnoreCase), $"{label} must not leak profile first word.");
+            AssertFalse(content.Contains(@"Users\<REDACTED> User", StringComparison.OrdinalIgnoreCase), $"{label} must not retain trailing space+word of profile name.");
+        }
+
+        // 1. TXT export assertions
+        string txtSummary = DiagnosticsService.FormatPlainTextSummary(bundle);
+        AssertNoLeaks("TXT summary", txtSummary);
+        AssertTrue(txtSummary.Contains(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "TXT summary should retain redacted USB VID/PID/MI_01.");
+        AssertTrue(txtSummary.Contains(@"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\<REDACTED>", StringComparison.Ordinal), "TXT summary should retain redacted BT Col01.");
+        AssertTrue(txtSummary.Contains(@"C:\Users\<REDACTED>\Documents\state.txt", StringComparison.Ordinal), "TXT summary should redact spaced profile path.");
+
+        // 2. JSON export assertions
+        string devicesJson = DiagnosticsService.FormatDevicesJson(bundle);
+        AssertNoLeaks("JSON devices", devicesJson);
+        using (JsonDocument doc = JsonDocument.Parse(devicesJson))
+        {
+            JsonElement devicesElem = doc.RootElement.GetProperty("Devices");
+            AssertEqual(2, devicesElem.GetArrayLength(), "JSON export should contain 2 devices.");
+            AssertEqual(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", devicesElem[0].GetProperty("InstanceId").GetString(), "JSON USB InstanceId must be redacted.");
+            AssertEqual(@"C:\Users\<REDACTED>\Downloads\AmtPtpDevice.inf", devicesElem[0].GetProperty("DriverInfPath").GetString(), "JSON DriverInfPath must redact spaced profile path.");
+            AssertEqual(@"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\<REDACTED>", devicesElem[1].GetProperty("InstanceId").GetString(), "JSON BT InstanceId must be redacted.");
+        }
+
+        // 3. ZIP export assertions
+        string zipPath = Path.Combine(Path.GetTempPath(), $"mt2-diag-test-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await DiagnosticsService.ExportZipAsync(bundle, zipPath);
+            AssertTrue(File.Exists(zipPath), "ExportZipAsync should create ZIP file.");
+
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            string[] expectedEntries = { "summary.txt", "devices.json", "settings.json", "system-events.txt", "setupapi-excerpt.log" };
+            foreach (string entryName in expectedEntries)
+            {
+                ZipArchiveEntry? entry = archive.GetEntry(entryName);
+                AssertTrue(entry != null, $"ZIP archive must contain '{entryName}'.");
+                using StreamReader entryReader = new StreamReader(entry!.Open());
+                string entryText = entryReader.ReadToEnd();
+                AssertNoLeaks($"ZIP/{entryName}", entryText);
+            }
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+        }
+    }
+
+    private static async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
+    {
+        // 1. Bluetooth connected (preferred over USB)
+        var btConnectedClient = new DeviceIpcClient(
+            new FakeUsbTransport(
+                battery: new UsbPipeResult(true, 42u, "", DeviceIpcFailureKind.None),
+                reload: new UsbPipeResult(true, 0u, "", DeviceIpcFailureKind.None)),
+            new FakeBluetoothTransport(
+                battery: new IoctlResult(true, 88u, 0, false, DeviceIpcFailureKind.None),
+                reload: new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true, DeviceIpcFailureKind.Disconnected)));
+
+        BatteryProbeResult btProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, btConnectedClient);
+        AssertEqual(ConnectionState.Connected, btProbe.State, "BT probe should report Connected.");
+        AssertEqual("Bluetooth", btProbe.Transport, "BT probe should prefer Bluetooth transport.");
+        AssertEqual(88u, btProbe.BatteryLevel, "BT probe should return Bluetooth battery level.");
+
+        DriverReloadResult reloadResult = await TrackpadDeviceProbe.ReloadDriversAsync(CancellationToken.None, btConnectedClient);
+        AssertTrue(reloadResult.UsbReloaded, "ReloadDriversAsync should surface USB reload success.");
+        AssertFalse(reloadResult.BluetoothReloaded, "ReloadDriversAsync should surface BT reload failure.");
+        AssertTrue(reloadResult.AnyReloaded, "AnyReloaded should be true when USB succeeded.");
+
+        // 2. USB fallback when Bluetooth disconnected
+        var usbFallbackClient = new DeviceIpcClient(
+            new FakeUsbTransport(
+                battery: new UsbPipeResult(true, 65u, "", DeviceIpcFailureKind.None),
+                reload: new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(),
+                reload: IoctlResult.CreateDisconnected()));
+
+        BatteryProbeResult usbProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, usbFallbackClient);
+        AssertEqual(ConnectionState.Connected, usbProbe.State, "USB fallback should report Connected.");
+        AssertEqual("USB", usbProbe.Transport, "USB fallback should report USB transport.");
+        AssertEqual(65u, usbProbe.BatteryLevel, "USB fallback should return USB battery level.");
+
+        // 3. Disconnected when both transports report Disconnected
+        var disconnectedClient = new DeviceIpcClient(
+            new FakeUsbTransport(
+                battery: new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected),
+                reload: new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected)),
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(),
+                reload: IoctlResult.CreateDisconnected()));
+
+        BatteryProbeResult disconnectedProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, disconnectedClient);
+        AssertEqual(ConnectionState.Disconnected, disconnectedProbe.State, "Both disconnected should report Disconnected.");
+        AssertFalse(disconnectedProbe.TimedOut, "Disconnected should not report TimedOut.");
+
+        // 4. Timeout reported as Error with TimedOut=true
+        var timeoutClient = new DeviceIpcClient(
+            new FakeUsbTransport(
+                battery: new UsbPipeResult(false, 0u, "Timed out.", DeviceIpcFailureKind.TimedOut),
+                reload: new UsbPipeResult(false, 0u, "Timed out.", DeviceIpcFailureKind.TimedOut)),
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(),
+                reload: IoctlResult.CreateDisconnected()));
+
+        BatteryProbeResult timeoutProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, timeoutClient);
+        AssertEqual(ConnectionState.Error, timeoutProbe.State, "Timeout should report Error state.");
+        AssertTrue(timeoutProbe.TimedOut, "Timeout probe should set TimedOut=true.");
+        AssertEqual(DeviceIpcFailureKind.TimedOut, timeoutProbe.FailureKind, "Timeout probe should preserve FailureKind.");
+
+        // 5. DeviceError reported as Error
+        var errorClient = new DeviceIpcClient(
+            new FakeUsbTransport(
+                battery: new UsbPipeResult(false, 0u, "Untrusted pipe server.", DeviceIpcFailureKind.DeviceError),
+                reload: new UsbPipeResult(false, 0u, "Untrusted pipe server.", DeviceIpcFailureKind.DeviceError)),
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(),
+                reload: IoctlResult.CreateDisconnected()));
+
+        BatteryProbeResult errorProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, errorClient);
+        AssertEqual(ConnectionState.Error, errorProbe.State, "DeviceError should report Error state.");
+        AssertFalse(errorProbe.TimedOut, "DeviceError should not report TimedOut.");
+    }
+
+    private sealed class FakeUsbTransport : IUsbDeviceTransport
+    {
+        private readonly UsbPipeResult _battery;
+        private readonly UsbPipeResult _reload;
+
+        public FakeUsbTransport(UsbPipeResult battery, UsbPipeResult reload)
+        {
+            _battery = battery;
+            _reload = reload;
+        }
+
+        public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_battery);
+        public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_reload);
+    }
+
+    private sealed class FakeBluetoothTransport : IBluetoothDeviceTransport
+    {
+        private readonly IoctlResult _battery;
+        private readonly IoctlResult _reload;
+
+        public FakeBluetoothTransport(IoctlResult battery, IoctlResult reload)
+        {
+            _battery = battery;
+            _reload = reload;
+        }
+
+        public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_battery);
+        public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_reload);
     }
 
     private sealed class FakePnpBackend : IPnpBackend

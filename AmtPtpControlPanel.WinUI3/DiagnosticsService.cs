@@ -31,16 +31,29 @@ namespace AmtPtpControlPanel.WinUI3
     }
 
     /// <summary>
-    /// Redacts user-identifying paths, usernames, and machine names from diagnostic text.
+    /// Redacts user-identifying paths (including profile names with spaces), usernames,
+    /// machine names, and device-specific PnP instance suffixes from diagnostic text.
     /// </summary>
     public static class DiagnosticRedactor
     {
         private static readonly Regex WindowsUserPathRegex = new Regex(
-            @"(?<prefix>[A-Za-z]:\\Users\\)[^\\/\r\n""'\s]+",
+            @"(?<prefix>(?:[A-Za-z]:|\\Device\\[^\\/\r\n""'\s<>|]+)[\\/]Users[\\/])(?!<REDACTED>)[^\\/\r\n""'<>|;,\)\]]+?(?=[\\/]|['""<>|;,\)\]\r\n]|$)",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex UncUserPathRegex = new Regex(
-            @"(?<prefix>\\\\[^\\/\r\n""'\s]+\\Users\\)[^\\/\r\n""'\s]+",
+            @"(?<prefix>\\\\[^\\/\r\n""'\s<>|]+[\\/]Users[\\/])(?!<REDACTED>)[^\\/\r\n""'<>|;,\)\]]+?(?=[\\/]|['""<>|;,\)\]\r\n]|$)",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex PnpInstanceSuffixRegex = new Regex(
+            @"(?<prefix>\b(?:USB|HID|BTHENUM|BTH|BTHLE|BTHLEDEVICE|SWD|PCI|ACPI|USBSTOR|UMB|ROOT)\\[^\\/\s""'\[\]()<>]+\\)(?!<REDACTED>)[^\\/\s""'\[\]()<>,;]+",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex PnpInterfacePathSuffixRegex = new Regex(
+            @"(?<prefix>\b(?:USB|HID|BTHENUM|BTH|BTHLE|BTHLEDEVICE|SWD|PCI|ACPI|USBSTOR|UMB|ROOT)#[^#\\/\s""'\[\]()<>]+#)(?!<REDACTED>)[^#\\/\s""'\[\]()<>,;]+",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex BluetoothMacDeviceIdRegex = new Regex(
+            @"(?<prefix>\bDEV_)[0-9A-Fa-f]{12}\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static string Redact(string? input, string? userName = null, string? machineName = null)
@@ -50,6 +63,9 @@ namespace AmtPtpControlPanel.WinUI3
 
             string text = WindowsUserPathRegex.Replace(input, "${prefix}<REDACTED>");
             text = UncUserPathRegex.Replace(text, "\\\\<REDACTED>\\Users\\<REDACTED>");
+            text = PnpInstanceSuffixRegex.Replace(text, "${prefix}<REDACTED>");
+            text = PnpInterfacePathSuffixRegex.Replace(text, "${prefix}<REDACTED>");
+            text = BluetoothMacDeviceIdRegex.Replace(text, "${prefix}<REDACTED>");
 
             string? effectiveUser = userName ?? SafeGetUserName();
             if (!string.IsNullOrWhiteSpace(effectiveUser) && effectiveUser.Length >= 3)
@@ -332,37 +348,7 @@ namespace AmtPtpControlPanel.WinUI3
 
                 WriteTextEntry(archive, "summary.txt", FormatPlainTextSummary(bundle));
 
-                string devicesJson = JsonSerializer.Serialize(new
-                {
-                    bundle.CollectedAtUtc,
-                    bundle.OsVersion,
-                    bundle.Architecture,
-                    bundle.ControlPanelVersion,
-                    ConnectionProbe = bundle.ConnectionProbe == null ? null : new
-                    {
-                        State = bundle.ConnectionProbe.State.ToString(),
-                        bundle.ConnectionProbe.Transport,
-                        bundle.ConnectionProbe.BatteryLevel,
-                        ErrorDetail = DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)
-                    },
-                    Devices = bundle.Devices.Select(d => new
-                    {
-                        InstanceId = DiagnosticRedactor.Redact(d.InstanceId),
-                        d.FriendlyName,
-                        d.Transport,
-                        d.Service,
-                        d.DriverVersion,
-                        d.DriverProvider,
-                        d.DriverInfPath,
-                        d.IsPresent,
-                        d.StatusFlags,
-                        d.ProblemCode,
-                        d.StatusSummary,
-                        d.ProblemDescription,
-                        d.HardwareIds
-                    })
-                }, JsonOptions);
-                WriteTextEntry(archive, "devices.json", devicesJson);
+                WriteTextEntry(archive, "devices.json", FormatDevicesJson(bundle));
 
                 string settingsJson = JsonSerializer.Serialize(new
                 {
@@ -400,6 +386,40 @@ namespace AmtPtpControlPanel.WinUI3
                         ? "No setupapi.dev.log excerpt available."
                         : DiagnosticRedactor.Redact(bundle.SetupApiExcerpt));
             }, cancellationToken);
+        }
+
+        public static string FormatDevicesJson(DiagnosticsBundle bundle)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                bundle.CollectedAtUtc,
+                OsVersion = DiagnosticRedactor.Redact(bundle.OsVersion),
+                bundle.Architecture,
+                bundle.ControlPanelVersion,
+                ConnectionProbe = bundle.ConnectionProbe == null ? null : new
+                {
+                    State = bundle.ConnectionProbe.State.ToString(),
+                    bundle.ConnectionProbe.Transport,
+                    bundle.ConnectionProbe.BatteryLevel,
+                    ErrorDetail = DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)
+                },
+                Devices = bundle.Devices.Select(d => new
+                {
+                    InstanceId = DiagnosticRedactor.Redact(d.InstanceId),
+                    FriendlyName = DiagnosticRedactor.Redact(d.FriendlyName),
+                    d.Transport,
+                    d.Service,
+                    d.DriverVersion,
+                    d.DriverProvider,
+                    DriverInfPath = DiagnosticRedactor.Redact(d.DriverInfPath),
+                    d.IsPresent,
+                    d.StatusFlags,
+                    d.ProblemCode,
+                    d.StatusSummary,
+                    d.ProblemDescription,
+                    HardwareIds = d.HardwareIds.Select(id => DiagnosticRedactor.Redact(id)).ToArray()
+                })
+            }, JsonOptions);
         }
 
         private static void WriteTextEntry(ZipArchive archive, string entryName, string content)
