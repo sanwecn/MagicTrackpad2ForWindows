@@ -70,9 +70,10 @@ typedef struct _DEVICE_CONTEXT
     // System HID transport
     WDFIOTARGET HidIoTarget;
     BOOLEAN     IsHidIoDetourCompleted;
-    // Dedicated I/O target and teardown coordination for off-lock settings reload.
+    // Dedicated I/O target and teardown/power coordination for off-lock settings reload.
     WDFIOTARGET HapticIoTarget;
     BOOLEAN     HapticStopping;
+    BOOLEAN     HapticSuspended;
     LONG        HapticReloadInFlight;
     KEVENT      HapticReloadDone;
     WDFTIMER    HidTransportRecoveryTimer;
@@ -124,6 +125,7 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE PtpFilterPrepareHardware;
 EVT_WDF_DEVICE_D0_ENTRY PtpFilterDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT PtpFilterDeviceD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT PtpFilterSelfManagedIoInit;
+EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpFilterSelfManagedIoSuspend;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART PtpFilterSelfManagedIoRestart;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP PtpFilterSelfManagedIoCleanup;
 

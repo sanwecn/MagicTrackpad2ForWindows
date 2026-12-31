@@ -28,6 +28,16 @@ PtpFilterHapticTrackpadStarted(
 );
 
 VOID
+PtpFilterHapticReloadSuspend(
+    _In_ WDFDEVICE Device
+);
+
+VOID
+PtpFilterHapticReloadResume(
+    _In_ WDFDEVICE Device
+);
+
+VOID
 PtpFilterHapticTrackpadStopped(
     _In_ WDFDEVICE Device
 );

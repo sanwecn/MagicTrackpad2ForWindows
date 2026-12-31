@@ -74,11 +74,12 @@ PtpFilterControlReloadSettings(
 
     PtpFilterReadSettings(DriverContext);
 
+    status = STATUS_DEVICE_NOT_CONNECTED;
     WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
     if (DriverContext->HapticTrackpad != NULL) {
         device = DriverContext->HapticTrackpad;
         deviceContext = PtpFilterGetContext(device);
-        if (!deviceContext->HapticStopping && deviceContext->HapticIoTarget != NULL) {
+        if (!deviceContext->HapticStopping && !deviceContext->HapticSuspended && deviceContext->HapticIoTarget != NULL) {
             WdfObjectReference(device);
             if (deviceContext->HapticReloadInFlight == 0) {
                 KeClearEvent(&deviceContext->HapticReloadDone);
@@ -88,6 +89,9 @@ PtpFilterControlReloadSettings(
             feedbackClick = DriverContext->FeedbackClick;
             feedbackRelease = DriverContext->FeedbackRelease;
         } else {
+            if (!deviceContext->HapticStopping) {
+                status = STATUS_DEVICE_NOT_READY;
+            }
             device = NULL;
             deviceContext = NULL;
         }
@@ -96,8 +100,8 @@ PtpFilterControlReloadSettings(
 
     if (device == NULL) {
         WdfWaitLockRelease(DriverContext->ReloadLock);
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
-        return STATUS_DEVICE_NOT_CONNECTED;
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Trackpad not ready for settings reload: %!STATUS!", status);
+        return status;
     }
 
     status = PtpFilterSetHapticFeedbackOnTarget(target, feedbackClick, feedbackRelease);
@@ -500,9 +504,10 @@ PtpFilterHapticTrackpadStarted(
     WdfWaitLockRelease(driverContext->HapticLock);
 }
 
-VOID
-PtpFilterHapticTrackpadStopped(
-    _In_ WDFDEVICE Device
+static VOID
+PtpFilterHapticQuiesceReload(
+    _In_ WDFDEVICE Device,
+    _In_ BOOLEAN Stopping
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
@@ -510,12 +515,15 @@ PtpFilterHapticTrackpadStopped(
     WDFIOTARGET target;
     BOOLEAN waitForReload;
 
-    // Prevent new IOCTLs from targeting this trackpad, then release HapticLock before
-    // purging the reload target and waiting for any off-lock reload to exit.
+    // Prevent new reload IOCTLs from targeting this trackpad, then release HapticLock
+    // before purging the reload target and waiting for any off-lock reload to exit.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
-    deviceContext->HapticStopping = TRUE;
-    if (driverContext->HapticTrackpad == Device) {
-        driverContext->HapticTrackpad = NULL;
+    deviceContext->HapticSuspended = TRUE;
+    if (Stopping) {
+        deviceContext->HapticStopping = TRUE;
+        if (driverContext->HapticTrackpad == Device) {
+            driverContext->HapticTrackpad = NULL;
+        }
     }
     target = deviceContext->HapticIoTarget;
     waitForReload = (deviceContext->HapticReloadInFlight > 0);
@@ -530,6 +538,50 @@ PtpFilterHapticTrackpadStopped(
 }
 
 VOID
+PtpFilterHapticReloadSuspend(
+    _In_ WDFDEVICE Device
+)
+{
+    PtpFilterHapticQuiesceReload(Device, FALSE);
+}
+
+VOID
+PtpFilterHapticReloadResume(
+    _In_ WDFDEVICE Device
+)
+{
+    PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    NTSTATUS status;
+
+    if (deviceContext->HapticIoTarget == NULL) {
+        return;
+    }
+
+    // Restart the reload target before re-enabling reload IOCTLs. A failure here leaves
+    // HapticSuspended TRUE without affecting HapticTrackpad or battery availability.
+    status = WdfIoTargetStart(deviceContext->HapticIoTarget);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart failed: %!STATUS!", status);
+        return;
+    }
+
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (!deviceContext->HapticStopping) {
+        deviceContext->HapticSuspended = FALSE;
+    }
+    WdfWaitLockRelease(driverContext->HapticLock);
+}
+
+VOID
+PtpFilterHapticTrackpadStopped(
+    _In_ WDFDEVICE Device
+)
+{
+    PtpFilterHapticQuiesceReload(Device, TRUE);
+}
+
+VOID
 PtpFilterHapticTrackpadRemoved(
     _In_ WDFDEVICE Device
 )
@@ -539,6 +591,7 @@ PtpFilterHapticTrackpadRemoved(
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     deviceContext->HapticStopping = TRUE;
+    deviceContext->HapticSuspended = TRUE;
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
     }

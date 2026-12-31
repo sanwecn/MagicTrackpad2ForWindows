@@ -63,7 +63,7 @@ PtpFilterCreateDevice(
     pnpPowerCallbacks.EvtDeviceD0Exit = PtpFilterDeviceD0Exit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoInit = PtpFilterSelfManagedIoInit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoRestart = PtpFilterSelfManagedIoRestart;
-    pnpPowerCallbacks.EvtDeviceSelfManagedIoSuspend = PtpBatterySuspend;
+    pnpPowerCallbacks.EvtDeviceSelfManagedIoSuspend = PtpFilterSelfManagedIoSuspend;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoCleanup = PtpFilterSelfManagedIoCleanup;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
 
@@ -349,6 +349,22 @@ exit:
     return status;
 }
 
+NTSTATUS
+PtpFilterSelfManagedIoSuspend(
+    _In_ WDFDEVICE Device
+)
+{
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    (void)PtpBatterySuspend(Device);
+    // Quiesce any off-lock settings reload before leaving D0 so it cannot span a power transition.
+    PtpFilterHapticReloadSuspend(Device);
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit");
+    return STATUS_SUCCESS;
+}
+
 VOID
 PtpFilterSelfManagedIoCleanup(
     _In_ WDFDEVICE Device
@@ -391,6 +407,7 @@ PtpFilterSelfManagedIoRestart(
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
+    PtpFilterHapticReloadResume(Device);
     PtpBatteryStart(Device);
 
 exit:
