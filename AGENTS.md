@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guidance for contributors and coding agents building and verifying `MagicTrackpad2ForWindows`.
+Guidance for contributors and coding agents building, linting, and verifying `MagicTrackpad2ForWindows`.
 
 ## Repository Components
 
@@ -63,6 +63,34 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build/generate_inf.ps1
 
 Pass `-ValidateOnly` to validate already-generated INF files without rewriting them, or `-OutputDir <path>` to write to a custom directory.
 
+## Lint and Formatting Checks
+
+This repository enforces lightweight formatting and lint checks locally via `pre-commit` and in CI via `.github/workflows/lint.yml`.
+
+### Local Setup
+
+Install `pre-commit` and enable the git hooks once per clone:
+
+```bash
+python -m pip install pre-commit==4.7.0
+pre-commit install
+```
+
+### Running Checks
+
+Run the exact checks enforced by `.github/workflows/lint.yml` before committing or opening a pull request:
+
+```bash
+pre-commit run --all-files
+dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
+```
+
+### Notes
+
+- **Python (`tools/*.py`)**: Validated by `ruff-check` using `ruff.toml` (`E`, `F`, `W` rules). To inspect or auto-fix locally, run `ruff check tools`.
+- **WinUI 3 C# (`AmtPtpControlPanel.WinUI3`)**: Use `dotnet format whitespace --folder` on Linux rather than a full MSBuild-backed `dotnet format`, because the project targets `net8.0-windows10.0.19041.0` with WinUI 3 build tools that require Windows.
+- **Legacy C driver and WinForms files**: `trailing-whitespace` and `end-of-file-fixer` exclude `AmtPtpDeviceUsbUm/`, `AmtPtpHidFilter/`, and `AmtPtpControlPanel/` to avoid bulk reformatting that would obscure `git blame` on upstream C code and designer-generated files. XML syntax validation (`check-xml`) still applies to all XML/project files across the repository.
+
 ## CI Workflow Behavior
 
 `.github/workflows/build.yml` (`Build Driver Package and Control Panel`):
@@ -71,3 +99,8 @@ Pass `-ValidateOnly` to validate already-generated INF files without rewriting t
 - **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
 - **Compilation**: NuGet restore, x64/ARM64 driver MSBuild builds, and `win-x64`/`win-arm64` WinUI 3 publishes run on every trigger.
 - **Packaging & Artifact Uploads**: Source tarball creation/upload (`source-code-<sha>`), driver CAB packaging (`makecab`), and build artifact upload (`result`) run only on `push` to `master` and `workflow_dispatch`.
+
+`.github/workflows/lint.yml` (`Lint`):
+
+- **Triggers**: `pull_request` and `push` to `master`.
+- **Runner & Checks**: Runs on `ubuntu-latest` with `pre-commit run --all-files` and `dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes`.
