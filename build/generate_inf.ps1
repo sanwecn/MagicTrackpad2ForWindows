@@ -1,12 +1,50 @@
 [CmdletBinding()]
 param(
     [string]$TemplatePath = (Join-Path $PSScriptRoot 'AmtPtpDevice.inf.in'),
-    [string]$OutputDir = (Join-Path $PSScriptRoot 'result'),
-    [switch]$ValidateOnly
+    [string]$OutputDir = '',
+    [switch]$ValidateOnly,
+    [switch]$Flat
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+function Normalize-LineEndings {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Text
+    )
+
+    return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
+function Find-FirstDifferingLine {
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Actual,
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Expected
+    )
+
+    $actualLines = $Actual.Split([char]"`n")
+    $expectedLines = $Expected.Split([char]"`n")
+    $minCount = [Math]::Min($actualLines.Length, $expectedLines.Length)
+
+    for ($i = 0; $i -lt $minCount; $i++) {
+        if (-not [string]::Equals($actualLines[$i], $expectedLines[$i], [System.StringComparison]::Ordinal)) {
+            return ($i + 1)
+        }
+    }
+
+    if ($actualLines.Length -ne $expectedLines.Length) {
+        return ($minCount + 1)
+    }
+
+    return 0
+}
 
 function Get-DriverVer {
     param(
@@ -30,6 +68,10 @@ function Get-DriverVer {
 }
 
 try {
+    if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+        $OutputDir = if ($Flat) { $PSScriptRoot } else { Join-Path $PSScriptRoot 'result' }
+    }
+
     $resolvedTemplate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TemplatePath)
     $resolvedOutputDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 
@@ -46,21 +88,28 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     $targets = @(
-        @{ Folder = 'AMD64'; Arch = 'NTamd64'; OtherArch = 'NTARM64' },
-        @{ Folder = 'ARM64'; Arch = 'NTARM64'; OtherArch = 'NTamd64' }
+        @{ Folder = 'AMD64'; FlatName = 'AmtPtpDevice_AMD64.inf'; Arch = 'NTamd64'; OtherArch = 'NTARM64' },
+        @{ Folder = 'ARM64'; FlatName = 'AmtPtpDevice_ARM64.inf'; Arch = 'NTARM64'; OtherArch = 'NTamd64' }
     )
 
     $generatedPaths = @()
     $validatedDriverVers = @{}
 
     foreach ($target in $targets) {
-        $archDir = Join-Path $resolvedOutputDir $target.Folder
-        $outPath = Join-Path $archDir 'AmtPtpDevice.inf'
+        if ($Flat) {
+            $outDir = $resolvedOutputDir
+            $outPath = Join-Path $resolvedOutputDir $target.FlatName
+        }
+        else {
+            $outDir = Join-Path $resolvedOutputDir $target.Folder
+            $outPath = Join-Path $outDir 'AmtPtpDevice.inf'
+        }
+
+        $expected = $templateContent.Replace('@ARCH@', $target.Arch)
 
         if (-not $ValidateOnly) {
-            [void][System.IO.Directory]::CreateDirectory($archDir)
-            $expanded = $templateContent.Replace('@ARCH@', $target.Arch)
-            [System.IO.File]::WriteAllText($outPath, $expanded, $utf8NoBom)
+            [void][System.IO.Directory]::CreateDirectory($outDir)
+            [System.IO.File]::WriteAllText($outPath, $expected, $utf8NoBom)
         }
 
         if (-not [System.IO.File]::Exists($outPath)) {
@@ -96,6 +145,14 @@ try {
         $fileDriverVer = Get-DriverVer -Content $content -SourceLabel $outPath
         if ($fileDriverVer -ne $templateDriverVer) {
             throw "$outPath DriverVer '$fileDriverVer' does not match template DriverVer '$templateDriverVer'."
+        }
+
+        # 4. Verify generated contents match the template expansion (allowing line-ending differences).
+        $normalizedActual = Normalize-LineEndings -Text $content
+        $normalizedExpected = Normalize-LineEndings -Text $expected
+        if (-not [string]::Equals($normalizedActual, $normalizedExpected, [System.StringComparison]::Ordinal)) {
+            $diffLine = Find-FirstDifferingLine -Actual $normalizedActual -Expected $normalizedExpected
+            throw "$outPath does not match expected expansion of '$resolvedTemplate' for $($target.Arch) (first difference at line $diffLine)."
         }
 
         $validatedDriverVers[$target.Folder] = $fileDriverVer
