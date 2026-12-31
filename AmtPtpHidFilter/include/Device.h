@@ -105,6 +105,10 @@ typedef struct _DEVICE_CONTEXT
     // intervening valid MT2/mouse frame. Reset on valid frame delivery, recovery
     // completion, and power epoch transitions.
     volatile LONG ConsecutiveEmptyReads;
+    // IOCTL_HID_READ_REPORT requests in flight for the current active PowerEpoch.
+    // Guarded by RecoveryLock and reset whenever PowerEpoch transitions so stale
+    // prior-epoch reads do not suppress replenishment after sleep/wake.
+    volatile LONG ActiveEpochTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
