@@ -28,6 +28,7 @@
 #define CONST const
 #define C_ASSERT(e) typedef char __C_ASSERT__[(e) ? 1 : -1]
 #define RTL_FIELD_SIZE(type, field) (sizeof(((type *)0)->field))
+#define ARRAYSIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min(a, b) (((a) < (b)) ? (a) : (b))
 #define __declspec(x)
 
@@ -69,6 +70,7 @@ typedef PVOID HANDLE;
 #define STATUS_IO_TIMEOUT             ((NTSTATUS)0xC00000B5L)
 #define STATUS_DEVICE_REMOVED         ((NTSTATUS)0xC00002B6L)
 #define STATUS_UNKNOWN_REVISION       ((NTSTATUS)0xC0000058L)
+#define STATUS_INVALID_PARAMETER      ((NTSTATUS)0xC000000DL)
 #define STATUS_INVALID_BUFFER_SIZE    ((NTSTATUS)0xC0000206L)
 #define NT_SUCCESS(Status)            (((NTSTATUS)(Status)) >= 0)
 
@@ -426,6 +428,16 @@ static NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES a, WDFWAITLOCK *l)
 	UNREFERENCED_PARAMETER(a);
 	*l = (WDFWAITLOCK)1;
 	return STATUS_SUCCESS;
+}
+static NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK l, LONGLONG *timeout)
+{
+	UNREFERENCED_PARAMETER(l);
+	UNREFERENCED_PARAMETER(timeout);
+	return STATUS_SUCCESS;
+}
+static void WdfWaitLockRelease(WDFWAITLOCK l)
+{
+	UNREFERENCED_PARAMETER(l);
 }
 static NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFWORKITEM *w)
 {

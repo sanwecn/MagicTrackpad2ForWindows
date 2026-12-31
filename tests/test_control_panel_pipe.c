@@ -302,10 +302,23 @@ static struct {
 
     int          loadSettingsCount;
     NTSTATUS     loadSettingsStatus;
+    int          applyHapticFeedbackCount;
     int          setHapticFeedbackCount;
     NTSTATUS     setHapticFeedbackStatus;
     ULONG        lastFeedbackClick;
     ULONG        lastFeedbackRelease;
+    int          activeHapticTransfers;
+    int          interleavedHapticTransfers;
+    int          tornHapticPairs;
+    ULONG        lastClickTransferValue;
+    ULONG        lastReleaseTransferValue;
+    ULONG        appliedClickHistory[16];
+    ULONG        appliedReleaseHistory[16];
+    int          appliedPairCount;
+    BOOL         pauseBetweenClickAndReleaseOnce;
+    MOCK_EVENT*  pausedBetweenTransfersEvent;
+    MOCK_EVENT*  resumeBetweenTransfersEvent;
+    MOCK_EVENT*  afterLoadSettingsEvent;
     int          actuateCount;
     ULONG        lastActuateStrength;
     int          batteryControlTransferCount;
@@ -331,12 +344,19 @@ static struct {
 
     ULONGLONG    fakeClockMs;
     pthread_mutex_t mu;
+    pthread_mutex_t settingsLock;
+    pthread_mutex_t hapticFeedbackLock;
 } g_mock;
+
+static __thread BOOL g_tlsImpersonating = FALSE;
 
 static void mock_reset(void)
 {
     memset(&g_mock, 0, sizeof(g_mock));
     pthread_mutex_init(&g_mock.mu, NULL);
+    pthread_mutex_init(&g_mock.settingsLock, NULL);
+    pthread_mutex_init(&g_mock.hapticFeedbackLock, NULL);
+    g_tlsImpersonating = FALSE;
     g_mock.feedbackClickSetting = 0x08081E;
     g_mock.feedbackReleaseSetting = 0x020218;
     g_mock.batteryLevel = 87;
@@ -397,34 +417,129 @@ static ULONG ReadSettingValue(LPCWSTR name, ULONG defaultValue)
 
 static NTSTATUS AmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpenFailure)
 {
+    MOCK_EVENT* notifyEv;
+
     /* Must NEVER be called while impersonating a pipe client! */
-    assert(!g_mock.impersonating);
+    assert(!g_tlsImpersonating);
+    pthread_mutex_lock(&g_mock.settingsLock);
     g_mock.loadSettingsCount++;
     if (!NT_SUCCESS(g_mock.loadSettingsStatus)) {
         assert(!useDefaultsOnOpenFailure);
+        pthread_mutex_unlock(&g_mock.settingsLock);
         return g_mock.loadSettingsStatus;
     }
     ctx->Settings.FeedbackClick = g_mock.feedbackClickSetting;
     ctx->Settings.FeedbackRelease = g_mock.feedbackReleaseSetting;
     ctx->Settings.Generation++;
+    notifyEv = g_mock.afterLoadSettingsEvent;
+    pthread_mutex_unlock(&g_mock.settingsLock);
+
+    if (notifyEv != NULL) {
+        pthread_mutex_lock(&notifyEv->mu);
+        notifyEv->signaled = TRUE;
+        pthread_cond_broadcast(&notifyEv->cv);
+        pthread_mutex_unlock(&notifyEv->mu);
+    }
     return STATUS_SUCCESS;
 }
 
 static VOID AmtPtpGetSettings(PDEVICE_CONTEXT ctx, PPTP_SETTINGS settings)
 {
-    assert(!g_mock.impersonating);
+    assert(!g_tlsImpersonating);
+    pthread_mutex_lock(&g_mock.settingsLock);
     *settings = ctx->Settings;
+    pthread_mutex_unlock(&g_mock.settingsLock);
+}
+
+static NTSTATUS AmtPtpSetHapticFeedbackLocked(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
+{
+    BOOL shouldPause = FALSE;
+    MOCK_EVENT* pausedEv = NULL;
+    MOCK_EVENT* resumeEv = NULL;
+    NTSTATUS status;
+
+    (void)ctx;
+    /* Must NEVER be called while impersonating a pipe client! */
+    assert(!g_tlsImpersonating);
+
+    /* Simulate 0x0322 (click) transfer */
+    pthread_mutex_lock(&g_mock.mu);
+    g_mock.activeHapticTransfers++;
+    if (g_mock.activeHapticTransfers > 1) {
+        g_mock.interleavedHapticTransfers++;
+    }
+    g_mock.lastClickTransferValue = click;
+    if (g_mock.pauseBetweenClickAndReleaseOnce) {
+        g_mock.pauseBetweenClickAndReleaseOnce = FALSE;
+        shouldPause = TRUE;
+        pausedEv = g_mock.pausedBetweenTransfersEvent;
+        resumeEv = g_mock.resumeBetweenTransfersEvent;
+    }
+    pthread_mutex_unlock(&g_mock.mu);
+
+    if (shouldPause) {
+        if (pausedEv != NULL) {
+            pthread_mutex_lock(&pausedEv->mu);
+            pausedEv->signaled = TRUE;
+            pthread_cond_broadcast(&pausedEv->cv);
+            pthread_mutex_unlock(&pausedEv->mu);
+        }
+        if (resumeEv != NULL) {
+            pthread_mutex_lock(&resumeEv->mu);
+            while (!resumeEv->signaled) {
+                pthread_cond_wait(&resumeEv->cv, &resumeEv->mu);
+            }
+            pthread_mutex_unlock(&resumeEv->mu);
+        }
+    }
+
+    /* Simulate 0x0323 (release) transfer */
+    pthread_mutex_lock(&g_mock.mu);
+    if (g_mock.lastClickTransferValue != click) {
+        g_mock.tornHapticPairs++;
+    }
+    g_mock.lastReleaseTransferValue = release;
+    g_mock.setHapticFeedbackCount++;
+    g_mock.lastFeedbackClick = click;
+    g_mock.lastFeedbackRelease = release;
+    if (g_mock.appliedPairCount < 16) {
+        g_mock.appliedClickHistory[g_mock.appliedPairCount] = click;
+        g_mock.appliedReleaseHistory[g_mock.appliedPairCount] = release;
+    }
+    g_mock.appliedPairCount++;
+    g_mock.activeHapticTransfers--;
+    status = g_mock.setHapticFeedbackStatus;
+    pthread_mutex_unlock(&g_mock.mu);
+
+    return status;
 }
 
 static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
 {
-    (void)ctx;
-    /* Must NEVER be called while impersonating a pipe client! */
-    assert(!g_mock.impersonating);
-    g_mock.setHapticFeedbackCount++;
-    g_mock.lastFeedbackClick = click;
-    g_mock.lastFeedbackRelease = release;
-    return g_mock.setHapticFeedbackStatus;
+    NTSTATUS status;
+
+    assert(!g_tlsImpersonating);
+    pthread_mutex_lock(&g_mock.hapticFeedbackLock);
+    status = AmtPtpSetHapticFeedbackLocked(ctx, click, release);
+    pthread_mutex_unlock(&g_mock.hapticFeedbackLock);
+    return status;
+}
+
+static NTSTATUS AmtPtpApplyHapticFeedback(PDEVICE_CONTEXT ctx)
+{
+    PTP_SETTINGS settings;
+    NTSTATUS status;
+
+    /* Lock order: HapticFeedbackLock -> SettingsLock */
+    assert(!g_tlsImpersonating);
+    pthread_mutex_lock(&g_mock.hapticFeedbackLock);
+    pthread_mutex_lock(&g_mock.mu);
+    g_mock.applyHapticFeedbackCount++;
+    pthread_mutex_unlock(&g_mock.mu);
+    AmtPtpGetSettings(ctx, &settings);
+    status = AmtPtpSetHapticFeedbackLocked(ctx, settings.FeedbackClick, settings.FeedbackRelease);
+    pthread_mutex_unlock(&g_mock.hapticFeedbackLock);
+    return status;
 }
 
 static VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
@@ -529,6 +644,7 @@ static BOOL ImpersonateNamedPipeClient(HANDLE hPipe)
     }
 
     g_mock.impersonating = TRUE;
+    g_tlsImpersonating = TRUE;
     g_mock.impersonatedId = s->identity;
     return TRUE;
 }
@@ -537,7 +653,7 @@ static BOOL CheckTokenMembership(HANDLE token, PSID sidToCheck, BOOL* isMember)
 {
     MOCK_SID* sid = (MOCK_SID*)sidToCheck;
     (void)token;
-    assert(g_mock.impersonating);
+    assert(g_tlsImpersonating);
     *isMember = FALSE;
 
     if (sid->subAuthorityCount == 2 &&
@@ -557,7 +673,7 @@ static BOOL CheckTokenMembership(HANDLE token, PSID sidToCheck, BOOL* isMember)
 static BOOL RevertToSelf(void)
 {
     MOCK_SESSION* s;
-    assert(g_mock.impersonating);
+    assert(g_tlsImpersonating);
     s = &g_mock.sessions[g_mock.sessionIndex];
     g_mock.revertCallCount++;
     if (s->failRevertToSelf) {
@@ -566,6 +682,7 @@ static BOOL RevertToSelf(void)
         return FALSE;
     }
     g_mock.impersonating = FALSE;
+    g_tlsImpersonating = FALSE;
     return TRUE;
 }
 
@@ -842,13 +959,19 @@ static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wai
 
 static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
 {
-    (void)ov;
-    if (!is_target_pipe(hPipe)) {
-        return TRUE;
-    }
+    assert(ov != NULL);
     pthread_mutex_lock(&g_mock.mu);
-    g_mock.cancelIoExCallCount++;
-    g_mock.pendingOpCancelled = TRUE;
+    if (hPipe == (HANDLE)&g_batteryPipeToken) {
+        assert(g_mock.activeBatteryPipeHandles > 0);
+    } else if (hPipe == (HANDLE)&g_pipeToken) {
+        assert(g_mock.activeControlPipeHandles > 0);
+    } else {
+        assert(FALSE && "CancelIoEx called with unknown pipe handle");
+    }
+    if (is_target_pipe(hPipe)) {
+        g_mock.cancelIoExCallCount++;
+        g_mock.pendingOpCancelled = TRUE;
+    }
     pthread_mutex_unlock(&g_mock.mu);
     return TRUE;
 }
@@ -933,7 +1056,9 @@ static HANDLE MockCreateThread(
     LPVOID param, DWORD flags, DWORD* tidOut)
 {
     HANDLE h = CreateThread(sec, stackSize, fn, param, flags, tidOut);
+    pthread_mutex_lock(&g_mock.mu);
     g_activeThreads[g_activeThreadCount++] = (MOCK_THREAD*)h;
+    pthread_mutex_unlock(&g_mock.mu);
     return h;
 }
 
@@ -956,13 +1081,17 @@ static BOOL MockCloseHandle(HANDLE hHandle)
         pthread_mutex_unlock(&g_mock.mu);
         return TRUE;
     }
+    pthread_mutex_lock(&g_mock.mu);
     for (i = 0; i < g_activeThreadCount; i++) {
         if ((HANDLE)g_activeThreads[i] == hHandle) {
-            free(g_activeThreads[i]);
+            MOCK_THREAD* th = g_activeThreads[i];
             g_activeThreads[i] = g_activeThreads[--g_activeThreadCount];
+            pthread_mutex_unlock(&g_mock.mu);
+            free(th);
             return TRUE;
         }
     }
+    pthread_mutex_unlock(&g_mock.mu);
     /* Otherwise it's a MOCK_EVENT */
     {
         MOCK_EVENT* ev = (MOCK_EVENT*)hHandle;
@@ -1334,8 +1463,8 @@ static void test_orderly_stop(void)
     assert(ctx.BatteryPipeThread == NULL);
     assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
-    assert(g_mock.cancelIoExCallCount >= 1);
-    assert(g_mock.reapGetOverlappedCount >= 1);
+    assert(g_mock.cancelIoExCallCount == 1);
+    assert(g_mock.reapGetOverlappedCount == 1);
     assert(g_mock.activeControlPipeHandles == 0);
     assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
@@ -1370,6 +1499,8 @@ static void test_orderly_stop(void)
     assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.sessions[0].disconnected);
+    assert(g_mock.cancelIoExCallCount == 1);
+    assert(g_mock.reapGetOverlappedCount == 1);
     assert(g_mock.activeControlPipeHandles == 0);
     assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
@@ -1571,6 +1702,231 @@ static void test_battery_pipe_unprivileged_access(void)
     printf("PASS: test_battery_pipe_unprivileged_access\n");
 }
 
+typedef struct _WELLSPRING_RESET_WORKER_ARG {
+    PDEVICE_CONTEXT ctx;
+    MOCK_EVENT*     pausedBeforeApplyEvent;
+    MOCK_EVENT*     resumeBeforeApplyEvent;
+    NTSTATUS        status;
+} WELLSPRING_RESET_WORKER_ARG;
+
+static void* wellspring_reset_worker(void* arg)
+{
+    WELLSPRING_RESET_WORKER_ARG* w = (WELLSPRING_RESET_WORKER_ARG*)arg;
+
+    if (w->pausedBeforeApplyEvent != NULL) {
+        pthread_mutex_lock(&w->pausedBeforeApplyEvent->mu);
+        w->pausedBeforeApplyEvent->signaled = TRUE;
+        pthread_cond_broadcast(&w->pausedBeforeApplyEvent->cv);
+        pthread_mutex_unlock(&w->pausedBeforeApplyEvent->mu);
+    }
+    if (w->resumeBeforeApplyEvent != NULL) {
+        pthread_mutex_lock(&w->resumeBeforeApplyEvent->mu);
+        while (!w->resumeBeforeApplyEvent->signaled) {
+            pthread_cond_wait(&w->resumeBeforeApplyEvent->cv, &w->resumeBeforeApplyEvent->mu);
+        }
+        pthread_mutex_unlock(&w->resumeBeforeApplyEvent->mu);
+    }
+
+    w->status = AmtPtpApplyHapticFeedback(w->ctx);
+    return NULL;
+}
+
+static void mock_event_destroy_local(MOCK_EVENT* ev)
+{
+    pthread_mutex_destroy(&ev->mu);
+    pthread_cond_destroy(&ev->cv);
+    free(ev);
+}
+
+static void test_concurrent_wellspring_reset_and_reload(void)
+{
+    DEVICE_CONTEXT ctx;
+    pthread_t resetThread;
+    WELLSPRING_RESET_WORKER_ARG workerArg;
+    const ULONG oldClick = 0x030311u;
+    const ULONG oldRelease = 0x010109u;
+    const ULONG newClick = 0x09091Fu;
+    const ULONG newRelease = 0x04041Au;
+
+    /* Subcase A: Wellspring reset pauses right before acquiring HapticFeedbackLock
+     * while CONTROLPANEL_CMD_RELOAD_SETTINGS loads and applies newer settings.
+     * When the reset resumes, AmtPtpApplyHapticFeedback reads the latest settings
+     * under HapticFeedbackLock and cannot overwrite them with stale values. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+    ctx.Settings.FeedbackClick = oldClick;
+    ctx.Settings.FeedbackRelease = oldRelease;
+    ctx.Settings.Generation = 1;
+
+    memset(&workerArg, 0, sizeof(workerArg));
+    workerArg.ctx = &ctx;
+    workerArg.pausedBeforeApplyEvent = mock_event_create(TRUE, FALSE);
+    workerArg.resumeBeforeApplyEvent = mock_event_create(TRUE, FALSE);
+
+    assert(pthread_create(&resetThread, NULL, wellspring_reset_worker, &workerArg) == 0);
+
+    pthread_mutex_lock(&workerArg.pausedBeforeApplyEvent->mu);
+    while (!workerArg.pausedBeforeApplyEvent->signaled) {
+        pthread_cond_wait(&workerArg.pausedBeforeApplyEvent->cv, &workerArg.pausedBeforeApplyEvent->mu);
+    }
+    pthread_mutex_unlock(&workerArg.pausedBeforeApplyEvent->mu);
+
+    g_mock.feedbackClickSetting = newClick;
+    g_mock.feedbackReleaseSetting = newRelease;
+    g_mock.sessions[0].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 1;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+    assert(g_mock.appliedPairCount == 1);
+    assert(g_mock.lastFeedbackClick == newClick);
+    assert(g_mock.lastFeedbackRelease == newRelease);
+
+    pthread_mutex_lock(&workerArg.resumeBeforeApplyEvent->mu);
+    workerArg.resumeBeforeApplyEvent->signaled = TRUE;
+    pthread_cond_broadcast(&workerArg.resumeBeforeApplyEvent->cv);
+    pthread_mutex_unlock(&workerArg.resumeBeforeApplyEvent->mu);
+
+    assert(pthread_join(resetThread, NULL) == 0);
+    assert(workerArg.status == STATUS_SUCCESS);
+
+    assert(g_mock.applyHapticFeedbackCount == 2);
+    assert(g_mock.appliedPairCount == 2);
+    assert(g_mock.appliedClickHistory[0] == newClick);
+    assert(g_mock.appliedReleaseHistory[0] == newRelease);
+    assert(g_mock.appliedClickHistory[1] == newClick);
+    assert(g_mock.appliedReleaseHistory[1] == newRelease);
+    assert(g_mock.lastFeedbackClick == newClick);
+    assert(g_mock.lastFeedbackRelease == newRelease);
+    assert(g_mock.interleavedHapticTransfers == 0);
+    assert(g_mock.tornHapticPairs == 0);
+
+    mock_event_destroy_local(workerArg.pausedBeforeApplyEvent);
+    mock_event_destroy_local(workerArg.resumeBeforeApplyEvent);
+
+    /* Subcase B: Wellspring reset pauses between 0x0322 (click) and 0x0323 (release)
+     * while holding HapticFeedbackLock. A concurrent CONTROLPANEL_CMD_RELOAD_SETTINGS
+     * must wait until 0x0323 completes (no interleaving or torn pair) and then apply
+     * the newer settings as the final hardware state. */
+    {
+        MOCK_EVENT* pausedMidTransferEv = mock_event_create(TRUE, FALSE);
+        MOCK_EVENT* resumeMidTransferEv = mock_event_create(TRUE, FALSE);
+        MOCK_EVENT* afterLoadEv = mock_event_create(TRUE, FALSE);
+        MOCK_EVENT* pipeIdleEv = mock_event_create(TRUE, FALSE);
+
+        mock_reset();
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.IsMt2 = TRUE;
+        ctx.Settings.FeedbackClick = oldClick;
+        ctx.Settings.FeedbackRelease = oldRelease;
+        ctx.Settings.Generation = 1;
+
+        g_mock.pauseBetweenClickAndReleaseOnce = TRUE;
+        g_mock.pausedBetweenTransfersEvent = pausedMidTransferEv;
+        g_mock.resumeBetweenTransfersEvent = resumeMidTransferEv;
+        g_mock.afterLoadSettingsEvent = afterLoadEv;
+        g_mock.workerEnteredWaitEvent = pipeIdleEv;
+
+        memset(&workerArg, 0, sizeof(workerArg));
+        workerArg.ctx = &ctx;
+
+        assert(pthread_create(&resetThread, NULL, wellspring_reset_worker, &workerArg) == 0);
+
+        /* Wait until reset worker has sent 0x0322 and is holding HapticFeedbackLock */
+        pthread_mutex_lock(&pausedMidTransferEv->mu);
+        while (!pausedMidTransferEv->signaled) {
+            pthread_cond_wait(&pausedMidTransferEv->cv, &pausedMidTransferEv->mu);
+        }
+        pthread_mutex_unlock(&pausedMidTransferEv->mu);
+
+        /* Start pipe server to process CONTROLPANEL_CMD_RELOAD_SETTINGS with newer settings */
+        g_mock.feedbackClickSetting = newClick;
+        g_mock.feedbackReleaseSetting = newRelease;
+        g_mock.sessions[0].identity = MOCK_ID_ADMIN;
+        g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+        g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+        g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+        g_mock.sessions[0].requestLen = 1;
+        g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+        g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+        g_mock.sessionCount = 1;
+
+        assert(AmtPtpControlPanelPipeStart(&ctx) == STATUS_SUCCESS);
+
+        /* Wait until pipe thread has reloaded settings and is contending for HapticFeedbackLock */
+        pthread_mutex_lock(&afterLoadEv->mu);
+        while (!afterLoadEv->signaled) {
+            pthread_cond_wait(&afterLoadEv->cv, &afterLoadEv->mu);
+        }
+        pthread_mutex_unlock(&afterLoadEv->mu);
+
+        /* Verify the pipe thread could not interleave before 0x0323 completes */
+        pthread_mutex_lock(&g_mock.mu);
+        assert(g_mock.appliedPairCount == 0);
+        assert(g_mock.interleavedHapticTransfers == 0);
+        pthread_mutex_unlock(&g_mock.mu);
+
+        /* Resume reset worker so 0x0323 finishes and releases HapticFeedbackLock */
+        pthread_mutex_lock(&resumeMidTransferEv->mu);
+        resumeMidTransferEv->signaled = TRUE;
+        pthread_cond_broadcast(&resumeMidTransferEv->cv);
+        pthread_mutex_unlock(&resumeMidTransferEv->mu);
+
+        assert(pthread_join(resetThread, NULL) == 0);
+        assert(workerArg.status == STATUS_SUCCESS);
+
+        /* Wait until pipe thread finishes RELOAD_SETTINGS and enters idle ConnectNamedPipe */
+        pthread_mutex_lock(&pipeIdleEv->mu);
+        while (!pipeIdleEv->signaled) {
+            pthread_cond_wait(&pipeIdleEv->cv, &pipeIdleEv->mu);
+        }
+        pthread_mutex_unlock(&pipeIdleEv->mu);
+
+        AmtPtpControlPanelPipeStop(&ctx);
+
+        assert(g_mock.sessions[0].gotResponse);
+        assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+        assert(g_mock.interleavedHapticTransfers == 0);
+        assert(g_mock.tornHapticPairs == 0);
+        assert(g_mock.appliedPairCount == 2);
+        assert(g_mock.appliedClickHistory[0] == oldClick);
+        assert(g_mock.appliedReleaseHistory[0] == oldRelease);
+        assert(g_mock.appliedClickHistory[1] == newClick);
+        assert(g_mock.appliedReleaseHistory[1] == newRelease);
+        assert(g_mock.lastFeedbackClick == newClick);
+        assert(g_mock.lastFeedbackRelease == newRelease);
+
+        /* Also verify direct AmtPtpSetHapticFeedback acquires HapticFeedbackLock cleanly */
+        assert(AmtPtpSetHapticFeedback(&ctx, newClick, newRelease) == STATUS_SUCCESS);
+        assert(g_mock.appliedPairCount == 3);
+        assert(g_mock.interleavedHapticTransfers == 0);
+        assert(g_mock.tornHapticPairs == 0);
+
+        g_mock.pausedBetweenTransfersEvent = NULL;
+        g_mock.resumeBetweenTransfersEvent = NULL;
+        g_mock.afterLoadSettingsEvent = NULL;
+        g_mock.workerEnteredWaitEvent = NULL;
+        mock_event_destroy_local(pausedMidTransferEv);
+        mock_event_destroy_local(resumeMidTransferEv);
+        mock_event_destroy_local(afterLoadEv);
+        mock_event_destroy_local(pipeIdleEv);
+    }
+
+    assert(g_mock.activePipeHandles == 0);
+    assert(g_mock.activeEvents == 0);
+    assert(g_mock.activeSdAllocs == 0);
+    printf("PASS: test_concurrent_wellspring_reset_and_reload\n");
+}
+
 int main(void)
 {
     test_elevated_reload();
@@ -1581,6 +1937,7 @@ int main(void)
     test_stalled_clients();
     test_orderly_stop();
     test_battery_pipe_unprivileged_access();
-    printf("ALL 8 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
+    test_concurrent_wellspring_reset_and_reload();
+    printf("ALL 9 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
     return 0;
 }
