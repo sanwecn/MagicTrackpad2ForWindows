@@ -124,6 +124,8 @@ static struct {
     LONG RequestSendCalls;
     LONG TimerStartCalls;
     LONG WorkItemEnqueueCalls;
+    WDFTIMER LastTimerStarted;
+    WDFWORKITEM LastWorkItemEnqueued;
     LONG DeviceSetFailedCalls;
     LONG TargetPurgeCalls;
     LONG HapticSendCalls;
@@ -202,6 +204,8 @@ static VOID ResetMockCounters(VOID)
     gMock.RequestSendCalls = 0;
     gMock.TimerStartCalls = 0;
     gMock.WorkItemEnqueueCalls = 0;
+    gMock.LastTimerStarted = NULL;
+    gMock.LastWorkItemEnqueued = NULL;
     gMock.DeviceSetFailedCalls = 0;
     gMock.TargetPurgeCalls = 0;
     gMock.HapticSendCalls = 0;
@@ -695,8 +699,8 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
-    UNREFERENCED_PARAMETER(timer);
     UNREFERENCED_PARAMETER(dueTime);
+    __atomic_store_n(&gMock.LastTimerStarted, timer, __ATOMIC_SEQ_CST);
     InterlockedIncrement(&gMock.TimerStartCalls);
     return TRUE;
 }
@@ -710,7 +714,7 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 
 VOID WdfWorkItemEnqueue(WDFWORKITEM workItem)
 {
-    UNREFERENCED_PARAMETER(workItem);
+    __atomic_store_n(&gMock.LastWorkItemEnqueued, workItem, __ATOMIC_SEQ_CST);
     InterlockedIncrement(&gMock.WorkItemEnqueueCalls);
 }
 
@@ -2489,6 +2493,205 @@ static VOID TestGuardedReloadTransactionBatteryAndSuspendCancellation(VOID)
     printf("PASS: TestGuardedReloadTransactionBatteryAndSuspendCancellation\n");
 }
 
+/* Test 12: Consecutive 0-byte and unhandled transport completions back off to
+ * HidTransportRecoveryTimer after PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD, while
+ * isolated empty/unhandled frames recover immediately and valid MT2/mouse
+ * frames and power epoch transitions reset ConsecutiveEmptyReads. */
+static VOID TestConsecutiveEmptyAndUnhandledFrameBackoff(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    UCHAR validMt2[sizeof(TRACKPAD_REPORT_TYPE5)];
+    memset(validMt2, 0, sizeof(validMt2));
+    validMt2[0] = 0x31;
+
+    UCHAR mouseReport[sizeof(MOUSE_REPORT)];
+    memset(mouseReport, 0, sizeof(mouseReport));
+    mouseReport[0] = 0x02;
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+
+    /* Part A (modeled on S2): 20 consecutive 0-byte completions stop spinning at
+     * PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD and arm HidTransportRecoveryTimer. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 1);
+
+    LONG completedEmpty = 0;
+    for (int i = 0; i < 20; i++) {
+        WDFREQUEST req = DequeueInFlight();
+        if (req == NULL) {
+            break;
+        }
+        LONG workBefore = gMock.WorkItemEnqueueCalls;
+        CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+        completedEmpty++;
+        if (gMock.WorkItemEnqueueCalls > workBefore) {
+            CHECK(__atomic_load_n(&gMock.LastWorkItemEnqueued, __ATOMIC_SEQ_CST) ==
+                  ctx->HidTransportRecoveryWorkItem);
+            PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+        }
+    }
+
+    CHECK(completedEmpty == PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD);
+    CHECK(gMock.WorkItemEnqueueCalls == PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(__atomic_load_n(&gMock.LastTimerStarted, __ATOMIC_SEQ_CST) ==
+          ctx->HidTransportRecoveryTimer);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == FALSE);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) ==
+          PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD);
+    CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 0);
+
+    /* While backed off, work-item and replenish calls must not spin or issue reads. */
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(DequeueInFlight() == NULL);
+    CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 0);
+
+    /* Recovery timer reconfigures the device, resets ConsecutiveEmptyReads, and replenishes. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 1);
+
+    /* Part B: Isolated 0-byte frames recover immediately, and valid MT2 (0x31) resets counter. */
+    ResetMockCounters();
+    WDFREQUEST req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 1);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 1);
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, validMt2, sizeof(validMt2));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+
+    /* Reaching threshold - 1 empty reads followed by a valid MT2 frame resets cleanly. */
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
+        req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+        CHECK(gMock.TimerStartCalls == 0);
+        CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == i + 1);
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    }
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, validMt2, sizeof(validMt2));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+
+    /* Part C: Unhandled report IDs (e.g. 0x90, 0xF7) reset on valid 0x02 mouse packet
+     * and back off onto HidTransportRecoveryTimer when repeated without valid frames. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    UCHAR unhandledIds[3] = { 0x90, 0xF7, 0xFC };
+    for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
+        UCHAR pkt[4] = { unhandledIds[i % 3], 0x01, 0x02, 0x03 };
+        req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, pkt, sizeof(pkt));
+        CHECK(gMock.TimerStartCalls == 0);
+        CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == i + 1);
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    }
+    /* Valid 0x02 mouse packet resets ConsecutiveEmptyReads (and arms Wellspring timer). */
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+
+    /* Now send 20 consecutive unhandled 0x90 packets -> must back off at threshold. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    LONG completedUnhandled = 0;
+    for (int i = 0; i < 20; i++) {
+        UCHAR pkt[4] = { 0x90, 0x00, 0x00, 0x00 };
+        req = DequeueInFlight();
+        if (req == NULL) {
+            break;
+        }
+        LONG workBefore = gMock.WorkItemEnqueueCalls;
+        CompleteTransportRequest(req, STATUS_SUCCESS, pkt, sizeof(pkt));
+        completedUnhandled++;
+        if (gMock.WorkItemEnqueueCalls > workBefore) {
+            PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+        }
+    }
+    CHECK(completedUnhandled == PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD);
+    CHECK(gMock.WorkItemEnqueueCalls == PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == FALSE);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+
+    /* Part D: Power epoch transitions reset ConsecutiveEmptyReads, and stale completions
+     * arriving after suspend never increment the counter or arm recovery. */
+    ResetMockCounters();
+    for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
+        req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    }
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) ==
+          PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1);
+    CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 1);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK((__atomic_load_n(&ctx->PowerEpoch, __ATOMIC_SEQ_CST) & 1) == 0);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+
+    /* Stale 0-byte completion from the prior epoch after suspend must be ignored. */
+    ResetMockCounters();
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+
+    /* Resume starts with ConsecutiveEmptyReads == 0 so an isolated 0-byte frame recovers immediately. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK((__atomic_load_n(&ctx->PowerEpoch, __ATOMIC_SEQ_CST) & 1) == 1);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 1);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 1);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestConsecutiveEmptyAndUnhandledFrameBackoff\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -2502,6 +2705,7 @@ int main(void)
     TestHapticTargetRestartFailureBatteryAndRecovery();
     TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
     TestGuardedReloadTransactionBatteryAndSuspendCancellation();
+    TestConsecutiveEmptyAndUnhandledFrameBackoff();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

@@ -53,6 +53,10 @@ typedef struct _BATTERY_CONTEXT {
 #define HID_READ_SLOT_SENDER_OWNED     1L
 #define HID_READ_SLOT_COMPLETION_OWNED 2L
 
+// Maximum consecutive zero-byte or unhandled transport completions before backing off
+// from immediate work-item retries to timer-backed recovery.
+#define PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD 4L
+
 typedef struct _HID_READ_REQUEST_SLOT {
     WDFREQUEST Request;
     WDFMEMORY Memory;
@@ -97,6 +101,10 @@ typedef struct _DEVICE_CONTEXT
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
     // on completion.
     volatile LONG OutstandingTransportReads;
+    // Consecutive zero-byte or unhandled HID transport completions without an
+    // intervening valid MT2/mouse frame. Reset on valid frame delivery, recovery
+    // completion, and power epoch transitions.
+    volatile LONG ConsecutiveEmptyReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
