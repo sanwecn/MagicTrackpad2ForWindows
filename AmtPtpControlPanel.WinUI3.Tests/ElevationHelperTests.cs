@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
 
 internal static class ElevationHelperTests
@@ -406,35 +407,42 @@ internal static class ElevationHelperTests
 
     private static void VerifyTransportReloadErrorClassification()
     {
-        Assert(UsbDevice.ClassifyConnectException(new TimeoutException()).Status == TransportReloadStatus.NotPresent, "USB Timeout -> NotPresent");
-        Assert(UsbDevice.ClassifyConnectException(new FileNotFoundException()).Status == TransportReloadStatus.NotPresent, "USB FileNotFound -> NotPresent");
-        Assert(UsbDevice.ClassifyConnectException(new UnauthorizedAccessException()).Status == TransportReloadStatus.Failed, "USB AccessDenied -> Failed");
-        Assert(UsbDevice.ClassifyReloadResponse(0x00).Status == TransportReloadStatus.Succeeded, "USB StatusOk -> Succeeded");
-        Assert(UsbDevice.ClassifyReloadResponse(0xFF).Status == TransportReloadStatus.Failed, "USB StatusFail -> Failed");
-        Assert(UsbDevice.ClassifyReloadResponse(0xFE).Status == TransportReloadStatus.Failed, "USB StatusUnknown -> Failed");
+        Assert(TransportReloadResult.FromUsbPipeResult(new UsbPipeResult(true, 0u, "", DeviceIpcFailureKind.None)).Status == TransportReloadStatus.Succeeded, "USB Ok -> Succeeded");
+        Assert(TransportReloadResult.FromUsbPipeResult(new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)).Status == TransportReloadStatus.NotPresent, "USB Disconnected -> NotPresent");
+        Assert(TransportReloadResult.FromUsbPipeResult(new UsbPipeResult(false, 0u, "Access denied", DeviceIpcFailureKind.DeviceError)).Status == TransportReloadStatus.Failed, "USB DeviceError -> Failed");
+        Assert(TransportReloadResult.FromUsbPipeResult(new UsbPipeResult(false, 0u, "Timed out", DeviceIpcFailureKind.TimedOut)).Status == TransportReloadStatus.Failed, "USB TimedOut -> Failed");
 
-        Assert(BtDevice.ClassifyOpenError(2).Status == TransportReloadStatus.NotPresent, "BT ERROR_FILE_NOT_FOUND -> NotPresent");
-        Assert(BtDevice.ClassifyOpenError(3).Status == TransportReloadStatus.NotPresent, "BT ERROR_PATH_NOT_FOUND -> NotPresent");
-        Assert(BtDevice.ClassifyOpenError(5).Status == TransportReloadStatus.Failed, "BT ERROR_ACCESS_DENIED -> Failed");
-        Assert(BtDevice.ClassifyIoctlError(1).Status == TransportReloadStatus.Failed, "BT IOCTL error -> Failed");
+        Assert(TransportReloadResult.FromBluetoothIoctlResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true)).Status == TransportReloadStatus.NotPresent, "BT ERROR_FILE_NOT_FOUND -> NotPresent");
+        Assert(TransportReloadResult.FromBluetoothIoctlResult(new IoctlResult(false, 0u, IoctlResult.ErrorPathNotFound, true)).Status == TransportReloadStatus.NotPresent, "BT ERROR_PATH_NOT_FOUND -> NotPresent");
+        Assert(TransportReloadResult.FromBluetoothIoctlResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true)).Status == TransportReloadStatus.Failed, "BT ERROR_ACCESS_DENIED -> Failed");
+        Assert(TransportReloadResult.FromBluetoothIoctlResult(new IoctlResult(false, 0u, 1, false)).Status == TransportReloadStatus.Failed, "BT IOCTL error -> Failed");
+        Assert(TransportReloadResult.FromBluetoothIoctlResult(IoctlResult.CreateTimeout()).Status == TransportReloadStatus.Failed, "BT Timeout -> Failed");
     }
 
     private static void VerifyStalledPipeAndHelperTimeoutWithoutUac()
     {
+        var trustedConnector = new UsbPipeClient.NamedPipeConnector(_ => true, enforceTrustPolicy: false);
+
         // 1. Stalled USB reload pipe: server accepts connection and never responds.
-        //    UsbDevice.ReloadSettingsWithResult must time out cleanly instead of hanging.
+        //    UsbPipeClient.ReloadSettingsAsync must time out cleanly instead of hanging.
         string stalledReloadPipe = $"AmtPtpStallReload-{Guid.NewGuid():N}";
         using (CancellationTokenSource serverCts = new CancellationTokenSource())
         {
             Task stalledServer = StartStalledPipeServerAsync(stalledReloadPipe, serverCts.Token);
             try
             {
+                UsbPipeClient usbClient = new UsbPipeClient(
+                    new DeviceIpcOptions
+                    {
+                        PipeName = stalledReloadPipe,
+                        ConnectTimeout = TimeSpan.FromMilliseconds(1000),
+                        ReadTimeout = TimeSpan.FromMilliseconds(200),
+                    },
+                    trustedConnector);
+
                 Stopwatch sw = Stopwatch.StartNew();
-                TransportReloadResult reloadResult = UsbDevice.ReloadSettingsWithResult(
-                    stalledReloadPipe,
-                    connectTimeoutMs: 1000,
-                    ioTimeoutMs: 200,
-                    validateServer: _ => true);
+                TransportReloadResult reloadResult = TransportReloadResult.FromUsbPipeResult(
+                    usbClient.ReloadSettingsAsync().GetAwaiter().GetResult());
                 sw.Stop();
 
                 Assert(reloadResult.Status == TransportReloadStatus.Failed, $"Stalled reload pipe must return Failed, got {reloadResult.Status}");
@@ -458,18 +466,22 @@ internal static class ElevationHelperTests
             Task healthyFallback = StartSingleResponsePipeServerAsync(healthyFallbackPipe, new byte[] { 0x00, 77 }, serverCts.Token);
             try
             {
+                UsbPipeClient usbClient = new UsbPipeClient(
+                    new DeviceIpcOptions
+                    {
+                        BatteryPipeName = stalledBatteryPipe,
+                        PipeName = healthyFallbackPipe,
+                        ConnectTimeout = TimeSpan.FromMilliseconds(1000),
+                        ReadTimeout = TimeSpan.FromMilliseconds(200),
+                    },
+                    trustedConnector);
+
                 Stopwatch sw = Stopwatch.StartNew();
-                bool ok = UsbDevice.GetBattery(
-                    stalledBatteryPipe,
-                    healthyFallbackPipe,
-                    connectTimeoutMs: 1000,
-                    ioTimeoutMs: 200,
-                    validateServer: _ => true,
-                    out uint battery);
+                UsbPipeResult batteryResult = usbClient.GetBatteryAsync().GetAwaiter().GetResult();
                 sw.Stop();
 
-                Assert(ok, "GetBattery should fall back to healthy pipe when primary stalls");
-                Assert(battery == 77, $"Expected battery=77 from fallback pipe, got {battery}");
+                Assert(batteryResult.Success, "GetBattery should fall back to healthy pipe when primary stalls");
+                Assert(batteryResult.Payload == 77, $"Expected battery=77 from fallback pipe, got {batteryResult.Payload}");
                 Assert(sw.ElapsedMilliseconds < 3000, $"Stalled battery fallback took too long: {sw.ElapsedMilliseconds} ms");
             }
             finally
@@ -488,6 +500,15 @@ internal static class ElevationHelperTests
             Task stalledServer = StartStalledPipeServerAsync(stalledApplyPipe, serverCts.Token);
             try
             {
+                UsbPipeClient usbClient = new UsbPipeClient(
+                    new DeviceIpcOptions
+                    {
+                        PipeName = stalledApplyPipe,
+                        ConnectTimeout = TimeSpan.FromMilliseconds(1000),
+                        ReadTimeout = TimeSpan.FromMilliseconds(200),
+                    },
+                    trustedConnector);
+
                 Stopwatch sw = Stopwatch.StartNew();
                 ApplyResult applyResult = ElevationHelper.ApplySettingsElevatedAsync(
                     new TrackpadSettings(),
@@ -500,11 +521,8 @@ internal static class ElevationHelperTests
                             applyFunc: settings => ElevationHelper.ApplySettingsInProcess(
                                 settings,
                                 saveAction: _ => { },
-                                reloadUsb: () => UsbDevice.ReloadSettingsWithResult(
-                                    stalledApplyPipe,
-                                    connectTimeoutMs: 1000,
-                                    ioTimeoutMs: 200,
-                                    validateServer: _ => true),
+                                reloadUsb: () => TransportReloadResult.FromUsbPipeResult(
+                                    usbClient.ReloadSettingsAsync().GetAwaiter().GetResult()),
                                 reloadBluetooth: () => TransportReloadResult.NotPresent()));
                         return Task.FromResult(exitCode);
                     },

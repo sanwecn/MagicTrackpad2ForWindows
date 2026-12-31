@@ -6,9 +6,83 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum TransportReloadStatus
+    {
+        NotAttempted = 0,
+        Succeeded = 1,
+        NotPresent = 2,
+        Failed = 3,
+    }
+
+    public readonly struct TransportReloadResult
+    {
+        public TransportReloadStatus Status { get; }
+        public int? ErrorCode { get; }
+        public string? Detail { get; }
+
+        public TransportReloadResult(TransportReloadStatus status, int? errorCode = null, string? detail = null)
+        {
+            Status = status;
+            ErrorCode = errorCode;
+            Detail = detail;
+        }
+
+        public static TransportReloadResult NotAttempted() =>
+            new TransportReloadResult(TransportReloadStatus.NotAttempted);
+
+        public static TransportReloadResult Succeeded() =>
+            new TransportReloadResult(TransportReloadStatus.Succeeded);
+
+        public static TransportReloadResult NotPresent(string? detail = null, int? errorCode = null) =>
+            new TransportReloadResult(TransportReloadStatus.NotPresent, errorCode, detail);
+
+        public static TransportReloadResult Failed(string? detail = null, int? errorCode = null) =>
+            new TransportReloadResult(TransportReloadStatus.Failed, errorCode, detail);
+
+        internal static TransportReloadResult FromUsbPipeResult(UsbPipeResult result)
+        {
+            if (result.Success)
+                return Succeeded();
+
+            if (result.IsDisconnected)
+                return NotPresent(result.ErrorMessage);
+
+            return Failed(result.ErrorMessage);
+        }
+
+        internal static TransportReloadResult FromBluetoothIoctlResult(IoctlResult result)
+        {
+            if (result.Success)
+                return Succeeded();
+
+            if (result.IsDisconnected)
+                return NotPresent("Bluetooth control device not present.", result.Win32Error);
+
+            string detail = result.TimedOut
+                ? "Timed out waiting for Bluetooth driver reload."
+                : $"Bluetooth driver reload failed (Win32 error {result.Win32Error}).";
+            return Failed(detail, result.Win32Error);
+        }
+
+        internal static TransportReloadResult FromDeviceReload(bool succeeded, DeviceIpcFailureKind failureKind, string transportName)
+        {
+            if (succeeded)
+                return Succeeded();
+
+            if (failureKind == DeviceIpcFailureKind.Disconnected)
+                return NotPresent($"{transportName} driver not present.");
+
+            string detail = failureKind == DeviceIpcFailureKind.TimedOut
+                ? $"Timed out waiting for {transportName} driver reload."
+                : $"{transportName} driver reload failed.";
+            return Failed(detail);
+        }
+    }
+
     public enum ApplyOutcome
     {
         Succeeded,
@@ -161,11 +235,33 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static ApplyResult ApplySettingsInProcess(TrackpadSettings settings)
         {
-            return ApplySettingsInProcess(
-                settings,
-                SettingsService.Save,
-                UsbDevice.ReloadSettingsWithResult,
-                BtDevice.ReloadSettingsWithResult);
+            return ApplySettingsInProcessAsync(settings).GetAwaiter().GetResult();
+        }
+
+        public static async Task<ApplyResult> ApplySettingsInProcessAsync(
+            TrackpadSettings settings,
+            CancellationToken cancellationToken = default)
+        {
+            if (!SettingsService.TryValidate(settings, out string? validationError))
+                return ApplyResult.Failed(validationError ?? "Invalid trackpad settings.");
+
+            try
+            {
+                await SettingsService.SaveAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return ApplyResult.Failed(ex.Message);
+            }
+
+            DeviceReloadResult reload = await DeviceIpcClient.Default.ReloadSettingsAsync(cancellationToken).ConfigureAwait(false);
+            return ApplyResult.FromReloadResults(
+                TransportReloadResult.FromDeviceReload(reload.UsbSucceeded, reload.UsbFailureKind, "USB"),
+                TransportReloadResult.FromDeviceReload(reload.BluetoothSucceeded, reload.BluetoothFailureKind, "Bluetooth"));
         }
 
         internal static ApplyResult ApplySettingsInProcess(
@@ -191,7 +287,9 @@ namespace AmtPtpControlPanel.WinUI3
             return ApplyResult.FromReloadResults(usbResult, btResult);
         }
 
-        public static Task<ApplyResult> ApplySettingsElevatedAsync(TrackpadSettings settings)
+        public static Task<ApplyResult> ApplySettingsElevatedAsync(
+            TrackpadSettings settings,
+            CancellationToken cancellationToken = default)
         {
             string? exePath = Environment.ProcessPath;
             if (string.IsNullOrWhiteSpace(exePath))
@@ -214,7 +312,7 @@ namespace AmtPtpControlPanel.WinUI3
                     return ExitCodeSaveFailed;
 
                 return await WaitForProcessExitAsync(process, ct).ConfigureAwait(false);
-            }, DefaultHelperTimeout);
+            }, DefaultHelperTimeout, cancellationToken);
         }
 
         internal static Task<ApplyResult> ApplySettingsElevatedAsync(
@@ -224,29 +322,38 @@ namespace AmtPtpControlPanel.WinUI3
             return ApplySettingsElevatedAsync(
                 settings,
                 (tempFilePath, _) => runElevatedProcess(tempFilePath),
-                DefaultHelperTimeout);
+                DefaultHelperTimeout,
+                CancellationToken.None);
         }
 
         internal static async Task<ApplyResult> ApplySettingsElevatedAsync(
             TrackpadSettings settings,
             Func<string, CancellationToken, Task<int>> runElevatedProcess,
-            TimeSpan helperTimeout)
+            TimeSpan helperTimeout,
+            CancellationToken cancellationToken = default)
         {
             if (!SettingsService.TryValidate(settings, out string? validationError))
                 return ApplyResult.Failed(validationError ?? "Invalid trackpad settings.");
 
+            cancellationToken.ThrowIfCancellationRequested();
+
             string tempFilePath = CreateTempPayloadPath();
             try
             {
-                await File.WriteAllTextAsync(tempFilePath, SettingsService.Serialize(settings), Encoding.UTF8).ConfigureAwait(false);
+                await File.WriteAllTextAsync(tempFilePath, SettingsService.Serialize(settings), Encoding.UTF8, cancellationToken).ConfigureAwait(false);
 
-                using CancellationTokenSource cts = new CancellationTokenSource(helperTimeout);
+                using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                cts.CancelAfter(helperTimeout);
                 int exitCode = await runElevatedProcess(tempFilePath, cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
                 return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == ERROR_CANCELLED)
             {
                 return ApplyResult.Cancelled();
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (OperationCanceledException)
             {

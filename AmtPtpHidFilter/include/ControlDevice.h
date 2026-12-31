@@ -15,8 +15,8 @@ PtpFilterDeleteControlDevice(
 );
 
 // \\.\AmtPtpHapticDeviceUm lifetime, driven by the trackpad devices:
-// Added after WdfDeviceCreate, Started once the HID transport is usable,
-// Stopped in self-managed I/O cleanup, Removed in the device's cleanup callback.
+// Added after WdfDeviceCreate, Started once the HID transport is usable (and on restart),
+// Stopped in self-managed I/O suspend/cleanup, Removed in the device's cleanup callback.
 VOID
 PtpFilterHapticTrackpadAdded(
     _In_ WDFDRIVER Driver
@@ -37,6 +37,19 @@ PtpFilterHapticTrackpadRemoved(
     _In_ WDFDEVICE Device
 );
 
+// Trackpad battery source lifetime for IOCTL_PTPFILTER_GET_BATTERY, independent of haptic
+// target readiness: Started after PtpBatteryStart in self-managed I/O init/restart,
+// Stopped in self-managed I/O suspend/cleanup (and defensively cleared on device cleanup).
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+);
+
+VOID
+PtpFilterBatteryTrackpadStopped(
+    _In_ WDFDEVICE Device
+);
+
 //
 // IOCTLs
 //
@@ -49,7 +62,8 @@ PtpFilterHapticTrackpadRemoved(
 // Input (optional): ULONG in the encoding of the FeedbackClick setting, e.g. 0x040415 (light),
 // 0x060617 (medium), 0x08081E (firm). Without input, the current FeedbackClick setting is used.
 // Bits 8-15 are capped at 0x20 and bits 16-23 at 0x40 (report bytes 6 and 11; LinuxMagicForce
-// calls higher values hardware-stress settings), and actuations are at least 20 ms apart.
+// calls higher values hardware-stress settings), and actuations are at least 20 ms apart
+// (burst requests or overlapping actuations fail immediately with STATUS_DEVICE_BUSY).
 // Fails with STATUS_DEVICE_NOT_CONNECTED while no trackpad is started; a handle to
 // \\.\AmtPtpHapticDeviceUm stays valid across a reconnect.
 // Accepted by \\.\AmtPtpControlDeviceUm (administrators) and by \\.\AmtPtpHapticDeviceUm,

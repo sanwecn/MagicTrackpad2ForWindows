@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -87,6 +89,16 @@ namespace AmtPtpControlPanel.WinUI3
             return s;
         }
 
+        public static Task<TrackpadSettings> LoadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Load();
+            }, cancellationToken);
+        }
+
         public static void Save(TrackpadSettings s)
         {
             if (!TryValidate(s, out string? error))
@@ -94,6 +106,26 @@ namespace AmtPtpControlPanel.WinUI3
 
             Save(WudfServicesBase, "AmtPtpDeviceUsbUm", s);
             Save(SystemServicesBase, "AmtPtpHidFilter", s);
+        }
+
+        public static Task SaveAsync(TrackpadSettings s, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Save(s);
+            }, cancellationToken);
+        }
+
+        public static Task<bool> SyncMissingValuesAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return SyncMissingValues();
+            }, cancellationToken);
         }
 
         public static bool TryValidate(TrackpadSettings? s, out string? error)
