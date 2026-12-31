@@ -46,7 +46,7 @@ static VOID BatteryPublish(PDEVICE_OBJECT associatedDevice, PVOID argument)
 
     // This native work item holds its own PDO and device-context references.
     // PnP callbacks never wait for a property write on the PnP manager.
-    if (battery->Epoch == battery->SampleEpoch) {
+    if (InterlockedCompareExchange(&battery->Epoch, 0, 0) == battery->SampleEpoch) {
         first = IoSetDevicePropertyData(battery->Pdo, &AmtBatteryPercentKey, LOCALE_NEUTRAL,
             0, DEVPROP_TYPE_BYTE, sizeof(level), &level);
         second = IoSetDevicePropertyData(battery->Pdo, &AmtBatteryLifeKey, LOCALE_NEUTRAL,
@@ -71,7 +71,7 @@ static VOID BatteryComplete(WDFREQUEST request, WDFIOTARGET target,
     UNREFERENCED_PARAMETER(target);
     WdfObjectDelete(request);
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Battery read %!STATUS!, bytes=%Iu", status, length);
-    if (NT_SUCCESS(status) && battery->SampleEpoch == battery->Epoch &&
+    if (NT_SUCCESS(status) && battery->SampleEpoch == InterlockedCompareExchange(&battery->Epoch, 0, 0) &&
         length <= sizeof(battery->Report) && AmtIsValidBatteryReport(battery->Report, length)) {
         sample = ((LONG64)(ULONG)battery->SampleEpoch << 8) | battery->Report[2];
         InterlockedExchange64(&battery->Cached, sample);
@@ -93,19 +93,26 @@ static VOID BatteryTick(WDFTIMER timer)
     WDFDEVICE device = WdfTimerGetParentObject(timer);
     PDEVICE_CONTEXT context = PtpFilterGetContext(device);
     BATTERY_CONTEXT* battery = &context->Battery;
-    LONG epoch = battery->Epoch;
+    LONG epoch;
     WDFREQUEST request = NULL;
     WDFMEMORY output;
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_REQUEST_SEND_OPTIONS options;
     NTSTATUS status;
 
-    if (!(epoch & 1)) return;
+    WdfSpinLockAcquire(battery->Lock);
+    epoch = InterlockedCompareExchange(&battery->Epoch, 0, 0);
+    if (!(epoch & 1)) {
+        WdfSpinLockRelease(battery->Lock);
+        return;
+    }
     if (context->ConfigurationInProgress) {
         WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(3));
+        WdfSpinLockRelease(battery->Lock);
         return;
     }
     WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(AMT_BATTERY_POLL_INTERVAL_SEC));
+    WdfSpinLockRelease(battery->Lock);
     if (InterlockedCompareExchange(&battery->Busy, 1, 0) != 0) return;
     WdfObjectReference(device); // held through completion and optional publication
     battery->SampleEpoch = epoch;
@@ -128,7 +135,7 @@ static VOID BatteryTick(WDFTIMER timer)
     WdfRequestSetCompletionRoutine(request, BatteryComplete, context);
     WDF_REQUEST_SEND_OPTIONS_INIT(&options, WDF_REQUEST_SEND_OPTION_TIMEOUT);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&options, WDF_REL_TIMEOUT_IN_SEC(AMT_BATTERY_REQUEST_TIMEOUT_SEC));
-    if (epoch != battery->Epoch) goto failed;
+    if (epoch != InterlockedCompareExchange(&battery->Epoch, 0, 0)) goto failed;
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "Submitting battery read");
     if (WdfRequestSend(request, battery->Target, &options)) return;
 failed:
@@ -150,6 +157,11 @@ VOID PtpBatteryInitialize(WDFDEVICE device)
         status = WdfIoTargetOpen(battery->Target, &open);
     }
     if (NT_SUCCESS(status)) {
+        WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+        attributes.ParentObject = device;
+        status = WdfSpinLockCreate(&attributes, &battery->Lock);
+    }
+    if (NT_SUCCESS(status)) {
         WDF_TIMER_CONFIG_INIT(&config, BatteryTick);
         config.AutomaticSerialization = FALSE;
         WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
@@ -165,19 +177,48 @@ VOID PtpBatteryInitialize(WDFDEVICE device)
 VOID PtpBatteryStart(WDFDEVICE device)
 {
     BATTERY_CONTEXT* battery = &PtpFilterGetContext(device)->Battery;
-    if (battery->Timer == NULL || (battery->Epoch & 1)) return;
+    if (battery->Timer == NULL || battery->Lock == NULL || (InterlockedCompareExchange(&battery->Epoch, 0, 0) & 1)) return;
     if (!NT_SUCCESS(WdfIoTargetStart(battery->Target))) return;
-    InterlockedIncrement(&battery->Epoch);
-    WdfTimerStart(battery->Timer, WDF_REL_TIMEOUT_IN_SEC(3));
+    WdfSpinLockAcquire(battery->Lock);
+    if (!(InterlockedCompareExchange(&battery->Epoch, 0, 0) & 1)) {
+        InterlockedIncrement(&battery->Epoch);
+        WdfTimerStart(battery->Timer, WDF_REL_TIMEOUT_IN_SEC(3));
+    }
+    WdfSpinLockRelease(battery->Lock);
+}
+
+static VOID PtpBatteryStop(WDFDEVICE device, BOOLEAN wait)
+{
+    BATTERY_CONTEXT* battery = &PtpFilterGetContext(device)->Battery;
+    BOOLEAN shouldPurge = FALSE;
+    if (battery->Lock != NULL) {
+        WdfSpinLockAcquire(battery->Lock);
+        if (InterlockedCompareExchange(&battery->Epoch, 0, 0) & 1) {
+            InterlockedIncrement(&battery->Epoch);
+            if (battery->Timer != NULL) {
+                WdfTimerStop(battery->Timer, FALSE);
+            }
+            shouldPurge = (battery->Target != NULL);
+        }
+        WdfSpinLockRelease(battery->Lock);
+    }
+    if (shouldPurge) {
+        WdfIoTargetPurge(battery->Target, WdfIoTargetPurgeIo);
+    }
+    // Blocking wait must run at PASSIVE_LEVEL outside battery->Lock, and even when
+    // Epoch is already even (e.g. cleanup following suspend while BatteryTick ran).
+    if (wait && battery->Timer != NULL) {
+        WdfTimerStop(battery->Timer, TRUE);
+    }
 }
 
 NTSTATUS PtpBatterySuspend(WDFDEVICE device)
 {
-    BATTERY_CONTEXT* battery = &PtpFilterGetContext(device)->Battery;
-    if (battery->Epoch & 1) {
-        InterlockedIncrement(&battery->Epoch);
-        WdfTimerStop(battery->Timer, FALSE);
-        WdfIoTargetPurge(battery->Target, WdfIoTargetPurgeIo);
-    }
+    PtpBatteryStop(device, FALSE);
     return STATUS_SUCCESS;
+}
+
+VOID PtpBatteryCleanup(WDFDEVICE device)
+{
+    PtpBatteryStop(device, TRUE);
 }
