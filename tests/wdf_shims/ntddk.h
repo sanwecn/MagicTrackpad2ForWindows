@@ -33,6 +33,9 @@
 #ifndef __inline
 #define __inline inline
 #endif
+#ifndef FORCEINLINE
+#define FORCEINLINE static inline
+#endif
 #ifndef __declspec
 #define __declspec(x)
 #endif
@@ -92,6 +95,8 @@ typedef struct _HID_DESCRIPTOR {
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
 #define STATUS_CANCELLED ((NTSTATUS)0xC0000120)
 #define STATUS_DEVICE_NOT_CONNECTED ((NTSTATUS)0xC000009D)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3)
+#define STATUS_IO_TIMEOUT ((NTSTATUS)0xC00000B5)
 #define STATUS_INVALID_STATE_TRANSITION ((NTSTATUS)0xC000A003)
 #define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
@@ -308,6 +313,7 @@ typedef struct _WDF_TIMER_CONFIG {
 typedef struct _WDF_WORKITEM_CONFIG {
     ULONG Size;
     EVT_WDF_WORKITEM *EvtWorkItemFunc;
+    BOOLEAN AutomaticSerialization;
 } WDF_WORKITEM_CONFIG;
 #define WDF_WORKITEM_CONFIG_INIT(c, fn) do { \
     memset((c), 0, sizeof(*(c))); \
@@ -370,6 +376,9 @@ VOID WdfWorkItemFlush(WDFWORKITEM workItem);
 NTSTATUS WdfSpinLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFSPINLOCK *lock);
 VOID WdfSpinLockAcquire(WDFSPINLOCK lock);
 VOID WdfSpinLockRelease(WDFSPINLOCK lock);
+NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock);
+NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LONGLONG *timeout);
+VOID WdfWaitLockRelease(WDFWAITLOCK lock);
 WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM workItem);
 WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer);
 WDFDRIVER WdfGetDriver(VOID);

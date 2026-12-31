@@ -742,6 +742,12 @@ PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic
             goto ReleaseLock;
         }
 
+        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during click report (%ld)", epoch);
+            status = STATUS_DEVICE_NOT_READY;
+            goto ReleaseLock;
+        }
+
         deviceContext->AppliedFeedbackClick = FeedbackClick;
         deviceContext->AppliedFeedbackClickGeneration = generation;
     }
@@ -760,6 +766,12 @@ PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic
         status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
         if (!NT_SUCCESS(status)) {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (release) failed: %!STATUS!", status);
+            goto ReleaseLock;
+        }
+
+        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during release report (%ld)", epoch);
+            status = STATUS_DEVICE_NOT_READY;
             goto ReleaseLock;
         }
 
