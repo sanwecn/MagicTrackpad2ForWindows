@@ -1,0 +1,54 @@
+# Magic Trackpad 2 Shared Protocol & Descriptor Tests
+
+Host-side C comparison tests validating `common/include/` against both driver transports (`AmtPtpDeviceUsbUm` USB and `AmtPtpHidFilter` Bluetooth).
+
+## What is tested
+- **Generated HID descriptor bytes**: Compiles both `AmtPtpDeviceUsbUm/include/StaticHidRegistry.h` (USB, 822 bytes) and `AmtPtpHidFilter/include/Metadata/StaticHidRegistry.h` (Bluetooth, 799 bytes) against `common/include/` and compares every byte against golden pre-refactor descriptors, plus `DEFAULT_PTP_HQA_BLOB` (256 bytes), HID descriptor `wReportLength`, `DEVICE_VID`, and driver-specific `DEVICE_VERSION` (`0x01` USB / `0x100` Bluetooth).
+- **Struct packing**: Verifies `PTP_CONTACT_MT2`, `PTP_REPORT_MT2`, legacy `PTP_CONTACT`, `TRACKPAD_FINGER_TYPE5`, `TRACKPAD_REPORT_TYPE5`, `TRACKPAD_COMBINED_REPORT_TYPE5`, and `MOUSE_REPORT` sizes across both transport include graphs.
+- **Decoder differential & behavioral tests for both transports**: Compares `AmtPtpMt2DecodeContacts` against a verbatim reference implementation of the pre-refactor driver loop and asserts explicit outputs for:
+  - 13-bit signed coordinate decoding, Y negation, and axis clamping
+  - Per-contact pressure, `MechanicalForce` summation, ellipse `Width`/`Height` (`AmtPtpIsqrt`, `AmtPtpMt2ContactBox`), and vendor extras
+  - `InvertMovement` (including out-of-range clamping and interaction with pointer lock)
+  - `IgnoreNearFingers`, `PalmRejection`, and `IgnoreButtonFinger`
+  - Pointer-lock activation (`StopPressure`, `StopSize`, `IgnoreButtonFinger`) and release (`TipSwitch == 0`)
+  - Missing slots (partial absence and 0-contact frames) and `AMT_MT2_RELEASED_SLOTS` reporting
+  - Contact ID reuse after both missing-slot release and explicit lift (verifying no stale locked coordinates)
+  - More than 5 raw fingers (`raw_n > 5`: clamping `ContactCount` to 5, summing `MechanicalForce` over the first 5 contacts, and preserving pointer-lock state for slots present at index `>= 5`)
+  - Exhaustive 16-combination settings matrix across USB (`TRACKPAD_COMBINED_REPORT_TYPE5`) and Bluetooth (`0x31` / `0x02` mouse-stripped) framing
+
+## Running
+
+### Linux / macOS / MSYS2 (GCC or Clang)
+```bash
+make -C tests test
+make -C tests clean && make -C tests CC=clang test
+```
+
+### Windows (MSVC Developer Command Prompt)
+```cmd
+cd tests
+cl /nologo /W4 /WX /std:c11 /I..\AmtPtpDeviceUsbUm\include /I..\common\include /Iwin_shims /c usb_descriptor_tu.c
+cl /nologo /W4 /WX /std:c11 /I..\AmtPtpHidFilter\include /I..\common\include /Iwin_shims /c bt_descriptor_tu.c
+cl /nologo /W4 /WX /std:c11 /I..\common\include /Iwin_shims /c mt2_protocol_test.c
+link /nologo /OUT:mt2_protocol_test.exe usb_descriptor_tu.obj bt_descriptor_tu.obj mt2_protocol_test.obj
+mt2_protocol_test.exe
+```
+
+## Control Panel Named-Pipe Tests
+
+### Host-Side Mock C Unit Tests (`tests/test_control_panel_pipe.c`)
+Exercises `AmtPtpDeviceUsbUm/ControlPanel.c` against deterministic Win32/WDF mocks (elevated reload/battery, anonymous/unprivileged `ACTUATE`, denied privileged commands, fail-closed `RevertToSelf()` failure, stalled client timeouts + recovery, and orderly stop):
+
+```bash
+gcc -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_control_panel_pipe.c -o /tmp/test_control_panel_pipe && /tmp/test_control_panel_pipe
+```
+
+### Windows User-Mode Pipe Contract Tests (`tests/windows_pipe_test/`)
+Compiles the real `AmtPtpDeviceUsbUm/ControlPanel.c` against real Windows `kernel32.lib` and `advapi32.lib` (no Win32 mocks) and exercises both actual `TokenImpersonationLevel.Identification` clients (`AmtPtpControlPanel.WinUI3.UsbDevice` and `AmtPtpControlPanel.UsbDevice`), an `Anonymous` client (`haptic_test.py` contract), and stalled client recovery against real Windows named-pipe impersonation and `CheckTokenMembership`. No driver install or privilege change is required (the test adapts to whether the current process is elevated or standard-user).
+
+Run from an x64 Native Tools Command Prompt for VS 2022 at the repository root:
+```cmd
+dotnet build tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release
+cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib
+dotnet run --project tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release --no-build
+```

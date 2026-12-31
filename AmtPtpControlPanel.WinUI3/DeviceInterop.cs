@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -9,7 +10,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
-    public static class UsbDevice
+    public static partial class UsbDevice
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
 
@@ -19,6 +20,57 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusOk = 0x00;
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
+
+        private const uint SE_KERNEL_OBJECT = 6;
+        private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        private const uint ERROR_SUCCESS = 0;
+
+        [LibraryImport("advapi32.dll", SetLastError = false)]
+        private static partial uint GetSecurityInfo(
+            SafeHandle handle,
+            uint ObjectType,
+            uint SecurityInfo,
+            out IntPtr ppsidOwner,
+            IntPtr ppsidGroup,
+            IntPtr ppDacl,
+            IntPtr ppSacl,
+            out IntPtr ppSecurityDescriptor);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
+
+        private static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
+        {
+            if (!OperatingSystem.IsWindows() || pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+                return false;
+
+            IntPtr pSecurityDescriptor = IntPtr.Zero;
+            try
+            {
+                uint err = GetSecurityInfo(
+                    pipeHandle,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    out IntPtr pSidOwner,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    out pSecurityDescriptor);
+
+                if (err != ERROR_SUCCESS || pSidOwner == IntPtr.Zero)
+                    return false;
+
+                SecurityIdentifier ownerSid = new SecurityIdentifier(pSidOwner);
+                return ownerSid.IsWellKnown(WellKnownSidType.LocalServiceSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            }
+            finally
+            {
+                if (pSecurityDescriptor != IntPtr.Zero)
+                    LocalFree(pSecurityDescriptor);
+            }
+        }
 
         public static bool ReloadSettings()
         {
@@ -42,9 +94,20 @@ namespace AmtPtpControlPanel.WinUI3
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    PipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.None,
+                    TokenImpersonationLevel.Identification))
                 {
                     pipe.Connect(250);
+
+                    if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                        return "Untrusted pipe server.";
 
                     // Send command byte.
                     pipe.WriteByte(cmd);
@@ -107,7 +170,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
-    public static class BtDevice
+    public static partial class BtDevice
     {
         private const int ERROR_FILE_NOT_FOUND = 2;
         private const int ERROR_PATH_NOT_FOUND = 3;
@@ -133,8 +196,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern SafeFileHandle CreateFile(
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial SafeFileHandle CreateFile(
             string lpFileName,
             uint dwDesiredAccess,
             uint dwShareMode,
@@ -143,13 +206,26 @@ namespace AmtPtpControlPanel.WinUI3
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
             SafeFileHandle hDevice,
             uint dwIoControlCode,
             IntPtr lpInBuffer,
             uint nInBufferSize,
             IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            out uint lpOutBuffer,
             uint nOutBufferSize,
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
@@ -172,41 +248,32 @@ namespace AmtPtpControlPanel.WinUI3
         private static BtIoctlResult ExecuteIoctl(uint code, out uint result, bool expectData)
         {
             result = 0;
-            SafeFileHandle? hDevice = null;
-            IntPtr pOutBuffer = IntPtr.Zero;
 
-            try
+            using SafeFileHandle hDevice = CreateFile(
+                @"\\.\AmtPtpControlDeviceUm",
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero);
+
+            if (hDevice.IsInvalid)
             {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero);
+                int openError = Marshal.GetLastWin32Error();
+                bool notPresent = openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND;
+                return new BtIoctlResult(false, notPresent, openError);
+            }
 
-                if (hDevice.IsInvalid)
-                {
-                    int openError = Marshal.GetLastWin32Error();
-                    bool notPresent = openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND;
-                    return new BtIoctlResult(false, notPresent, openError);
-                }
-
-                uint outBufferSize = 0;
-                if (expectData)
-                {
-                    outBufferSize = sizeof(uint);
-                    pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
-                }
-
+            if (expectData)
+            {
                 bool success = DeviceIoControl(
                     hDevice,
                     code,
                     IntPtr.Zero,
                     0,
-                    pOutBuffer,
-                    outBufferSize,
+                    out uint outValue,
+                    sizeof(uint),
                     out _,
                     IntPtr.Zero);
 
@@ -216,18 +283,27 @@ namespace AmtPtpControlPanel.WinUI3
                     return new BtIoctlResult(false, false, ioctlError);
                 }
 
-                if (expectData)
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
-
+                result = outValue;
                 return new BtIoctlResult(true, false, 0);
             }
-            finally
-            {
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
 
-                hDevice?.Dispose();
+            bool successNoData = DeviceIoControl(
+                hDevice,
+                code,
+                IntPtr.Zero,
+                0,
+                IntPtr.Zero,
+                0,
+                out _,
+                IntPtr.Zero);
+
+            if (!successNoData)
+            {
+                int ioctlError = Marshal.GetLastWin32Error();
+                return new BtIoctlResult(false, false, ioctlError);
             }
+
+            return new BtIoctlResult(true, false, 0);
         }
     }
 }

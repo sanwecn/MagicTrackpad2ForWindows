@@ -28,6 +28,7 @@ namespace AmtPtpControlPanel.WinUI3
         private const double DefaultContactMm = 9;
         private const double MinContactMm = 9;
         private const double GlowMm = 8;
+        private const double OpacitySnapThreshold = 0.005;
         private const double SpotBaseSize = 100;
 
         // A fixed blue for fingers and orange for palms, so the two are always easy to
@@ -58,7 +59,7 @@ namespace AmtPtpControlPanel.WinUI3
         private double _padHeight;
         private double _lastTick;
         private double _lastFrame = double.NegativeInfinity;
-        private double _lastDetails;
+        private double _lastDetails = double.NegativeInfinity;
         private double _click;
         private bool _buttonDown;
         private bool _rendering;
@@ -70,7 +71,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         public TrackpadLiveView()
         {
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             // A few stacked, slightly larger rounded rectangles make a soft shadow.
@@ -116,7 +117,6 @@ namespace AmtPtpControlPanel.WinUI3
             _details.FontFamily = new FontFamily("Consolas");
             _details.FontSize = 12;
             _details.MinHeight = 5 * 16;
-            _details.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
 
             SetRow(_stage, 0);
             SetRow(_details, 1);
@@ -131,6 +131,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             _reader.FrameReceived += OnFrame;
             SizeChanged += (s, e) => UpdatePadSize();
+            _details.SizeChanged += (s, e) => UpdatePadSize();
             ActualThemeChanged += (s, e) => ApplyPadStyle();
 
             ApplyPadStyle();
@@ -159,6 +160,16 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 _showDetails = value;
                 _details.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+                if (value && _spots.Count > 0)
+                {
+                    _lastDetails = double.NegativeInfinity;
+                    StartRendering();
+                }
+                else if (_details.Text.Length > 0)
+                {
+                    _details.Text = "";
+                }
+                UpdatePadSize();
             }
         }
 
@@ -167,37 +178,48 @@ namespace AmtPtpControlPanel.WinUI3
         private static string T(string key, string fallback) =>
             LocalizationManager.GetString(key, fallback);
 
-        public void Start(IntPtr hwnd)
+        public bool Start(IntPtr hwnd)
         {
-            _readError = !_reader.Start(hwnd);
+            bool started = _reader.Start(hwnd);
+            _readError = !started;
             ApplyLocalization();
-
-            if (!_rendering)
-            {
-                _lastTick = Now;
-                CompositionTarget.Rendering += OnRendering;
-                _rendering = true;
-            }
+            return started;
         }
 
         public void Stop()
         {
             _reader.Stop();
-
-            if (_rendering)
-            {
-                CompositionTarget.Rendering -= OnRendering;
-                _rendering = false;
-            }
+            StopRendering();
 
             foreach (Spot spot in _spots.Values)
                 ReturnSpot(spot);
             _spots.Clear();
+            _lastFrame = double.NegativeInfinity;
+            _lastDetails = double.NegativeInfinity;
             _buttonDown = false;
             _click = 0;
             _clickGlow.Opacity = 0;
             _hint.Opacity = 1;
             _details.Text = "";
+        }
+
+        private void StartRendering()
+        {
+            if (_rendering)
+                return;
+
+            _lastTick = Now;
+            CompositionTarget.Rendering += OnRendering;
+            _rendering = true;
+        }
+
+        private void StopRendering()
+        {
+            if (!_rendering)
+                return;
+
+            CompositionTarget.Rendering -= OnRendering;
+            _rendering = false;
         }
 
         public void Shutdown()
@@ -256,9 +278,22 @@ namespace AmtPtpControlPanel.WinUI3
                 if (spot.Number == 0 && IsShown(spot))
                     spot.Number = NextFreeNumber();
             }
+
+            StartRendering();
         }
 
         private bool IsShown(Spot spot) => spot.Seen && (spot.Target.Tip || ShowHover);
+
+        private bool HasShownContacts()
+        {
+            foreach (Spot spot in _spots.Values)
+            {
+                if (spot.Number > 0 && IsShown(spot))
+                    return true;
+            }
+
+            return false;
+        }
 
         private int NextFreeNumber()
         {
@@ -370,15 +405,39 @@ namespace AmtPtpControlPanel.WinUI3
 
             double clickTarget = _buttonDown && !stale ? 1 : 0;
             _click += (clickTarget - _click) * (1 - Math.Exp(-dt * (clickTarget > _click ? 30 : 6)));
+            if (Math.Abs(_click - clickTarget) < OpacitySnapThreshold)
+                _click = clickTarget;
             _clickGlow.Opacity = _click;
 
             double hintTarget = anyVisible ? 0 : 1;
-            _hint.Opacity += (hintTarget - _hint.Opacity) * (1 - Math.Exp(-dt * 8));
+            double hintOpacity = _hint.Opacity + (hintTarget - _hint.Opacity) * (1 - Math.Exp(-dt * 8));
+            if (Math.Abs(hintOpacity - hintTarget) < OpacitySnapThreshold)
+                hintOpacity = hintTarget;
+            _hint.Opacity = hintOpacity;
 
-            if (_showDetails && now - _lastDetails > 0.1)
+            if (_showDetails)
             {
-                _lastDetails = now;
-                UpdateDetails(stale);
+                if (!stale && HasShownContacts())
+                {
+                    if (now - _lastDetails > 0.1)
+                    {
+                        _lastDetails = now;
+                        UpdateDetails(stale);
+                    }
+                }
+                else if (_details.Text.Length > 0)
+                {
+                    _lastDetails = double.NegativeInfinity;
+                    _details.Text = "";
+                }
+            }
+
+            if (_spots.Count == 0 &&
+                (stale || !_buttonDown) &&
+                _clickGlow.Opacity == 0 &&
+                _hint.Opacity == 1)
+            {
+                StopRendering();
             }
         }
 
@@ -413,12 +472,24 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void UpdatePadSize()
         {
-            double available = ActualWidth - 2 * ShadowSpread;
-            if (available <= 0)
+            double availableWidth = ActualWidth - 2 * ShadowSpread;
+            if (availableWidth <= 0)
                 return;
 
-            double width = Math.Min(available, MaxPadWidth);
+            double width = Math.Min(availableWidth, MaxPadWidth);
             double height = width * _surfaceHeightMm / _surfaceWidthMm;
+
+            double detailsHeight = _showDetails ? Math.Max(_details.ActualHeight, _details.MinHeight) : 0;
+            double availableHeight = ActualHeight - detailsHeight - 2 * ShadowSpread;
+            if (availableHeight > 0 && height > availableHeight)
+            {
+                height = availableHeight;
+                width = height * _surfaceWidthMm / _surfaceHeightMm;
+            }
+
+            if (width <= 0 || height <= 0)
+                return;
+
             if (Math.Abs(width - _padWidth) < 0.5 && Math.Abs(height - _padHeight) < 0.5)
                 return;
 
@@ -479,6 +550,19 @@ namespace AmtPtpControlPanel.WinUI3
             };
 
             _hint.Foreground = new SolidColorBrush(dark ? Color.FromArgb(0x80, 255, 255, 255) : Color.FromArgb(0x66, 0, 0, 0));
+
+            if (Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out object? detailsBrushObj) &&
+                detailsBrushObj is Brush detailsBrush)
+            {
+                _details.Foreground = detailsBrush;
+            }
+            else
+            {
+                _details.Foreground = new SolidColorBrush(
+                    ActualTheme == ElementTheme.Dark
+                        ? Color.FromArgb(0xC5, 0xFF, 0xFF, 0xFF)
+                        : Color.FromArgb(0x9E, 0x00, 0x00, 0x00));
+            }
 
             byte shadowAlpha = ActualTheme == ElementTheme.Dark ? (byte)14 : (byte)5;
             foreach (Border layer in _shadowLayers)
