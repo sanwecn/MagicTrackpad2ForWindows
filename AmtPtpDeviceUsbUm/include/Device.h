@@ -12,6 +12,7 @@ typedef struct _PTP_SETTINGS {
 	BOOL                        InvertMovement;
 	ULONG                       FeedbackClick;
 	ULONG                       FeedbackRelease;
+	ULONGLONG                   Generation;
 } PTP_SETTINGS, *PPTP_SETTINGS;
 
 // Device context struct
@@ -39,7 +40,7 @@ typedef struct _DEVICE_CONTEXT
 	LARGE_INTEGER				PerfCounter;
 
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
-	volatile LONG               PrevPtpReportAuxInited;
+	ULONGLONG                   InputSettingsGeneration;
 	UCHAR                       PrevIsButtonClicked;
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;

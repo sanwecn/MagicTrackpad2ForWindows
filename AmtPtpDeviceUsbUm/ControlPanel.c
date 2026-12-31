@@ -341,10 +341,6 @@ AmtPtpControlPanelPipeThread(
             if (NT_SUCCESS(st)) {
                 AmtPtpGetSettings(devCtx, &settings);
                 st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
-
-                if (NT_SUCCESS(st)) {
-                    InterlockedExchange(&devCtx->PrevPtpReportAuxInited, 0);
-                }
             }
 
             response[0] = NT_SUCCESS(st)

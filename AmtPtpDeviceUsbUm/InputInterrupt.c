@@ -480,13 +480,17 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
 
-	if (InterlockedCompareExchange(&DeviceContext->PrevPtpReportAuxInited, 1, 0) == 0)
+	AmtPtpGetSettings(DeviceContext, &settings);
+
+	if (DeviceContext->InputSettingsGeneration != settings.Generation)
 	{
 		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
+		DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
 		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
+		DeviceContext->PrevIsButtonClicked = 0;
+		DeviceContext->InputSettingsGeneration = settings.Generation;
 	}
-
-	AmtPtpGetSettings(DeviceContext, &settings);
 
 	if (settings.ButtonDisabled)
 		PtpReport.IsButtonClicked = 0;

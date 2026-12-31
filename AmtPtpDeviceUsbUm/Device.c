@@ -45,6 +45,7 @@ AmtPtpInitDefaultSettings(
 	Settings->InvertMovement = PTP_DEFAULT_INVERT_MOVEMENT ? TRUE : FALSE;
 	Settings->FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
 	Settings->FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+	Settings->Generation = 0;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -106,6 +107,7 @@ AmtPtpCreateDevice(
 	deviceContext = DeviceGetContext(device);
 	InitializeSRWLock(&deviceContext->SettingsLock);
 	AmtPtpInitDefaultSettings(&deviceContext->Settings);
+	deviceContext->Settings.Generation = 1;
 
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
@@ -523,6 +525,7 @@ AmtPtpLoadSettings(
 		{
 			AmtPtpInitDefaultSettings(&settings);
 			AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+			settings.Generation = DeviceContext->Settings.Generation + 1;
 			DeviceContext->Settings = settings;
 			ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
 		}
@@ -549,6 +552,7 @@ AmtPtpLoadSettings(
 	WdfRegistryClose(key);
 
 	AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+	settings.Generation = DeviceContext->Settings.Generation + 1;
 	DeviceContext->Settings = settings;
 	ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
 
