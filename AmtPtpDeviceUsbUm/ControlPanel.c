@@ -481,12 +481,13 @@ AmtPtpControlPanelPipeThread(
                 response[1] = 0;
             }
             else {
-                ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-                ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
-                NTSTATUS st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
+                PTP_SETTINGS settings;
+                NTSTATUS st;
 
+                st = AmtPtpLoadSettings(devCtx, FALSE);
                 if (NT_SUCCESS(st)) {
-                    devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                    AmtPtpGetSettings(devCtx, &settings);
+                    st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
                 }
 
                 response[0] = NT_SUCCESS(st)
@@ -523,11 +524,18 @@ AmtPtpControlPanelPipeThread(
         case CONTROLPANEL_CMD_ACTUATE:
         {
             // One request at a time is served, so the gap needs no lock.
-            ULONG       feedback = (bytesRead == 4)
-                ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
-                : ReadSettingValue(L"FeedbackClick", 0x08081E);
+            ULONG       feedback;
             ULONGLONG   elapsed = AmtPtpMilliseconds() - lastActuate;
             NTSTATUS    st;
+
+            if (bytesRead == 4) {
+                feedback = (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16);
+            } else {
+                PTP_SETTINGS settings;
+
+                AmtPtpGetSettings(devCtx, &settings);
+                feedback = settings.FeedbackClick;
+            }
 
             if (elapsed < ACTUATE_MIN_GAP_MS) {
                 Sleep((DWORD)(ACTUATE_MIN_GAP_MS - elapsed));

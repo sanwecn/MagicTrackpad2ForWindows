@@ -15,6 +15,7 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceStatusLogic.cs" Link="DeviceStatusLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceChangeWatcher.cs" Link="DeviceChangeWatcher.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />
   </ItemGroup>
 

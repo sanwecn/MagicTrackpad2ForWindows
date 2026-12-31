@@ -13,6 +13,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         private const uint WM_INPUT = 0x00FF;
         private const uint RIDEV_REMOVE = 0x00000001;
         private const uint RIDEV_INPUTSINK = 0x00000100;
+        private const uint RIDEV_DEVNOTIFY = 0x00002000;
 
         public static void RunAll(Action<string> pass)
         {
@@ -27,6 +28,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 (nameof(TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow), TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow),
                 (nameof(TestWindowDestroyedWhileRunning), TestWindowDestroyedWhileRunning),
                 (nameof(TestSetWindowSubclassFailureDoesNotFreeRetainedHandle), TestSetWindowSubclassFailureDoesNotFreeRetainedHandle),
+                (nameof(TestSuccessfulStartThenFailedRetryThenActivationRecovery), TestSuccessfulStartThenFailedRetryThenActivationRecovery),
+                (nameof(TestFailedStartThenSuccessfulRetryThenHideStopsReader), TestFailedStartThenSuccessfulRetryThenHideStopsReader),
             };
 
             foreach ((string name, Action test) in tests)
@@ -77,7 +80,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
             Assert(api.SetCalls == 5, $"Expected 5 SetWindowSubclass calls, got {api.SetCalls}.");
             Assert(api.RemoveCalls == 5, $"Expected 5 RemoveWindowSubclass calls, got {api.RemoveCalls}.");
-            Assert(api.RegisterCalls == 5, $"Expected 5 RIDEV_INPUTSINK registrations, got {api.RegisterCalls}.");
+            Assert(api.RegisterCalls == 5, $"Expected 5 RIDEV_INPUTSINK | RIDEV_DEVNOTIFY registrations, got {api.RegisterCalls}.");
             Assert(api.UnregisterCalls == 5, $"Expected 5 RIDEV_REMOVE registrations, got {api.UnregisterCalls}.");
 
             reader.Dispose();
@@ -351,6 +354,121 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 handles[i].Free();
         }
 
+        private static void TestSuccessfulStartThenFailedRetryThenActivationRecovery()
+        {
+            IntPtr hwnd = new IntPtr(0x7001);
+            FakeWindowSubclassApi api = new FakeWindowSubclassApi();
+            using LiveViewHarness liveView = new LiveViewHarness(api);
+
+            // 1. Initial start succeeds.
+            LiveViewLifecycle.SyncState(liveView, shouldRun: true, () => hwnd);
+            Assert(liveView.IsRunning, "Initial Live View start should succeed.");
+            Assert(api.RegisterCalls == 1, $"Expected 1 registration after initial start, got {api.RegisterCalls}.");
+            Assert(liveView.ActiveSubclassHandleCount == 1, "Expected 1 active subclass handle after initial start.");
+
+            // 2. Inline Retry stops the running reader and fails to restart it.
+            api.RegisterResult = false;
+            Assert(!liveView.Retry(), "Inline Retry should return false when RegisterRawInputDevices fails.");
+            Assert(!liveView.IsRunning, "LiveView.IsRunning must be false after a failed Retry.");
+            Assert(api.UnregisterCalls == 1, $"Expected 1 unregister during Retry, got {api.UnregisterCalls}.");
+            Assert(api.RegisterCalls == 2, $"Expected 2 registrations after failed Retry, got {api.RegisterCalls}.");
+            Assert(liveView.ActiveSubclassHandleCount == 0, "Failed Retry should clean up the subclass handle.");
+
+            // 3. Deactivation must not trigger a retry.
+            LiveViewLifecycle.HandleActivated(liveView, isActivated: false, () => true, () => hwnd);
+            Assert(!liveView.IsRunning, "Deactivation should not restart Live View.");
+            Assert(api.RegisterCalls == 2, "Deactivation should not call RegisterRawInputDevices.");
+
+            // 4. Subsequent window activation sees !LiveView.IsRunning and recovers.
+            api.RegisterResult = true;
+            LiveViewLifecycle.HandleActivated(liveView, isActivated: true, () => true, () => hwnd);
+            Assert(liveView.IsRunning, "Window activation after a failed Retry must restart Live View.");
+            Assert(api.RegisterCalls == 3, $"Expected 3 registrations after activation recovery, got {api.RegisterCalls}.");
+            Assert(liveView.ActiveSubclassHandleCount == 1, "Activation recovery should install 1 active subclass handle.");
+
+            // 5. Further activation while already running is a no-op.
+            bool shouldRunEvaluated = false;
+            LiveViewLifecycle.HandleActivated(
+                liveView,
+                isActivated: true,
+                () =>
+                {
+                    shouldRunEvaluated = true;
+                    return true;
+                },
+                () => hwnd);
+            Assert(!shouldRunEvaluated, "Activation while running should short-circuit before evaluating shouldRun.");
+            Assert(api.RegisterCalls == 3, "Activation while running should not re-register Raw Input.");
+
+            // 6. Hiding or leaving Live View stops the recovered reader cleanly.
+            LiveViewLifecycle.SyncState(liveView, shouldRun: false, () => hwnd);
+            Assert(!liveView.IsRunning, "Live View should stop when shouldRun becomes false.");
+            Assert(liveView.ActiveSubclassHandleCount == 0, "Subclass handle should be freed on stop.");
+        }
+
+        private static void TestFailedStartThenSuccessfulRetryThenHideStopsReader()
+        {
+            IntPtr hwnd = new IntPtr(0x7002);
+            FakeWindowSubclassApi api = new FakeWindowSubclassApi
+            {
+                RegisterResult = false,
+            };
+            using LiveViewHarness liveView = new LiveViewHarness(api);
+
+            // 1. Initial start fails.
+            LiveViewLifecycle.SyncState(liveView, shouldRun: true, () => hwnd);
+            Assert(!liveView.IsRunning, "Initial Live View start should fail.");
+
+            // 2. Inline Retry succeeds directly on the live view.
+            api.RegisterResult = true;
+            Assert(liveView.Retry(), "Inline Retry should succeed once registration succeeds.");
+            Assert(liveView.IsRunning, "LiveView.IsRunning should be true after successful Retry.");
+
+            // 3. Hiding/leaving Live View stops the reader restarted by inline Retry.
+            LiveViewLifecycle.SyncState(liveView, shouldRun: false, () => hwnd);
+            Assert(!liveView.IsRunning, "Hiding Live View must stop a reader restarted by inline Retry.");
+            Assert(liveView.ActiveSubclassHandleCount == 0, "Subclass handle should be freed when stopping after Retry.");
+        }
+
+        private sealed class LiveViewHarness : ILiveViewController, IDisposable
+        {
+            private readonly TouchpadReader _reader;
+            private IntPtr _hwnd;
+
+            public LiveViewHarness(TouchpadReader.IWindowSubclassApi api)
+            {
+                _reader = new TouchpadReader(api);
+            }
+
+            public bool IsRunning => _reader.IsRunning;
+            public int ActiveSubclassHandleCount => _reader.ActiveSubclassHandleCount;
+
+            public bool Start(IntPtr hwnd)
+            {
+                _hwnd = hwnd;
+                return _reader.Start(hwnd);
+            }
+
+            public bool Retry()
+            {
+                if (_hwnd == IntPtr.Zero)
+                    return false;
+
+                Stop();
+                return Start(_hwnd);
+            }
+
+            public void Stop()
+            {
+                _reader.Stop();
+            }
+
+            public void Dispose()
+            {
+                _reader.Dispose();
+            }
+        }
+
         private static void Assert(bool condition, string message)
         {
             if (!condition)
@@ -424,7 +542,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                     return true;
                 }
 
-                if (dwFlags == RIDEV_INPUTSINK)
+                if (dwFlags == (RIDEV_INPUTSINK | RIDEV_DEVNOTIFY))
                 {
                     RegisterCalls++;
                     return RegisterResult;
