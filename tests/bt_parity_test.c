@@ -72,6 +72,7 @@ static struct _MOCK_OBJECT g_DummyQueue;
 static pthread_mutex_t g_MockStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static WDFREQUEST g_NextHidReadRequest = NULL;
 static int g_CompletedCount = 0;
+static int g_RequeuedCount = 0;
 static ULONGLONG g_MockNowMs = 100ULL;
 static int g_TimerStopCount = 0;
 
@@ -384,6 +385,9 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST r, WDFQUEUE q)
 NTSTATUS WdfRequestRequeue(WDFREQUEST r)
 {
 	if (r) r->requeued = TRUE;
+	pthread_mutex_lock(&g_MockStateMutex);
+	g_RequeuedCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
 	return STATUS_SUCCESS;
 }
 
@@ -571,6 +575,7 @@ VOID PtpFilterBatteryTrackpadStopped(_In_ WDFDEVICE Device) { UNREFERENCED_PARAM
 VOID PtpBatteryInitialize(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 VOID PtpBatteryStart(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 NTSTATUS PtpBatterySuspend(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
+VOID PtpBatteryCleanup(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 NTSTATUS PtpFilterDetourWindowsHIDStack(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
 VOID PtpFilterReadSettings(_Inout_ PDRIVER_CONTEXT DriverContext) { UNREFERENCED_PARAMETER(DriverContext); }
 
@@ -612,6 +617,7 @@ static VOID SetupBluetoothDevice(VOID)
 
 	pthread_mutex_lock(&g_MockStateMutex);
 	g_NextHidReadRequest = NULL;
+	g_RequeuedCount = 0;
 	g_MockNowMs = 100ULL;
 	g_TimerStopCount = 0;
 	pthread_mutex_unlock(&g_MockStateMutex);
@@ -714,17 +720,51 @@ static BOOLEAN FeedBtMt2Frame(
 	workCtx.DeviceContext = &g_DeviceCtx;
 	workCtx.RequestMemory = &inMem;
 	workCtx.PoolSlot = &slot;
-	workCtx.PowerEpoch = g_DeviceCtx.PowerEpoch;
+	workCtx.PowerEpoch = InterlockedCompareExchange(&g_DeviceCtx.PowerEpoch, 0, 0);
+	workCtx.TransportFailureGeneration = InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0);
 
 	WDF_REQUEST_COMPLETION_PARAMS params;
 	memset(&params, 0, sizeof(params));
 	params.IoStatus.Status = STATUS_SUCCESS;
 	params.Parameters.Ioctl.Output.Buffer = &inMem;
 
-	g_DeviceCtx.OutstandingTransportReads = 1;
+	InterlockedIncrement(&g_DeviceCtx.OutstandingTransportReads);
 	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
 
 	return outReq.completed && NT_SUCCESS(outReq.status) && outReq.info == sizeof(PTP_REPORT);
+}
+
+static VOID TriggerTransportFailureRecovery(LONG expectedEpoch, LONG expectedGeneration)
+{
+	struct _MOCK_OBJECT inMem;
+	memset(&inMem, 0, sizeof(inMem));
+
+	struct _MOCK_OBJECT inReq;
+	memset(&inReq, 0, sizeof(inReq));
+	inReq.info = 0;
+	inReq.status = STATUS_UNSUCCESSFUL;
+
+	HID_READ_REQUEST_SLOT slot;
+	memset(&slot, 0, sizeof(slot));
+	slot.OwnerMask = HID_READ_SLOT_COMPLETION_OWNED;
+
+	WORKER_REQUEST_CONTEXT workCtx;
+	memset(&workCtx, 0, sizeof(workCtx));
+	workCtx.DeviceContext = &g_DeviceCtx;
+	workCtx.RequestMemory = &inMem;
+	workCtx.PoolSlot = &slot;
+	workCtx.PowerEpoch = expectedEpoch;
+	workCtx.TransportFailureGeneration = expectedGeneration;
+
+	WDF_REQUEST_COMPLETION_PARAMS params;
+	memset(&params, 0, sizeof(params));
+	params.IoStatus.Status = STATUS_UNSUCCESSFUL;
+	params.Parameters.Ioctl.Output.Buffer = &inMem;
+
+	// Drives the production PtpFilterInputRequestCompletionCallback ->
+	// PtpFilterScheduleTransportRecovery(ctx, expectedEpoch, expectedGeneration) path.
+	InterlockedIncrement(&g_DeviceCtx.OutstandingTransportReads);
+	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
 }
 
 static VOID PublishSettings(BOOLEAN invertMovement, ULONG stopPressure, BOOLEAN buttonDisabled)
@@ -1193,6 +1233,61 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "Paused race 2: entered DRAGGING cleanly");
 		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused race 2: synthetic drag button-down");
 		CHECK_EQ_U32(rep.ContactCount, 1, "Paused race 2: synthetic drag 1-finger contact");
+	}
+
+	// Subtest 3: Button-only mode (Button=1, Surface=0) with DeviceConfigured=TRUE.
+	// Pause a Button=1 frame at the InputStateLock release hook, trigger production
+	// PtpFilterScheduleTransportRecovery(ctx, 1, 0), confirm generation advanced,
+	// then resume. The stale button-only frame must NOT complete (must requeue) so
+	// an obsolete physical button-down is never delivered after a transport failure,
+	// while a fresh physical click in button-only mode still completes cleanly.
+	{
+		SetupBluetoothDevice();
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused button-only: SendFuncSwitch(1, 0)");
+		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 1;
+		args.FingerCount = 0;
+
+		pthread_mutex_lock(&g_MockStateMutex);
+		int requeuedBefore = g_RequeuedCount;
+		pthread_mutex_unlock(&g_MockStateMutex);
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused button-only: pthread_create");
+
+		WaitForFramePause();
+
+		// Trigger production transport recovery while the button-only frame is paused
+		TriggerTransportFailureRecovery(1, 0);
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured cleared by recovery");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0), 1, "Paused button-only: TransportFailureGeneration advanced to 1");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused button-only: pthread_join");
+
+		pthread_mutex_lock(&g_MockStateMutex);
+		int requeuedAfter = g_RequeuedCount;
+		pthread_mutex_unlock(&g_MockStateMutex);
+
+		CHECK(!args.Completed, "Paused button-only: stale Button=1 frame must NOT complete");
+		CHECK_EQ_U32(requeuedAfter, requeuedBefore + 1, "Paused button-only: stale Button=1 frame requeued upstream read");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured remains FALSE");
+
+		// Fresh physical click/release on the new transport generation still completes cleanly
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x200, 1, NULL, 0, &rep), "Paused button-only: fresh physical button-down completes");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Paused button-only: fresh click ContactCount == 0");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused button-only: fresh click IsButtonClicked == 1");
+
+		CHECK(FeedBtMt2Frame(0x210, 0, NULL, 0, &rep), "Paused button-only: fresh physical button-up completes");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Paused button-only: fresh release ContactCount == 0");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused button-only: fresh release IsButtonClicked == 0");
 	}
 }
 

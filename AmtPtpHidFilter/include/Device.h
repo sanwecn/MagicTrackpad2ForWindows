@@ -33,6 +33,7 @@ typedef struct _BCM5974_PARAM {
 typedef struct _BATTERY_CONTEXT {
     WDFIOTARGET Target;
     WDFTIMER Timer;
+    WDFSPINLOCK Lock;
     volatile LONG Epoch; // odd while running, even while stopped
     volatile LONG Busy;
     LONG SampleEpoch;
@@ -52,6 +53,10 @@ typedef struct _BATTERY_CONTEXT {
 #define HID_READ_SLOT_FREE             0L
 #define HID_READ_SLOT_SENDER_OWNED     1L
 #define HID_READ_SLOT_COMPLETION_OWNED 2L
+
+// Maximum consecutive zero-byte or unhandled transport completions before backing off
+// from immediate work-item retries to timer-backed recovery.
+#define PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD 4L
 
 typedef struct _HID_READ_REQUEST_SLOT {
     WDFREQUEST Request;
@@ -97,6 +102,10 @@ typedef struct _DEVICE_CONTEXT
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
     // on completion.
     volatile LONG OutstandingTransportReads;
+    // Consecutive zero-byte or unhandled HID transport completions without an
+    // intervening valid MT2/mouse frame. Reset on valid frame delivery, recovery
+    // completion, and power epoch transitions.
+    volatile LONG ConsecutiveEmptyReads;
     // IOCTL_HID_READ_REPORT requests in flight for the current active PowerEpoch.
     // Guarded by RecoveryLock and reset whenever PowerEpoch transitions so stale
     // prior-epoch reads do not suppress replenishment after sleep/wake.
@@ -129,13 +138,15 @@ typedef struct _DEVICE_CONTEXT
     // exit/suspend and on a transport failure until the recovery timer has reconfigured the
     // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
-    // Incremented under RecoveryLock by PtpFilterScheduleTransportRecovery when an actual
-    // transport read failure clears DeviceConfigured in an active power epoch. Compared
-    // against RecoveryDragResetGeneration so PtpFilterRecoveryTimerCallback only resets
-    // three-finger drag (before publishing DeviceConfigured=TRUE) when recovering from a
-    // failed transport generation, never on the normal initial/resume configuration timer,
-    // and stamped on each WORKER_REQUEST_CONTEXT so delayed same-epoch completions from
-    // a pre-outage generation are discarded before parsing.
+    // Incremented under RecoveryLock by PtpFilterScheduleTransportRecovery or
+    // PtpFilterHandleSpuriousTransportRead when a transport read failure or
+    // spurious-read backoff clears DeviceConfigured in an active power epoch.
+    // Compared against RecoveryDragResetGeneration so PtpFilterRecoveryTimerCallback
+    // only resets three-finger drag (before publishing DeviceConfigured=TRUE) when
+    // recovering from a failed/backed-off transport generation, never on the normal
+    // initial/resume configuration timer, and stamped on each WORKER_REQUEST_CONTEXT
+    // so delayed same-epoch completions from a pre-outage generation are discarded
+    // before parsing.
     volatile LONG TransportFailureGeneration;
     LONG RecoveryDragResetGeneration;
 
@@ -157,6 +168,10 @@ typedef struct _DEVICE_CONTEXT
 	TFD_STATE       ThreeFingerDragState;
 	WDFSPINLOCK     ThreeFingerDragLock;
 	WDFTIMER        ThreeFingerDragTimer;
+	// TRUE from PtpFilterStopThreeFingerDragTimer until the next active PowerEpoch
+	// starts; guarded by ThreeFingerDragLock to exclude WdfTimerStart/WdfTimerStop
+	// while a synchronous WdfTimerStop(..., TRUE) drain is in progress.
+	BOOLEAN         ThreeFingerDragTimerStopping;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -258,5 +273,6 @@ PtpFilterSendHidOutputReport(
 VOID PtpBatteryInitialize(WDFDEVICE Device);
 VOID PtpBatteryStart(WDFDEVICE Device);
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpBatterySuspend;
+VOID PtpBatteryCleanup(WDFDEVICE Device);
 
 EXTERN_C_END
