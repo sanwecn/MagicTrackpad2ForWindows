@@ -174,6 +174,15 @@ AmtPtpCreateDevice(
 
 		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
 		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->WellspringModeLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (WellspringMode) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
 		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->HapticFeedbackLock);
 		if (!NT_SUCCESS(status)) {
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
@@ -1085,6 +1094,7 @@ AmtPtpEvtDeviceD0Entry(
 	// collection (or Wellspring mode is already active). Selective-report flags
 	// (IsSurfaceReportOn / IsButtonReportOn) are left unchanged on Mouse mode
 	// switches and must not force Wellspring mode back on across sleep/wake.
+	WdfWaitLockAcquire(pDeviceContext->WellspringModeLock, NULL);
 	if (InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS ||
 		pDeviceContext->IsWellspringModeOn) {
 		TraceEvents(
@@ -1108,6 +1118,7 @@ AmtPtpEvtDeviceD0Entry(
 			);
 		}
 	}
+	WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
 
 	//
 	// Start the control panel pipe server for the user-mode client.
@@ -1253,6 +1264,10 @@ AmtPtpEvtDeviceD0Exit(
 	}
 	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+
+	// Acquire WellspringModeLock only after draining the retry timer and work item
+	// so D0Exit never waits on a worker while holding a lock the worker needs.
+	WdfWaitLockAcquire(pDeviceContext->WellspringModeLock, NULL);
 	pDeviceContext->IsWellspringModeOn = FALSE;
 
 	// Skip synchronous USB control I/O on final power-down (D3Final), where the
@@ -1279,6 +1294,7 @@ AmtPtpEvtDeviceD0Exit(
 			);
 		}
 	}
+	WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION, 
@@ -1418,20 +1434,37 @@ AmtPtpEmergResetDevice(
 
 	AmtPtpResetThreeFingerDrag(DeviceContext);
 
+	WdfWaitLockAcquire(DeviceContext->WellspringModeLock, NULL);
+	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&DeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+		WdfWaitLockRelease(DeviceContext->WellspringModeLock);
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device is no longer active or Windows PTP mode is no longer requested, skipping emergency reset");
+		return STATUS_CANCELLED;
+	}
+
 	status = AmtPtpSetWellspringMode(
-		DeviceContext, 
+		DeviceContext,
 		FALSE);
+	WdfWaitLockRelease(DeviceContext->WellspringModeLock);
 
 	if (!NT_SUCCESS(status)) {
 		TraceEvents(
-			TRACE_LEVEL_ERROR, 
-			TRACE_DEVICE, 
-			"%!FUNC! AmtPtpSetWellspringMode failed with %!STATUS!", 
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! AmtPtpSetWellspringMode failed with %!STATUS!",
 			status);
 	}
 
+	// Serialize the final RequestedCollection check and Wellspring re-enable USB write
+	// against host REPORTID_REPORTMODE changes so a concurrent Mouse switch cannot be
+	// overwritten by an already-running recovery worker.
+	WdfWaitLockAcquire(DeviceContext->WellspringModeLock, NULL);
 	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0 ||
 		InterlockedCompareExchange(&DeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+		WdfWaitLockRelease(DeviceContext->WellspringModeLock);
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
@@ -1442,6 +1475,7 @@ AmtPtpEmergResetDevice(
 	status = AmtPtpSetWellspringMode(
 		DeviceContext,
 		TRUE);
+	WdfWaitLockRelease(DeviceContext->WellspringModeLock);
 
 	if (!NT_SUCCESS(status)) {
 		TraceEvents(
@@ -1524,7 +1558,13 @@ AmtPtpEvtEmergResetWorkItem(
 		goto exit;
 	}
 
-	if (!pDeviceContext->IsWellspringModeOn &&
+	BOOL isWellspringModeOn;
+
+	WdfWaitLockAcquire(pDeviceContext->WellspringModeLock, NULL);
+	isWellspringModeOn = pDeviceContext->IsWellspringModeOn;
+	WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
+
+	if (!isWellspringModeOn &&
 		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,

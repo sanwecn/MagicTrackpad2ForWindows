@@ -828,6 +828,9 @@ AmtPtpSetFeatures(
 			}
 
 			PPTP_DEVICE_INPUT_MODE_REPORT devInputMode = (PPTP_DEVICE_INPUT_MODE_REPORT) packet.reportBuffer;
+			BOOLEAN resetThreeFingerDrag = FALSE;
+
+			WdfWaitLockAcquire(deviceContext->WellspringModeLock, NULL);
 
 			// Get current WellSpring mode
 			BOOL bWellspringMode = FALSE;
@@ -837,7 +840,7 @@ AmtPtpSetFeatures(
 			);
 
 			if (!NT_SUCCESS(status)) {
-
+				WdfWaitLockRelease(deviceContext->WellspringModeLock);
 				TraceEvents(
 					TRACE_LEVEL_ERROR,
 					TRACE_DRIVER,
@@ -845,14 +848,12 @@ AmtPtpSetFeatures(
 					status
 				);
 				goto exit;
-
 			}
 
 			switch (devInputMode->Mode)
 			{
 				case PTP_COLLECTION_MOUSE:
 				{
-
 					TraceEvents(
 						TRACE_LEVEL_INFORMATION,
 						TRACE_DRIVER,
@@ -860,13 +861,13 @@ AmtPtpSetFeatures(
 					);
 
 					if (bWellspringMode || deviceContext->IsWellspringModeOn) {
-
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
 							FALSE
 						);
 
 						if (!NT_SUCCESS(status)) {
+							WdfWaitLockRelease(deviceContext->WellspringModeLock);
 							TraceEvents(
 								TRACE_LEVEL_ERROR,
 								TRACE_DRIVER,
@@ -875,18 +876,15 @@ AmtPtpSetFeatures(
 							);
 							goto exit;
 						}
-
 					}
 
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
-					AmtPtpResetThreeFingerDrag(deviceContext);
-				
-					break;
+					resetThreeFingerDrag = TRUE;
 
+					break;
 				}
 				case PTP_COLLECTION_WINDOWS:
 				{
-
 					TraceEvents(
 						TRACE_LEVEL_INFORMATION,
 						TRACE_DRIVER,
@@ -894,13 +892,13 @@ AmtPtpSetFeatures(
 					);
 
 					if (!bWellspringMode || !deviceContext->IsWellspringModeOn) {
-						
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
 							TRUE
 						);
 
 						if (!NT_SUCCESS(status)) {
+							WdfWaitLockRelease(deviceContext->WellspringModeLock);
 							TraceEvents(
 								TRACE_LEVEL_ERROR,
 								TRACE_DRIVER,
@@ -909,14 +907,18 @@ AmtPtpSetFeatures(
 							);
 							goto exit;
 						}
-
 					}
 
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
 
 					break;
-
 				}
+			}
+
+			WdfWaitLockRelease(deviceContext->WellspringModeLock);
+
+			if (resetThreeFingerDrag) {
+				AmtPtpResetThreeFingerDrag(deviceContext);
 			}
 
 			WdfRequestSetInformation(

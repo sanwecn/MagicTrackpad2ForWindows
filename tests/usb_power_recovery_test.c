@@ -6,12 +6,16 @@
  * against deterministic WDF/USB shims.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <assert.h>
+#include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* ---- Minimal Windows / WDF types and SAL annotations ---- */
 #define EXTERN_C_START
@@ -88,14 +92,35 @@ typedef struct _UNICODE_STRING {
 } UNICODE_STRING, *PUNICODE_STRING;
 
 typedef struct _SRWLOCK {
-	int locked;
+	pthread_rwlock_t rwlock;
+	int initialized;
 } SRWLOCK, *PSRWLOCK;
 
-static void InitializeSRWLock(PSRWLOCK lock) { lock->locked = 0; }
-static void AcquireSRWLockExclusive(PSRWLOCK lock) { lock->locked = 2; }
-static void ReleaseSRWLockExclusive(PSRWLOCK lock) { lock->locked = 0; }
-static void AcquireSRWLockShared(PSRWLOCK lock) { lock->locked = 1; }
-static void ReleaseSRWLockShared(PSRWLOCK lock) { lock->locked = 0; }
+static void InitializeSRWLock(PSRWLOCK lock)
+{
+	assert(pthread_rwlock_init(&lock->rwlock, NULL) == 0);
+	lock->initialized = 1;
+}
+static void AcquireSRWLockExclusive(PSRWLOCK lock)
+{
+	assert(lock->initialized);
+	assert(pthread_rwlock_wrlock(&lock->rwlock) == 0);
+}
+static void ReleaseSRWLockExclusive(PSRWLOCK lock)
+{
+	assert(lock->initialized);
+	assert(pthread_rwlock_unlock(&lock->rwlock) == 0);
+}
+static void AcquireSRWLockShared(PSRWLOCK lock)
+{
+	assert(lock->initialized);
+	assert(pthread_rwlock_rdlock(&lock->rwlock) == 0);
+}
+static void ReleaseSRWLockShared(PSRWLOCK lock)
+{
+	assert(lock->initialized);
+	assert(pthread_rwlock_unlock(&lock->rwlock) == 0);
+}
 
 static void RtlZeroMemory(PVOID dst, size_t len) { memset(dst, 0, len); }
 static void RtlCopyMemory(PVOID dst, const void *src, size_t len) { memcpy(dst, src, len); }
@@ -113,24 +138,19 @@ static BOOL QueryPerformanceCounter(PLARGE_INTEGER counter)
 
 static LONG InterlockedExchange(volatile LONG *target, LONG value)
 {
-	LONG prev = *target;
-	*target = value;
-	return prev;
+	return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
 }
 
 static LONG InterlockedCompareExchange(volatile LONG *dest, LONG exchange, LONG comparand)
 {
-	LONG prev = *dest;
-	if (prev == comparand) {
-		*dest = exchange;
-	}
-	return prev;
+	LONG expected = comparand;
+	__atomic_compare_exchange_n(dest, &expected, exchange, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+	return expected;
 }
 
 static LONG InterlockedIncrement(volatile LONG *addend)
 {
-	*addend += 1;
-	return *addend;
+	return __atomic_add_fetch(addend, 1, __ATOMIC_SEQ_CST);
 }
 
 /* ---- Tracing stubs ---- */
@@ -349,11 +369,29 @@ typedef struct _MOCK_REQUEST {
 	size_t info;
 } MOCK_REQUEST;
 
+typedef struct _MOCK_WAITLOCK {
+	pthread_mutex_t mutex;
+} MOCK_WAITLOCK;
+
+typedef struct _MOCK_PAUSE_GATE {
+	pthread_mutex_t mutex;
+	pthread_cond_t cond;
+	BOOLEAN armed;
+	BOOLEAN paused;
+	BOOLEAN resume;
+	pthread_t targetThread;
+} MOCK_PAUSE_GATE;
+
 typedef struct _MOCK_STATE {
 	DEVICE_CONTEXT ctx;
+	pthread_mutex_t stateLock;
+	BOOLEAN stateLockInitialized;
+	MOCK_WAITLOCK *waitLocks[16];
+	int waitLockCount;
 	int usbControlTransferCalls;
 	int usbModeReadCalls;
 	int usbModeWriteCalls;
+	int usbModeWriteOnCalls;
 	int usbHapticWriteCalls;
 	int resetThreeFingerDragCalls;
 	NTSTATUS usbControlStatus;
@@ -369,16 +407,82 @@ typedef struct _MOCK_STATE {
 	int workItemFlushCount;
 	BOOLEAN workItemQueued;
 	BOOLEAN runWorkItemOnFlush;
+	BOOLEAN flushWaitsForAsyncWorker;
+	pthread_t asyncWorkerThread;
+	BOOLEAN asyncWorkerRunning;
 	EVT_WDF_WORKITEM *workItemFunc;
 	EVT_WDF_TIMER *timerFunc;
+	/* Deterministic pause gates for concurrency tests */
+	MOCK_PAUSE_GATE pauseBeforeWellspringOnWrite;
+	MOCK_PAUSE_GATE pauseAfterWellspringOffLockRelease;
+	BOOLEAN sawWellspringOffWrite;
 } MOCK_STATE;
 
 static MOCK_STATE g_mock;
 
+static void PauseGateInit(MOCK_PAUSE_GATE *gate)
+{
+	assert(pthread_mutex_init(&gate->mutex, NULL) == 0);
+	assert(pthread_cond_init(&gate->cond, NULL) == 0);
+	gate->armed = FALSE;
+	gate->paused = FALSE;
+	gate->resume = FALSE;
+}
+
+static void PauseGateDestroy(MOCK_PAUSE_GATE *gate)
+{
+	pthread_cond_destroy(&gate->cond);
+	pthread_mutex_destroy(&gate->mutex);
+}
+
+static void PauseGateArm(MOCK_PAUSE_GATE *gate, pthread_t targetThread)
+{
+	pthread_mutex_lock(&gate->mutex);
+	gate->armed = TRUE;
+	gate->paused = FALSE;
+	gate->resume = FALSE;
+	gate->targetThread = targetThread;
+	pthread_mutex_unlock(&gate->mutex);
+}
+
+static void PauseGateHitIfArmed(MOCK_PAUSE_GATE *gate)
+{
+	pthread_mutex_lock(&gate->mutex);
+	if (gate->armed && pthread_equal(pthread_self(), gate->targetThread)) {
+		gate->armed = FALSE;
+		gate->paused = TRUE;
+		pthread_cond_broadcast(&gate->cond);
+		while (!gate->resume) {
+			pthread_cond_wait(&gate->cond, &gate->mutex);
+		}
+		gate->paused = FALSE;
+	}
+	pthread_mutex_unlock(&gate->mutex);
+}
+
+static void PauseGateWaitUntilPaused(MOCK_PAUSE_GATE *gate)
+{
+	pthread_mutex_lock(&gate->mutex);
+	while (!gate->paused) {
+		pthread_cond_wait(&gate->cond, &gate->mutex);
+	}
+	pthread_mutex_unlock(&gate->mutex);
+}
+
+static void PauseGateResume(MOCK_PAUSE_GATE *gate)
+{
+	pthread_mutex_lock(&gate->mutex);
+	gate->resume = TRUE;
+	pthread_cond_broadcast(&gate->cond);
+	pthread_mutex_unlock(&gate->mutex);
+}
+
 VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
 {
 	UNREFERENCED_PARAMETER(ctx);
+	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.resetThreeFingerDragCalls++;
+	pthread_mutex_unlock(&g_mock.stateLock);
 }
 
 static DEVICE_CONTEXT *DeviceGetContext(WDFOBJECT obj)
@@ -432,18 +536,36 @@ static NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const GUID *g, PCWST
 static NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES a, WDFWAITLOCK *l)
 {
 	UNREFERENCED_PARAMETER(a);
-	*l = (WDFWAITLOCK)1;
+	MOCK_WAITLOCK *lock = (MOCK_WAITLOCK *)calloc(1, sizeof(MOCK_WAITLOCK));
+	assert(lock != NULL);
+	assert(pthread_mutex_init(&lock->mutex, NULL) == 0);
+	assert(g_mock.waitLockCount < (int)ARRAYSIZE(g_mock.waitLocks));
+	g_mock.waitLocks[g_mock.waitLockCount++] = lock;
+	*l = (WDFWAITLOCK)lock;
 	return STATUS_SUCCESS;
 }
 static NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK l, LONGLONG *timeout)
 {
-	UNREFERENCED_PARAMETER(l);
 	UNREFERENCED_PARAMETER(timeout);
+	MOCK_WAITLOCK *lock = (MOCK_WAITLOCK *)l;
+	assert(lock != NULL);
+	assert(pthread_mutex_lock(&lock->mutex) == 0);
 	return STATUS_SUCCESS;
 }
 static void WdfWaitLockRelease(WDFWAITLOCK l)
 {
-	UNREFERENCED_PARAMETER(l);
+	MOCK_WAITLOCK *lock = (MOCK_WAITLOCK *)l;
+	assert(lock != NULL);
+	BOOLEAN isWellspringLock = (l == g_mock.ctx.WellspringModeLock);
+	assert(pthread_mutex_unlock(&lock->mutex) == 0);
+	if (isWellspringLock) {
+		pthread_mutex_lock(&g_mock.stateLock);
+		BOOLEAN offDone = g_mock.sawWellspringOffWrite;
+		pthread_mutex_unlock(&g_mock.stateLock);
+		if (offDone) {
+			PauseGateHitIfArmed(&g_mock.pauseAfterWellspringOffLockRelease);
+		}
+	}
 }
 static NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFWORKITEM *w)
 {
@@ -465,7 +587,20 @@ static void WdfWorkItemEnqueue(WDFWORKITEM w)
 }
 static void WdfWorkItemFlush(WDFWORKITEM w)
 {
+	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.workItemFlushCount++;
+	BOOLEAN waitAsync = g_mock.flushWaitsForAsyncWorker && g_mock.asyncWorkerRunning;
+	pthread_t workerThread = g_mock.asyncWorkerThread;
+	if (waitAsync) {
+		g_mock.asyncWorkerRunning = FALSE;
+	}
+	pthread_mutex_unlock(&g_mock.stateLock);
+
+	if (waitAsync) {
+		assert(pthread_join(workerThread, NULL) == 0);
+		return;
+	}
+
 	if (g_mock.workItemQueued && g_mock.runWorkItemOnFlush && g_mock.workItemFunc != NULL) {
 		g_mock.workItemQueued = FALSE;
 		g_mock.workItemFunc(w);
@@ -493,16 +628,20 @@ static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 {
 	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(dueTime);
+	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.timerStartCount++;
 	g_mock.timerActive = TRUE;
+	pthread_mutex_unlock(&g_mock.stateLock);
 	return TRUE;
 }
 static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait)
 {
 	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(wait);
+	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.timerStopCount++;
 	g_mock.timerActive = FALSE;
+	pthread_mutex_unlock(&g_mock.stateLock);
 	return TRUE;
 }
 
@@ -649,11 +788,25 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	UNREFERENCED_PARAMETER(Request);
 	UNREFERENCED_PARAMETER(RequestOptions);
 
+	/* If armed, pause the worker immediately after its final RequestedCollection check
+	 * and before the Wellspring TRUE USB write executes (while holding WellspringModeLock). */
+	if (SetupPacket->Packet.bm.Request.Direction == BmRequestHostToDevice &&
+		SetupPacket->Packet.wValue != 0x0322 &&
+		SetupPacket->Packet.wValue != 0x0323) {
+		const struct BCM5974_CONFIG *cfgCheck = g_mock.ctx.DeviceInfo;
+		unsigned char *bufCheck = (unsigned char *)MemoryDescriptor->Buffer;
+		if (bufCheck[cfgCheck->um_switch_idx] == (unsigned char)cfgCheck->um_switch_on) {
+			PauseGateHitIfArmed(&g_mock.pauseBeforeWellspringOnWrite);
+		}
+	}
+
+	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.usbControlTransferCalls++;
 
 	/* Haptic feature reports (0x0322 / 0x0323) */
 	if (SetupPacket->Packet.wValue == 0x0322 || SetupPacket->Packet.wValue == 0x0323) {
 		g_mock.usbHapticWriteCalls++;
+		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
 			*BytesTransferred = MemoryDescriptor->BufferLength;
 		}
@@ -663,17 +816,21 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	/* Wellspring mode read/write */
 	if (g_mock.failNextWellspringCalls > 0) {
 		g_mock.failNextWellspringCalls--;
+		NTSTATUS failSt = g_mock.failWellspringStatus;
+		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
 			*BytesTransferred = 0;
 		}
-		return g_mock.failWellspringStatus;
+		return failSt;
 	}
 
 	if (!NT_SUCCESS(g_mock.usbControlStatus)) {
+		NTSTATUS errSt = g_mock.usbControlStatus;
+		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
 			*BytesTransferred = 0;
 		}
-		return g_mock.usbControlStatus;
+		return errSt;
 	}
 
 	const struct BCM5974_CONFIG *cfg = g_mock.ctx.DeviceInfo;
@@ -688,7 +845,13 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 		g_mock.hardwareWellspringOn = (buf[cfg->um_switch_idx] == (unsigned char)cfg->um_switch_on)
 			? TRUE
 			: FALSE;
+		if (g_mock.hardwareWellspringOn) {
+			g_mock.usbModeWriteOnCalls++;
+		} else {
+			g_mock.sawWellspringOffWrite = TRUE;
+		}
 	}
+	pthread_mutex_unlock(&g_mock.stateLock);
 
 	if (BytesTransferred != NULL) {
 		*BytesTransferred = MemoryDescriptor->BufferLength;
@@ -700,9 +863,36 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 #include "../AmtPtpDeviceUsbUm/Device.c"
 #include "../AmtPtpDeviceUsbUm/Hid.c"
 
+static void CleanupMockDevice(void)
+{
+	for (int i = 0; i < g_mock.waitLockCount; i++) {
+		if (g_mock.waitLocks[i] != NULL) {
+			pthread_mutex_destroy(&g_mock.waitLocks[i]->mutex);
+			free(g_mock.waitLocks[i]);
+			g_mock.waitLocks[i] = NULL;
+		}
+	}
+	g_mock.waitLockCount = 0;
+	if (g_mock.ctx.SettingsLock.initialized) {
+		pthread_rwlock_destroy(&g_mock.ctx.SettingsLock.rwlock);
+		g_mock.ctx.SettingsLock.initialized = 0;
+	}
+	if (g_mock.stateLockInitialized) {
+		PauseGateDestroy(&g_mock.pauseBeforeWellspringOnWrite);
+		PauseGateDestroy(&g_mock.pauseAfterWellspringOffLockRelease);
+		pthread_mutex_destroy(&g_mock.stateLock);
+		g_mock.stateLockInitialized = FALSE;
+	}
+}
+
 static void ResetMockDevice(void)
 {
+	CleanupMockDevice();
 	memset(&g_mock, 0, sizeof(g_mock));
+	assert(pthread_mutex_init(&g_mock.stateLock, NULL) == 0);
+	g_mock.stateLockInitialized = TRUE;
+	PauseGateInit(&g_mock.pauseBeforeWellspringOnWrite);
+	PauseGateInit(&g_mock.pauseAfterWellspringOffLockRelease);
 	g_mock.usbControlStatus = STATUS_SUCCESS;
 	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
 	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
@@ -713,6 +903,7 @@ static void ResetMockDevice(void)
 	assert(NT_SUCCESS(AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL)));
 	assert(g_mock.ctx.DeviceInfo != NULL);
 	assert(g_mock.ctx.DeviceInfo->tp_type == TYPE5);
+	assert(g_mock.ctx.WellspringModeLock != NULL);
 	assert(g_mock.ctx.EmergResetRetryTimer != NULL);
 	assert(g_mock.ctx.EmergResetWorkItem != NULL);
 }
@@ -1122,6 +1313,212 @@ static void Test11_FirstWindowsRequestSyncsCachedWellspringFlagWhenHardwareAlrea
 	printf("PASS: Test11_FirstWindowsRequestSyncsCachedWellspringFlagWhenHardwareAlreadyEnabled\n");
 }
 
+typedef struct _WORKER_THREAD_ARGS {
+	MOCK_PAUSE_GATE *gateToArm;
+} WORKER_THREAD_ARGS;
+
+static void *EmergResetWorkerThreadProc(void *arg)
+{
+	WORKER_THREAD_ARGS *args = (WORKER_THREAD_ARGS *)arg;
+	if (args != NULL && args->gateToArm != NULL) {
+		PauseGateArm(args->gateToArm, pthread_self());
+	}
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+	return NULL;
+}
+
+typedef struct _MOUSE_SWITCH_THREAD_ARGS {
+	NTSTATUS status;
+	volatile LONG started;
+	volatile LONG finished;
+} MOUSE_SWITCH_THREAD_ARGS;
+
+static void *MouseSwitchThreadProc(void *arg)
+{
+	MOUSE_SWITCH_THREAD_ARGS *args = (MOUSE_SWITCH_THREAD_ARGS *)arg;
+	InterlockedExchange(&args->started, 1);
+	args->status = SendReportModeFeature(PTP_COLLECTION_MOUSE);
+	InterlockedExchange(&args->finished, 1);
+	return NULL;
+}
+
+typedef struct _D0EXIT_THREAD_ARGS {
+	WDF_POWER_DEVICE_STATE targetState;
+	NTSTATUS status;
+	volatile LONG finished;
+} D0EXIT_THREAD_ARGS;
+
+static void *D0ExitThreadProc(void *arg)
+{
+	D0EXIT_THREAD_ARGS *args = (D0EXIT_THREAD_ARGS *)arg;
+	args->status = AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, args->targetState);
+	InterlockedExchange(&args->finished, 1);
+	return NULL;
+}
+
+static void SleepMilliseconds(long ms)
+{
+	struct timespec ts;
+	ts.tv_sec = ms / 1000;
+	ts.tv_nsec = (ms % 1000) * 1000000L;
+	nanosleep(&ts, NULL);
+}
+
+static void Test12_PausedWorkerAfterFinalCheckSerializedWithMouseSwitch(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry transient timeout arms recovery */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Retry timer queues the work item */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 1);
+	g_mock.workItemQueued = FALSE;
+
+	/* Run the worker on a separate thread and pause it immediately after its final
+	 * RequestedCollection check, right before the Wellspring TRUE USB write executes
+	 * while the hardware is still OFF. */
+	WORKER_THREAD_ARGS workerArgs = { &g_mock.pauseBeforeWellspringOnWrite };
+	pthread_t workerThread;
+	assert(pthread_create(&workerThread, NULL, EmergResetWorkerThreadProc, &workerArgs) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseBeforeWellspringOnWrite);
+	pthread_mutex_lock(&g_mock.stateLock);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	pthread_mutex_unlock(&g_mock.stateLock);
+
+	/* Issue SendReportModeFeature(PTP_COLLECTION_MOUSE) concurrently on another thread.
+	 * Because the worker's final decision + USB write is serialized under WellspringModeLock,
+	 * the Mouse switch waits for the worker's critical section rather than completing while
+	 * the worker is poised to overwrite hardware/cache back to ON. */
+	MOUSE_SWITCH_THREAD_ARGS mouseArgs = { STATUS_UNSUCCESSFUL, 0, 0 };
+	pthread_t mouseThread;
+	assert(pthread_create(&mouseThread, NULL, MouseSwitchThreadProc, &mouseArgs) == 0);
+
+	while (InterlockedCompareExchange(&mouseArgs.started, 0, 0) == 0) {
+		SleepMilliseconds(1);
+	}
+	SleepMilliseconds(20);
+	assert(InterlockedCompareExchange(&mouseArgs.finished, 0, 0) == 0);
+
+	/* Resume the paused worker and wait for both threads to complete */
+	PauseGateResume(&g_mock.pauseBeforeWellspringOnWrite);
+	assert(pthread_join(workerThread, NULL) == 0);
+	assert(pthread_join(mouseThread, NULL) == 0);
+
+	assert(NT_SUCCESS(mouseArgs.status));
+	assert(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_MOUSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+	printf("PASS: Test12_PausedWorkerAfterFinalCheckSerializedWithMouseSwitch\n");
+}
+
+static void Test13_PausedWorkerBetweenOffAndFinalCheckCancelsAfterMouseSwitch(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	g_mock.workItemQueued = FALSE;
+
+	int onWritesBefore = g_mock.usbModeWriteOnCalls;
+	WORKER_THREAD_ARGS workerArgs = { &g_mock.pauseAfterWellspringOffLockRelease };
+	pthread_t workerThread;
+	assert(pthread_create(&workerThread, NULL, EmergResetWorkerThreadProc, &workerArgs) == 0);
+
+	/* Pause right after the worker's Wellspring FALSE step releases WellspringModeLock */
+	PauseGateWaitUntilPaused(&g_mock.pauseAfterWellspringOffLockRelease);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+
+	/* Complete SendReportModeFeature(PTP_COLLECTION_MOUSE) while the hardware is OFF */
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_MOUSE)));
+	assert(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_MOUSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+
+	/* Resume the worker: it must observe RequestedCollection == PTP_COLLECTION_MOUSE under
+	 * WellspringModeLock and cancel without issuing a Wellspring TRUE write. */
+	PauseGateResume(&g_mock.pauseAfterWellspringOffLockRelease);
+	assert(pthread_join(workerThread, NULL) == 0);
+
+	assert(g_mock.usbModeWriteOnCalls == onWritesBefore);
+	assert(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_MOUSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+	printf("PASS: Test13_PausedWorkerBetweenOffAndFinalCheckCancelsAfterMouseSwitch\n");
+}
+
+static void Test14_D0ExitFlushesPausedWorkerWithoutDeadlock(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	g_mock.workItemQueued = FALSE;
+
+	/* Start the worker and pause it while it holds WellspringModeLock */
+	WORKER_THREAD_ARGS workerArgs = { &g_mock.pauseBeforeWellspringOnWrite };
+	pthread_t workerThread;
+	assert(pthread_create(&workerThread, NULL, EmergResetWorkerThreadProc, &workerArgs) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseBeforeWellspringOnWrite);
+
+	pthread_mutex_lock(&g_mock.stateLock);
+	g_mock.flushWaitsForAsyncWorker = TRUE;
+	g_mock.asyncWorkerThread = workerThread;
+	g_mock.asyncWorkerRunning = TRUE;
+	pthread_mutex_unlock(&g_mock.stateLock);
+
+	/* Start D0Exit(D3Final) on another thread; WdfWorkItemFlush waits for workerThread.
+	 * Because D0Exit does NOT hold WellspringModeLock across WdfWorkItemFlush, resuming the
+	 * worker must complete cleanly without deadlocking. */
+	D0EXIT_THREAD_ARGS exitArgs = { WdfPowerDeviceD3Final, STATUS_UNSUCCESSFUL, 0 };
+	pthread_t exitThread;
+	assert(pthread_create(&exitThread, NULL, D0ExitThreadProc, &exitArgs) == 0);
+
+	SleepMilliseconds(20);
+	assert(InterlockedCompareExchange(&exitArgs.finished, 0, 0) == 0);
+
+	PauseGateResume(&g_mock.pauseBeforeWellspringOnWrite);
+	assert(pthread_join(exitThread, NULL) == 0);
+
+	assert(exitArgs.status == STATUS_SUCCESS);
+	assert(InterlockedCompareExchange(&g_mock.ctx.IsDeviceActive, 0, 0) == 0);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+	printf("PASS: Test14_D0ExitFlushesPausedWorkerWithoutDeadlock\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1135,6 +1532,10 @@ int main(void)
 	Test9_DragResetPreservedOnMouseAndSurfaceOff();
 	Test10_SuccessfulMouseSwitchBeforeRetryPreventsWellspringWrite();
 	Test11_FirstWindowsRequestSyncsCachedWellspringFlagWhenHardwareAlreadyEnabled();
-	printf("PASSED: All 11 USB D0Entry recovery, requested-collection, and D3Final teardown tests.\n");
+	Test12_PausedWorkerAfterFinalCheckSerializedWithMouseSwitch();
+	Test13_PausedWorkerBetweenOffAndFinalCheckCancelsAfterMouseSwitch();
+	Test14_D0ExitFlushesPausedWorkerWithoutDeadlock();
+	CleanupMockDevice();
+	printf("PASSED: All 14 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
 	return 0;
 }

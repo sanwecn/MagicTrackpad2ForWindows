@@ -41,6 +41,10 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
 	volatile LONG               RequestedCollection;
+	// Serializes Wellspring mode queries/writes and RequestedCollection transitions
+	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.
+	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	WDFWAITLOCK                 WellspringModeLock;
 
 	LARGE_INTEGER				PerfCounter;
 
