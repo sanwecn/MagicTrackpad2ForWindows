@@ -66,6 +66,12 @@ PtpFilterControlReloadSettings(
     ULONG feedbackClick = 0;
     ULONG feedbackRelease = 0;
 
+    // Serialize the entire reload transaction separately from HapticLock so two
+    // concurrent reloads on the parallel control queue cannot interleave their
+    // registry reads or click/release writes, while battery queries and stop
+    // paths remain unblocked. Lock order: ReloadLock -> HapticLock.
+    WdfWaitLockAcquire(DriverContext->ReloadLock, NULL);
+
     PtpFilterReadSettings(DriverContext);
 
     WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
@@ -89,6 +95,7 @@ PtpFilterControlReloadSettings(
     WdfWaitLockRelease(DriverContext->HapticLock);
 
     if (device == NULL) {
+        WdfWaitLockRelease(DriverContext->ReloadLock);
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
         return STATUS_DEVICE_NOT_CONNECTED;
     }
@@ -101,6 +108,8 @@ PtpFilterControlReloadSettings(
         KeSetEvent(&deviceContext->HapticReloadDone, IO_NO_INCREMENT, FALSE);
     }
     WdfWaitLockRelease(DriverContext->HapticLock);
+
+    WdfWaitLockRelease(DriverContext->ReloadLock);
 
     WdfObjectDereference(device);
     return status;
