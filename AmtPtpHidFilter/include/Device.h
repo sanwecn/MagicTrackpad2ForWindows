@@ -33,6 +33,7 @@ typedef struct _BCM5974_PARAM {
 typedef struct _BATTERY_CONTEXT {
     WDFIOTARGET Target;
     WDFTIMER Timer;
+    WDFSPINLOCK Lock;
     volatile LONG Epoch; // odd while running, even while stopped
     volatile LONG Busy;
     LONG SampleEpoch;
@@ -234,5 +235,6 @@ PtpFilterSendHidOutputReport(
 VOID PtpBatteryInitialize(WDFDEVICE Device);
 VOID PtpBatteryStart(WDFDEVICE Device);
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpBatterySuspend;
+VOID PtpBatteryCleanup(WDFDEVICE Device);
 
 EXTERN_C_END

@@ -13,7 +13,7 @@ PtpFilterStartTransportRecovery(
 )
 {
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-    if ((DeviceContext->PowerEpoch & 1) == 0) {
+    if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) == 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
     PtpFilterAdvanceHapticGeneration(DeviceContext);
@@ -36,7 +36,7 @@ PtpFilterStopTransportRecovery(
     // afterwards sees the updated epoch and will neither touch DeviceConfigured nor
     // arm/stop the timer or enqueue the work item.
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-    if ((DeviceContext->PowerEpoch & 1) != 0) {
+    if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
@@ -53,6 +53,34 @@ PtpFilterStopTransportRecovery(
 
     if (DeviceContext->HidTransportRecoveryWorkItem != NULL) {
         WdfWorkItemFlush(DeviceContext->HidTransportRecoveryWorkItem);
+    }
+}
+
+static VOID
+PtpFilterStopThreeFingerDragTimer(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ BOOLEAN WaitForCallbacks
+)
+{
+    if (DeviceContext->ThreeFingerDragTimer == NULL) {
+        return;
+    }
+
+    // Cancel any armed timer under ThreeFingerDragLock after PowerEpoch has been
+    // closed so neither PtpFilterThreeFingerDragTimerCallback nor input parsing
+    // can re-arm it afterwards.
+    if (DeviceContext->ThreeFingerDragLock != NULL) {
+        WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+    }
+    else {
+        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+    }
+
+    // Blocking waits must run at PASSIVE_LEVEL outside ThreeFingerDragLock and RecoveryLock.
+    if (WaitForCallbacks) {
+        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, TRUE);
     }
 }
 
@@ -568,6 +596,7 @@ PtpFilterSelfManagedIoSuspend(
     // before closing the power epoch so no feature write can span a power transition.
     PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
+    PtpFilterStopThreeFingerDragTimer(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
 
@@ -593,8 +622,9 @@ PtpFilterSelfManagedIoCleanup(
     // Synchronously drain recovery timer and work item before device teardown, and
     // advance PowerEpoch to even so any remaining haptic path aborts promptly.
     PtpFilterStopTransportRecovery(deviceContext, TRUE);
+    PtpFilterStopThreeFingerDragTimer(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
-    (void)PtpBatterySuspend(Device);
+    PtpBatteryCleanup(Device);
 
     // Wait for any in-flight PtpFilterSetHapticFeedback on this device and prevent any
     // late haptic configuration write from touching an I/O target during teardown.

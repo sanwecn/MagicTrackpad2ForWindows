@@ -1312,6 +1312,10 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     free(ctx->HapticIoTarget);
     free(ctx->Battery.Target);
     free(ctx->Battery.Timer);
+    if (ctx->Battery.Lock) {
+        pthread_mutex_destroy(&ctx->Battery.Lock->SpinLock);
+        free(ctx->Battery.Lock);
+    }
     free(ctx->HidReadQueue);
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);
