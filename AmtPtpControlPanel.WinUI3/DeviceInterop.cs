@@ -10,7 +10,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
-    public static class UsbDevice
+    public static partial class UsbDevice
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
 
@@ -25,8 +25,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
         private const uint ERROR_SUCCESS = 0;
 
-        [DllImport("advapi32.dll", SetLastError = false)]
-        private static extern uint GetSecurityInfo(
+        [LibraryImport("advapi32.dll", SetLastError = false)]
+        private static partial uint GetSecurityInfo(
             SafeHandle handle,
             uint ObjectType,
             uint SecurityInfo,
@@ -36,12 +36,12 @@ namespace AmtPtpControlPanel.WinUI3
             IntPtr ppSacl,
             out IntPtr ppSecurityDescriptor);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern IntPtr LocalFree(IntPtr hMem);
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
 
         private static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
         {
-            if (pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+            if (!OperatingSystem.IsWindows() || pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
                 return false;
 
             IntPtr pSecurityDescriptor = IntPtr.Zero;

@@ -151,6 +151,28 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: result/AmtPtpControlPanel.WinUI3-${{ matrix.output_arch }}.exe
 
+  test-windows-pipe:
+    name: Test Windows Pipe Contract
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Build and Run Windows User-Mode Pipe Contract Tests
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set VSINSTALLDIR=%%i
+          if not defined VSINSTALLDIR (
+            echo Visual Studio C++ build tools not found.
+            exit /b 1
+          )
+          call "%VSINSTALLDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          dotnet build tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release || exit /b 1
+          cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib || exit /b 1
+          dotnet run --project tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release --no-build || exit /b 1
+
   package-result:
     name: Package Result Archive
     needs: [build-drivers, build-control-panel]
