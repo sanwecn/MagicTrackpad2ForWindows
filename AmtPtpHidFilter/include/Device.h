@@ -66,6 +66,10 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
+    // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
+    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem between power transitions
+    // and concurrent I/O completions or recovery callbacks.
+    WDFSPINLOCK RecoveryLock;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
     // right before WdfRequestSend, decremented when the send fails or the request
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
@@ -73,11 +77,15 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG OutstandingTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
+    // Power epoch: odd while active in D0 (between SelfManagedIoInit/Restart and
+    // SelfManagedIoSuspend/D0Exit/SelfManagedIoCleanup), even while stopped/suspended/removing.
+    volatile LONG PowerEpoch;
 
-    // Device State. TRUE while transport reads may be issued. Set when self-managed I/O starts
-    // or restarts, before the multitouch configuration has run; cleared on D0 exit and on a
-    // transport failure until the recovery timer has reconfigured the device.
-    BOOLEAN DeviceConfigured;
+    // Device State. Non-zero (TRUE) while transport reads may be issued. Set when self-managed
+    // I/O starts or restarts, before the multitouch configuration has run; cleared on D0
+    // exit/suspend and on a transport failure until the recovery timer has reconfigured the
+    // device. Always mutated under RecoveryLock and accessed via interlocked operations.
+    volatile LONG DeviceConfigured;
 
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
@@ -91,6 +99,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, PtpFilterGetContext)
 typedef struct _WORKER_REQUEST_CONTEXT {
     PDEVICE_CONTEXT DeviceContext;
     WDFMEMORY RequestMemory;
+    LONG PowerEpoch;
 } WORKER_REQUEST_CONTEXT, * PWORKER_REQUEST_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WORKER_REQUEST_CONTEXT, WorkerRequestGetContext)
@@ -108,6 +117,7 @@ EVT_WDF_DEVICE_D0_ENTRY PtpFilterDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT PtpFilterDeviceD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT PtpFilterSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART PtpFilterSelfManagedIoRestart;
+EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpFilterSelfManagedIoSuspend;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP PtpFilterSelfManagedIoCleanup;
 
 // Device Management routines
