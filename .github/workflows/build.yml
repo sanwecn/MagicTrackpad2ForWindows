@@ -20,6 +20,21 @@ permissions:
   contents: read
 
 jobs:
+  test-host-c-driver:
+    name: Test Host C Driver Suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run Host C Driver Tests
+        run: make -C tests CC=gcc test
+
+      - name: Run Host C Driver Tests (ASan/UBSan)
+        run: make -C tests CC=gcc test-asan
+
   source-tarball:
     name: Create Source Tarball
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
@@ -239,6 +254,23 @@ jobs:
       - name: Run Shared Device IPC Tests (Legacy)
         shell: cmd
         run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release -p:TestTarget=Legacy
+
+  test-winui3-unit:
+    name: Test WinUI 3 Control Panel Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Run WinUI 3 Unit Tests
+        run: dotnet test AmtPtpControlPanel.WinUI3.Tests/AmtPtpControlPanel.WinUI3.Tests.csproj -c Release
 
   package-result:
     name: Package Result Archive

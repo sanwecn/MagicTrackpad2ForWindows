@@ -393,6 +393,12 @@ static NTSTATUS AmtPtpSetWellspringMode(
 	return status;
 }
 
+static VOID AmtPtpResetThreeFingerDrag(
+	_In_ PDEVICE_CONTEXT DeviceContext)
+{
+	UNREFERENCED_PARAMETER(DeviceContext);
+}
+
 /* Forward declarations needed by Hid.c */
 NTSTATUS AmtPtpGetHidDescriptor(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);
 NTSTATUS AmtPtpGetReportDescriptor(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request);

@@ -4,10 +4,11 @@ using System.Linq.Expressions;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
 namespace AmtPtpControlPanel.WinUI3.Tests
 {
-    internal static unsafe class SubclassLifecycleTests
+    public sealed unsafe class SubclassLifecycleTests
     {
         private const uint WM_NCDESTROY = 0x0082;
         private const uint WM_INPUT = 0x00FF;
@@ -15,31 +16,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         private const uint RIDEV_INPUTSINK = 0x00000100;
         private const uint RIDEV_DEVNOTIFY = 0x00002000;
 
-        public static void RunAll(Action<string> pass)
-        {
-            (string Name, Action Test)[] tests =
-            {
-                (nameof(TestRepeatedStartStop), TestRepeatedStartStop),
-                (nameof(TestFailedRemovalOnStopKeepsHandleValidUntilWindowDestroyed), TestFailedRemovalOnStopKeepsHandleValidUntilWindowDestroyed),
-                (nameof(TestFailedRemovalThenRestartAndSuccessfulStop), TestFailedRemovalThenRestartAndSuccessfulStop),
-                (nameof(TestFailedRegistrationWithFailedRemovalKeepsHandleValid), TestFailedRegistrationWithFailedRemovalKeepsHandleValid),
-                (nameof(TestFailedRegistrationWithSuccessfulRemovalFreesHandle), TestFailedRegistrationWithSuccessfulRemovalFreesHandle),
-                (nameof(TestDisposeRetriesRemovalAndKeepsHandleValidIfStillFailing), TestDisposeRetriesRemovalAndKeepsHandleValidIfStillFailing),
-                (nameof(TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow), TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow),
-                (nameof(TestWindowDestroyedWhileRunning), TestWindowDestroyedWhileRunning),
-                (nameof(TestSetWindowSubclassFailureDoesNotFreeRetainedHandle), TestSetWindowSubclassFailureDoesNotFreeRetainedHandle),
-                (nameof(TestSuccessfulStartThenFailedRetryThenActivationRecovery), TestSuccessfulStartThenFailedRetryThenActivationRecovery),
-                (nameof(TestFailedStartThenSuccessfulRetryThenHideStopsReader), TestFailedStartThenSuccessfulRetryThenHideStopsReader),
-            };
-
-            foreach ((string name, Action test) in tests)
-            {
-                test();
-                pass(name);
-            }
-        }
-
-        private static void TestRepeatedStartStop()
+        [Fact]
+        public void TestRepeatedStartStop()
         {
             IntPtr hwnd = new IntPtr(0x1001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -89,7 +67,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "Disposed reader should not allocate handles.");
         }
 
-        private static void TestFailedRemovalOnStopKeepsHandleValidUntilWindowDestroyed()
+        [Fact]
+        public void TestFailedRemovalOnStopKeepsHandleValidUntilWindowDestroyed()
         {
             IntPtr hwnd = new IntPtr(0x2001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -128,7 +107,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             reader.Dispose();
         }
 
-        private static void TestFailedRemovalThenRestartAndSuccessfulStop()
+        [Fact]
+        public void TestFailedRemovalThenRestartAndSuccessfulStop()
         {
             IntPtr hwnd = new IntPtr(0x2002);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -157,7 +137,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "Handle should be freed once removal succeeds.");
         }
 
-        private static void TestFailedRegistrationWithFailedRemovalKeepsHandleValid()
+        [Fact]
+        public void TestFailedRegistrationWithFailedRemovalKeepsHandleValid()
         {
             IntPtr hwnd = new IntPtr(0x3001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi
@@ -186,7 +167,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "WM_NCDESTROY must free the retained handle.");
         }
 
-        private static void TestFailedRegistrationWithSuccessfulRemovalFreesHandle()
+        [Fact]
+        public void TestFailedRegistrationWithSuccessfulRemovalFreesHandle()
         {
             IntPtr hwnd = new IntPtr(0x3002);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi
@@ -202,7 +184,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "Handle should be freed immediately when RemoveWindowSubclass succeeds.");
         }
 
-        private static void TestDisposeRetriesRemovalAndKeepsHandleValidIfStillFailing()
+        [Fact]
+        public void TestDisposeRetriesRemovalAndKeepsHandleValidIfStillFailing()
         {
             // Case A: RemoveWindowSubclass fails in both Stop() and Dispose(); handle stays valid until WM_NCDESTROY.
             {
@@ -252,7 +235,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             }
         }
 
-        private static void TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow()
+        [Fact]
+        public void TestFailedRemovalOnFirstWindowDoesNotBreakSecondWindow()
         {
             IntPtr hwnd1 = new IntPtr(0x5001);
             IntPtr hwnd2 = new IntPtr(0x5002);
@@ -283,7 +267,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "hwnd1 handle should be freed on WM_NCDESTROY.");
         }
 
-        private static void TestWindowDestroyedWhileRunning()
+        [Fact]
+        public void TestWindowDestroyedWhileRunning()
         {
             IntPtr hwnd = new IntPtr(0x6001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -302,7 +287,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(reader.ActiveSubclassHandleCount == 0, "Handle count should remain 0.");
         }
 
-        private static void TestSetWindowSubclassFailureDoesNotFreeRetainedHandle()
+        [Fact]
+        public void TestSetWindowSubclassFailureDoesNotFreeRetainedHandle()
         {
             IntPtr hwnd = new IntPtr(0x7001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -354,7 +340,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 handles[i].Free();
         }
 
-        private static void TestSuccessfulStartThenFailedRetryThenActivationRecovery()
+        [Fact]
+        public void TestSuccessfulStartThenFailedRetryThenActivationRecovery()
         {
             IntPtr hwnd = new IntPtr(0x7001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -406,7 +393,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(liveView.ActiveSubclassHandleCount == 0, "Subclass handle should be freed on stop.");
         }
 
-        private static void TestFailedStartThenSuccessfulRetryThenHideStopsReader()
+        [Fact]
+        public void TestFailedStartThenSuccessfulRetryThenHideStopsReader()
         {
             IntPtr hwnd = new IntPtr(0x7002);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi
@@ -554,45 +542,10 @@ namespace AmtPtpControlPanel.WinUI3.Tests
     }
 }
 
-static class TouchpadReaderTests
+public sealed class TouchpadReaderTests
 {
     private const BindingFlags NonPublicStatic = BindingFlags.NonPublic | BindingFlags.Static;
     private const BindingFlags NonPublicInstance = BindingFlags.NonPublic | BindingFlags.Instance;
-
-    private static int _passed;
-
-    internal static int RunAll()
-    {
-        try
-        {
-            VerifyStructLayouts();
-            VerifySingleAndFiveFingerDecoding();
-            VerifyButtonAndFlagsResetAndStaleUpperBytes();
-            VerifyAbsentVendorOrientationDefaultsTo4();
-            VerifyGenericTouchpadWithoutExtras();
-            VerifyHybridMultiReportFrame();
-            VerifyInterleavedMultiDeviceHybridReports();
-            VerifyRawHidPayloadBoundsChecks();
-            VerifyFrameReuseAndZeroAllocations();
-            VerifyOutOfBoundsDataIndexIgnored();
-            AmtPtpControlPanel.WinUI3.Tests.SubclassLifecycleTests.RunAll(Pass);
-            AmtPtpControlPanel.WinUI3.Tests.WindowMinSizeSubclassTests.RunAll(Pass);
-
-            _passed += SettingsUiLogicTests.RunAll();
-            _passed += ElevationAndReloadTests.RunAll();
-            _passed += DeviceStatusPollingTests.RunAll();
-            _passed += ApplyOutcomeTests.RunAll();
-            _passed += HapticPreviewTests.RunAll();
-
-            Console.WriteLine($"ALL {_passed} TESTS PASSED.");
-            return 0;
-        }
-        catch (Exception ex)
-        {
-            Console.Error.WriteLine($"TEST FAILED: {ex}");
-            return 1;
-        }
-    }
 
     private static void Assert(bool condition, string message)
     {
@@ -606,13 +559,8 @@ static class TouchpadReaderTests
             throw new Exception($"Assertion failed ({message}): expected {expected}, got {actual}");
     }
 
-    private static void Pass(string name)
-    {
-        _passed++;
-        Console.WriteLine($"[PASS] {name}");
-    }
-
-    private static void VerifyStructLayouts()
+    [Fact]
+    public void VerifyStructLayouts()
     {
         Type readerType = typeof(TouchpadReader);
         Type rawHeaderType = readerType.GetNestedType("RAWINPUTHEADER", BindingFlags.NonPublic)!;
@@ -662,8 +610,6 @@ static class TouchpadReaderTests
         // RAWINPUTDEVICE = 8 + IntPtr.Size
         Type rawInputDeviceType = readerType.GetNestedType("RAWINPUTDEVICE", BindingFlags.NonPublic)!;
         Assert(Marshal.SizeOf(rawInputDeviceType) == 8 + IntPtr.Size, $"RAWINPUTDEVICE size: {Marshal.SizeOf(rawInputDeviceType)}");
-
-        Pass(nameof(VerifyStructLayouts));
     }
 
     private sealed class SyntheticDevice
@@ -886,7 +832,8 @@ static class TouchpadReaderTests
         return ok;
     }
 
-    private static void VerifySingleAndFiveFingerDecoding()
+    [Fact]
+    public void VerifySingleAndFiveFingerDecoding()
     {
         var syn = CreateMagicTrackpad2Device();
         using var reader = new TouchpadReader();
@@ -948,11 +895,10 @@ static class TouchpadReaderTests
         TouchContact c4 = received[0].contacts[4];
         Assert(c4.Id == 14 && c4.Pressure == 90 && c4.FingerType == 3, "Slot 4 fields");
         AssertApprox(c4.AngleDeg, (4 - 7) * 22.5, "Slot 4 AngleDeg");
-
-        Pass(nameof(VerifySingleAndFiveFingerDecoding));
     }
 
-    private static void VerifyButtonAndFlagsResetAndStaleUpperBytes()
+    [Fact]
+    public void VerifyButtonAndFlagsResetAndStaleUpperBytes()
     {
         var syn = CreateMagicTrackpad2Device();
         using var reader = new TouchpadReader();
@@ -979,11 +925,10 @@ static class TouchpadReaderTests
             (syn.TipIndex[0], 0x12340000u));
         InvokeProcessReportData(reader, syn.DeviceInfo, f2, 3);
         Assert(!lastButton && !lastContact.Tip && !lastContact.Confidence, "Frame 2 flags reset to false");
-
-        Pass(nameof(VerifyButtonAndFlagsResetAndStaleUpperBytes));
     }
 
-    private static void VerifyAbsentVendorOrientationDefaultsTo4()
+    [Fact]
+    public void VerifyAbsentVendorOrientationDefaultsTo4()
     {
         var syn = CreateMagicTrackpad2Device();
         using var reader = new TouchpadReader();
@@ -997,11 +942,10 @@ static class TouchpadReaderTests
             (syn.VendorMinorIndex[0], 15));
         InvokeProcessReportData(reader, syn.DeviceInfo, data, 4);
         AssertApprox(angle, 0.0, "Absent VendorOrientation should default to 4 (0 deg)");
-
-        Pass(nameof(VerifyAbsentVendorOrientationDefaultsTo4));
     }
 
-    private static void VerifyGenericTouchpadWithoutExtras()
+    [Fact]
+    public void VerifyGenericTouchpadWithoutExtras()
     {
         var syn = CreateMagicTrackpad2Device(fingerCount: 2, hasPressure: false, hasVendorExtras: false);
         using var reader = new TouchpadReader();
@@ -1020,11 +964,10 @@ static class TouchpadReaderTests
         AssertApprox(contact.MajorMm, 0.0, "MajorMm == 0");
         AssertApprox(contact.MinorMm, 0.0, "MinorMm == 0");
         AssertApprox(contact.AngleDeg, 0.0, "AngleDeg == 0");
-
-        Pass(nameof(VerifyGenericTouchpadWithoutExtras));
     }
 
-    private static void VerifyHybridMultiReportFrame()
+    [Fact]
+    public void VerifyHybridMultiReportFrame()
     {
         var syn = CreateMagicTrackpad2Device(fingerCount: 3);
         using var reader = new TouchpadReader();
@@ -1060,11 +1003,10 @@ static class TouchpadReaderTests
         var r3 = MakeDataArray((syn.ContactCountIndex, 0));
         InvokeProcessReportData(reader, syn.DeviceInfo, r3, 1);
         Assert(frameCount == 2 && !button && ids.Count == 0, "Lift frame emits empty contacts and ButtonDown=false");
-
-        Pass(nameof(VerifyHybridMultiReportFrame));
     }
 
-    private static void VerifyInterleavedMultiDeviceHybridReports()
+    [Fact]
+    public void VerifyInterleavedMultiDeviceHybridReports()
     {
         var devA = CreateMagicTrackpad2Device(fingerCount: 3, surfaceWidthMm: 160.0, surfaceHeightMm: 114.9);
         var devB = CreateMagicTrackpad2Device(fingerCount: 2, surfaceWidthMm: 120.0, surfaceHeightMm: 80.0);
@@ -1143,11 +1085,10 @@ static class TouchpadReaderTests
         // Verify per-device frame reuse and distinct instances between devices.
         Assert(ReferenceEquals(emitted[0].frameRef, emitted[2].frameRef), "Device B should reuse its own TouchFrame");
         Assert(!ReferenceEquals(emitted[0].frameRef, emitted[1].frameRef), "Device A and Device B must have separate TouchFrame instances");
-
-        Pass(nameof(VerifyInterleavedMultiDeviceHybridReports));
     }
 
-    private static void VerifyRawHidPayloadBoundsChecks()
+    [Fact]
+    public void VerifyRawHidPayloadBoundsChecks()
     {
         uint headerSize = (uint)typeof(TouchpadReader).GetField("RawInputHeaderSize", NonPublicStatic)!.GetValue(null)!;
         uint payloadOffset = headerSize + 8;
@@ -1203,11 +1144,10 @@ static class TouchpadReaderTests
         {
             Marshal.FreeHGlobal(buffer);
         }
-
-        Pass(nameof(VerifyRawHidPayloadBoundsChecks));
     }
 
-    private static void VerifyFrameReuseAndZeroAllocations()
+    [Fact]
+    public void VerifyFrameReuseAndZeroAllocations()
     {
         var syn = CreateMagicTrackpad2Device();
         using var reader = new TouchpadReader();
@@ -1266,11 +1206,10 @@ static class TouchpadReaderTests
 
         Assert(allocated == 0, $"Expected 0 bytes allocated across 1000 5-finger frames, got {allocated} bytes");
         Assert(count == 1011, $"Expected 1011 frames, got {count}");
-
-        Pass(nameof(VerifyFrameReuseAndZeroAllocations));
     }
 
-    private static void VerifyOutOfBoundsDataIndexIgnored()
+    [Fact]
+    public void VerifyOutOfBoundsDataIndexIgnored()
     {
         var syn = CreateMagicTrackpad2Device();
         using var reader = new TouchpadReader();
@@ -1283,7 +1222,5 @@ static class TouchpadReaderTests
             (syn.ContactIdIndex[0], 5));
         InvokeProcessReportData(reader, syn.DeviceInfo, data, 3);
         Assert(receivedCount == 1, "Out-of-bounds DataIndex should be ignored safely");
-
-        Pass(nameof(VerifyOutOfBoundsDataIndexIgnored));
     }
 }

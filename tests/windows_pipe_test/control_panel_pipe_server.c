@@ -90,6 +90,14 @@ NTSTATUS AmtPtpSetHapticFeedback(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS AmtPtpApplyHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    PTP_SETTINGS settings;
+
+    AmtPtpGetSettings(DeviceContext, &settings);
+    return AmtPtpSetHapticFeedback(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
+}
+
 NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback)
 {
     (void)DeviceContext;

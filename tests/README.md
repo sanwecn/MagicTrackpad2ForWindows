@@ -39,10 +39,13 @@ Host-side C comparison tests validating `common/include/` against both driver tr
 ## Running
 
 ### Linux / macOS / MSYS2 (GCC or Clang)
+`make -C tests test` and `make -C tests test-asan` build and run all five host C suites (`mt2_protocol_test`, `hid_read_pool_test`, `haptic_reload_test`, `test_three_finger_drag`, and `test_control_panel_pipe`):
+
 ```bash
 make -C tests test
+make -C tests test-asan
 make -C tests clean && make -C tests CC=clang test
-make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined" test
+make -C tests CC=clang test-asan
 make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread" test
 ```
 
@@ -59,10 +62,10 @@ mt2_protocol_test.exe
 ## Control Panel Named-Pipe Tests
 
 ### Host-Side Mock C Unit Tests (`tests/test_control_panel_pipe.c`)
-Exercises `AmtPtpDeviceUsbUm/ControlPanel.c` against deterministic Win32/WDF mocks (elevated reload/battery, anonymous/unprivileged `ACTUATE`, denied privileged commands, fail-closed `RevertToSelf()` failure, stalled client timeouts + recovery, and orderly stop):
+Exercises `AmtPtpDeviceUsbUm/ControlPanel.c` against deterministic Win32/WDF mocks (elevated reload/battery, anonymous/unprivileged `ACTUATE`, denied privileged commands, fail-closed `RevertToSelf()` failure, stalled client timeouts + recovery, and orderly stop). Included in `make -C tests test` and `make -C tests test-asan`, or run individually:
 
 ```bash
-gcc -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_control_panel_pipe.c -o /tmp/test_control_panel_pipe && /tmp/test_control_panel_pipe
+make -C tests test_control_panel_pipe && ./tests/test_control_panel_pipe
 ```
 
 ### Windows User-Mode Pipe Contract Tests (`tests/windows_pipe_test/`)
