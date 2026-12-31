@@ -3,9 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
+using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.Shared.Tests
 {
@@ -26,6 +28,8 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Bluetooth: uncooperative stalled transport still honors deadline", TestBluetoothUncooperativeTimeoutAsync),
                 ("Bluetooth: caller cancellation aborts promptly before deadline", TestBluetoothCallerCancellationAsync),
                 ("Bluetooth: distinguishes disconnect, timeout, device error, and success", TestBluetoothFailureClassificationAsync),
+                ("Bluetooth: immediate-success path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothImmediateSuccessBytesReturnedAsync),
+                ("Bluetooth: GetOverlappedResult path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothOverlappedResultBytesReturnedAsync),
                 ("USB: fake delayed stream times out on response and disposes stream", TestUsbDelayedStreamTimeoutAsync),
                 ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
                 ("USB: caller cancellation aborts delayed stream before read deadline", TestUsbCallerCancellationAsync),
@@ -290,6 +294,166 @@ namespace AmtPtpControlPanel.Shared.Tests
             IoctlResult ok = await okClient.GetBatteryAsync();
             Assert(ok.Success && ok.Value == 83u && ok.FailureKind == DeviceIpcFailureKind.None,
                 $"Expected Success=83, got Success={ok.Success}, Value={ok.Value}, Kind={ok.FailureKind}");
+        }
+
+        private sealed class FakeNativeOverlappedIoctlApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
+        {
+            private const int ErrorIoPending = 997;
+
+            private readonly bool _completePending;
+            private readonly uint _bytesReturned;
+            private readonly uint _payloadValue;
+            private ManualResetEvent? _waitEvent;
+
+            public FakeNativeOverlappedIoctlApi(bool completePending, uint bytesReturned, uint payloadValue)
+            {
+                _completePending = completePending;
+                _bytesReturned = bytesReturned;
+                _payloadValue = payloadValue;
+            }
+
+            public SafeFileHandle CreateFile(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile,
+                out int win32Error)
+            {
+                win32Error = 0;
+                return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+            }
+
+            public ManualResetEvent CreateWaitEvent()
+            {
+                _waitEvent = new ManualResetEvent(false);
+                return _waitEvent;
+            }
+
+            public bool DeviceIoControl(
+                SafeFileHandle hDevice,
+                uint dwIoControlCode,
+                IntPtr lpInBuffer,
+                uint nInBufferSize,
+                IntPtr lpOutBuffer,
+                uint nOutBufferSize,
+                out uint lpBytesReturned,
+                IntPtr lpOverlapped,
+                out int win32Error)
+            {
+                if (_completePending)
+                {
+                    lpBytesReturned = 0;
+                    win32Error = ErrorIoPending;
+                    ManualResetEvent? ev = _waitEvent;
+                    Task.Run(() =>
+                    {
+                        Thread.Sleep(15);
+                        if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                            Marshal.WriteInt32(lpOutBuffer, unchecked((int)_payloadValue));
+                        ev?.Set();
+                    });
+                    return false;
+                }
+
+                if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                    Marshal.WriteInt32(lpOutBuffer, unchecked((int)_payloadValue));
+
+                lpBytesReturned = _bytesReturned;
+                win32Error = 0;
+                return true;
+            }
+
+            public bool GetOverlappedResult(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped,
+                out uint lpNumberOfBytesTransferred,
+                bool bWait,
+                out int win32Error)
+            {
+                lpNumberOfBytesTransferred = _bytesReturned;
+                win32Error = 0;
+                return true;
+            }
+
+            public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
+            {
+                return true;
+            }
+        }
+
+        private static async Task TestBluetoothImmediateSuccessBytesReturnedAsync()
+        {
+            // Verify short responses are rejected before dereferencing the buffer (IntPtr.Zero would fault if read).
+            foreach (uint shortLen in new uint[] { 0u, 1u, 3u })
+            {
+                IoctlResult directShort = BluetoothDeviceClient.CreateSuccessResult(true, IntPtr.Zero, shortLen);
+                Assert(!directShort.Success && directShort.Value == 0u &&
+                       directShort.Win32Error == IoctlResult.ErrorInvalidData &&
+                       directShort.FailureKind == DeviceIpcFailureKind.DeviceError,
+                    $"Expected direct short response ({shortLen} bytes) to be rejected with DeviceError, got Success={directShort.Success}, Value={directShort.Value}, Kind={directShort.FailureKind}");
+            }
+
+            IoctlResult directNoData = BluetoothDeviceClient.CreateSuccessResult(false, IntPtr.Zero, 0u);
+            Assert(directNoData.Success && directNoData.Value == 0u && directNoData.FailureKind == DeviceIpcFailureKind.None,
+                "Expected expectData=false with 0 bytes to succeed");
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(500) };
+
+            foreach (uint shortLen in new uint[] { 0u, 1u, 3u })
+            {
+                var fakeApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: shortLen, payloadValue: 0x12345678u);
+                var client = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fakeApi));
+                IoctlResult res = await client.GetBatteryAsync();
+
+                Assert(!res.Success && res.Value == 0u && !res.TimedOut && !res.IsDisconnected &&
+                       res.Win32Error == IoctlResult.ErrorInvalidData &&
+                       res.FailureKind == DeviceIpcFailureKind.DeviceError,
+                    $"Immediate-success {shortLen}-byte response should fail with DeviceError, got Success={res.Success}, Value={res.Value}, Win32={res.Win32Error}, Kind={res.FailureKind}");
+            }
+
+            var okApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 4u, payloadValue: 82u);
+            var okClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(okApi));
+            IoctlResult okRes = await okClient.GetBatteryAsync();
+            Assert(okRes.Success && okRes.Value == 82u && okRes.FailureKind == DeviceIpcFailureKind.None,
+                $"Immediate-success 4-byte response should succeed with Value=82, got Success={okRes.Success}, Value={okRes.Value}, Kind={okRes.FailureKind}");
+
+            var reloadApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 0u, payloadValue: 0u);
+            var reloadClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(reloadApi));
+            IoctlResult reloadRes = await reloadClient.ReloadSettingsAsync();
+            Assert(reloadRes.Success && reloadRes.Value == 0u && reloadRes.FailureKind == DeviceIpcFailureKind.None,
+                $"Immediate-success reload (expectData=false, 0 bytes) should succeed, got Success={reloadRes.Success}, Kind={reloadRes.FailureKind}");
+        }
+
+        private static async Task TestBluetoothOverlappedResultBytesReturnedAsync()
+        {
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(500) };
+
+            foreach (uint shortLen in new uint[] { 0u, 1u, 3u })
+            {
+                var fakeApi = new FakeNativeOverlappedIoctlApi(completePending: true, bytesReturned: shortLen, payloadValue: 0x12345678u);
+                var client = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fakeApi));
+                IoctlResult res = await client.GetBatteryAsync();
+
+                Assert(!res.Success && res.Value == 0u && !res.TimedOut && !res.IsDisconnected &&
+                       res.Win32Error == IoctlResult.ErrorInvalidData &&
+                       res.FailureKind == DeviceIpcFailureKind.DeviceError,
+                    $"GetOverlappedResult {shortLen}-byte response should fail with DeviceError, got Success={res.Success}, Value={res.Value}, Win32={res.Win32Error}, Kind={res.FailureKind}");
+            }
+
+            var okApi = new FakeNativeOverlappedIoctlApi(completePending: true, bytesReturned: 4u, payloadValue: 94u);
+            var okClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(okApi));
+            IoctlResult okRes = await okClient.GetBatteryAsync();
+            Assert(okRes.Success && okRes.Value == 94u && okRes.FailureKind == DeviceIpcFailureKind.None,
+                $"GetOverlappedResult 4-byte response should succeed with Value=94, got Success={okRes.Success}, Value={okRes.Value}, Kind={okRes.FailureKind}");
+
+            var reloadApi = new FakeNativeOverlappedIoctlApi(completePending: true, bytesReturned: 0u, payloadValue: 0u);
+            var reloadClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(reloadApi));
+            IoctlResult reloadRes = await reloadClient.ReloadSettingsAsync();
+            Assert(reloadRes.Success && reloadRes.Value == 0u && reloadRes.FailureKind == DeviceIpcFailureKind.None,
+                $"GetOverlappedResult reload (expectData=false, 0 bytes) should succeed, got Success={reloadRes.Success}, Kind={reloadRes.FailureKind}");
         }
 
         private static async Task TestUsbDelayedStreamTimeoutAsync()

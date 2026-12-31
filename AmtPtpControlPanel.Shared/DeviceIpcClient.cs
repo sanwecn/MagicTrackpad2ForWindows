@@ -145,6 +145,7 @@ namespace AmtPtpControlPanel.Shared
         public const int ErrorPathNotFound = 3;
         public const int ErrorAccessDenied = 5;
         public const int ErrorInvalidHandle = 6;
+        public const int ErrorInvalidData = 13;
         public const int ErrorNotReady = 21;
         public const int ErrorGenFailure = 31;
         public const int ErrorBrokenPipe = 109;
@@ -609,9 +610,144 @@ namespace AmtPtpControlPanel.Shared
             public IntPtr EventHandle;
         }
 
+        internal interface INativeOverlappedIoctlApi
+        {
+            SafeFileHandle CreateFile(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile,
+                out int win32Error);
+
+            ManualResetEvent CreateWaitEvent();
+
+            bool DeviceIoControl(
+                SafeFileHandle hDevice,
+                uint dwIoControlCode,
+                IntPtr lpInBuffer,
+                uint nInBufferSize,
+                IntPtr lpOutBuffer,
+                uint nOutBufferSize,
+                out uint lpBytesReturned,
+                IntPtr lpOverlapped,
+                out int win32Error);
+
+            bool GetOverlappedResult(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped,
+                out uint lpNumberOfBytesTransferred,
+                bool bWait,
+                out int win32Error);
+
+            bool CancelIoEx(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped);
+        }
+
+        private sealed class Win32NativeOverlappedIoctlApi : INativeOverlappedIoctlApi
+        {
+            public static readonly Win32NativeOverlappedIoctlApi Instance = new Win32NativeOverlappedIoctlApi();
+
+            public SafeFileHandle CreateFile(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile,
+                out int win32Error)
+            {
+                SafeFileHandle handle = BluetoothDeviceClient.CreateFile(
+                    lpFileName,
+                    dwDesiredAccess,
+                    dwShareMode,
+                    lpSecurityAttributes,
+                    dwCreationDisposition,
+                    dwFlagsAndAttributes,
+                    hTemplateFile);
+                win32Error = handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+                return handle;
+            }
+
+            public ManualResetEvent CreateWaitEvent()
+            {
+                return new ManualResetEvent(false);
+            }
+
+            public bool DeviceIoControl(
+                SafeFileHandle hDevice,
+                uint dwIoControlCode,
+                IntPtr lpInBuffer,
+                uint nInBufferSize,
+                IntPtr lpOutBuffer,
+                uint nOutBufferSize,
+                out uint lpBytesReturned,
+                IntPtr lpOverlapped,
+                out int win32Error)
+            {
+                bool success = BluetoothDeviceClient.DeviceIoControl(
+                    hDevice,
+                    dwIoControlCode,
+                    lpInBuffer,
+                    nInBufferSize,
+                    lpOutBuffer,
+                    nOutBufferSize,
+                    out lpBytesReturned,
+                    lpOverlapped);
+                win32Error = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool GetOverlappedResult(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped,
+                out uint lpNumberOfBytesTransferred,
+                bool bWait,
+                out int win32Error)
+            {
+                bool success = BluetoothDeviceClient.GetOverlappedResult(
+                    hFile,
+                    lpOverlapped,
+                    out lpNumberOfBytesTransferred,
+                    bWait);
+                win32Error = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
+            {
+                return BluetoothDeviceClient.CancelIoEx(hFile, lpOverlapped);
+            }
+        }
+
+        internal static IoctlResult CreateSuccessResult(bool expectData, IntPtr pOutBuffer, uint bytesReturned)
+        {
+            if (!expectData)
+                return new IoctlResult(true, 0u, 0, false, DeviceIpcFailureKind.None);
+
+            if (bytesReturned < sizeof(uint) || pOutBuffer == IntPtr.Zero)
+                return new IoctlResult(false, 0u, IoctlResult.ErrorInvalidData, false, DeviceIpcFailureKind.DeviceError);
+
+            uint value = (uint)Marshal.ReadInt32(pOutBuffer);
+            return new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None);
+        }
+
+        internal static IBluetoothIoctlExecutor CreateOverlappedExecutor(INativeOverlappedIoctlApi nativeApi)
+        {
+            if (nativeApi == null)
+                throw new ArgumentNullException(nameof(nativeApi));
+
+            return new Win32BluetoothIoctlExecutor(nativeApi);
+        }
+
         private sealed class PendingOverlappedIoctl
         {
             private readonly object _sync = new object();
+            private readonly INativeOverlappedIoctlApi _nativeApi;
             private readonly SafeFileHandle _hDevice;
             private readonly ManualResetEvent _waitEvent;
             private readonly IntPtr _pOverlapped;
@@ -624,6 +760,7 @@ namespace AmtPtpControlPanel.Shared
             private bool _cleanedUp;
 
             public PendingOverlappedIoctl(
+                INativeOverlappedIoctlApi nativeApi,
                 SafeFileHandle hDevice,
                 ManualResetEvent waitEvent,
                 IntPtr pOverlapped,
@@ -631,6 +768,7 @@ namespace AmtPtpControlPanel.Shared
                 bool expectData,
                 CancellationToken cancellationToken)
             {
+                _nativeApi = nativeApi;
                 _hDevice = hDevice;
                 _waitEvent = waitEvent;
                 _pOverlapped = pOverlapped;
@@ -662,7 +800,7 @@ namespace AmtPtpControlPanel.Shared
                     {
                         try
                         {
-                            CancelIoEx(_hDevice, _pOverlapped);
+                            _nativeApi.CancelIoEx(_hDevice, _pOverlapped);
                         }
                         catch
                         {
@@ -688,14 +826,13 @@ namespace AmtPtpControlPanel.Shared
                     try
                     {
                         uint bytesReturned;
-                        if (GetOverlappedResult(_hDevice, _pOverlapped, out bytesReturned, false))
+                        int win32Error;
+                        if (_nativeApi.GetOverlappedResult(_hDevice, _pOverlapped, out bytesReturned, false, out win32Error))
                         {
-                            uint value = _expectData ? (uint)Marshal.ReadInt32(_pOutBuffer) : 0u;
-                            result = new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None);
+                            result = CreateSuccessResult(_expectData, _pOutBuffer, bytesReturned);
                         }
                         else
                         {
-                            int win32Error = Marshal.GetLastWin32Error();
                             if (win32Error == IoctlResult.ErrorOperationAborted && _cancellationToken.IsCancellationRequested)
                                 shouldSetCanceled = true;
                             else
@@ -750,7 +887,15 @@ namespace AmtPtpControlPanel.Shared
 
         private sealed class Win32BluetoothIoctlExecutor : IBluetoothIoctlExecutor
         {
-            public static readonly Win32BluetoothIoctlExecutor Instance = new Win32BluetoothIoctlExecutor();
+            public static readonly Win32BluetoothIoctlExecutor Instance =
+                new Win32BluetoothIoctlExecutor(Win32NativeOverlappedIoctlApi.Instance);
+
+            private readonly INativeOverlappedIoctlApi _nativeApi;
+
+            public Win32BluetoothIoctlExecutor(INativeOverlappedIoctlApi nativeApi)
+            {
+                _nativeApi = nativeApi;
+            }
 
             public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
             {
@@ -758,7 +903,7 @@ namespace AmtPtpControlPanel.Shared
                 return Task.Run(() => StartOverlappedIoctlAsync(devicePath, controlCode, expectData, cancellationToken), cancellationToken);
             }
 
-            private static Task<IoctlResult> StartOverlappedIoctlAsync(
+            private Task<IoctlResult> StartOverlappedIoctlAsync(
                 string devicePath,
                 uint controlCode,
                 bool expectData,
@@ -766,23 +911,24 @@ namespace AmtPtpControlPanel.Shared
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                SafeFileHandle hDevice = CreateFile(
+                int openError;
+                SafeFileHandle hDevice = _nativeApi.CreateFile(
                     devicePath,
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     IntPtr.Zero,
                     OPEN_EXISTING,
                     FILE_FLAG_OVERLAPPED,
-                    IntPtr.Zero);
+                    IntPtr.Zero,
+                    out openError);
 
                 if (hDevice.IsInvalid)
                 {
-                    int openError = Marshal.GetLastWin32Error();
                     hDevice.Dispose();
                     return Task.FromResult(new IoctlResult(false, 0u, openError, true));
                 }
 
-                ManualResetEvent waitEvent = new ManualResetEvent(false);
+                ManualResetEvent waitEvent = _nativeApi.CreateWaitEvent();
                 IntPtr pOverlapped = IntPtr.Zero;
                 IntPtr pOutBuffer = IntPtr.Zero;
                 bool ownershipTransferred = false;
@@ -807,10 +953,12 @@ namespace AmtPtpControlPanel.Shared
                     {
                         outBufferSize = sizeof(uint);
                         pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
+                        Marshal.WriteInt32(pOutBuffer, 0);
                     }
 
                     uint bytesReturned;
-                    bool success = DeviceIoControl(
+                    int win32Error;
+                    bool success = _nativeApi.DeviceIoControl(
                         hDevice,
                         controlCode,
                         IntPtr.Zero,
@@ -818,18 +966,16 @@ namespace AmtPtpControlPanel.Shared
                         pOutBuffer,
                         outBufferSize,
                         out bytesReturned,
-                        pOverlapped);
+                        pOverlapped,
+                        out win32Error);
 
                     if (success)
-                    {
-                        uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0u;
-                        return Task.FromResult(new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None));
-                    }
+                        return Task.FromResult(CreateSuccessResult(expectData, pOutBuffer, bytesReturned));
 
-                    int win32Error = Marshal.GetLastWin32Error();
                     if (win32Error == ERROR_IO_PENDING)
                     {
                         PendingOverlappedIoctl pending = new PendingOverlappedIoctl(
+                            _nativeApi,
                             hDevice,
                             waitEvent,
                             pOverlapped,
