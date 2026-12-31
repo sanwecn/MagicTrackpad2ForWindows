@@ -486,6 +486,7 @@ PtpFilterThreeFingerDragTimerCallback(
 	if (!active || (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0) {
 		return;
 	}
+
 	PtpFilterTryDeliverPendingRelease(deviceContext);
 }
 

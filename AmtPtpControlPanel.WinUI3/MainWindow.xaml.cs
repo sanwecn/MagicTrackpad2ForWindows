@@ -1204,11 +1204,11 @@ namespace AmtPtpControlPanel.WinUI3
             _previewController.Enqueue((uint)feedbackClick, forMaximumOption);
         }
 
-        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status)
+        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status, int version)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (_isClosed)
+                if (_isClosed || !_previewController.IsCurrentVersion(version))
                     return;
 
                 _previewStatus = status;
@@ -2270,17 +2270,20 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     List<PnpDeviceRestartOutcome> disabledOutcomes = new List<PnpDeviceRestartOutcome>();
                     List<PnpDeviceRestartOutcome> unknownOutcomes = new List<PnpDeviceRestartOutcome>();
+                    List<PnpDeviceRestartOutcome> rebootRequiredOutcomes = new List<PnpDeviceRestartOutcome>();
                     foreach (PnpDeviceRestartOutcome outcome in result.Outcomes)
                     {
-                        string prefix = outcome.Succeeded
-                            ? "OK"
-                            : outcome.RemainsDisabled
-                                ? "DISABLED"
-                                : outcome.DisabledStateUnknown
-                                    ? "UNKNOWN"
-                                    : outcome.TimedOut
-                                        ? "TIMEOUT"
-                                        : "FAILED";
+                        string prefix = outcome.RequiresReboot
+                            ? "REBOOT"
+                            : outcome.Succeeded
+                                ? "OK"
+                                : outcome.RemainsDisabled
+                                    ? "DISABLED"
+                                    : outcome.DisabledStateUnknown
+                                        ? "UNKNOWN"
+                                        : outcome.TimedOut
+                                            ? "TIMEOUT"
+                                            : "FAILED";
                         AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [{prefix}] [{outcome.Transport}] {outcome.InstanceId}: {outcome.Message}");
                         if (outcome.RemainsDisabled)
                         {
@@ -2296,6 +2299,14 @@ namespace AmtPtpControlPanel.WinUI3
                             if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
                             {
                                 AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [RECOVERY] {outcome.RecoveryGuidance}");
+                            }
+                        }
+                        else if (outcome.RequiresReboot)
+                        {
+                            rebootRequiredOutcomes.Add(outcome);
+                            if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
+                            {
+                                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [REBOOT] {outcome.RecoveryGuidance}");
                             }
                         }
                     }
@@ -2334,6 +2345,23 @@ namespace AmtPtpControlPanel.WinUI3
                         RestartRecoveryInfoBar.Message = string.Join(
                             "\n\n",
                             unknownOutcomes.Select(o =>
+                                string.IsNullOrWhiteSpace(o.RecoveryGuidance)
+                                    ? $"{o.InstanceId}: {o.Message}"
+                                    : $"{o.Message}\n{o.RecoveryGuidance}"));
+                        RestartRecoveryInfoBar.IsOpen = true;
+                    }
+                    else if (rebootRequiredOutcomes.Count > 0)
+                    {
+                        RestartDriverStatusText.Text = T(
+                            "Diagnostics.RestartRebootRequired",
+                            "Windows requires a reboot to finish restarting the trackpad driver. Save your work and restart Windows.");
+                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartRebootRequiredTitle",
+                            "Windows restart required");
+                        RestartRecoveryInfoBar.Message = string.Join(
+                            "\n\n",
+                            rebootRequiredOutcomes.Select(o =>
                                 string.IsNullOrWhiteSpace(o.RecoveryGuidance)
                                     ? $"{o.InstanceId}: {o.Message}"
                                     : $"{o.Message}\n{o.RecoveryGuidance}"));
