@@ -252,6 +252,14 @@ AmtPtpCancelEmergResetRecovery(
 	_In_ BOOLEAN FlushWorkItem
 );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpRestoreEmergResetRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG PreviousCollection,
+	_In_ LONG PreviousRetryCount
+);
+
 EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;
 
 _IRQL_requires_(PASSIVE_LEVEL)

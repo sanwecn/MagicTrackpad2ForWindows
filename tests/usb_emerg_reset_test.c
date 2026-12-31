@@ -962,7 +962,7 @@ static void FixtureInit(void)
 	CHECK(g_mock.ctx.EmergResetRetryTimer != NULL);
 	CHECK(g_mock.ctx.EmergResetWorkItem != NULL);
 	CHECK(InterlockedCompareExchange(&g_mock.ctx.IsDeviceActive, 0, 0) == 1);
-	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_MOUSE);
 }
 
 static void FixtureDestroy(void)
@@ -1434,6 +1434,125 @@ static void TestNormalEmergResetInWindowsModeUnchanged(void)
 	printf("PASS: TestNormalEmergResetInWindowsModeUnchanged\n");
 }
 
+/* TEST 9 (PR #70 follow-up): Failed Mouse mode query/write with an armed retry
+ * restores bounded recovery (RequestedCollection, EmergResetRecoveryPending,
+ * EmergResetRetryCount, and EmergResetRetryTimer), recovers once USB responds,
+ * and respects AMT_PTP_EMERG_RESET_MAX_RETRIES exhaustion. */
+static void TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery(void)
+{
+	/* Part A: Failed AmtPtpGetWellspringMode restores pending retry and recovers */
+	FixtureInit();
+	CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+	CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Fail an emergency reset so Wellspring is OFF and retry #1 is armed */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	SendMalformedInterrupt();
+	WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+	CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Mouse switch fails during AmtPtpGetWellspringMode after cancelling recovery */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	CHECK(SendSetReportMode(PTP_COLLECTION_MOUSE) == STATUS_IO_TIMEOUT);
+	CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Also verify failed AmtPtpSetWellspringMode(FALSE) when hardware reports ON
+	 * while IsWellspringModeOn == FALSE restores bounded recovery. */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_SUCCESS;
+	g_mock.hwWellspringOn = TRUE;
+	g_mock.nextWriteFalseStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	CHECK(SendSetReportMode(PTP_COLLECTION_MOUSE) == STATUS_IO_TIMEOUT);
+	CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Once USB responds, the restored retry timer recovers Wellspring mode */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextWriteFalseStatus = STATUS_SUCCESS;
+	g_mock.nextWriteTrueStatus = STATUS_SUCCESS;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	FireRetryTimerIfArmed();
+	CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+	CHECK(g_mock.hwWellspringOn == TRUE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	CHECK(IsRetryTimerArmed() == 0);
+	FixtureDestroy();
+
+	/* Part B: Bounded retries remain strictly bounded across failed Mouse queries
+	 * and exhausted retries are NOT re-armed by subsequent failed Mouse queries. */
+	FixtureInit();
+	CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	SendMalformedInterrupt();
+	WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Fail Mouse query mid-backoff; retry count must stay 1 (not reset to 0) */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+	CHECK(SendSetReportMode(PTP_COLLECTION_MOUSE) == STATUS_IO_TIMEOUT);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Exhaust remaining retries (2, 3, then 4 > MAX stops retries) */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_SUCCESS;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	for (LONG attempt = 2; attempt <= AMT_PTP_EMERG_RESET_MAX_RETRIES; attempt++) {
+		FireRetryTimerIfArmed();
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == attempt);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+	}
+	FireRetryTimerIfArmed();
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == AMT_PTP_EMERG_RESET_MAX_RETRIES + 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	CHECK(IsRetryTimerArmed() == 0);
+
+	/* A subsequent failed Mouse query must NOT re-arm exhausted retries */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+	CHECK(SendSetReportMode(PTP_COLLECTION_MOUSE) == STATUS_IO_TIMEOUT);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == AMT_PTP_EMERG_RESET_MAX_RETRIES + 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	CHECK(IsRetryTimerArmed() == 0);
+
+	FixtureDestroy();
+	printf("PASS: TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery\n");
+}
+
 int main(void)
 {
 	TestMouseModeSwitchCancelsPendingEmergReset();
@@ -1444,6 +1563,7 @@ int main(void)
 	TestWindowsModeSwitchClearsStaleRecoveryOnSuccess();
 	TestFailedWindowsSwitchHandlesBothOriginModes();
 	TestNormalEmergResetInWindowsModeUnchanged();
+	TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery();
 
 	printf("PASSED: %d checks across real-driver USB emergency-reset and mode-switch concurrency tests.\n", g_Checks);
 	return 0;

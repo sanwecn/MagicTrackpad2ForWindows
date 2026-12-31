@@ -835,6 +835,7 @@ AmtPtpSetFeatures(
 				case PTP_COLLECTION_MOUSE:
 				{
 					LONG previousCollection;
+					LONG previousRetryCount;
 
 					TraceEvents(
 						TRACE_LEVEL_INFORMATION,
@@ -844,10 +845,17 @@ AmtPtpSetFeatures(
 
 					// Gate new interrupt/timer submissions and any in-flight worker's
 					// re-enable write before draining so no new reset can be queued
-					// after WdfWorkItemFlush returns.
+					// after WdfWorkItemFlush returns. Snapshot prior retry count so a
+					// failed mode query or write can restore bounded recovery when the
+					// previous Windows PTP session still needs Wellspring re-enabled.
 					previousCollection = InterlockedExchange(
 						&deviceContext->RequestedCollection,
 						PTP_COLLECTION_MOUSE
+					);
+					previousRetryCount = InterlockedCompareExchange(
+						&deviceContext->EmergResetRetryCount,
+						0,
+						0
 					);
 					AmtPtpCancelEmergResetRecovery(deviceContext, TRUE);
 
@@ -860,7 +868,11 @@ AmtPtpSetFeatures(
 					);
 
 					if (!NT_SUCCESS(status)) {
-						InterlockedExchange(&deviceContext->RequestedCollection, previousCollection);
+						AmtPtpRestoreEmergResetRecovery(
+							deviceContext,
+							previousCollection,
+							previousRetryCount
+						);
 						WdfWaitLockRelease(deviceContext->WellspringModeLock);
 						TraceEvents(
 							TRACE_LEVEL_ERROR,
@@ -879,7 +891,11 @@ AmtPtpSetFeatures(
 						);
 
 						if (!NT_SUCCESS(status)) {
-							InterlockedExchange(&deviceContext->RequestedCollection, previousCollection);
+							AmtPtpRestoreEmergResetRecovery(
+								deviceContext,
+								previousCollection,
+								previousRetryCount
+							);
 							WdfWaitLockRelease(deviceContext->WellspringModeLock);
 							TraceEvents(
 								TRACE_LEVEL_ERROR,

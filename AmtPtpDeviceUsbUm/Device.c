@@ -370,7 +370,7 @@ AmtPtpEvtDevicePrepareHardware(
 	// Set default settings
 	pDeviceContext->IsButtonReportOn = TRUE;
 	pDeviceContext->IsSurfaceReportOn = TRUE;
-	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
+	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
@@ -1384,6 +1384,33 @@ AmtPtpCancelEmergResetRecovery(
 		InterlockedExchange(&DeviceContext->EmergResetRetryCount, 0);
 		if (DeviceContext->EmergResetRetryTimer != NULL) {
 			WdfTimerStop(DeviceContext->EmergResetRetryTimer, TRUE);
+		}
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpRestoreEmergResetRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG PreviousCollection,
+	_In_ LONG PreviousRetryCount
+)
+{
+	InterlockedExchange(&DeviceContext->RequestedCollection, PreviousCollection);
+	if (PreviousCollection != PTP_COLLECTION_WINDOWS ||
+		DeviceContext->IsWellspringModeOn) {
+		return;
+	}
+
+	InterlockedExchange(&DeviceContext->EmergResetRetryCount, PreviousRetryCount);
+	if (PreviousRetryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
+		InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0) {
+		InterlockedExchange(&DeviceContext->EmergResetRecoveryPending, 1);
+		if (DeviceContext->EmergResetRetryTimer != NULL) {
+			WdfTimerStart(
+				DeviceContext->EmergResetRetryTimer,
+				AMT_PTP_EMERG_RESET_RETRY_DELAY
+			);
 		}
 	}
 }
