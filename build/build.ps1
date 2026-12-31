@@ -15,7 +15,6 @@
       -Platform             Target architecture scope: All (default), x64, or ARM64.
       -Sign                 Sign Control Panel executables, driver binaries, and CAT files using SHA-256 digests and RFC 3161 SHA-256 timestamps.
       -CreateCabs           Generate driver CAB archive(s) (drivers_x64.cab and/or drivers_arm64.cab) for CI upload.
-      -DisableApiValidator  Optional override passing /p:ApiValidator_Enable=false to MSBuild (not used in CI; keep enabled for standard builds).
       -SkipRestore          Skip NuGet package restore before building drivers.
       -Win10                Repackage a Windows 10 AMD64 release from explicit source folders.
 
@@ -58,9 +57,6 @@ param(
 
     [Parameter(ParameterSetName = 'Build')]
     [switch]$CreateCabs,
-
-    [Parameter(ParameterSetName = 'Build')]
-    [switch]$DisableApiValidator,
 
     [Parameter(ParameterSetName = 'Build')]
     [switch]$SkipRestore,
@@ -639,9 +635,6 @@ try {
                 '/p:Configuration=Release',
                 "/p:Platform=$($driverBuild.Platform)"
             )
-            if ($DisableApiValidator) {
-                $msbuildArgs += '/p:ApiValidator_Enable=false'
-            }
             Invoke-NativeTool -FilePath $msbuildPath -Arguments $msbuildArgs -Description "msbuild $($driverBuild.Label)"
         }
     }
