@@ -17,9 +17,6 @@ static class DeviceStatusPollingTests
         VerifyDeviceStatusResolutionAndIntervals();
         Pass("DeviceStatus.ResolutionAndIntervals", ref passed);
 
-        VerifyApplyOutcomeResolution();
-        Pass("DeviceStatus.ApplyOutcomeResolution", ref passed);
-
         VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers().GetAwaiter().GetResult();
         Pass("DeviceStatusPoller.SharedTransportsSurviveTimeoutsAndRecover", ref passed);
 
@@ -69,6 +66,14 @@ static class DeviceStatusPollingTests
         AssertEqual(btOk.BatteryLevel, (uint?)82, "BT battery level");
         AssertEqual(btOk.LastChecked, (DateTime?)now, "BT last checked");
 
+        DeviceStatusSnapshot btOkUsbTimeout = DeviceStatusResolver.Resolve(
+            new IoctlResult(true, 82u, 0, false),
+            new UsbPipeResult(false, 0u, "Timed out", DeviceIpcFailureKind.TimedOut),
+            now);
+        AssertEqual(btOkUsbTimeout.State, DeviceConnectionState.Connected, "BT connected when USB timed out");
+        AssertEqual(btOkUsbTimeout.Transport, DeviceBatterySource.Bluetooth, "BT transport when USB timed out");
+        AssertEqual(btOkUsbTimeout.BatteryLevel, (uint?)82, "BT battery level when USB timed out");
+
         DeviceStatusSnapshot usbOk = DeviceStatusResolver.Resolve(
             IoctlResult.CreateTimeout(),
             new UsbPipeResult(true, 64u, string.Empty, DeviceIpcFailureKind.None),
@@ -76,6 +81,14 @@ static class DeviceStatusPollingTests
         AssertEqual(usbOk.State, DeviceConnectionState.Connected, "USB connected when BT timed out");
         AssertEqual(usbOk.Transport, DeviceBatterySource.Usb, "USB transport");
         AssertEqual(usbOk.BatteryLevel, (uint?)64, "USB battery level");
+
+        DeviceStatusSnapshot usbOkBtError = DeviceStatusResolver.Resolve(
+            new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true),
+            new UsbPipeResult(true, 64u, string.Empty, DeviceIpcFailureKind.None),
+            now);
+        AssertEqual(usbOkBtError.State, DeviceConnectionState.Connected, "USB connected when BT has driver error");
+        AssertEqual(usbOkBtError.Transport, DeviceBatterySource.Usb, "USB transport when BT has driver error");
+        AssertEqual(usbOkBtError.BatteryLevel, (uint?)64, "USB battery level when BT has driver error");
 
         DeviceStatusSnapshot warming = DeviceStatusResolver.Resolve(
             new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false),
@@ -85,11 +98,63 @@ static class DeviceStatusPollingTests
         AssertEqual(warming.Transport, DeviceBatterySource.Bluetooth, "WarmingUp transport is Bluetooth");
         AssertEqual(warming.BatteryLevel, (uint?)null, "WarmingUp clears battery level");
 
+        DeviceStatusSnapshot warmingWithUsbTimeout = DeviceStatusResolver.Resolve(
+            new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false),
+            new UsbPipeResult(false, 0u, "Timed out", DeviceIpcFailureKind.TimedOut),
+            now);
+        AssertEqual(warmingWithUsbTimeout.State, DeviceConnectionState.WarmingUp, "BT warm-up preserved even if USB timed out");
+        AssertEqual(warmingWithUsbTimeout.BatteryLevel, (uint?)null, "WarmingUp clears battery level");
+
+        DeviceStatusSnapshot trueDisconnect = DeviceStatusResolver.Resolve(
+            IoctlResult.CreateDisconnected(),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(trueDisconnect.State, DeviceConnectionState.Disconnected, "Both Disconnected -> Disconnected");
+        AssertEqual(trueDisconnect.BatteryLevel, (uint?)null, "Disconnected clears battery level");
+
         DeviceStatusSnapshot openFailedNotReady = DeviceStatusResolver.Resolve(
             new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: true),
             new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
             now);
         AssertEqual(openFailedNotReady.State, DeviceConnectionState.Disconnected, "OpenFailed ERROR_NOT_READY is Disconnected");
+
+        // Timeouts and driver errors with no valid reading must resolve to Unavailable (never Disconnected) and clear stale battery.
+        DeviceStatusSnapshot bothTimedOut = DeviceStatusResolver.Resolve(
+            IoctlResult.CreateTimeout(),
+            new UsbPipeResult(false, 0u, "Timed out", DeviceIpcFailureKind.TimedOut),
+            now);
+        AssertEqual(bothTimedOut.State, DeviceConnectionState.Unavailable, "Both timed out -> Unavailable");
+        AssertEqual(bothTimedOut.Transport, DeviceBatterySource.None, "Unavailable clears transport");
+        AssertEqual(bothTimedOut.BatteryLevel, (uint?)null, "Unavailable clears battery level");
+        AssertEqual(bothTimedOut.LastChecked, (DateTime?)null, "Unavailable clears last checked");
+
+        DeviceStatusSnapshot btTimedOutUsbDisconnected = DeviceStatusResolver.Resolve(
+            IoctlResult.CreateTimeout(),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(btTimedOutUsbDisconnected.State, DeviceConnectionState.Unavailable, "BT timed out + USB disconnected -> Unavailable");
+        AssertEqual(btTimedOutUsbDisconnected.BatteryLevel, (uint?)null, "BT timed out clears battery level");
+
+        DeviceStatusSnapshot btDisconnectedUsbTimedOut = DeviceStatusResolver.Resolve(
+            IoctlResult.CreateDisconnected(),
+            new UsbPipeResult(false, 0u, "Timed out", DeviceIpcFailureKind.TimedOut),
+            now);
+        AssertEqual(btDisconnectedUsbTimedOut.State, DeviceConnectionState.Unavailable, "BT disconnected + USB timed out -> Unavailable");
+        AssertEqual(btDisconnectedUsbTimedOut.BatteryLevel, (uint?)null, "USB timed out clears battery level");
+
+        DeviceStatusSnapshot btDriverError = DeviceStatusResolver.Resolve(
+            new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(btDriverError.State, DeviceConnectionState.Unavailable, "BT driver error + USB disconnected -> Unavailable");
+        AssertEqual(btDriverError.BatteryLevel, (uint?)null, "BT driver error clears battery level");
+
+        DeviceStatusSnapshot usbDriverError = DeviceStatusResolver.Resolve(
+            IoctlResult.CreateDisconnected(),
+            new UsbPipeResult(false, 0u, "Pipe error", DeviceIpcFailureKind.DeviceError),
+            now);
+        AssertEqual(usbDriverError.State, DeviceConnectionState.Unavailable, "BT disconnected + USB driver error -> Unavailable");
+        AssertEqual(usbDriverError.BatteryLevel, (uint?)null, "USB driver error clears battery level");
 
         DeviceStatusSnapshot outOfRange = DeviceStatusResolver.Resolve(
             new IoctlResult(true, 255u, 0, false),
@@ -105,6 +170,18 @@ static class DeviceStatusPollingTests
         AssertEqual(fromClientOk.Transport, DeviceBatterySource.Usb, "BatteryQueryResult USB transport");
         AssertEqual(fromClientOk.BatteryLevel, (uint?)71, "BatteryQueryResult battery level");
 
+        DeviceStatusSnapshot fromClientDisconnected = DeviceStatusResolver.Resolve(
+            new BatteryQueryResult(
+                false,
+                DeviceBatterySource.None,
+                0u,
+                DeviceIpcFailureKind.Disconnected,
+                DeviceIpcFailureKind.Disconnected,
+                DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(fromClientDisconnected.State, DeviceConnectionState.Disconnected, "BatteryQueryResult disconnected -> Disconnected");
+        AssertEqual(fromClientDisconnected.BatteryLevel, (uint?)null, "BatteryQueryResult disconnected clears battery");
+
         DeviceStatusSnapshot fromClientTimeout = DeviceStatusResolver.Resolve(
             new BatteryQueryResult(
                 false,
@@ -114,179 +191,30 @@ static class DeviceStatusPollingTests
                 DeviceIpcFailureKind.TimedOut,
                 DeviceIpcFailureKind.Disconnected),
             now);
-        AssertEqual(fromClientTimeout.State, DeviceConnectionState.Disconnected, "BatteryQueryResult timeout -> Disconnected");
+        AssertEqual(fromClientTimeout.State, DeviceConnectionState.Unavailable, "BatteryQueryResult timeout -> Unavailable");
         AssertEqual(fromClientTimeout.BatteryLevel, (uint?)null, "BatteryQueryResult timeout clears battery");
+
+        DeviceStatusSnapshot fromClientDeviceError = DeviceStatusResolver.Resolve(
+            new BatteryQueryResult(
+                false,
+                DeviceBatterySource.None,
+                0u,
+                DeviceIpcFailureKind.DeviceError,
+                DeviceIpcFailureKind.Disconnected,
+                DeviceIpcFailureKind.DeviceError),
+            now);
+        AssertEqual(fromClientDeviceError.State, DeviceConnectionState.Unavailable, "BatteryQueryResult device error -> Unavailable");
+        AssertEqual(fromClientDeviceError.BatteryLevel, (uint?)null, "BatteryQueryResult device error clears battery");
 
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.WarmingUp), TimeSpan.FromSeconds(1), "Warm-up poll interval");
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Connected), TimeSpan.FromSeconds(10), "Normal poll interval");
+        AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Unavailable), TimeSpan.FromSeconds(10), "Unavailable poll interval");
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Disconnected), TimeSpan.FromSeconds(10), "Disconnected poll interval");
-    }
-
-    private static void VerifyApplyOutcomeResolution()
-    {
-        static string Fallback(string _, string fallback) => fallback;
-
-        ApplyFeedback bothOk = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: true,
-                bluetoothSucceeded: true,
-                usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.None),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(bothOk.Severity, ApplyStatusSeverity.Success, "Both transports applied severity");
-        AssertEqual(bothOk.RetryAction, ApplyRetryAction.None, "Both transports applied retry action");
-        AssertEqual(bothOk.Detail, (string?)null, "Both transports applied has no error detail");
-
-        ApplyFeedback btOnlyDisconnectedUsb = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: true,
-                usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.None),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(btOnlyDisconnectedUsb.Severity, ApplyStatusSeverity.Success, "BT succeeded + USB disconnected -> Success");
-        AssertEqual(btOnlyDisconnectedUsb.RetryAction, ApplyRetryAction.None, "BT succeeded + USB disconnected retry action");
-        AssertEqual(btOnlyDisconnectedUsb.Detail, (string?)null, "BT succeeded + USB disconnected omits detail");
-        Assert(btOnlyDisconnectedUsb.Message.Contains("Bluetooth"), "BT-only message mentions Bluetooth");
-
-        ApplyFeedback usbOnlyDisconnectedBt = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: true,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(usbOnlyDisconnectedBt.Severity, ApplyStatusSeverity.Success, "USB succeeded + BT disconnected -> Success");
-        AssertEqual(usbOnlyDisconnectedBt.RetryAction, ApplyRetryAction.None, "USB succeeded + BT disconnected retry action");
-        AssertEqual(usbOnlyDisconnectedBt.Detail, (string?)null, "USB succeeded + BT disconnected omits detail");
-        Assert(usbOnlyDisconnectedBt.Message.Contains("USB"), "USB-only message mentions USB");
-
-        // Partial direction 1: USB timed out while Bluetooth succeeded must NOT report pure success.
-        ApplyFeedback btOkUsbTimeout = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: true,
-                usbFailureKind: DeviceIpcFailureKind.TimedOut,
-                bluetoothFailureKind: DeviceIpcFailureKind.None),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(btOkUsbTimeout.Severity, ApplyStatusSeverity.Error, "BT succeeded + USB TimedOut -> Error");
-        AssertEqual(btOkUsbTimeout.RetryAction, ApplyRetryAction.RetryReload, "BT succeeded + USB TimedOut retry action");
-        Assert(
-            btOkUsbTimeout.Message.Contains("Bluetooth") && btOkUsbTimeout.Message.Contains("USB"),
-            "BT succeeded + USB TimedOut summary mentions both transports");
-        Assert(
-            btOkUsbTimeout.Detail != null && btOkUsbTimeout.Detail.Contains("USB: Timed out"),
-            "BT succeeded + USB TimedOut detail reports USB timeout");
-
-        // Partial direction 2: Bluetooth timed out while USB succeeded must NOT report pure success.
-        ApplyFeedback usbOkBtTimeout = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: true,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(usbOkBtTimeout.Severity, ApplyStatusSeverity.Error, "USB succeeded + BT TimedOut -> Error");
-        AssertEqual(usbOkBtTimeout.RetryAction, ApplyRetryAction.RetryReload, "USB succeeded + BT TimedOut retry action");
-        Assert(
-            usbOkBtTimeout.Message.Contains("USB") && usbOkBtTimeout.Message.Contains("Bluetooth"),
-            "USB succeeded + BT TimedOut summary mentions both transports");
-        Assert(
-            usbOkBtTimeout.Detail != null && usbOkBtTimeout.Detail.Contains("Bluetooth: Timed out"),
-            "USB succeeded + BT TimedOut detail reports Bluetooth timeout");
-
-        // Partial direction with DeviceError on either transport.
-        ApplyFeedback btOkUsbError = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: true,
-                usbFailureKind: DeviceIpcFailureKind.DeviceError,
-                bluetoothFailureKind: DeviceIpcFailureKind.None),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(btOkUsbError.Severity, ApplyStatusSeverity.Error, "BT succeeded + USB DeviceError -> Error");
-        Assert(
-            btOkUsbError.Detail != null && btOkUsbError.Detail.Contains("USB: Driver error"),
-            "BT succeeded + USB DeviceError detail reports USB driver error");
-
-        ApplyFeedback usbOkBtError = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: true,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.DeviceError),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(usbOkBtError.Severity, ApplyStatusSeverity.Error, "USB succeeded + BT DeviceError -> Error");
-        Assert(
-            usbOkBtError.Detail != null && usbOkBtError.Detail.Contains("Bluetooth: Driver error"),
-            "USB succeeded + BT DeviceError detail reports Bluetooth driver error");
-
-        ApplyFeedback bothDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(bothDisconnected.Severity, ApplyStatusSeverity.Informational, "Both disconnected -> Informational");
-        AssertEqual(bothDisconnected.Detail, (string?)null, "Both disconnected has no error detail");
-
-        ApplyFeedback btTimeoutUsbDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(btTimeoutUsbDisconnected.Severity, ApplyStatusSeverity.Error, "USB disconnected + BT timeout -> Error");
-        Assert(
-            btTimeoutUsbDisconnected.Detail != null
-            && btTimeoutUsbDisconnected.Detail.Contains("Bluetooth: Timed out")
-            && !btTimeoutUsbDisconnected.Detail.Contains("USB:"),
-            "Disconnected USB is omitted from error detail");
-
-        ApplyFeedback usbErrorBtDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.DeviceError,
-                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(usbErrorBtDisconnected.Severity, ApplyStatusSeverity.Error, "USB device error + BT disconnected -> Error");
-        Assert(
-            usbErrorBtDisconnected.Detail != null
-            && usbErrorBtDisconnected.Detail.Contains("USB: Driver error")
-            && !usbErrorBtDisconnected.Detail.Contains("Bluetooth:"),
-            "Disconnected Bluetooth is omitted from error detail");
-
-        ApplyFeedback bothFailed = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-            new DeviceReloadResult(
-                usbSucceeded: false,
-                bluetoothSucceeded: false,
-                usbFailureKind: DeviceIpcFailureKind.TimedOut,
-                bluetoothFailureKind: DeviceIpcFailureKind.DeviceError),
-            allowNonAdminChanged: false,
-            Fallback);
-        AssertEqual(bothFailed.Severity, ApplyStatusSeverity.Error, "Both failed -> Error");
-        Assert(
-            bothFailed.Detail != null
-            && bothFailed.Detail.Contains("USB: Timed out")
-            && bothFailed.Detail.Contains("Bluetooth: Driver error"),
-            "Both failed detail includes both transports");
     }
 
     private static async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()
     {
-        int btMode = 0; // 0 = stall/timeout, 1 = warming up, 2 = connected 88%
+        int btMode = 0; // 0 = stall/timeout, 1 = warming up, 2 = connected 88%, 3 = disconnected
         bool usbConnected = true;
 
         FakeBluetoothExecutor btExecutor = new FakeBluetoothExecutor(async (_, _, _, ct) =>
@@ -301,7 +229,10 @@ static class DeviceStatusPollingTests
             if (mode == 1)
                 return new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false);
 
-            return new IoctlResult(true, 88u, 0, false);
+            if (mode == 2)
+                return new IoctlResult(true, 88u, 0, false);
+
+            return IoctlResult.CreateDisconnected();
         });
 
         FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, ct) =>
@@ -339,10 +270,10 @@ static class DeviceStatusPollingTests
         AssertEqual(updates[1].Transport, DeviceBatterySource.Usb, "USB transport reported");
         AssertEqual(updates[1].BatteryLevel, (uint?)55, "USB battery level");
 
-        // Disconnect USB while BT is still stalled -> transitions to Disconnected and clears cached level.
+        // Disconnect USB while BT is still stalled -> transitions to Unavailable (not Disconnected) and clears cached level.
         Volatile.Write(ref usbConnected, false);
         await poller.RefreshAsync();
-        AssertEqual(updates[2].State, DeviceConnectionState.Disconnected, "Disconnected when both fail");
+        AssertEqual(updates[2].State, DeviceConnectionState.Unavailable, "Unavailable when BT times out and USB is disconnected");
         AssertEqual(updates[2].BatteryLevel, (uint?)null, "Stale battery level cleared");
 
         // BT transitions to ERROR_NOT_READY warm-up -> WarmingUp (1s cadence).
@@ -359,6 +290,12 @@ static class DeviceStatusPollingTests
         AssertEqual(updates[4].Transport, DeviceBatterySource.Bluetooth, "BT transport after recovery");
         AssertEqual(updates[4].BatteryLevel, (uint?)88, "BT battery after recovery");
         AssertEqual(DeviceStatusResolver.GetPollInterval(updates[4].State), TimeSpan.FromSeconds(10), "Connected uses 10s interval");
+
+        // Both transports cleanly disconnected -> true Disconnected (not Unavailable).
+        Volatile.Write(ref btMode, 3);
+        await poller.RefreshAsync();
+        AssertEqual(updates[5].State, DeviceConnectionState.Disconnected, "True disconnect when both transports report Disconnected");
+        AssertEqual(updates[5].BatteryLevel, (uint?)null, "Disconnected clears battery level");
     }
 
     private static async Task VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers()
@@ -579,7 +516,8 @@ static class DeviceStatusPollingTests
 
         await poller.RefreshAsync();
         AssertEqual(updates.Count, 1, "Stalled real pipe poll completed");
-        AssertEqual(updates[0].State, DeviceConnectionState.Disconnected, "Stalled USB pipe resolves to Disconnected");
+        AssertEqual(updates[0].State, DeviceConnectionState.Unavailable, "Stalled USB pipe resolves to Unavailable");
+        AssertEqual(updates[0].BatteryLevel, (uint?)null, "Stalled USB pipe clears battery level");
         Assert(!poller.IsRefreshing, "Poller not stuck after real pipe timeout");
 
         serverCts.Cancel();

@@ -10,7 +10,8 @@ namespace AmtPtpControlPanel.WinUI3
         Checking = 0,
         Connected = 1,
         WarmingUp = 2,
-        Disconnected = 3
+        Disconnected = 3,
+        Unavailable = 4
     }
 
     public readonly record struct DeviceStatusSnapshot(
@@ -24,6 +25,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static DeviceStatusSnapshot Disconnected =>
             new DeviceStatusSnapshot(DeviceConnectionState.Disconnected, DeviceBatterySource.None, null, null);
+
+        public static DeviceStatusSnapshot Unavailable =>
+            new DeviceStatusSnapshot(DeviceConnectionState.Unavailable, DeviceBatterySource.None, null, null);
     }
 
     /// <summary>
@@ -40,6 +44,12 @@ namespace AmtPtpControlPanel.WinUI3
             return !btResult.Success &&
                    !btResult.OpenFailed &&
                    btResult.Win32Error == IoctlResult.ErrorNotReady;
+        }
+
+        private static bool IsUnavailableFailure(DeviceIpcFailureKind failureKind)
+        {
+            return failureKind == DeviceIpcFailureKind.TimedOut ||
+                   failureKind == DeviceIpcFailureKind.DeviceError;
         }
 
         public static DeviceStatusSnapshot Resolve(
@@ -74,6 +84,12 @@ namespace AmtPtpControlPanel.WinUI3
                     null);
             }
 
+            if (IsUnavailableFailure(btResult.FailureKind) ||
+                IsUnavailableFailure(usbResult.FailureKind))
+            {
+                return DeviceStatusSnapshot.Unavailable;
+            }
+
             return DeviceStatusSnapshot.Disconnected;
         }
 
@@ -90,6 +106,13 @@ namespace AmtPtpControlPanel.WinUI3
                     result.Source,
                     result.Level,
                     now);
+            }
+
+            if (IsUnavailableFailure(result.FailureKind) ||
+                IsUnavailableFailure(result.BluetoothFailureKind) ||
+                IsUnavailableFailure(result.UsbFailureKind))
+            {
+                return DeviceStatusSnapshot.Unavailable;
             }
 
             return DeviceStatusSnapshot.Disconnected;
