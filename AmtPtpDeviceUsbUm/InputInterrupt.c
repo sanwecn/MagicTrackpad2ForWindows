@@ -130,6 +130,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 		LONG generation = InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0);
 
 		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0 &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetRetryCount, 0, 0) <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
 			pDeviceContext->EmergResetWorkItem != NULL &&

@@ -41,9 +41,16 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
 	volatile LONG               RequestedCollection;
-	// Serializes Wellspring mode queries/writes and RequestedCollection transitions
-	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.
-	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	// Serializes host REPORTID_REPORTMODE transitions (snapshot, hardware read/write,
+	// rollback, and post-success recovery cancel/flush). Never acquired by the
+	// emergency-reset worker, retry timer, or interrupt callback so WdfTimerStop(..., TRUE)
+	// and WdfWorkItemFlush can run safely while held.
+	// Lock order: ModeTransitionLock -> WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	WDFWAITLOCK                 ModeTransitionLock;
+	// Serializes Wellspring mode queries/writes, RequestedCollection transitions,
+	// and emergency-reset generation/retry-state updates across HID feature requests,
+	// D0Entry/D0Exit, the retry timer callback, and emergency-reset recovery.
+	// Never held across WdfTimerStop(..., TRUE) or WdfWorkItemFlush.
 	WDFWAITLOCK                 WellspringModeLock;
 
 	LARGE_INTEGER				PerfCounter;
@@ -249,6 +256,21 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpEmergResetDevice(
 	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpCancelEmergResetRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN FlushWorkItem
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpRestoreEmergResetRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG PreviousCollection,
+	_In_ LONG PreviousRetryCount
 );
 
 EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;

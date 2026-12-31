@@ -279,6 +279,7 @@ typedef struct _DEVICE_CONTEXT {
 	volatile LONG                IsDeviceActive;
 	volatile LONG                EmergResetRecoveryPending;
 	volatile LONG                EmergResetRetryCount;
+	volatile LONG                RequestedCollection;
 	volatile LONG                EmergResetGeneration;
 	volatile LONG                EmergResetQueuedGeneration;
 	volatile LONG                EmergResetQueuedFromRetry;
@@ -543,6 +544,7 @@ static VOID InitMockDevice(
 	ctx->InputStateLock = inputLock;
 	ctx->ThreeFingerDragLock = tfdLock;
 	ctx->IsWellspringModeOn = TRUE;
+	ctx->RequestedCollection = PTP_COLLECTION_WINDOWS;
 	ctx->IsSurfaceReportOn = TRUE;
 	ctx->IsButtonReportOn = TRUE;
 	ctx->PrevPtpReportAux1.Id = (UINT32)-1;
