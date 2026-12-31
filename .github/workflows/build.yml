@@ -70,6 +70,11 @@ jobs:
           .\build\generate_inf.ps1 -Flat -ValidateOnly
           .\build\test_generate_inf.ps1
 
+      - name: Test Driver INF Generator (pwsh)
+        shell: pwsh
+        run: |
+          ./build/test_generate_inf.ps1
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
         with:

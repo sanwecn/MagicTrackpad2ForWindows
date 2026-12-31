@@ -1,18 +1,64 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$PowerShellExe = ''
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$generatorPath = Join-Path $PSScriptRoot 'generate_inf.ps1'
+function Resolve-PowerShellExecutable {
+    param(
+        [string]$ExplicitPath
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
+        return $ExplicitPath
+    }
+
+    $isDesktop = $PSVersionTable.ContainsKey('PSEdition') -and ($PSVersionTable['PSEdition'] -eq 'Desktop')
+    $candidates = @()
+    if ($isDesktop) {
+        $candidates += (Join-Path $PSHOME 'powershell.exe')
+        $cmd = Get-Command powershell -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd) { $candidates += $cmd.Source }
+    }
+    else {
+        $candidates += (Join-Path $PSHOME 'pwsh.exe')
+        $candidates += (Join-Path $PSHOME 'pwsh')
+        $cmd = Get-Command pwsh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $cmd) { $candidates += $cmd.Source }
+    }
+
+    foreach ($candidate in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and [System.IO.File]::Exists($candidate)) {
+            return $candidate
+        }
+    }
+
+    return [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+}
+
+$scriptRoot = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    $PSScriptRoot
+}
+elseif (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+    Split-Path -Parent $PSCommandPath
+}
+else {
+    Split-Path -Parent $MyInvocation.MyCommand.Path
+}
+
+$generatorPath = Join-Path $scriptRoot 'generate_inf.ps1'
+$psExe = Resolve-PowerShellExecutable -ExplicitPath $PowerShellExe
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+Write-Output "Running INF generator tests with: $psExe"
 
 function Invoke-Generator {
     param(
         [string[]]$Arguments
     )
 
-    $psExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
     $quotedArgs = @(

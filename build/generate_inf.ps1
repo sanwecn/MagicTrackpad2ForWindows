@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$TemplatePath = (Join-Path $PSScriptRoot 'AmtPtpDevice.inf.in'),
+    [string]$TemplatePath = '',
     [string]$OutputDir = '',
     [switch]$ValidateOnly,
     [switch]$Flat
@@ -68,8 +68,22 @@ function Get-DriverVer {
 }
 
 try {
+    $scriptRoot = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+        $PSScriptRoot
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) {
+        Split-Path -Parent $PSCommandPath
+    }
+    else {
+        Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+
+    if ([string]::IsNullOrWhiteSpace($TemplatePath)) {
+        $TemplatePath = Join-Path $scriptRoot 'AmtPtpDevice.inf.in'
+    }
+
     if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-        $OutputDir = if ($Flat) { $PSScriptRoot } else { Join-Path $PSScriptRoot 'result' }
+        $OutputDir = if ($Flat) { $scriptRoot } else { Join-Path $scriptRoot 'result' }
     }
 
     $resolvedTemplate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TemplatePath)
