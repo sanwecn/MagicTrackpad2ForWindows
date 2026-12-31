@@ -98,6 +98,10 @@ typedef struct _DEVICE_CONTEXT
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
     // on completion.
     volatile LONG OutstandingTransportReads;
+    // IOCTL_HID_READ_REPORT requests in flight for the current active PowerEpoch.
+    // Guarded by RecoveryLock and reset whenever PowerEpoch transitions so stale
+    // prior-epoch reads do not suppress replenishment after sleep/wake.
+    volatile LONG ActiveEpochTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
