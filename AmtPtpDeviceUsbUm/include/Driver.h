@@ -41,7 +41,7 @@ DriverTraceInit(
 
 VOID 
 DriverTraceCleanup(
-	_In_ WDFOBJECT DriverObject
+	_In_opt_ PVOID DriverObject
 );
 
 EXTERN_C_END
