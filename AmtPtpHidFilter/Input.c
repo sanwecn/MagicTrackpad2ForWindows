@@ -583,6 +583,7 @@ PtpFilterInputParseMT2Report(
 	UINT32 timestamp;
 	BOOLEAN isSurfaceReportOn;
 	LONG surfaceReportGeneration;
+	LONG buttonReportGeneration;
 	AMT_MT2_AXIS_BOUNDS bounds;
 	AMT_MT2_DECODER_SETTINGS settings;
 	AMT_MT2_RELEASED_SLOTS releasedSlots;
@@ -649,6 +650,10 @@ PtpFilterInputParseMT2Report(
 
 	PtpFilterReadSettingsSnapshot(driverContext, &settingsSnapshot);
 
+	// Sample ButtonReportGeneration before IsButtonReportOn so a concurrent
+	// button-off (which clears IsButtonReportOn before incrementing
+	// ButtonReportGeneration) cannot be paired with a pre-off TRUE flag.
+	buttonReportGeneration = InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0);
 	if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
 		settingsSnapshot.ButtonDisabled) {
 		ptpOutputReport.IsButtonClicked = 0;
@@ -723,6 +728,7 @@ PtpFilterInputParseMT2Report(
 		BOOLEAN staleFrame = FALSE;
 		BOOLEAN deliverPendingNow = FALSE;
 		BOOLEAN surfaceSuppressed = FALSE;
+		BOOLEAN buttonSuppressed = FALSE;
 		TFD_U16 pendingScanTime = 0;
 
 		RtlZeroMemory(&tfdConfig, sizeof(tfdConfig));
@@ -765,23 +771,31 @@ PtpFilterInputParseMT2Report(
 		} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
 			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
 			deliverPendingNow = TRUE;
-		} else if (isSurfaceReportOn) {
-			if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) == FALSE ||
-				InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0) != surfaceReportGeneration) {
-				surfaceSuppressed = TRUE;
-			} else {
-				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
-				if (TfdActionIsSyntheticDown(&tfdAction)) {
-					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
-					syntheticDownInFlight = TRUE;
-				}
-				if (DeviceContext->ThreeFingerDragTimer != NULL &&
-					!DeviceContext->ThreeFingerDragTimerStopping) {
-					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-					} else if (tfdAction.TimerAction == TFD_TIMER_START &&
-						(InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
-						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+		} else {
+			if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
+				InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0) != buttonReportGeneration) {
+				buttonSuppressed = TRUE;
+				tfdInput.PhysicalButton = 0;
+			}
+
+			if (isSurfaceReportOn) {
+				if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) == FALSE ||
+					InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0) != surfaceReportGeneration) {
+					surfaceSuppressed = TRUE;
+				} else {
+					TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+					if (TfdActionIsSyntheticDown(&tfdAction)) {
+						TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
+						syntheticDownInFlight = TRUE;
+					}
+					if (DeviceContext->ThreeFingerDragTimer != NULL &&
+						!DeviceContext->ThreeFingerDragTimerStopping) {
+						if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+							WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+						} else if (tfdAction.TimerAction == TFD_TIMER_START &&
+							(InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
+							WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+						}
 					}
 				}
 			}
@@ -828,7 +842,7 @@ PtpFilterInputParseMT2Report(
 			// nor re-arms three-finger drag.
 			RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
 			ptpOutputReport.ContactCount = 0;
-			if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE) {
+			if (buttonSuppressed) {
 				ptpOutputReport.IsButtonClicked = 0;
 			}
 		} else if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
@@ -846,6 +860,10 @@ PtpFilterInputParseMT2Report(
 				ptpOutputReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
 				ptpOutputReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
 			}
+		} else if (buttonSuppressed) {
+			// Physical button reporting was turned off after this frame sampled
+			// IsButtonReportOn (including frames started in button-only mode).
+			ptpOutputReport.IsButtonClicked = 0;
 		}
 	}
 

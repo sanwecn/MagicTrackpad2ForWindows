@@ -362,6 +362,10 @@ PtpFilterSetHidFeatures(
 		BOOLEAN surfaceReportOn = InputSelection->SurfaceReport ? TRUE : FALSE;
 
 		InterlockedExchange(&deviceContext->IsButtonReportOn, buttonReportOn ? TRUE : FALSE);
+		if (!buttonReportOn)
+		{
+			InterlockedIncrement(&deviceContext->ButtonReportGeneration);
+		}
 		InterlockedExchange(&deviceContext->IsSurfaceReportOn, surfaceReportOn ? TRUE : FALSE);
 		if (!surfaceReportOn)
 		{

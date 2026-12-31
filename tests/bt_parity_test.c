@@ -1289,6 +1289,178 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK_EQ_U32(rep.ContactCount, 0, "Paused button-only: fresh release ContactCount == 0");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused button-only: fresh release IsButtonClicked == 0");
 	}
+
+	// Subtest 4: Paused SendFuncSwitch(0, 0) from BOTH initial modes:
+	//   - initialSurface == 0 (Button=1, Surface=0; button-only mode)
+	//   - initialSurface == 1 (Button=1, Surface=1; full reporting mode)
+	// In both modes, pausing a Button=1 frame at InputStateLock release and
+	// completing SendFuncSwitch(0, 0) must suppress physical button-down
+	// (IsButtonClicked == 0, ContactCount == 0). Re-enabling must allow fresh
+	// physical clicks and releases to complete cleanly.
+	for (UCHAR initialSurface = 0; initialSurface <= 1; initialSurface++) {
+		SetupBluetoothDevice();
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, initialSurface, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused switch(0,0): set initial mode");
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 1;
+		if (initialSurface) {
+			args.FingerCount = 1;
+			args.Fingers[0] = MakeFinger(-1278, 879, 5, 4, 80); // (2400, 1600)
+		} else {
+			args.FingerCount = 0;
+		}
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused switch(0,0): pthread_create");
+
+		WaitForFramePause();
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused switch(0,0): SendFuncSwitch(0, 0)");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsButtonReportOn, 0, 0), FALSE, "Paused switch(0,0): Button=0 before resume");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused switch(0,0): Surface=0 before resume");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused switch(0,0): pthread_join");
+
+		CHECK(args.Completed, "Paused switch(0,0): paused frame completed");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsButtonReportOn, 0, 0), FALSE, "Paused switch(0,0): Button stays 0 after resume");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused switch(0,0): Surface stays 0 after resume");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused switch(0,0): ContactCount == 0");
+		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused switch(0,0): physical down suppressed (IsButtonClicked == 0)");
+
+		// Re-enable initial mode and verify fresh physical click & release
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, initialSurface, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused switch(0,0): re-enable initial mode");
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x200, 1, initialSurface ? args.Fingers : NULL, args.FingerCount, &rep), "Paused switch(0,0): fresh physical click after re-enable");
+		CHECK_EQ_U32(rep.ContactCount, initialSurface ? 1 : 0, "Paused switch(0,0): fresh click ContactCount matches mode");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused switch(0,0): fresh click IsButtonClicked == 1");
+
+		CHECK(FeedBtMt2Frame(0x210, 0, initialSurface ? args.Fingers : NULL, args.FingerCount, &rep), "Paused switch(0,0): fresh physical release after re-enable");
+		CHECK_EQ_U32(rep.ContactCount, initialSurface ? 1 : 0, "Paused switch(0,0): fresh release ContactCount matches mode");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused switch(0,0): fresh release IsButtonClicked == 0");
+	}
+
+	// Subtest 5: ButtonReportGeneration suppresses pre-switch physical down
+	// across OFF -> ON while paused (both initial modes), and disabling button
+	// only (SendFuncSwitch(0, 1)) suppresses physical down while preserving contacts.
+	for (UCHAR initialSurface = 0; initialSurface <= 1; initialSurface++) {
+		SetupBluetoothDevice();
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, initialSurface, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused OFF->ON: set initial mode");
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 1;
+		if (initialSurface) {
+			args.FingerCount = 1;
+			args.Fingers[0] = MakeFinger(-1278, 879, 5, 4, 80); // (2400, 1600)
+		} else {
+			args.FingerCount = 0;
+		}
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused OFF->ON: pthread_create");
+
+		WaitForFramePause();
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused OFF->ON: SendFuncSwitch(0, 0)");
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, initialSurface, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused OFF->ON: SendFuncSwitch(1, initialSurface)");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused OFF->ON: pthread_join");
+
+		CHECK(args.Completed, "Paused OFF->ON: pre-switch frame completed");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused OFF->ON: pre-switch ContactCount == 0");
+		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused OFF->ON: pre-switch physical down suppressed");
+
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x200, 1, initialSurface ? args.Fingers : NULL, args.FingerCount, &rep), "Paused OFF->ON: fresh click after re-enable");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused OFF->ON: fresh click IsButtonClicked == 1");
+		CHECK_EQ_U32(rep.ContactCount, initialSurface ? 1 : 0, "Paused OFF->ON: fresh click ContactCount matches mode");
+	}
+	{
+		SetupBluetoothDevice();
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 1;
+		args.FingerCount = 1;
+		args.Fingers[0] = MakeFinger(-1278, 879, 5, 4, 80); // (2400, 1600)
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused button-off only: pthread_create");
+
+		WaitForFramePause();
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused button-off only: SendFuncSwitch(0, 1)");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused button-off only: pthread_join");
+
+		CHECK(args.Completed, "Paused button-off only: frame completed");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 1, "Paused button-off only: contacts preserved when Surface=1");
+		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused button-off only: physical down suppressed");
+	}
+
+	// Subtest 6: Preserve pending synthetic release during paused SendFuncSwitch(0, 0).
+	// Start an active three-finger drag, then pause a Button=1 frame at InputStateLock
+	// release (leaving HidReadQueue empty). Complete SendFuncSwitch(0, 0), which resets
+	// TFD and queues PendingRelease. Resuming the paused frame must deliver the queued
+	// synthetic button-up (IsButtonClicked == 0, ContactCount == 0) instead of dropping
+	// it or emitting the stale Button=1, and fresh clicks after re-enable must succeed.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+		g_MockNowMs = 120ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x120;
+		args.Button = 1;
+		args.FingerCount = 1;
+		args.Fingers[0] = MakeFinger(-1278, 879, 5, 4, 80); // (2400, 1600)
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused pending release: pthread_create");
+
+		WaitForFramePause();
+
+		// HidReadQueue is empty because the paused frame already dequeued its request.
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused pending release: SendFuncSwitch(0, 0)");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused pending release: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Paused pending release: synthetic release queued");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused pending release: pthread_join");
+
+		CHECK(args.Completed, "Paused pending release: resumed frame delivered pending release");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Paused pending release: pending release cleared");
+		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused pending release: delivered button-up IsButtonClicked == 0");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused pending release: delivered button-up ContactCount == 0");
+
+		// Re-enable and verify fresh physical click & release work cleanly
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused pending release: SendFuncSwitch(1, 1)");
+		PTP_REPORT rep;
+		g_MockNowMs = 300ULL;
+		CHECK(FeedBtMt2Frame(0x300, 1, args.Fingers, 1, &rep), "Paused pending release: fresh click after re-enable");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused pending release: fresh click IsButtonClicked == 1");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Paused pending release: fresh click ContactCount == 1");
+
+		g_MockNowMs = 310ULL;
+		CHECK(FeedBtMt2Frame(0x310, 0, args.Fingers, 1, &rep), "Paused pending release: fresh release after re-enable");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused pending release: fresh release IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Paused pending release: fresh release ContactCount == 1");
+	}
 }
 
 int main(void)

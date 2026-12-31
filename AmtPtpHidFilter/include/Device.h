@@ -153,10 +153,13 @@ typedef struct _DEVICE_CONTEXT
 	// Selective reporting flags (REPORTID_FUNCSWITCH), defaulting to TRUE.
 	// Accessed via interlocked operations; SurfaceReportGeneration increments on
 	// every surface-off transition before PtpFilterResetThreeFingerDrag so an
-	// in-flight pre-switch frame cannot re-arm three-finger drag after reset.
+	// in-flight pre-switch frame cannot re-arm three-finger drag after reset, and
+	// ButtonReportGeneration increments on every button-off transition so an
+	// in-flight pre-switch frame cannot deliver a stale physical click.
 	volatile LONG   IsSurfaceReportOn;
 	volatile LONG   IsButtonReportOn;
 	volatile LONG   SurfaceReportGeneration;
+	volatile LONG   ButtonReportGeneration;
 
 	// for locking the pointer (guarded by InputStateLock)
 	WDFSPINLOCK     InputStateLock;
