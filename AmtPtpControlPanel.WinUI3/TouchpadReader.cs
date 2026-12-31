@@ -63,14 +63,20 @@ namespace AmtPtpControlPanel.WinUI3
         /// synchronously without retaining references to it.
         /// </summary>
         public event Action<TouchFrame>? FrameReceived;
+        public event Action<bool>? ConnectionChanged;
+        public event Action<string>? ErrorOccurred;
 
         private const uint WM_NCDESTROY = 0x0082;
+        private const uint WM_INPUT_DEVICE_CHANGE = 0x00FE;
         private const uint WM_INPUT = 0x00FF;
+        private const uint GIDC_ARRIVAL = 1;
+        private const uint GIDC_REMOVAL = 2;
         private const uint RID_INPUT = 0x10000003;
         private const uint RIM_TYPEHID = 2;
         private const uint RIDI_PREPARSEDDATA = 0x20000005;
         private const uint RIDEV_REMOVE = 0x00000001;
         private const uint RIDEV_INPUTSINK = 0x00000100;
+        private const uint RIDEV_DEVNOTIFY = 0x00002000;
         private const int HIDP_STATUS_SUCCESS = 0x00110000;
         private const int HidP_Input = 0;
 
@@ -95,6 +101,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const ushort VendorOrientation = 0x05;
         private const ushort VendorFingerType = 0x06;
 
+        private const long ErrorThrottleMs = 2000;
+
         private static readonly UIntPtr SubclassId = (UIntPtr)0x4D543250; // "MT2P"
         private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
         private static readonly int RawInputHeaderTypeOffset = (int)Marshal.OffsetOf<RAWINPUTHEADER>(nameof(RAWINPUTHEADER.dwType));
@@ -108,6 +116,8 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _disposed;
         private IntPtr _buffer;
         private int _bufferSize;
+        private long _lastErrorReportTick = long.MinValue;
+        private int _runtimeErrorCount;
 
         public TouchpadReader()
         {
@@ -119,6 +129,10 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         public bool IsRunning => _hwnd != IntPtr.Zero;
+        public bool HasConnectedTouchpad { get; private set; }
+        public int LastErrorCode { get; private set; }
+        public string? LastErrorMessage { get; private set; }
+        public int RuntimeErrorCount => _runtimeErrorCount;
 
         internal int ActiveSubclassHandleCount
         {
@@ -142,6 +156,11 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (IsRunning)
                 return true;
+
+            LastErrorCode = 0;
+            LastErrorMessage = null;
+            _lastErrorReportTick = long.MinValue;
+            _runtimeErrorCount = 0;
 
             GCHandle handle;
             bool reused;
@@ -167,13 +186,17 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (!subclassed)
             {
+                LastErrorCode = Marshal.GetLastWin32Error();
+                LastErrorMessage = FormatWin32Error(LastErrorCode);
                 if (!reused)
                     ReleaseSubclassHandle(hwnd, handle);
                 return false;
             }
 
-            if (!InvokeRegisterRawInputDevices(hwnd, RIDEV_INPUTSINK))
+            if (!InvokeRegisterRawInputDevices(hwnd, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY))
             {
+                LastErrorCode = Marshal.GetLastWin32Error();
+                LastErrorMessage = FormatWin32Error(LastErrorCode);
                 // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
                 TryRemoveWindowSubclass(hwnd);
                 return false;
@@ -187,6 +210,8 @@ namespace AmtPtpControlPanel.WinUI3
                 _hwnd = hwnd;
             }
 
+            if (_interop == null)
+                RefreshConnectedDevices();
             return true;
         }
 
@@ -199,7 +224,8 @@ namespace AmtPtpControlPanel.WinUI3
             InvokeRegisterRawInputDevices(IntPtr.Zero, RIDEV_REMOVE);
 
             _hwnd = IntPtr.Zero;
-            ResetPendingFrames();
+            ClearDevices();
+            HasConnectedTouchpad = false;
 
             // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
             TryRemoveWindowSubclass(hwnd);
@@ -209,7 +235,6 @@ namespace AmtPtpControlPanel.WinUI3
         {
             _disposed = true;
             Stop();
-
             // Retry removal for any windows whose earlier RemoveWindowSubclass failed.
             // Handles whose removal still fails remain allocated until WM_NCDESTROY.
             IntPtr[] remainingHwnds;
@@ -223,12 +248,7 @@ namespace AmtPtpControlPanel.WinUI3
             foreach (IntPtr hwnd in remainingHwnds)
                 TryRemoveWindowSubclass(hwnd);
 
-            foreach (DeviceInfo? device in _devices.Values)
-            {
-                if (device != null)
-                    Marshal.FreeHGlobal(device.PreparsedData);
-            }
-            _devices.Clear();
+            ClearDevices();
 
             if (_buffer != IntPtr.Zero)
             {
@@ -304,25 +324,13 @@ namespace AmtPtpControlPanel.WinUI3
                 handleToFree.Free();
         }
 
-        private void ResetPendingFrames()
-        {
-            foreach (DeviceInfo? device in _devices.Values)
-            {
-                if (device != null)
-                {
-                    device.ReusableFrame.Contacts.Clear();
-                    device.HasPendingFrame = false;
-                    device.PendingContacts = 0;
-                }
-            }
-        }
-
         private void HandleWindowDestroyed(IntPtr hwnd, UIntPtr uIdSubclass, GCHandle handle)
         {
             if (_hwnd == hwnd)
             {
                 _hwnd = IntPtr.Zero;
-                ResetPendingFrames();
+                ClearDevices();
+                HasConnectedTouchpad = false;
             }
 
             unsafe
@@ -338,13 +346,15 @@ namespace AmtPtpControlPanel.WinUI3
         {
             IWindowSubclassApi? interop = null;
 
-            if (dwRefData != UIntPtr.Zero && (uMsg == WM_INPUT || uMsg == WM_NCDESTROY))
+            if (dwRefData != UIntPtr.Zero && (uMsg == WM_INPUT || uMsg == WM_INPUT_DEVICE_CHANGE || uMsg == WM_NCDESTROY))
             {
+                TouchpadReader? activeReader = null;
                 try
                 {
                     GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
                     if (handle.Target is TouchpadReader reader)
                     {
+                        activeReader = reader;
                         interop = reader._interop;
 
                         if (uMsg == WM_INPUT)
@@ -352,15 +362,31 @@ namespace AmtPtpControlPanel.WinUI3
                             if (reader.IsActiveWindow(hWnd))
                                 reader.HandleRawInput(lParam);
                         }
+                        else if (uMsg == WM_INPUT_DEVICE_CHANGE)
+                        {
+                            if (reader.IsActiveWindow(hWnd))
+                                reader.HandleDeviceChange((uint)wParam, lParam);
+                        }
                         else if (uMsg == WM_NCDESTROY)
                         {
                             reader.HandleWindowDestroyed(hWnd, uIdSubclass, handle);
                         }
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Never let a malformed report or teardown error take down the window procedure.
+                    if (uMsg != WM_NCDESTROY && activeReader != null && activeReader.IsActiveWindow(hWnd))
+                    {
+                        try
+                        {
+                            activeReader.ReportRuntimeError(ex);
+                        }
+                        catch
+                        {
+                            // Never let an error subscriber escape an UnmanagedCallersOnly callback.
+                        }
+                    }
                 }
             }
 
@@ -376,6 +402,21 @@ namespace AmtPtpControlPanel.WinUI3
             bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
             IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
             bool RegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags);
+        }
+
+        private void HandleDeviceChange(uint changeType, IntPtr hDevice)
+        {
+            if (changeType == GIDC_REMOVAL)
+            {
+                EvictDevice(hDevice);
+                UpdateConnectionState(notify: true);
+            }
+            else if (changeType == GIDC_ARRIVAL)
+            {
+                EvictDevice(hDevice);
+                GetDevice(hDevice);
+                UpdateConnectionState(notify: true);
+            }
         }
 
         private void HandleRawInput(IntPtr hRawInput)
@@ -417,7 +458,10 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             IntPtr hDevice = Marshal.ReadIntPtr(_buffer, RawInputHeaderDeviceOffset);
+            bool isNewHandle = !_devices.ContainsKey(hDevice);
             DeviceInfo? device = GetDevice(hDevice);
+            if (isNewHandle)
+                UpdateConnectionState(notify: true);
             if (device == null)
                 return;
 
@@ -571,6 +615,103 @@ namespace AmtPtpControlPanel.WinUI3
                 device.HasPendingFrame = false;
                 FrameReceived?.Invoke(frame);
             }
+        }
+
+        private void ClearDevices()
+        {
+            foreach (DeviceInfo? device in _devices.Values)
+                FreeDevice(device);
+            _devices.Clear();
+        }
+
+        private void EvictDevice(IntPtr hDevice)
+        {
+            if (_devices.TryGetValue(hDevice, out DeviceInfo? device))
+            {
+                FreeDevice(device);
+                _devices.Remove(hDevice);
+            }
+        }
+
+        private static void FreeDevice(DeviceInfo? device)
+        {
+            if (device != null && device.PreparsedData != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(device.PreparsedData);
+                device.PreparsedData = IntPtr.Zero;
+            }
+        }
+
+        private void RefreshConnectedDevices()
+        {
+            uint count = 0;
+            uint itemSize = (uint)Marshal.SizeOf<RAWINPUTDEVICELIST>();
+            if (GetRawInputDeviceList(IntPtr.Zero, ref count, itemSize) == uint.MaxValue || count == 0)
+            {
+                UpdateConnectionState(notify: false);
+                return;
+            }
+
+            IntPtr listPtr = Marshal.AllocHGlobal((int)(count * itemSize));
+            try
+            {
+                uint retrieved = GetRawInputDeviceList(listPtr, ref count, itemSize);
+                if (retrieved != uint.MaxValue)
+                {
+                    for (uint i = 0; i < retrieved; i++)
+                    {
+                        RAWINPUTDEVICELIST entry = Marshal.PtrToStructure<RAWINPUTDEVICELIST>(listPtr + (int)(i * itemSize));
+                        if (entry.dwType == RIM_TYPEHID)
+                            GetDevice(entry.hDevice);
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(listPtr);
+            }
+
+            UpdateConnectionState(notify: false);
+        }
+
+        private void UpdateConnectionState(bool notify)
+        {
+            bool hasTouchpad = false;
+            foreach (DeviceInfo? device in _devices.Values)
+            {
+                if (device != null)
+                {
+                    hasTouchpad = true;
+                    break;
+                }
+            }
+
+            bool changed = hasTouchpad != HasConnectedTouchpad;
+            HasConnectedTouchpad = hasTouchpad;
+
+            if (notify && changed)
+                ConnectionChanged?.Invoke(hasTouchpad);
+        }
+
+        private void ReportRuntimeError(Exception ex)
+        {
+            _runtimeErrorCount++;
+            LastErrorMessage = ex.Message;
+
+            long now = Environment.TickCount64;
+            if (_lastErrorReportTick == long.MinValue || now - _lastErrorReportTick >= ErrorThrottleMs)
+            {
+                _lastErrorReportTick = now;
+                ErrorOccurred?.Invoke(ex.Message);
+            }
+        }
+
+        private static string FormatWin32Error(int errorCode)
+        {
+            if (errorCode == 0)
+                return "";
+
+            return new System.ComponentModel.Win32Exception(errorCode).Message;
         }
 
         private DeviceInfo? GetDevice(IntPtr hDevice)
@@ -893,6 +1034,13 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         [StructLayout(LayoutKind.Sequential)]
+        private struct RAWINPUTDEVICELIST
+        {
+            public IntPtr hDevice;
+            public uint dwType;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
         private unsafe struct HIDP_CAPS
         {
             public ushort Usage;
@@ -1010,7 +1158,10 @@ namespace AmtPtpControlPanel.WinUI3
         [LibraryImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
         private static partial uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
-        [LibraryImport("comctl32.dll")]
+        [LibraryImport("user32.dll")]
+        private static partial uint GetRawInputDeviceList(IntPtr pRawInputDeviceList, ref uint puiNumDevices, uint cbSize);
+
+        [LibraryImport("comctl32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static unsafe partial bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
