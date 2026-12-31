@@ -21,6 +21,9 @@ POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 RELOAD_TARGET := haptic_reload_test
 RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 
+BT_PARITY_TARGET := bt_parity_test
+BT_PARITY_OBJS   := hid_pool_device.o hid_pool_input.o bt_parity_hid.o bt_parity_test.o
+
 TIMER_TARGET := timer_teardown_test
 TIMER_OBJS   := hid_pool_device.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o timer_teardown_test.o
 
@@ -34,6 +37,9 @@ HID_FEATURE_OBJS   := hid_feature_hid.o hid_feature_test.o
 USB_INT_TARGET := usb_input_interrupt_test
 USB_INT_OBJS   := usb_input_interrupt.o usb_input_interrupt_test.o
 USB_INT_SHIMS  := $(wildcard usb_wdf_shims/*.h) $(wildcard usb_wdf_shims/*.tmh)
+
+USB_POWER_TARGET := usb_power_recovery_test
+USB_POWER_INC    := -Imock_win32 -Iwin_shims -I../AmtPtpDeviceUsbUm/include -I../common/include
 
 CONCURRENCY_TARGET := input_concurrency_test
 CONCURRENCY_OBJS   := hid_pool_input.o input_concurrency_test.o
@@ -49,7 +55,7 @@ TSAN_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread
 
 .PHONY: all test test-asan tsan clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(TIMER_TARGET) $(USB_EMERG_TARGET) $(HID_FEATURE_TARGET) $(USB_INT_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(BT_PARITY_TARGET) $(TIMER_TARGET) $(USB_EMERG_TARGET) $(HID_FEATURE_TARGET) $(USB_INT_TARGET) $(USB_POWER_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -105,6 +111,18 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
+bt_parity_hid.o: ../AmtPtpHidFilter/Hid.c ../AmtPtpHidFilter/include/Device.h \
+	../AmtPtpHidFilter/include/HidMiniport.h $(POOL_SHIMS) wdf_shims/Hid.tmh
+	$(CC) $(CFLAGS) $(HID_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Hid.c -o $@
+
+bt_parity_test.o: bt_parity_test.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/Device.h ../AmtPtpHidFilter/include/HidMiniport.h \
+	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -pthread -c bt_parity_test.c -o $@
+
+$(BT_PARITY_TARGET): $(BT_PARITY_OBJS)
+	$(CC) $(CFLAGS) -pthread $(BT_PARITY_OBJS) -o $@
+
 timer_teardown_test.o: timer_teardown_test.c ../AmtPtpHidFilter/include/Device.h \
 	../AmtPtpHidFilter/include/Input.h ../AmtPtpHidFilter/include/ControlDevice.h $(POOL_SHIMS)
 	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -pthread -c timer_teardown_test.c -o $@
@@ -152,6 +170,12 @@ usb_input_interrupt_test.o: usb_input_interrupt_test.c \
 $(USB_INT_TARGET): $(USB_INT_OBJS)
 	$(CC) $(CFLAGS) $(USB_INT_OBJS) -o $@
 
+$(USB_POWER_TARGET): usb_power_recovery_test.c ../AmtPtpDeviceUsbUm/Device.c ../AmtPtpDeviceUsbUm/Hid.c \
+	../AmtPtpDeviceUsbUm/include/Device.h ../AmtPtpDeviceUsbUm/include/Hid.h \
+	../AmtPtpDeviceUsbUm/include/AppleDefinition.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
+	mock_win32/driver.h mock_win32/device.tmh mock_win32/Hid.tmh
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-function -pthread $(USB_POWER_INC) usb_power_recovery_test.c -o $@
+
 input_concurrency_test.o: input_concurrency_test.c ../AmtPtpHidFilter/include/Driver.h \
 	../AmtPtpHidFilter/include/Device.h ../AmtPtpHidFilter/include/Input.h \
 	../common/include/Mt2Decoder.h $(POOL_SHIMS)
@@ -171,14 +195,16 @@ $(TFD_TARGET): test_three_finger_drag.c ../common/ThreeFingerDrag.h
 $(PIPE_TARGET): test_control_panel_pipe.c ../AmtPtpDeviceUsbUm/ControlPanel.c $(PIPE_MOCKS)
 	$(CC) $(CFLAGS) -pthread -Imock_win32 test_control_panel_pipe.c -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(TIMER_TARGET) $(USB_EMERG_TARGET) $(HID_FEATURE_TARGET) $(USB_INT_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(BT_PARITY_TARGET) $(TIMER_TARGET) $(USB_EMERG_TARGET) $(HID_FEATURE_TARGET) $(USB_INT_TARGET) $(USB_POWER_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
+	./$(BT_PARITY_TARGET)
 	./$(TIMER_TARGET)
 	./$(USB_EMERG_TARGET)
 	./$(HID_FEATURE_TARGET)
 	./$(USB_INT_TARGET)
+	./$(USB_POWER_TARGET)
 	./$(CONCURRENCY_TARGET)
 	./$(USB_CONCURRENCY_TARGET)
 	./$(TFD_TARGET)
@@ -194,4 +220,4 @@ tsan:
 	$(MAKE) clean
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(TIMER_OBJS) $(TIMER_TARGET) $(TIMER_TARGET).exe $(USB_EMERG_OBJS) $(USB_EMERG_TARGET) $(USB_EMERG_TARGET).exe $(HID_FEATURE_OBJS) $(HID_FEATURE_TARGET) $(HID_FEATURE_TARGET).exe $(USB_INT_OBJS) $(USB_INT_TARGET) $(USB_INT_TARGET).exe $(CONCURRENCY_OBJS) $(CONCURRENCY_TARGET) $(CONCURRENCY_TARGET).exe $(USB_CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET).exe $(TFD_TARGET) $(TFD_TARGET).exe $(PIPE_TARGET) $(PIPE_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(BT_PARITY_OBJS) $(BT_PARITY_TARGET) $(BT_PARITY_TARGET).exe $(TIMER_OBJS) $(TIMER_TARGET) $(TIMER_TARGET).exe $(USB_EMERG_OBJS) $(USB_EMERG_TARGET) $(USB_EMERG_TARGET).exe $(HID_FEATURE_OBJS) $(HID_FEATURE_TARGET) $(HID_FEATURE_TARGET).exe $(USB_INT_OBJS) $(USB_INT_TARGET) $(USB_INT_TARGET).exe $(USB_POWER_TARGET) $(USB_POWER_TARGET).exe $(CONCURRENCY_OBJS) $(CONCURRENCY_TARGET) $(CONCURRENCY_TARGET).exe $(USB_CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET).exe $(TFD_TARGET) $(TFD_TARGET).exe $(PIPE_TARGET) $(PIPE_TARGET).exe *.obj

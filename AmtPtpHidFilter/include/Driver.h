@@ -52,7 +52,7 @@ typedef struct _DRIVER_CONTEXT {
 	// (e.g. from IOCTL_PTPFILTER_RELOAD_SETTINGS), without forcing recovery
 	// or initialization to block on ReloadLock / slow HID feature writes.
 	volatile LONG SettingsReadSequence;
-	LONG SettingsPublishedSequence; // guarded by HapticLock
+	volatile LONG SettingsPublishedSequence; // written under HapticLock, read atomically by input path
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
 
 typedef struct _PTP_SETTINGS_SNAPSHOT {
@@ -67,6 +67,7 @@ typedef struct _PTP_SETTINGS_SNAPSHOT {
 	ULONG FeedbackRelease;
 	BOOLEAN ThreeFingerDrag;
 	ULONG ThreeFingerDragReleaseDelayMs;
+	LONG SettingsGeneration;
 } PTP_SETTINGS_SNAPSHOT, *PPTP_SETTINGS_SNAPSHOT;
 
 #define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
@@ -117,9 +118,9 @@ PtpFilterPublishSettingsSnapshot(
 		DriverContext->InvertMovement = Snapshot->InvertMovement;
 		DriverContext->ThreeFingerDrag = Snapshot->ThreeFingerDrag;
 		DriverContext->ThreeFingerDragReleaseDelayMs = Snapshot->ThreeFingerDragReleaseDelayMs;
+		InterlockedExchange(&DriverContext->SettingsPublishedSequence, ReadSequence);
 		WdfSpinLockRelease(DriverContext->SettingsLock);
 		PtpFilterPublishHapticSettings(DriverContext, Snapshot->FeedbackClick, Snapshot->FeedbackRelease);
-		DriverContext->SettingsPublishedSequence = ReadSequence;
 		published = TRUE;
 	}
 	WdfWaitLockRelease(DriverContext->HapticLock);
@@ -161,6 +162,7 @@ PtpFilterReadSettingsSnapshot(
 	Snapshot->InvertMovement = DriverContext->InvertMovement;
 	Snapshot->ThreeFingerDrag = DriverContext->ThreeFingerDrag;
 	Snapshot->ThreeFingerDragReleaseDelayMs = DriverContext->ThreeFingerDragReleaseDelayMs;
+	Snapshot->SettingsGeneration = DriverContext->SettingsPublishedSequence;
 	WdfSpinLockRelease(DriverContext->SettingsLock);
 
 	PtpFilterReadHapticSettings(

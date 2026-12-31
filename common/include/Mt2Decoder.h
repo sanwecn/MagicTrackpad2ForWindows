@@ -77,6 +77,14 @@ AmtPtpMt2SetMsb(
 	return v | ((UINT32)1 << 31);
 }
 
+static __inline BOOLEAN
+AmtPtpMt2IsSlotLocked(
+	_In_ const PTP_REPORT_AUX* Slot
+)
+{
+	return (Slot->Id != (UINT32)-1 && (Slot->Id & 0x80000000u) != 0) ? TRUE : FALSE;
+}
+
 // Decodes MT2 TYPE5 contacts into PtpReport, updating the two-slot pointer-lock state.
 // Caller must have initialized PtpReport (zeroed, with ReportID, ScanTime, and IsButtonClicked set).
 // ReleasedSlots (optional) receives any pointer-lock slot IDs released because they were absent
@@ -96,6 +104,8 @@ AmtPtpMt2DecodeContacts(
 {
 	size_t raw_n = RawCount;
 	size_t i;
+	INT maxX = (Bounds->XMax > Bounds->XMin) ? (Bounds->XMax - Bounds->XMin) : 0;
+	INT maxY = (Bounds->YMax > Bounds->YMin) ? (Bounds->YMax - Bounds->YMin) : 0;
 
 	if (ReleasedSlots != NULL) {
 		ReleasedSlots->Count = 0;
@@ -142,16 +152,19 @@ AmtPtpMt2DecodeContacts(
 		x = (SHORT)(f->AbsoluteX << 3) >> 3;
 		y = -(SHORT)(f->AbsoluteY << 3) >> 3;
 
-		x = (x - Bounds->XMin) > 0 ? (x - Bounds->XMin) : 0;
-		y = (y - Bounds->YMin) > 0 ? (y - Bounds->YMin) : 0;
+		x -= Bounds->XMin;
+		if (x < 0) x = 0;
+		else if (x > maxX) x = maxX;
+
+		y -= Bounds->YMin;
+		if (y < 0) y = 0;
+		else if (y > maxY) y = maxY;
 
 		// Optional movement inversion: when the trackpad is used upside-down (USB-C port
 		// facing the opposite way), mirror X and Y so the reported movement follows the finger.
 		if (Settings->InvertMovement) {
-			x = (Bounds->XMax - Bounds->XMin) - x;
-			y = (Bounds->YMax - Bounds->YMin) - y;
-			if (x < 0) x = 0;
-			if (y < 0) y = 0;
+			x = maxX - x;
+			y = maxY - y;
 		}
 
 		PtpReport->Contacts[i].ContactID = f->Id;
@@ -175,21 +188,27 @@ AmtPtpMt2DecodeContacts(
 			(Settings->StopSize == 0xffffffff ? TRUE : f->Size > Settings->StopSize)
 		)
 		{
-			PPTP_REPORT_AUX contact;
+			PPTP_REPORT_AUX contact = NULL;
 
 			if (PrevAux1->Id == f->Id)
 				contact = PrevAux1;
 			else if (PrevAux2->Id == f->Id)
 				contact = PrevAux2;
-			else if (!PrevAux1->TipSwitch)
+			else if (PrevAux1->Id == (UINT32)-1 || (!PrevAux1->TipSwitch && !AmtPtpMt2IsSlotLocked(PrevAux1)))
 				contact = PrevAux1;
-			else
+			else if (PrevAux2->Id == (UINT32)-1 || (!PrevAux2->TipSwitch && !AmtPtpMt2IsSlotLocked(PrevAux2)))
 				contact = PrevAux2;
+			else if (!AmtPtpMt2IsSlotLocked(PrevAux2))
+				contact = PrevAux2;
+			else if (!AmtPtpMt2IsSlotLocked(PrevAux1))
+				contact = PrevAux1;
 
-			contact->X = (USHORT)x;
-			contact->Y = (USHORT)y;
-			contact->Id = f->Id;
-			contact->TipSwitch = PtpReport->Contacts[i].TipSwitch;
+			if (contact != NULL) {
+				contact->X = (USHORT)x;
+				contact->Y = (USHORT)y;
+				contact->Id = f->Id;
+				contact->TipSwitch = PtpReport->Contacts[i].TipSwitch;
+			}
 		}
 		else // lock the pointer:
 		{

@@ -844,16 +844,16 @@ AmtPtpSetFeatures(
 					);
 
 					// Serialize parallel host REPORTID_REPORTMODE requests across snapshot,
-					// cancellation/flush, hardware read/write, and rollback without holding
+					// hardware read/write, cancellation/flush, and rollback without holding
 					// WellspringModeLock (which the emergency-reset worker acquires) across
 					// WdfWorkItemFlush.
 					WdfWaitLockAcquire(deviceContext->ModeTransitionLock, NULL);
 
 					// Gate new interrupt/timer submissions and any in-flight worker's
-					// re-enable write before draining so no new reset can be queued
-					// after WdfWorkItemFlush returns. Snapshot prior retry count so a
-					// failed mode query or write can restore bounded recovery when the
-					// previous Windows PTP session still needs Wellspring re-enabled.
+					// re-enable write before acquiring WellspringModeLock, without stopping
+					// an already-armed retry timer until the hardware mode transition succeeds.
+					// Snapshot prior retry count so a failed mode query or write can restore
+					// bounded recovery if an in-flight worker aborted in the interim.
 					previousCollection = InterlockedExchange(
 						&deviceContext->RequestedCollection,
 						PTP_COLLECTION_MOUSE
@@ -863,7 +863,6 @@ AmtPtpSetFeatures(
 						0,
 						0
 					);
-					AmtPtpCancelEmergResetRecovery(deviceContext, TRUE);
 
 					WdfWaitLockAcquire(deviceContext->WellspringModeLock, NULL);
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
@@ -891,7 +890,6 @@ AmtPtpSetFeatures(
 					}
 
 					if (bWellspringMode || deviceContext->IsWellspringModeOn) {
-
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
 							FALSE
@@ -913,19 +911,19 @@ AmtPtpSetFeatures(
 							);
 							goto exit;
 						}
-
 					}
 
-					AmtPtpResetThreeFingerDrag(deviceContext);
+					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
+					AmtPtpCancelEmergResetRecovery(deviceContext, FALSE);
 					WdfWaitLockRelease(deviceContext->WellspringModeLock);
+					AmtPtpCancelEmergResetRecovery(deviceContext, TRUE);
+					AmtPtpResetThreeFingerDrag(deviceContext);
 					WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 
 					break;
-
 				}
 				case PTP_COLLECTION_WINDOWS:
 				{
-
 					TraceEvents(
 						TRACE_LEVEL_INFORMATION,
 						TRACE_DRIVER,
@@ -953,7 +951,6 @@ AmtPtpSetFeatures(
 					}
 
 					if (!bWellspringMode || !deviceContext->IsWellspringModeOn) {
-						
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
 							TRUE
@@ -970,7 +967,6 @@ AmtPtpSetFeatures(
 							);
 							goto exit;
 						}
-
 					}
 
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
@@ -979,7 +975,6 @@ AmtPtpSetFeatures(
 					WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 
 					break;
-
 				}
 			}
 

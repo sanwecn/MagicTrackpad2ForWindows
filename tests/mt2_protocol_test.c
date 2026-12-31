@@ -932,6 +932,214 @@ static VOID TestTransportSpecificsAndSettingsMatrix(void)
 	}
 }
 
+// ============================================================================
+// Test 8: Upper X/Y coordinate clamping (non-inverted, inverted, invalid bounds)
+// ============================================================================
+
+static VOID TestUpperCoordinateClamping(void)
+{
+	const USHORT maxX = (USHORT)(MT2_BOUNDS.XMax - MT2_BOUNDS.XMin); // 7612
+	const USHORT maxY = (USHORT)(MT2_BOUNDS.YMax - MT2_BOUNDS.YMin); // 5065
+
+	// 8a. Non-inverted upper and lower out-of-range coordinates (BUG-2)
+	{
+		TRANSPORT_STATE uS, bS;
+		TransportStateInit(&uS);
+		TransportStateInit(&bS);
+		uS.Settings.InvertMovement = bS.Settings.InvertMovement = FALSE;
+
+		TRACKPAD_FINGER_TYPE5 fingers[3] = {
+			// Max positive 13-bit X (+4095 -> 7773 before clamp) and min negative 13-bit Y (-4096 -> negated +4096 -> 6575 before clamp)
+			MakeFinger(4095, -4096, 1, 4, 2, 80, 20, 30, 15, 4),
+			// Moderately above max (+4050 -> 7728, -2800 -> +2800 -> 5279)
+			MakeFinger(4050, -2800, 2, 4, 2, 80, 20, 30, 15, 4),
+			// Below min (-4096, +4095) -> clamped to (0, 0)
+			MakeFinger(-4096, 4095, 3, 4, 2, 80, 20, 30, 15, 4),
+		};
+
+		UCHAR usbPkt[sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+		UCHAR btPkt[sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+		size_t usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 0x100, 0, fingers, 3);
+		size_t btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 0x100, 0, fingers, 3);
+
+		PTP_REPORT_MT2 usbRep, btRep;
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "UpperClamp BT parse");
+		CHECK(memcmp(&usbRep, &btRep, sizeof(PTP_REPORT_MT2)) == 0, "UpperClamp USB vs BT parity");
+
+		CHECK_EQ_U32(usbRep.Contacts[0].X, maxX, "Non-inverted +4095 X clamped to 7612");
+		CHECK_EQ_U32(usbRep.Contacts[0].Y, maxY, "Non-inverted -4096 Y clamped to 5065");
+		CHECK_EQ_U32(usbRep.Contacts[1].X, maxX, "Non-inverted +4050 X clamped to 7612");
+		CHECK_EQ_U32(usbRep.Contacts[1].Y, maxY, "Non-inverted -2800 Y clamped to 5065");
+		CHECK_EQ_U32(usbRep.Contacts[2].X, 0,    "Non-inverted -4096 X clamped to 0");
+		CHECK_EQ_U32(usbRep.Contacts[2].Y, 0,    "Non-inverted +4095 Y clamped to 0");
+	}
+
+	// 8b. Inverted extreme coordinates stay within [0, maxX] and [0, maxY]
+	{
+		TRANSPORT_STATE uS;
+		TransportStateInit(&uS);
+		uS.Settings.InvertMovement = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 fingers[2] = {
+			MakeFinger(4095, -4096, 1, 4, 2, 80, 20, 30, 15, 4), // pre-invert (7612, 5065) -> (0, 0)
+			MakeFinger(-4096, 4095, 2, 4, 2, 80, 20, 30, 15, 4), // pre-invert (0, 0) -> (7612, 5065)
+		};
+		UCHAR usbPkt[sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5) + 2 * sizeof(TRACKPAD_FINGER_TYPE5)];
+		size_t usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 0x101, 0, fingers, 2);
+		PTP_REPORT_MT2 rep;
+		RunUsbTransport(usbPkt, usbLen, &uS, &rep, NULL, FALSE);
+
+		CHECK_EQ_U32(rep.Contacts[0].X, 0,    "Inverted +4095 X -> 0");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 0,    "Inverted -4096 Y -> 0");
+		CHECK_EQ_U32(rep.Contacts[1].X, maxX, "Inverted -4096 X -> 7612");
+		CHECK_EQ_U32(rep.Contacts[1].Y, maxY, "Inverted +4095 Y -> 5065");
+	}
+
+	// 8c. Reversed/degenerate bounds (XMax < XMin, YMax < YMin) never produce negative/wrapped values
+	{
+		AMT_MT2_AXIS_BOUNDS badBounds = { 100, -100, 50, -50 };
+		AMT_MT2_DECODER_SETTINGS cfg;
+		memset(&cfg, 0, sizeof(cfg));
+		cfg.StopPressure = 0xffffffffu;
+		cfg.StopSize = 0xffffffffu;
+		cfg.IgnoreNearFingers = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 f[1] = { MakeFinger(500, -500, 1, 4, 2, 80, 20, 30, 15, 4) };
+		PTP_REPORT_AUX aux1 = { 0, 0, (UINT32)-1, 0 };
+		PTP_REPORT_AUX aux2 = { 0, 0, (UINT32)-1, 0 };
+		PTP_REPORT_MT2 rep;
+
+		memset(&rep, 0, sizeof(rep));
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds normal X clamped to 0");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds normal Y clamped to 0");
+
+		cfg.InvertMovement = TRUE;
+		memset(&rep, 0, sizeof(rep));
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds inverted X clamped to 0");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds inverted Y clamped to 0");
+	}
+}
+
+// ============================================================================
+// Test 9: Protect active pointer-locked slots from 3rd-finger eviction (BUG-3a)
+// ============================================================================
+
+static VOID TestPointerLockProtectionOnThirdFinger(void)
+{
+	// 9a. PrevAux1 unlocked, PrevAux2 locked -> 3rd unlocked finger must NOT evict PrevAux2
+	{
+		TRANSPORT_STATE s;
+		TransportStateInit(&s);
+		s.Settings.StopPressure = 30;
+
+		PTP_REPORT_MT2 rep;
+		UCHAR pkt[sizeof(TRACKPAD_REPORT_TYPE5) + 4 * sizeof(TRACKPAD_FINGER_TYPE5)];
+
+		// Frame 1: id=1 at (1000, 1000) -> PrevAux1; id=2 at (5000, 3000) -> PrevAux2
+		TRACKPAD_FINGER_TYPE5 f1[2] = {
+			MakeFinger(-2678, 1479, 1, 4, 2, 80, 20, 30, 15, 4), // (1000, 1000)
+			MakeFinger(1322,  -521, 2, 4, 2, 80, 20, 30, 15, 4), // (5000, 3000)
+		};
+		size_t len = BuildBtPacket(pkt, sizeof(pkt), 10, 0, f1, 2);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9a frame1");
+		CHECK_EQ_U32(s.PrevAux1.Id, 1u, "9a PrevAux1 tracks id=1");
+		CHECK_EQ_U32(s.PrevAux2.Id, 2u, "9a PrevAux2 tracks id=2");
+
+		// Frame 2: id=1 stays unlocked; id=2 drops pressure <= 30 while moving -> locks in PrevAux2 at (5000, 3000)
+		TRACKPAD_FINGER_TYPE5 f2[2] = {
+			MakeFinger(-2578, 1379, 1, 4, 2, 80, 20, 30, 15, 4), // (1100, 1100) unlocked
+			MakeFinger(1622,  -621, 2, 4, 2, 10, 20, 30, 15, 4), // (5300, 3100) -> locked at (5000, 3000)
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 20, 0, f2, 2);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9a frame2");
+		CHECK_EQ_U32(rep.Contacts[1].X, 5000, "9a id=2 locked X");
+		CHECK_EQ_U32(rep.Contacts[1].Y, 3000, "9a id=2 locked Y");
+		CHECK_EQ_U32(s.PrevAux2.Id, 2u | (1u << 31), "9a PrevAux2 locked id=2");
+
+		// Frame 3: 3rd unlocked finger id=3 arrives while id=2 is still locked (moving to X=5600)
+		TRACKPAD_FINGER_TYPE5 f3[3] = {
+			MakeFinger(-2478, 1279, 1, 4, 2, 80, 20, 30, 15, 4), // (1200, 1200) unlocked
+			MakeFinger(1922,  -721, 2, 4, 2, 10, 20, 30, 15, 4), // (5600, 3200) must stay locked at (5000, 3000)
+			MakeFinger(-178,  479,  3, 4, 2, 80, 20, 30, 15, 4), // (3500, 2000) 3rd finger
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 30, 0, f3, 3);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9a frame3");
+		CHECK_EQ_U32(rep.Contacts[1].X, 5000, "9a frame3 id=2 stays locked at 5000");
+		CHECK_EQ_U32(rep.Contacts[1].Y, 3000, "9a frame3 id=2 stays locked at 3000");
+		CHECK_EQ_U32(rep.Contacts[2].X, 3500, "9a frame3 id=3 reports fresh X");
+		CHECK_EQ_U32(s.PrevAux2.Id, 2u | (1u << 31), "9a PrevAux2 still holds locked id=2");
+		CHECK_EQ_U32(s.PrevAux1.Id, 3u, "9a unlocked PrevAux1 reused for id=3");
+
+		// Frame 4: Follow-up frame confirms id=2 did NOT lose its lock and jump to X=5600
+		TRACKPAD_FINGER_TYPE5 f4[3] = {
+			MakeFinger(-2478, 1279, 1, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(1922,  -721, 2, 4, 2, 10, 20, 30, 15, 4), // would jump to 5600 if evicted!
+			MakeFinger(-78,   379,  3, 4, 2, 80, 20, 30, 15, 4),
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 40, 0, f4, 3);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9a frame4");
+		CHECK_EQ_U32(rep.Contacts[1].X, 5000, "9a frame4 id=2 still locked at 5000 (no jump to 5600)");
+		CHECK_EQ_U32(rep.Contacts[1].Y, 3000, "9a frame4 id=2 still locked at 3000");
+
+		// Frame 5: Lifting id=2 (TipSwitch=0) releases PrevAux2 cleanly
+		TRACKPAD_FINGER_TYPE5 f5[2] = {
+			MakeFinger(1922, -721, 2, 2, 2, 10, 20, 30, 15, 4), // TipSwitch=0
+			MakeFinger(-78,  379,  3, 4, 2, 80, 20, 30, 15, 4),
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 50, 0, f5, 2);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9a frame5");
+		CHECK_EQ_U32(s.PrevAux2.Id, (UINT32)-1, "9a id=2 released on lift-off");
+	}
+
+	// 9b. Both PrevAux1 and PrevAux2 actively locked -> 3rd unlocked finger skips aux storage
+	{
+		TRANSPORT_STATE s;
+		TransportStateInit(&s);
+		s.Settings.StopPressure = 30;
+
+		PTP_REPORT_MT2 rep;
+		UCHAR pkt[sizeof(TRACKPAD_REPORT_TYPE5) + 4 * sizeof(TRACKPAD_FINGER_TYPE5)];
+
+		// Frame 1: establish id=1 at (1000, 1000) and id=2 at (5000, 3000)
+		TRACKPAD_FINGER_TYPE5 f1[2] = {
+			MakeFinger(-2678, 1479, 1, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(1322,  -521, 2, 4, 2, 80, 20, 30, 15, 4),
+		};
+		size_t len = BuildBtPacket(pkt, sizeof(pkt), 100, 0, f1, 2);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9b frame1");
+
+		// Frame 2: lock both id=1 and id=2
+		TRACKPAD_FINGER_TYPE5 f2[2] = {
+			MakeFinger(-2000, 1000, 1, 4, 2, 10, 20, 30, 15, 4),
+			MakeFinger(1922,  -721, 2, 4, 2, 10, 20, 30, 15, 4),
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 110, 0, f2, 2);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9b frame2");
+		CHECK_EQ_U32(s.PrevAux1.Id, 1u | (1u << 31), "9b PrevAux1 locked id=1");
+		CHECK_EQ_U32(s.PrevAux2.Id, 2u | (1u << 31), "9b PrevAux2 locked id=2");
+
+		// Frame 3: 3rd unlocked finger id=3 arrives while both aux slots are locked
+		TRACKPAD_FINGER_TYPE5 f3[3] = {
+			MakeFinger(-1500, 800,  1, 4, 2, 10, 20, 30, 15, 4),
+			MakeFinger(1922,  -721, 2, 4, 2, 10, 20, 30, 15, 4),
+			MakeFinger(-178,  279,  3, 4, 2, 90, 25, 30, 15, 4), // (3500, 2200)
+		};
+		len = BuildBtPacket(pkt, sizeof(pkt), 120, 0, f3, 3);
+		CHECK(RunBtTransport(pkt, len, &s, &rep, NULL, FALSE), "3rdFinger 9b frame3");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1000, "9b id=1 stays locked at 1000");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "9b id=1 stays locked at 1000");
+		CHECK_EQ_U32(rep.Contacts[1].X, 5000, "9b id=2 stays locked at 5000");
+		CHECK_EQ_U32(rep.Contacts[1].Y, 3000, "9b id=2 stays locked at 3000");
+		CHECK_EQ_U32(rep.Contacts[2].X, 3500, "9b id=3 reports own X");
+		CHECK_EQ_U32(rep.Contacts[2].Y, 2200, "9b id=3 reports own Y");
+		CHECK_EQ_U32(s.PrevAux1.Id, 1u | (1u << 31), "9b PrevAux1 not evicted");
+		CHECK_EQ_U32(s.PrevAux2.Id, 2u | (1u << 31), "9b PrevAux2 not evicted");
+	}
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -941,6 +1149,8 @@ int main(void)
 	TestMissingSlotsAndIdReuse();
 	TestMoreThanFiveRawFingers();
 	TestTransportSpecificsAndSettingsMatrix();
+	TestUpperCoordinateClamping();
+	TestPointerLockProtectionOnThirdFinger();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

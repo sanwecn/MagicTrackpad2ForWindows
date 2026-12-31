@@ -40,6 +40,16 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IsWellspringModeOn;
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
+	volatile LONG               RequestedCollection;
+	// Serializes host REPORTID_REPORTMODE transitions (snapshot, recovery cancel/flush,
+	// hardware read/write, and rollback). Never acquired by the emergency-reset worker,
+	// retry timer, or interrupt callback so WdfWorkItemFlush can run safely while held.
+	// Lock order: ModeTransitionLock -> WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	WDFWAITLOCK                 ModeTransitionLock;
+	// Serializes Wellspring mode queries/writes, RequestedCollection transitions,
+	// and emergency-reset generation/retry-state updates across HID feature requests,
+	// D0Entry/D0Exit, and emergency-reset recovery.
+	WDFWAITLOCK                 WellspringModeLock;
 
 	LARGE_INTEGER				PerfCounter;
 
@@ -53,15 +63,6 @@ typedef struct _DEVICE_CONTEXT
 	BOOLEAN                     SettingsInitialized;
 	// Serializes USB haptic reads/writes (0x0322 + 0x0323). Lock order: HapticFeedbackLock -> SettingsLock.
 	WDFWAITLOCK                 HapticFeedbackLock;
-	// Serializes host REPORTID_REPORTMODE transitions (snapshot, recovery cancel/flush,
-	// hardware read/write, and rollback). Never acquired by the emergency-reset worker,
-	// retry timer, or interrupt callback so WdfWorkItemFlush can run safely while held.
-	// Lock order: ModeTransitionLock -> WellspringModeLock -> HapticFeedbackLock -> SettingsLock,
-	// and ModeTransitionLock -> WellspringModeLock -> ThreeFingerDragLock.
-	WDFWAITLOCK                 ModeTransitionLock;
-	// Serializes Wellspring mode switches with emergency-reset recovery.
-	WDFWAITLOCK                 WellspringModeLock;
-	volatile LONG               RequestedCollection;
 
 	// Three-finger drag state machine
 	TFD_STATE                   ThreeFingerDragState;
@@ -77,6 +78,9 @@ typedef struct _DEVICE_CONTEXT
 	volatile LONG               IsDeviceActive;
 	volatile LONG               EmergResetRecoveryPending;
 	volatile LONG               EmergResetRetryCount;
+	volatile LONG               EmergResetGeneration;
+	volatile LONG               EmergResetQueuedGeneration;
+	volatile LONG               EmergResetQueuedFromRetry;
 
 	//
 	// Control panel and read-only battery named-pipe servers

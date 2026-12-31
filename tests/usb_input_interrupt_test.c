@@ -154,6 +154,13 @@ LONG InterlockedCompareExchange(volatile LONG* Destination, LONG Exchange, LONG 
 	return prev;
 }
 
+LONG InterlockedExchange(volatile LONG* Target, LONG Value)
+{
+	LONG prev = *Target;
+	*Target = Value;
+	return prev;
+}
+
 VOID WdfWorkItemEnqueue(WDFWORKITEM WorkItem)
 {
 	UNREFERENCED_PARAMETER(WorkItem);
