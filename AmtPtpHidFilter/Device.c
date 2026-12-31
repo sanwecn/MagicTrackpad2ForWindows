@@ -18,6 +18,7 @@ PtpFilterStartTransportRecovery(
         DeviceContext->ActiveEpochTransportReads = 0;
     }
     PtpFilterAdvanceHapticGeneration(DeviceContext);
+    InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
@@ -43,6 +44,7 @@ PtpFilterStopTransportRecovery(
         DeviceContext->ActiveEpochTransportReads = 0;
     }
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
@@ -254,6 +256,7 @@ PtpFilterCreateDevice(
     deviceContext->VersionNumber = 0;
     InterlockedExchange(&deviceContext->PowerEpoch, 0);
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
     deviceContext->ActiveEpochTransportReads = 0;
     deviceContext->HapticGeneration = 1;
     deviceContext->AppliedFeedbackClickGeneration = 0;
@@ -318,6 +321,7 @@ PtpFilterPrepareHardware(
         deviceContext->ActiveEpochTransportReads = 0;
     }
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
     deviceContext->RecoveryDragResetGeneration = deviceContext->TransportFailureGeneration;
     PtpFilterAdvanceHapticGeneration(deviceContext);
     WdfSpinLockRelease(deviceContext->RecoveryLock);
@@ -1280,6 +1284,7 @@ PtpFilterRecoveryTimerCallback(
                 deviceContext->RecoveryDragResetGeneration = failedGeneration;
                 InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
                 PtpFilterAdvanceHapticGeneration(deviceContext);
+                InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
                 InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
                 shouldReplenish = TRUE;
             }
@@ -1292,6 +1297,7 @@ PtpFilterRecoveryTimerCallback(
         else {
             InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
             PtpFilterAdvanceHapticGeneration(deviceContext);
+            InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
             InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
             shouldReplenish = TRUE;
         }

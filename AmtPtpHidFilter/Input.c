@@ -62,21 +62,46 @@ PtpFilterScheduleTransportRecovery(
 }
 
 static VOID
-PtpFilterEnqueueRecoveryWorkItemForEpoch(
+PtpFilterHandleSpuriousTransportRead(
 	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ LONG ExpectedEpoch
+	_In_ LONG ExpectedEpoch,
+	_In_ LONG ExpectedGeneration
 )
 {
+	LONG consecutive = 0;
+	BOOLEAN backedOff = FALSE;
+
 	if ((ExpectedEpoch & 1) == 0) {
 		return;
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
 	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch &&
+		InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0) == ExpectedGeneration &&
 		InterlockedCompareExchange(&DeviceContext->DeviceConfigured, 0, 0) != FALSE) {
-		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+		consecutive = InterlockedIncrement(&DeviceContext->ConsecutiveEmptyReads);
+		if (consecutive < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD) {
+			WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+		}
+		else {
+			InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+			InterlockedIncrement(&DeviceContext->TransportFailureGeneration);
+			DeviceContext->ActiveEpochTransportReads = 0;
+			PtpFilterAdvanceHapticGeneration(DeviceContext);
+			WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+			backedOff = TRUE;
+		}
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+
+	if (backedOff) {
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
+			"%!FUNC! %ld consecutive empty or unhandled transport reads; backing off to recovery timer",
+			consecutive);
+		// Release any active three-finger drag outside RecoveryLock when entering backoff
+		// so the synthetic left button never sticks down while transport reads are paused.
+		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
+	}
 }
 
 VOID
@@ -571,6 +596,8 @@ PtpFilterInputParseMT2Report(
 		return;
 	}
 
+	InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
+
 	// Deliver any pending synthetic button-up before processing new contacts.
 	// If a release is still pending (queue empty) or currently being completed
 	// by another thread, do not allow this new report to overtake it.
@@ -812,6 +839,7 @@ PtpFilterInputParseReport(
 		}
 		else
 		{
+			InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 				"%!FUNC! Mouse Packet - Setting Wellspring mode");
 			PtpFilterResetThreeFingerDrag(DeviceContext->Device);
@@ -830,7 +858,7 @@ PtpFilterInputParseReport(
 	default:
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
 			"%!FUNC! Unhandled packet (Report ID: 0x%x)", reportId);
-		PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, PowerEpoch);
+		PtpFilterHandleSpuriousTransportRead(DeviceContext, PowerEpoch, TransportFailureGeneration);
 		break;
 	}
 }
@@ -921,9 +949,10 @@ PtpFilterInputRequestCompletionCallback(
 		goto cleanup;
 	}
 
-	// Pre-flight check 1: if size is 0, this is not something we need. Ignore the read, and issue next request.
+	// Pre-flight check 1: if size is 0, this is not something we need. Ignore the read, and issue next request
+	// until consecutive empty completions exceed the threshold and back off to timer-based recovery.
 	if (responseLength <= 0) {
-		PtpFilterEnqueueRecoveryWorkItemForEpoch(deviceContext, requestEpoch);
+		PtpFilterHandleSpuriousTransportRead(deviceContext, requestEpoch, requestGeneration);
 		goto cleanup;
 	}
 
