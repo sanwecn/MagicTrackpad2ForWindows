@@ -1,0 +1,2 @@
+// Empty WPP trace header shim for user-mode Windows pipe contract testing.
+#pragma once
