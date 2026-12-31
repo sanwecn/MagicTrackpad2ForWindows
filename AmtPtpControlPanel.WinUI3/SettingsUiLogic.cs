@@ -24,12 +24,20 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public const int MinThreshold = 0;
         public const int MaxThreshold = 255;
+        public const int MinThreeFingerDragDelayMs = 0;
+        public const int MaxThreeFingerDragDelayMs = 5000;
 
         public static int ClampThreshold(int value) =>
             Math.Clamp(value, MinThreshold, MaxThreshold);
 
         public static bool IsValidThreshold(int value) =>
             value >= MinThreshold && value <= MaxThreshold;
+
+        public static int ClampThreeFingerDragDelay(int value) =>
+            Math.Clamp(value, MinThreeFingerDragDelayMs, MaxThreeFingerDragDelayMs);
+
+        public static bool IsValidThreeFingerDragDelay(int value) =>
+            value >= MinThreeFingerDragDelayMs && value <= MaxThreeFingerDragDelayMs;
 
         public static bool ShouldShowReconnectNotice(int previousAllowNonAdminAccess, int currentAllowNonAdminAccess) =>
             previousAllowNonAdminAccess != currentAllowNonAdminAccess;
@@ -102,9 +110,26 @@ namespace AmtPtpControlPanel.WinUI3
             bool ignoreButtonFinger,
             bool invertMovement,
             bool allowNonAdminAccess,
+            Func<string, string, string> t) =>
+            FormatAdvancedOptionsSummary(
+                ignoreNearFingers,
+                palmRejection,
+                ignoreButtonFinger,
+                invertMovement,
+                threeFingerDrag: false,
+                allowNonAdminAccess,
+                t);
+
+        public static string FormatAdvancedOptionsSummary(
+            bool ignoreNearFingers,
+            bool palmRejection,
+            bool ignoreButtonFinger,
+            bool invertMovement,
+            bool threeFingerDrag,
+            bool allowNonAdminAccess,
             Func<string, string, string> t)
         {
-            List<string> parts = new List<string>(5);
+            List<string> parts = new List<string>(6);
 
             if (ignoreNearFingers)
                 parts.Add(t("Summary.IgnoreHovering", "Ignore hovering fingers"));
@@ -118,6 +143,9 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (invertMovement)
                 parts.Add(t("Summary.Inverted", "Inverted"));
+
+            if (threeFingerDrag)
+                parts.Add(t("Summary.ThreeFingerDragOn", "Three-finger drag on"));
 
             if (allowNonAdminAccess)
                 parts.Add(t("Summary.NonAdminOn", "Non-admin access on"));

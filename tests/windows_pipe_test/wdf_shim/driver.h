@@ -130,6 +130,8 @@ typedef struct _PTP_SETTINGS {
     BOOL      InvertMovement;
     ULONG     FeedbackClick;
     ULONG     FeedbackRelease;
+    BOOL      ThreeFingerDrag;
+    ULONG     ThreeFingerDragReleaseDelayMs;
     ULONGLONG Generation;
 } PTP_SETTINGS, *PPTP_SETTINGS;
 
@@ -138,6 +140,8 @@ typedef struct _DEVICE_CONTEXT {
     PTP_SETTINGS  Settings;
     HANDLE        ControlPanelPipeThread;
     HANDLE        ControlPanelPipeHandle;
+    HANDLE        BatteryPipeThread;
+    HANDLE        BatteryPipeHandle;
     HANDLE        ControlPanelStopEvent;
     volatile LONG ControlPanelPipeRunning;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
@@ -158,6 +162,7 @@ NTSTATUS AmtPtpLoadSettings(_Inout_ PDEVICE_CONTEXT DeviceContext, _In_ BOOLEAN 
 VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS Settings);
 NTSTATUS AmtPtpSetHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG FeedbackClick, _In_ ULONG FeedbackRelease);
 NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback);
+VOID AmtPtpResetThreeFingerDrag(_In_ PDEVICE_CONTEXT DeviceContext);
 
 NTSTATUS AmtPtpReadBatteryLevel(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ UCHAR* BatteryLevel);
 NTSTATUS AmtPtpControlPanelPipeStart(_In_ PDEVICE_CONTEXT DeviceContext);

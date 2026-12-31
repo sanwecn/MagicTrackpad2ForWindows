@@ -54,6 +54,9 @@ static class HapticPreviewTests
         VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave().GetAwaiter().GetResult();
         Pass("HapticPreview.MissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave", ref passed);
 
+        VerifyEndpointTargetsForBatteryReloadAndActuate().GetAwaiter().GetResult();
+        Pass("HapticPreview.EndpointTargetsForBatteryReloadAndActuate", ref passed);
+
         VerifyProtocolPayloadsAndErrorClassification();
         Pass("HapticPreview.ProtocolPayloadsAndErrorClassification", ref passed);
 
@@ -377,6 +380,8 @@ static class HapticPreviewTests
         sw.Stop();
 
         Assert(!result.Success && result.TimedOut, "Timed-out stalled IOCTL should report TimedOut");
+        AssertEqual(fakeApi.OpenedPaths.Count, 1, "ActuateAsync should open exactly one Bluetooth device");
+        AssertEqual(fakeApi.OpenedPaths[0], DeviceIpcOptions.DefaultBluetoothDevicePath, "ActuateAsync must target the control device, never the battery device");
         AssertEqual(DeviceIpcClient.ClassifyBluetoothActuationResult(result), HapticActuationStatus.Failed, "Timed-out actuation maps to Failed");
         Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Caller wait must be bounded, took {sw.ElapsedMilliseconds} ms");
         AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be requested on timeout");
@@ -684,6 +689,247 @@ static class HapticPreviewTests
         AssertEqual(missingUsb.ReloadCalls, 0, "Preview must never reload USB settings");
     }
 
+    /// <summary>
+    /// Verifies that each IPC operation targets the expected endpoint on both Bluetooth and USB:
+    /// - GetBatteryAsync prefers the read-only battery endpoint and falls back to the control endpoint on older drivers.
+    /// - ReloadSettingsAsync and ActuateAsync always target the control endpoints and never touch the battery endpoints,
+    ///   even when the control endpoint is absent.
+    /// </summary>
+    private static async Task VerifyEndpointTargetsForBatteryReloadAndActuate()
+    {
+        const uint GenericRead = 0x80000000u;
+        const uint GenericReadWrite = 0x80000000u | 0x40000000u;
+
+        DeviceIpcOptions options = new()
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(200),
+            ReadTimeout = TimeSpan.FromMilliseconds(200),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(200)
+        };
+
+        // 1. Bluetooth GetBatteryAsync: prefers read-only battery device with GENERIC_READ.
+        EndpointTrackingNativeApi btBatteryPrimaryApi = new(bytesReturned: 4u, outputValue: 78u);
+        BluetoothDeviceClient btBatteryPrimary = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btBatteryPrimaryApi));
+        IoctlResult btBatteryPrimaryRes = await btBatteryPrimary.GetBatteryAsync();
+        Assert(btBatteryPrimaryRes.Success && btBatteryPrimaryRes.Value == 78u, "BT primary battery should succeed with 78");
+        AssertEqual(btBatteryPrimaryApi.OpenCalls.Count, 1, "BT primary battery open count");
+        AssertEqual(btBatteryPrimaryApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT primary battery path");
+        AssertEqual(btBatteryPrimaryApi.OpenCalls[0].DesiredAccess, GenericRead, "BT primary battery access");
+
+        // 2. Bluetooth GetBatteryAsync old-driver fallback: battery device absent -> control device with GENERIC_READ | GENERIC_WRITE.
+        EndpointTrackingNativeApi btBatteryFallbackApi = new(
+            bytesReturned: 4u,
+            outputValue: 64u,
+            openErrorResolver: path =>
+                string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                    ? IoctlResult.ErrorFileNotFound
+                    : 0);
+        BluetoothDeviceClient btBatteryFallback = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btBatteryFallbackApi));
+        IoctlResult btBatteryFallbackRes = await btBatteryFallback.GetBatteryAsync();
+        Assert(btBatteryFallbackRes.Success && btBatteryFallbackRes.Value == 64u, "BT fallback battery should succeed with 64");
+        AssertEqual(btBatteryFallbackApi.OpenCalls.Count, 2, "BT fallback battery open count");
+        AssertEqual(btBatteryFallbackApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT fallback first attempt path");
+        AssertEqual(btBatteryFallbackApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT fallback second attempt path");
+        AssertEqual(btBatteryFallbackApi.OpenCalls[1].DesiredAccess, GenericReadWrite, "BT fallback control device access");
+
+        // 3. Bluetooth ReloadSettingsAsync and ActuateAsync: control device only (present and absent).
+        EndpointTrackingNativeApi btControlApi = new(bytesReturned: 0u, outputValue: 0u);
+        BluetoothDeviceClient btControl = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btControlApi));
+        Assert((await btControl.ReloadSettingsAsync()).Success, "BT ReloadSettingsAsync should succeed");
+        Assert((await btControl.ActuateAsync(0x060617u)).Success, "BT ActuateAsync should succeed");
+        AssertEqual(btControlApi.OpenCalls.Count, 2, "BT control operations open count");
+        AssertEqual(btControlApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT reload target path");
+        AssertEqual(btControlApi.OpenCalls[0].DesiredAccess, GenericReadWrite, "BT reload desired access");
+        AssertEqual(btControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT actuate target path");
+        AssertEqual(btControlApi.OpenCalls[1].DesiredAccess, GenericReadWrite, "BT actuate desired access");
+        AssertEqual(btControlApi.IoctlCodes[0], BluetoothDeviceClient.IOCTL_RELOAD_SETTINGS, "BT reload IOCTL");
+        AssertEqual(btControlApi.IoctlCodes[1], BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, "BT actuate IOCTL");
+
+        EndpointTrackingNativeApi btAbsentControlApi = new(
+            bytesReturned: 0u,
+            outputValue: 0u,
+            openErrorResolver: path =>
+                string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                    ? IoctlResult.ErrorFileNotFound
+                    : 0);
+        BluetoothDeviceClient btAbsentControl = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btAbsentControlApi));
+        Assert((await btAbsentControl.ReloadSettingsAsync()).IsDisconnected, "BT reload with absent control device should be Disconnected");
+        Assert((await btAbsentControl.ActuateAsync(0x060617u)).IsDisconnected, "BT actuate with absent control device should be Disconnected");
+        AssertEqual(btAbsentControlApi.OpenCalls.Count, 2, "Absent BT control operations must never fall back to battery device");
+        AssertEqual(btAbsentControlApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "Absent BT reload path");
+        AssertEqual(btAbsentControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "Absent BT actuate path");
+
+        // 4. USB GetBatteryAsync: prefers read-only battery pipe, falls back to control pipe on older drivers.
+        List<string> usbPrimaryPipes = new();
+        UsbPipeClient usbBatteryPrimary = new(options, new RecordingUsbPipeConnector(pipeName =>
+        {
+            usbPrimaryPipes.Add(pipeName);
+            return Task.FromResult<Stream>(new StaticResponsePipeStream(new byte[] { UsbPipeClient.StatusOk, 81 }));
+        }));
+        UsbPipeResult usbPrimaryRes = await usbBatteryPrimary.GetBatteryAsync();
+        Assert(usbPrimaryRes.Success && usbPrimaryRes.Payload == 81u, "USB primary battery should succeed with 81");
+        AssertEqual(usbPrimaryPipes.Count, 1, "USB primary battery connect count");
+        AssertEqual(usbPrimaryPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB primary battery pipe");
+
+        List<string> usbFallbackPipes = new();
+        UsbPipeClient usbBatteryFallback = new(options, new RecordingUsbPipeConnector(pipeName =>
+        {
+            usbFallbackPipes.Add(pipeName);
+            if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                return Task.FromException<Stream>(new FileNotFoundException("Battery pipe absent"));
+            return Task.FromResult<Stream>(new StaticResponsePipeStream(new byte[] { UsbPipeClient.StatusOk, 59 }));
+        }));
+        UsbPipeResult usbFallbackRes = await usbBatteryFallback.GetBatteryAsync();
+        Assert(usbFallbackRes.Success && usbFallbackRes.Payload == 59u, "USB fallback battery should succeed with 59");
+        AssertEqual(usbFallbackPipes.Count, 2, "USB fallback battery connect count");
+        AssertEqual(usbFallbackPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB fallback first pipe");
+        AssertEqual(usbFallbackPipes[1], DeviceIpcOptions.DefaultPipeName, "USB fallback second pipe");
+
+        // 5. USB ReloadSettingsAsync and ActuateAsync: control pipe only (present and absent).
+        List<string> usbControlPipes = new();
+        UsbPipeClient usbControl = new(options, new RecordingUsbPipeConnector(pipeName =>
+        {
+            usbControlPipes.Add(pipeName);
+            return Task.FromResult<Stream>(new StaticResponsePipeStream(new byte[] { UsbPipeClient.StatusOk, 0 }));
+        }));
+        Assert((await usbControl.ReloadSettingsAsync()).Success, "USB ReloadSettingsAsync should succeed");
+        Assert((await usbControl.ActuateAsync(0x08081Eu)).Success, "USB ActuateAsync should succeed");
+        AssertEqual(usbControlPipes.Count, 2, "USB control operations connect count");
+        AssertEqual(usbControlPipes[0], DeviceIpcOptions.DefaultPipeName, "USB reload pipe");
+        AssertEqual(usbControlPipes[1], DeviceIpcOptions.DefaultPipeName, "USB actuate pipe");
+
+        List<string> usbAbsentControlPipes = new();
+        UsbPipeClient usbAbsentControl = new(options, new RecordingUsbPipeConnector(pipeName =>
+        {
+            usbAbsentControlPipes.Add(pipeName);
+            if (string.Equals(pipeName, DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase))
+                return Task.FromException<Stream>(new FileNotFoundException("Control pipe absent"));
+            return Task.FromResult<Stream>(new StaticResponsePipeStream(new byte[] { UsbPipeClient.StatusOk, 0 }));
+        }));
+        Assert((await usbAbsentControl.ReloadSettingsAsync()).IsDisconnected, "USB reload with absent control pipe should be Disconnected");
+        Assert((await usbAbsentControl.ActuateAsync(0x08081Eu)).IsDisconnected, "USB actuate with absent control pipe should be Disconnected");
+        AssertEqual(usbAbsentControlPipes.Count, 2, "Absent USB control operations must never fall back to battery pipe");
+        AssertEqual(usbAbsentControlPipes[0], DeviceIpcOptions.DefaultPipeName, "Absent USB reload pipe");
+        AssertEqual(usbAbsentControlPipes[1], DeviceIpcOptions.DefaultPipeName, "Absent USB actuate pipe");
+    }
+
+    private sealed class RecordingUsbPipeConnector : IUsbPipeConnector
+    {
+        private readonly Func<string, Task<Stream>> _connect;
+
+        public RecordingUsbPipeConnector(Func<string, Task<Stream>> connect)
+        {
+            _connect = connect;
+        }
+
+        public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
+        {
+            return _connect(pipeName);
+        }
+    }
+
+    private sealed class StaticResponsePipeStream : Stream
+    {
+        private readonly byte[] _response;
+        private int _offset;
+
+        public StaticResponsePipeStream(byte[] response)
+        {
+            _response = response;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Task.CompletedTask;
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+        {
+            if (_offset >= _response.Length)
+                return Task.FromResult(0);
+            int toCopy = Math.Min(count, _response.Length - _offset);
+            Array.Copy(_response, _offset, buffer, offset, toCopy);
+            _offset += toCopy;
+            return Task.FromResult(toCopy);
+        }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class EndpointTrackingNativeApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
+    {
+        private readonly uint _bytesReturned;
+        private readonly uint _outputValue;
+        private readonly Func<string, int>? _openErrorResolver;
+
+        public EndpointTrackingNativeApi(uint bytesReturned, uint outputValue, Func<string, int>? openErrorResolver = null)
+        {
+            _bytesReturned = bytesReturned;
+            _outputValue = outputValue;
+            _openErrorResolver = openErrorResolver;
+        }
+
+        public List<(string FileName, uint DesiredAccess)> OpenCalls { get; } = new();
+        public List<uint> IoctlCodes { get; } = new();
+
+        public SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile,
+            out int win32Error)
+        {
+            OpenCalls.Add((lpFileName, dwDesiredAccess));
+            int err = _openErrorResolver?.Invoke(lpFileName) ?? 0;
+            if (err != 0)
+            {
+                win32Error = err;
+                return new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+            }
+
+            win32Error = 0;
+            return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        }
+
+        public ManualResetEvent CreateWaitEvent() => new(false);
+
+        public bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped,
+            out int win32Error)
+        {
+            IoctlCodes.Add(dwIoControlCode);
+            if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                Marshal.WriteInt32(lpOutBuffer, unchecked((int)_outputValue));
+            lpBytesReturned = _bytesReturned;
+            win32Error = 0;
+            return true;
+        }
+
+        public bool GetOverlappedResult(SafeFileHandle hFile, IntPtr lpOverlapped, out uint lpNumberOfBytesTransferred, bool bWait, out int win32Error)
+        {
+            lpNumberOfBytesTransferred = _bytesReturned;
+            win32Error = 0;
+            return true;
+        }
+
+        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped) => true;
+    }
+
     private sealed class TrackingUsbTransport : IUsbDeviceTransport
     {
         private readonly Func<Task<UsbPipeResult>> _actuate;
@@ -767,7 +1013,9 @@ static class HapticPreviewTests
             _outputValue = outputValue;
         }
 
-        public SafeFileHandle Handle { get; } = new(new IntPtr(1), ownsHandle: false);
+        private SafeFileHandle _handle = new(new IntPtr(1), ownsHandle: false);
+
+        public SafeFileHandle Handle => _handle;
         public ManualResetEvent? WaitEvent => _waitEvent;
         public int CancelCalls { get; private set; }
 
@@ -782,7 +1030,8 @@ static class HapticPreviewTests
             out int win32Error)
         {
             win32Error = 0;
-            return Handle;
+            _handle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+            return _handle;
         }
 
         public ManualResetEvent CreateWaitEvent()
@@ -891,6 +1140,7 @@ static class HapticPreviewTests
         }
 
         public List<SafeFileHandle> Handles { get; } = new();
+        public List<string> OpenedPaths { get; } = new();
         public List<ManualResetEvent> WaitEvents { get; } = new();
         public List<uint> IoctlStrengths { get; } = new();
         public TaskCompletionSource<bool> FirstIoctlEntered { get; } =
@@ -915,6 +1165,7 @@ static class HapticPreviewTests
             lock (_gate)
             {
                 Handles.Add(handle);
+                OpenedPaths.Add(lpFileName);
             }
 
             return handle;

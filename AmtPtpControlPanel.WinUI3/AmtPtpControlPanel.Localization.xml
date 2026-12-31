@@ -37,6 +37,10 @@
     <String id="ctlPalmRejection">Palm rejection</String>
     <String id="ctlPalmRejectionDesc">Ignores accidental palm touches while resting your hand on the trackpad.</String>
     <String id="ctlInvertMovement">Invert up/down and left/right (for upside-down use)</String>
+    <String id="ctlThreeFingerDrag">Enable three-finger dragging</String>
+    <String id="ctlThreeFingerDragDelay">Release delay after lifting fingers</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (allows repositioning fingers for long drags)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Three-finger drag release delay in milliseconds (0 to 5000)</String>
     <String id="ctlAllowNonAdminAccess">ADVANCED: Let non-admin apps communicate with the drivers</String>
     <String id="ctlAllowNonAdminAccessDesc">Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.</String>
     <String id="Section.Battery">Battery</String>
@@ -55,6 +59,7 @@
     <String id="Message.NoDevice">No Magic Trackpad 2 connected via USB or Bluetooth found.</String>
     <String id="Message.PressureInvalid">Pressure must be between 0 and 255.</String>
     <String id="Message.SizeInvalid">Touch area size must be between 0 and 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Release delay must be between 0 and 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
     <String id="Message.AllowNonAdminReconnect">Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.</String>
     <String id="Message.ResetDefaultsTitle">Reset to defaults</String>
@@ -70,6 +75,7 @@
     <String id="Summary.PalmRejectionOff">Palm rejection off</String>
     <String id="Summary.IgnoreClickFinger">Ignore click finger</String>
     <String id="Summary.Inverted">Inverted</String>
+    <String id="Summary.ThreeFingerDragOn">Three-finger drag on</String>
     <String id="Summary.NonAdminOn">Non-admin access on</String>
     <String id="Battery.LastUpdated">Battery ({0}) --- LAST UPDATED: {1}</String>
     <String id="Section.LiveView">Live view</String>
@@ -146,6 +152,10 @@
     <String id="ctlPalmRejection">Rifiuto del palmo</String>
     <String id="ctlPalmRejectionDesc">Ignora i tocchi accidentali del palmo quando appoggi la mano sul trackpad.</String>
     <String id="ctlInvertMovement">Inverti su/giù e sinistra/destra (per uso capovolto)</String>
+    <String id="ctlThreeFingerDrag">Abilita trascinamento con tre dita</String>
+    <String id="ctlThreeFingerDragDelay">Ritardo di rilascio dopo il sollevamento delle dita</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (consente di riposizionare le dita per trascinamenti lunghi)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Ritardo di rilascio del trascinamento con tre dita in millisecondi (da 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANZATO: Consenti alle app non amministratore di comunicare con i driver</String>
     <String id="ctlAllowNonAdminAccessDesc">Consente alle utilità utente standard di leggere lo stato del trackpad. Riconnetti il trackpad o riavvia il driver dopo l'applicazione.</String>
     <String id="Section.Battery">Batteria</String>
@@ -164,6 +174,7 @@
     <String id="Message.NoDevice">Nessun Magic Trackpad 2 connesso via USB o Bluetooth trovato.</String>
     <String id="Message.PressureInvalid">La pressione deve essere compresa tra 0 e 255.</String>
     <String id="Message.SizeInvalid">La dimensione dell'area di contatto deve essere compresa tra 0 e 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Il ritardo di rilascio deve essere compreso tra 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
     <String id="Message.AllowNonAdminReconnect">Le modifiche all'accesso driver non amministratore hanno effetto dopo aver riconnesso il trackpad o riavviato il driver.</String>
     <String id="Message.ResetDefaultsTitle">Ripristina predefiniti</String>
@@ -179,6 +190,7 @@
     <String id="Summary.PalmRejectionOff">Rifiuto palmo disattivo</String>
     <String id="Summary.IgnoreClickFinger">Ignora dito del clic</String>
     <String id="Summary.Inverted">Invertito</String>
+    <String id="Summary.ThreeFingerDragOn">Trascinamento con tre dita attivo</String>
     <String id="Summary.NonAdminOn">Accesso non amministratore attivo</String>
     <String id="Battery.LastUpdated">Batteria ({0}) --- ULTIMO AGGIORNAMENTO: {1}</String>
     <String id="Section.LiveView">Vista in tempo reale</String>
@@ -255,6 +267,10 @@
     <String id="ctlPalmRejection">Rechazo de palma</String>
     <String id="ctlPalmRejectionDesc">Ignora los toques accidentales de la palma al apoyar la mano en el trackpad.</String>
     <String id="ctlInvertMovement">Invertir arriba/abajo e izquierda/derecha (para uso boca abajo)</String>
+    <String id="ctlThreeFingerDrag">Habilitar arrastre con tres dedos</String>
+    <String id="ctlThreeFingerDragDelay">Retardo de liberación al levantar los dedos</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permite reposicionar los dedos en arrastres largos)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Retraso de liberación del arrastre con tres dedos en milisegundos (de 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANZADO: Permitir que aplicaciones no administrador se comuniquen con los controladores</String>
     <String id="ctlAllowNonAdminAccessDesc">Permite que utilidades sin privilegios de administrador lean el estado del trackpad. Vuelve a conectar el trackpad o reinicia el controlador tras aplicar.</String>
     <String id="Section.Battery">Batería</String>
@@ -273,6 +289,7 @@
     <String id="Message.NoDevice">No se encontró ningún Magic Trackpad 2 conectado por USB o Bluetooth.</String>
     <String id="Message.PressureInvalid">La presión debe estar entre 0 y 255.</String>
     <String id="Message.SizeInvalid">El tamaño del área táctil debe estar entre 0 y 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">El retardo de liberación debe estar entre 0 y 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
     <String id="Message.AllowNonAdminReconnect">Los cambios en el acceso no administrador al controlador surten efecto después de volver a conectar el trackpad o reiniciar el controlador.</String>
     <String id="Message.ResetDefaultsTitle">Restablecer valores predeterminados</String>
@@ -288,6 +305,7 @@
     <String id="Summary.PalmRejectionOff">Rechazo de palma desactivado</String>
     <String id="Summary.IgnoreClickFinger">Ignorar dedo de clic</String>
     <String id="Summary.Inverted">Invertido</String>
+    <String id="Summary.ThreeFingerDragOn">Arrastre con tres dedos activado</String>
     <String id="Summary.NonAdminOn">Acceso no administrador activado</String>
     <String id="Battery.LastUpdated">Batería ({0}) --- ÚLTIMA ACTUALIZACIÓN: {1}</String>
     <String id="Section.LiveView">Vista en vivo</String>
@@ -364,6 +382,10 @@
     <String id="ctlPalmRejection">Rejet de la paume</String>
     <String id="ctlPalmRejectionDesc">Ignore les contacts accidentels de la paume lorsque vous posez la main sur le trackpad.</String>
     <String id="ctlInvertMovement">Inverser haut/bas et gauche/droite (pour une utilisation à l'envers)</String>
+    <String id="ctlThreeFingerDrag">Activer le glisser-déposer à trois doigts</String>
+    <String id="ctlThreeFingerDragDelay">Délai de relâchement après avoir levé les doigts</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permet de repositionner les doigts pour les longs glissements)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Délai de relâchement du glisser à trois doigts en millisecondes (de 0 à 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANCÉ : Autoriser les applications non administrateur à communiquer avec les pilotes</String>
     <String id="ctlAllowNonAdminAccessDesc">Autorise les utilitaires utilisateur standard à lire l'état du trackpad. Reconnectez le trackpad ou redémarrez le pilote après application.</String>
     <String id="Section.Battery">Batterie</String>
@@ -382,6 +404,7 @@
     <String id="Message.NoDevice">Aucun Magic Trackpad 2 connecté par USB ou Bluetooth n'a été trouvé.</String>
     <String id="Message.PressureInvalid">La pression doit être comprise entre 0 et 255.</String>
     <String id="Message.SizeInvalid">La taille de la zone tactile doit être comprise entre 0 et 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Le délai de relâchement doit être compris entre 0 et 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
     <String id="Message.AllowNonAdminReconnect">Les modifications d'accès pilote non administrateur prennent effet après reconnexion du trackpad ou redémarrage du pilote.</String>
     <String id="Message.ResetDefaultsTitle">Rétablir les valeurs par défaut</String>
@@ -397,6 +420,7 @@
     <String id="Summary.PalmRejectionOff">Rejet de la paume désactivé</String>
     <String id="Summary.IgnoreClickFinger">Ignorer le doigt du clic</String>
     <String id="Summary.Inverted">Inversé</String>
+    <String id="Summary.ThreeFingerDragOn">Glisser à trois doigts activé</String>
     <String id="Summary.NonAdminOn">Accès non administrateur activé</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- DERNIÈRE MISE À JOUR : {1}</String>
     <String id="Section.LiveView">Vue en direct</String>
@@ -473,6 +497,10 @@
     <String id="ctlPalmRejection">Handballenerkennung</String>
     <String id="ctlPalmRejectionDesc">Ignoriert versehentliche Handballenberührungen beim Auflegen der Hand.</String>
     <String id="ctlInvertMovement">Oben/unten und links/rechts umkehren (für überkopf Verwendung)</String>
+    <String id="ctlThreeFingerDrag">Ziehen mit drei Fingern aktivieren</String>
+    <String id="ctlThreeFingerDragDelay">Freigabeverzögerung nach dem Anheben der Finger</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (ermöglicht das Umsetzen der Finger bei langem Ziehen)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Verzögerung beim Loslassen des Ziehens mit drei Fingern in Millisekunden (0 bis 5000)</String>
     <String id="ctlAllowNonAdminAccess">ERWEITERT: Nicht-Administrator-Apps die Kommunikation mit den Treibern erlauben</String>
     <String id="ctlAllowNonAdminAccessDesc">Erlaubt Standardbenutzer-Tools das Lesen des Trackpad-Status. Trackpad nach dem Übernehmen neu verbinden oder Treiber neu starten.</String>
     <String id="Section.Battery">Batterie</String>
@@ -491,6 +519,7 @@
     <String id="Message.NoDevice">Kein Magic Trackpad 2 über USB oder Bluetooth gefunden.</String>
     <String id="Message.PressureInvalid">Der Druck muss zwischen 0 und 255 liegen.</String>
     <String id="Message.SizeInvalid">Die Größe der Berührungsfläche muss zwischen 0 und 255 liegen.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Die Freigabeverzögerung muss zwischen 0 und 5000 ms liegen.</String>
     <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
     <String id="Message.AllowNonAdminReconnect">Änderungen am Nicht-Admin-Treiberzugriff werden wirksam, nachdem Sie das Trackpad neu verbunden oder den Treiber neu gestartet haben.</String>
     <String id="Message.ResetDefaultsTitle">Standardwerte wiederherstellen</String>
@@ -506,6 +535,7 @@
     <String id="Summary.PalmRejectionOff">Handballenerkennung aus</String>
     <String id="Summary.IgnoreClickFinger">Klickfinger ignorieren</String>
     <String id="Summary.Inverted">Umgekehrt</String>
+    <String id="Summary.ThreeFingerDragOn">Ziehen mit drei Fingern ein</String>
     <String id="Summary.NonAdminOn">Nicht-Admin-Zugriff ein</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- LETZTES UPDATE: {1}</String>
     <String id="Section.LiveView">Live-Ansicht</String>
@@ -582,6 +612,10 @@
     <String id="ctlPalmRejection">Rejeição de palma</String>
     <String id="ctlPalmRejectionDesc">Ignora toques acidentais da palma ao apoiar a mão no trackpad.</String>
     <String id="ctlInvertMovement">Inverter cima/baixo e esquerda/direita (para uso de cabeça para baixo)</String>
+    <String id="ctlThreeFingerDrag">Ativar arrastar com três dedos</String>
+    <String id="ctlThreeFingerDragDelay">Atraso de liberação após levantar os dedos</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (permite reposicionar os dedos em arrastos longos)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Atraso de liberação do arrasto com três dedos em milissegundos (de 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANÇADO: Permitir que aplicativos não administradores se comuniquem com os drivers</String>
     <String id="ctlAllowNonAdminAccessDesc">Permite que utilitários de usuário padrão leiam o status do trackpad. Reconecte o trackpad ou reinicie o driver após aplicar.</String>
     <String id="Section.Battery">Bateria</String>
@@ -600,6 +634,7 @@
     <String id="Message.NoDevice">Nenhum Magic Trackpad 2 conectado via USB ou Bluetooth foi encontrado.</String>
     <String id="Message.PressureInvalid">A pressão deve estar entre 0 e 255.</String>
     <String id="Message.SizeInvalid">O tamanho da área de toque deve estar entre 0 e 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">O atraso de liberação deve estar entre 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
     <String id="Message.AllowNonAdminReconnect">As alterações no acesso não administrador ao driver entram em vigor após reconectar o trackpad ou reiniciar o driver.</String>
     <String id="Message.ResetDefaultsTitle">Restaurar padrões</String>
@@ -615,6 +650,7 @@
     <String id="Summary.PalmRejectionOff">Rejeição de palma desativada</String>
     <String id="Summary.IgnoreClickFinger">Ignorar dedo de clique</String>
     <String id="Summary.Inverted">Invertido</String>
+    <String id="Summary.ThreeFingerDragOn">Arrasto com três dedos ativado</String>
     <String id="Summary.NonAdminOn">Acesso não admin ativado</String>
     <String id="Battery.LastUpdated">Bateria ({0}) --- ÚLTIMA ATUALIZAÇÃO: {1}</String>
     <String id="Section.LiveView">Visualização ao vivo</String>
@@ -691,6 +727,10 @@
     <String id="ctlPalmRejection">Отклонение ладони</String>
     <String id="ctlPalmRejectionDesc">Игнорирует случайные касания ладонью при опоре руки на трекпад.</String>
     <String id="ctlInvertMovement">Инвертировать вверх/вниз и влево/вправо (для перевёрнутого использования)</String>
+    <String id="ctlThreeFingerDrag">Включить перетаскивание тремя пальцами</String>
+    <String id="ctlThreeFingerDragDelay">Задержка отпускания после поднятия пальцев</String>
+    <String id="ctlThreeFingerDragDelayUnit">мс (позволяет переставлять пальцы при длинном перетаскивании)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">Задержка отпускания при перетаскивании тремя пальцами в миллисекундах (от 0 до 5000)</String>
     <String id="ctlAllowNonAdminAccess">РАСШИРЕННО: Разрешить приложениям без прав администратора общаться с драйверами</String>
     <String id="ctlAllowNonAdminAccessDesc">Позволяет обычным утилитам читать состояние трекпада. Переподключите трекпад или перезапустите драйвер после применения.</String>
     <String id="Section.Battery">Батарея</String>
@@ -709,6 +749,7 @@
     <String id="Message.NoDevice">Magic Trackpad 2 не найден через USB или Bluetooth.</String>
     <String id="Message.PressureInvalid">Давление должно быть от 0 до 255.</String>
     <String id="Message.SizeInvalid">Размер области касания должен быть от 0 до 255.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">Задержка отпускания должна быть от 0 до 5000 мс.</String>
     <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
     <String id="Message.AllowNonAdminReconnect">Изменения доступа к драйверу без прав администратора вступят в силу после переподключения трекпада или перезапуска драйвера.</String>
     <String id="Message.ResetDefaultsTitle">Сбросить по умолчанию</String>
@@ -724,6 +765,7 @@
     <String id="Summary.PalmRejectionOff">Отклонение ладони выкл.</String>
     <String id="Summary.IgnoreClickFinger">Игнорировать палец нажатия</String>
     <String id="Summary.Inverted">Инвертировано</String>
+    <String id="Summary.ThreeFingerDragOn">Перетаскивание тремя пальцами вкл.</String>
     <String id="Summary.NonAdminOn">Доступ без прав админа вкл.</String>
     <String id="Battery.LastUpdated">Батарея ({0}) --- ПОСЛЕДНЕЕ ОБНОВЛЕНИЕ: {1}</String>
     <String id="Section.LiveView">Просмотр в реальном времени</String>
@@ -800,6 +842,10 @@
     <String id="ctlPalmRejection">防手掌误触</String>
     <String id="ctlPalmRejectionDesc">忽略手掌搭在触控板上时的意外触碰。</String>
     <String id="ctlInvertMovement">反转上/下和左/右（用于倒置使用）</String>
+    <String id="ctlThreeFingerDrag">启用三指拖移</String>
+    <String id="ctlThreeFingerDragDelay">抬起手指后的释放延迟</String>
+    <String id="ctlThreeFingerDragDelayUnit">毫秒（允许在长距离拖移时重新放置手指）</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">三指拖动抬起后的释放延迟（毫秒，0 至 5000）</String>
     <String id="ctlAllowNonAdminAccess">高级：允许非管理员应用与驱动程序通信</String>
     <String id="ctlAllowNonAdminAccessDesc">允许普通用户工具读取触控板状态。应用后需要重新连接触控板或重启驱动程序。</String>
     <String id="Section.Battery">电池</String>
@@ -818,6 +864,7 @@
     <String id="Message.NoDevice">未找到通过 USB 或蓝牙连接的 Magic Trackpad 2。</String>
     <String id="Message.PressureInvalid">压力必须在 0 到 255 之间。</String>
     <String id="Message.SizeInvalid">触摸区域大小必须在 0 到 255 之间。</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">释放延迟必须在 0 到 5000 毫秒之间。</String>
     <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
     <String id="Message.AllowNonAdminReconnect">非管理员驱动程序访问更改将在重新连接触控板或重启驱动程序后生效。</String>
     <String id="Message.ResetDefaultsTitle">恢复默认设置</String>
@@ -833,6 +880,7 @@
     <String id="Summary.PalmRejectionOff">防手掌误触关闭</String>
     <String id="Summary.IgnoreClickFinger">忽略点按手指</String>
     <String id="Summary.Inverted">已反转</String>
+    <String id="Summary.ThreeFingerDragOn">三指拖动已开启</String>
     <String id="Summary.NonAdminOn">已允许非管理员访问</String>
     <String id="Battery.LastUpdated">电池 ({0}) --- 上次更新：{1}</String>
     <String id="Section.LiveView">实时视图</String>
@@ -909,6 +957,10 @@
     <String id="ctlPalmRejection">パームリジェクション</String>
     <String id="ctlPalmRejectionDesc">トラックパッドに手を置いた際の手のひらの誤タッチを無視します。</String>
     <String id="ctlInvertMovement">上下と左右を反転する（逆さまにして使用する場合）</String>
+    <String id="ctlThreeFingerDrag">3本指ドラッグを有効にする</String>
+    <String id="ctlThreeFingerDragDelay">指を離した後の解除遅延</String>
+    <String id="ctlThreeFingerDragDelayUnit">ミリ秒（長いドラッグ時に指を置き直すことができます）</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">3本指ドラッグの離した後の解除遅延（ミリ秒、0～5000）</String>
     <String id="ctlAllowNonAdminAccess">詳細設定: 管理者以外のアプリがドライバーと通信できるようにする</String>
     <String id="ctlAllowNonAdminAccessDesc">一般ユーザーのツールがトラックパッドの状態を読み取れるようにします。適用後、再接続またはドライバーの再起動が必要です。</String>
     <String id="Section.Battery">バッテリー</String>
@@ -927,6 +979,7 @@
     <String id="Message.NoDevice">USB または Bluetooth で接続された Magic Trackpad 2 が見つかりません。</String>
     <String id="Message.PressureInvalid">圧力は 0 から 255 の間である必要があります。</String>
     <String id="Message.SizeInvalid">タッチ領域のサイズは 0 から 255 の間である必要があります。</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">解除遅延は 0 ～ 5000 ミリ秒の間である必要があります。</String>
     <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
     <String id="Message.AllowNonAdminReconnect">管理者以外のドライバーアクセス設定の変更は、トラックパッドを再接続するかドライバーを再起動すると有効になります。</String>
     <String id="Message.ResetDefaultsTitle">デフォルトに戻す</String>
@@ -942,6 +995,7 @@
     <String id="Summary.PalmRejectionOff">パームリジェクション無効</String>
     <String id="Summary.IgnoreClickFinger">クリック指を無視</String>
     <String id="Summary.Inverted">反転</String>
+    <String id="Summary.ThreeFingerDragOn">3本指ドラッグオン</String>
     <String id="Summary.NonAdminOn">非管理者アクセス有効</String>
     <String id="Battery.LastUpdated">バッテリー ({0}) --- 最終更新: {1}</String>
     <String id="Section.LiveView">ライブビュー</String>
@@ -1018,6 +1072,10 @@
     <String id="ctlPalmRejection">손바닥 거부</String>
     <String id="ctlPalmRejectionDesc">트랙패드에 손을 올려놓았을 때 의도치 않은 손바닥 터치를 무시합니다.</String>
     <String id="ctlInvertMovement">위/아래 및 왼쪽/오른쪽 반전(거꾸로 사용 시)</String>
+    <String id="ctlThreeFingerDrag">세 손가락으로 드래그 활성화</String>
+    <String id="ctlThreeFingerDragDelay">손가락을 뗀 후 해제 지연 시간</String>
+    <String id="ctlThreeFingerDragDelayUnit">ms (긴 드래그 시 손가락을 다시 놓을 수 있음)</String>
+    <String id="Accessible.ThreeFingerDragDelayValue">세 손가락 드래그 해제 지연 시간(밀리초, 0~5000)</String>
     <String id="ctlAllowNonAdminAccess">고급: 관리자가 아닌 앱이 드라이버와 통신하도록 허용</String>
     <String id="ctlAllowNonAdminAccessDesc">일반 사용자 유틸리티가 트랙패드 상태를 읽을 수 있도록 허용합니다. 적용 후 트랙패드를 다시 연결하거나 드라이버를 재시작하세요.</String>
     <String id="Section.Battery">배터리</String>
@@ -1036,6 +1094,7 @@
     <String id="Message.NoDevice">USB 또는 Bluetooth로 연결된 Magic Trackpad 2를 찾을 수 없습니다.</String>
     <String id="Message.PressureInvalid">압력은 0에서 255 사이여야 합니다.</String>
     <String id="Message.SizeInvalid">터치 영역 크기는 0에서 255 사이여야 합니다.</String>
+    <String id="Message.ThreeFingerDragDelayInvalid">해제 지연 시간은 0에서 5000 ms 사이여야 합니다.</String>
     <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
     <String id="Message.AllowNonAdminReconnect">비관리자 드라이버 액세스 변경 사항은 트랙패드를 다시 연결하거나 드라이버를 재시작한 후 적용됩니다.</String>
     <String id="Message.ResetDefaultsTitle">기본값으로 재설정</String>
@@ -1051,6 +1110,7 @@
     <String id="Summary.PalmRejectionOff">손바닥 거부 꺼짐</String>
     <String id="Summary.IgnoreClickFinger">클릭 손가락 무시</String>
     <String id="Summary.Inverted">반전됨</String>
+    <String id="Summary.ThreeFingerDragOn">세 손가락 드래그 켜짐</String>
     <String id="Summary.NonAdminOn">비관리자 액세스 켜짐</String>
     <String id="Battery.LastUpdated">배터리 ({0}) --- 마지막 업데이트: {1}</String>
     <String id="Section.LiveView">실시간 보기</String>
