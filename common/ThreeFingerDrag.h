@@ -133,6 +133,7 @@ typedef struct _TFD_STATE {
     TFD_U32            ActiveReleaseDelayMs;
     TFD_U16            LastScanTime;
     TFD_BOOL           PendingRelease;
+    TFD_BOOL           PendingReleaseInProgress;
     TFD_U16            PendingReleaseScanTime;
     TFD_U8             PrevFingerCount;
     TFD_TRACKED_FINGER PrevFingers[TFD_MAX_CONTACTS];
@@ -192,15 +193,63 @@ TfdHasPendingRelease(
     return State->PendingRelease ? TFD_TRUE : TFD_FALSE;
 }
 
-// Consumes a pending synthetic button-up release once the caller has acquired a
-// HID read request to complete. Returns TFD_TRUE if a release was pending.
+// Returns TFD_TRUE if a synthetic button-up release is currently being completed
+// outside the state lock (between request retrieval and WdfRequestComplete).
+TFD_INLINE TFD_BOOL
+TfdIsReleaseInProgress(
+    const TFD_STATE* State
+)
+{
+    return State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
+}
+
+// Begins delivery of a pending synthetic button-up release once the caller has
+// acquired a HID read request to complete. Transitions PendingRelease ->
+// PendingReleaseInProgress so concurrent new input reports cannot overtake the
+// button-up while WdfRequestComplete executes outside the state lock.
+TFD_INLINE TFD_BOOL
+TfdBeginPendingReleaseDelivery(
+    TFD_STATE* State,
+    TFD_U16* OutScanTime
+)
+{
+    if (!State->PendingRelease || State->PendingReleaseInProgress) {
+        return TFD_FALSE;
+    }
+    State->PendingRelease = TFD_FALSE;
+    State->PendingReleaseInProgress = TFD_TRUE;
+    if (OutScanTime != 0) {
+        *OutScanTime = State->PendingReleaseScanTime;
+    }
+    return TFD_TRUE;
+}
+
+// Finishes an in-progress synthetic button-up delivery after WdfRequestComplete
+// returns. Clears PendingReleaseInProgress and, if completion failed, restores
+// PendingRelease so a subsequent read request will retry delivery.
+TFD_INLINE void
+TfdFinishPendingReleaseDelivery(
+    TFD_STATE* State,
+    TFD_BOOL Succeeded,
+    TFD_U16 ScanTime
+)
+{
+    State->PendingReleaseInProgress = TFD_FALSE;
+    if (!Succeeded && State->Phase == TFD_STATE_IDLE) {
+        State->PendingRelease = TFD_TRUE;
+        State->PendingReleaseScanTime = ScanTime;
+    }
+}
+
+// Consumes a pending synthetic button-up release directly (for callers that
+// complete synchronously without a separate finish step).
 TFD_INLINE TFD_BOOL
 TfdConsumePendingRelease(
     TFD_STATE* State,
     TFD_U16* OutScanTime
 )
 {
-    if (!State->PendingRelease) {
+    if (!State->PendingRelease || State->PendingReleaseInProgress) {
         return TFD_FALSE;
     }
     State->PendingRelease = TFD_FALSE;
@@ -226,13 +275,16 @@ TfdRequeuePendingRelease(
 // Resets the state machine to IDLE (e.g., on D0Exit, disconnect, disable, or
 // malformed input recovery). If a synthetic left button was held down (or a
 // release was already pending), marks PendingRelease = TFD_TRUE so the release
-// is kept until a HID read request is available to deliver it.
+// is kept until a HID read request is available to deliver it. Preserves
+// PendingReleaseInProgress so a concurrent reset cannot allow new input to
+// overtake an in-flight button-up completion.
 TFD_INLINE TFD_BOOL
 TfdReset(
     TFD_STATE* State,
     TFD_U16* OutScanTime
 )
 {
+    TFD_BOOL inProgress = State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
     TFD_BOOL needButtonUp = (State->Phase == TFD_STATE_DRAGGING ||
                              State->Phase == TFD_STATE_LIFT_DELAY ||
                              State->Phase == TFD_STATE_RETOUCH_PENDING ||
@@ -245,6 +297,7 @@ TfdReset(
     TfdZeroMemory(State, (TFD_U32)sizeof(*State));
     State->Phase = TFD_STATE_IDLE;
     State->LastScanTime = scanTime;
+    State->PendingReleaseInProgress = inProgress;
     if (needButtonUp) {
         State->PendingRelease = TFD_TRUE;
         State->PendingReleaseScanTime = scanTime;

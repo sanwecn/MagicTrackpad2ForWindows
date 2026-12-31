@@ -5,7 +5,7 @@
 #include "Input.tmh"
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
-static VOID
+static BOOLEAN
 PtpFilterTryDeliverPendingRelease(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
@@ -216,37 +216,56 @@ PtpFilterCompleteButtonUpRequest(
 	return TRUE;
 }
 
+// Returns TRUE if no pending release remains pending or in-progress (safe to
+// emit a new hardware report), or FALSE if a release is still waiting for a
+// queued read request or is currently being completed by another thread.
 _IRQL_requires_max_(DISPATCH_LEVEL)
-static VOID
+static BOOLEAN
 PtpFilterTryDeliverPendingRelease(
 	_In_ PDEVICE_CONTEXT DeviceContext
 )
 {
 	NTSTATUS status;
-	WDFREQUEST ptpRequest = NULL;
-	TFD_U16 scanTime = 0;
+	WDFREQUEST ptpRequest;
+	TFD_U16 scanTime;
+	BOOLEAN delivered;
 
 	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragLock == NULL) {
-		return;
+		return TRUE;
 	}
 
-	WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-	if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
-		status = WdfIoQueueRetrieveNextRequest(DeviceContext->HidReadQueue, &ptpRequest);
-		if (NT_SUCCESS(status)) {
-			TfdConsumePendingRelease(&DeviceContext->ThreeFingerDragState, &scanTime);
-		} else {
-			ptpRequest = NULL;
-		}
-	}
-	WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+	for (;;) {
+		ptpRequest = NULL;
+		scanTime = 0;
 
-	if (ptpRequest != NULL) {
-		if (!PtpFilterCompleteButtonUpRequest(ptpRequest, scanTime)) {
-			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-			TfdRequeuePendingRelease(&DeviceContext->ThreeFingerDragState, scanTime);
+		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState)) {
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+			return FALSE;
 		}
+		if (!TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
+			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+			return TRUE;
+		}
+
+		status = WdfIoQueueRetrieveNextRequest(DeviceContext->HidReadQueue, &ptpRequest);
+		if (!NT_SUCCESS(status)) {
+			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+			return FALSE;
+		}
+
+		TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &scanTime);
+		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+
+		delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, scanTime);
+
+		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+		TfdFinishPendingReleaseDelivery(
+			&DeviceContext->ThreeFingerDragState,
+			delivered ? TFD_TRUE : TFD_FALSE,
+			scanTime
+		);
+		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 	}
 }
 
@@ -260,8 +279,6 @@ PtpFilterThreeFingerDragTimerCallback(
 	TFD_ACTION action;
 	TFD_U16 scanTime = 0;
 	TFD_U64 nowMs;
-	WDFREQUEST ptpRequest = NULL;
-	NTSTATUS status;
 
 	device = WdfTimerGetParentObject(Timer);
 	deviceContext = PtpFilterGetContext(device);
@@ -269,26 +286,12 @@ PtpFilterThreeFingerDragTimerCallback(
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
-	if (TfdHasPendingRelease(&deviceContext->ThreeFingerDragState)) {
-		status = WdfIoQueueRetrieveNextRequest(deviceContext->HidReadQueue, &ptpRequest);
-		if (NT_SUCCESS(status)) {
-			TfdConsumePendingRelease(&deviceContext->ThreeFingerDragState, &scanTime);
-		} else {
-			ptpRequest = NULL;
-		}
-	}
 	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
 
 	if (action.TimerAction == TFD_TIMER_START) {
 		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
 	}
-	if (ptpRequest != NULL) {
-		if (!PtpFilterCompleteButtonUpRequest(ptpRequest, scanTime)) {
-			WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
-			TfdRequeuePendingRelease(&deviceContext->ThreeFingerDragState, scanTime);
-			WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
-		}
-	}
+	PtpFilterTryDeliverPendingRelease(deviceContext);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -299,8 +302,6 @@ PtpFilterResetThreeFingerDrag(
 {
 	PDEVICE_CONTEXT deviceContext;
 	TFD_U16 scanTime = 0;
-	WDFREQUEST ptpRequest = NULL;
-	NTSTATUS status;
 
 	if (Device == NULL) {
 		return;
@@ -317,23 +318,9 @@ PtpFilterResetThreeFingerDrag(
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdReset(&deviceContext->ThreeFingerDragState, &scanTime);
-	if (TfdHasPendingRelease(&deviceContext->ThreeFingerDragState)) {
-		status = WdfIoQueueRetrieveNextRequest(deviceContext->HidReadQueue, &ptpRequest);
-		if (NT_SUCCESS(status)) {
-			TfdConsumePendingRelease(&deviceContext->ThreeFingerDragState, &scanTime);
-		} else {
-			ptpRequest = NULL;
-		}
-	}
 	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
 
-	if (ptpRequest != NULL) {
-		if (!PtpFilterCompleteButtonUpRequest(ptpRequest, scanTime)) {
-			WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
-			TfdRequeuePendingRelease(&deviceContext->ThreeFingerDragState, scanTime);
-			WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
-		}
-	}
+	PtpFilterTryDeliverPendingRelease(deviceContext);
 }
 static
 VOID
@@ -380,7 +367,12 @@ PtpFilterInputParseMT2Report(
 	}
 
 	// Deliver any pending synthetic button-up before processing new contacts.
-	PtpFilterTryDeliverPendingRelease(DeviceContext);
+	// If a release is still pending (queue empty) or currently being completed
+	// by another thread, do not allow this new report to overtake it.
+	if (!PtpFilterTryDeliverPendingRelease(DeviceContext)) {
+		PtpFilterInputReplenishTransportRequests(DeviceContext->Device);
+		return;
+	}
 
 	// Retrieve PTP output 
 	status = WdfIoQueueRetrieveNextRequest(DeviceContext->HidReadQueue, &ptpRequest);
@@ -468,9 +460,46 @@ PtpFilterInputParseMT2Report(
 			tfdInput.Contacts[c].Confidence = ptpOutputReport.Contacts[c].Confidence;
 		}
 
-		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-		TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
-		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+		{
+			BOOLEAN releaseInProgress = FALSE;
+			BOOLEAN deliverPendingNow = FALSE;
+			TFD_U16 pendingScanTime = 0;
+
+			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+			if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState)) {
+				releaseInProgress = TRUE;
+			} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
+				TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
+				deliverPendingNow = TRUE;
+			} else {
+				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+			}
+			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+
+			if (releaseInProgress) {
+				status = WdfRequestRequeue(ptpRequest);
+				if (!NT_SUCCESS(status)) {
+					WdfRequestComplete(ptpRequest, status);
+				}
+				PtpFilterInputReplenishTransportRequests(DeviceContext->Device);
+				return;
+			}
+
+			if (deliverPendingNow) {
+				BOOLEAN delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, pendingScanTime);
+				WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+				TfdFinishPendingReleaseDelivery(
+					&DeviceContext->ThreeFingerDragState,
+					delivered ? TFD_TRUE : TFD_FALSE,
+					pendingScanTime
+				);
+				WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+				if (!delivered) {
+					PtpFilterTryDeliverPendingRelease(DeviceContext);
+				}
+				return;
+			}
+		}
 
 		if (tfdAction.TimerAction == TFD_TIMER_STOP) {
 			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);

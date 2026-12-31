@@ -480,19 +480,37 @@ typedef struct _SIM_REPORT {
     TFD_U8  FirstTip;
 } SIM_REPORT;
 
+typedef enum _SIM_TRANSPORT {
+    SIM_TRANSPORT_BLUETOOTH = 0,
+    SIM_TRANSPORT_USB = 1
+} SIM_TRANSPORT;
+
 typedef struct _SIM_DRIVER {
-    TFD_STATE  State;
-    int        QueuedReads;
-    int        FailNextComplete;
-    int        DeliveredCount;
-    SIM_REPORT Delivered[32];
+    SIM_TRANSPORT Transport;
+    TFD_STATE     State;
+    int           QueuedReads;
+    int           FailNextComplete;
+    int           PauseNextComplete;
+    int           Paused;
+    TFD_U16       PausedScanTime;
+    int           ReplenishCalls;
+    int           RequeuedReads;
+    int           DeliveredCount;
+    SIM_REPORT    Delivered[32];
 } SIM_DRIVER;
+
+static void
+SimInitTransport(SIM_DRIVER* drv, SIM_TRANSPORT transport)
+{
+    memset(drv, 0, sizeof(*drv));
+    drv->Transport = transport;
+    TfdInit(&drv->State);
+}
 
 static void
 SimInit(SIM_DRIVER* drv)
 {
-    memset(drv, 0, sizeof(*drv));
-    TfdInit(&drv->State);
+    SimInitTransport(drv, SIM_TRANSPORT_BLUETOOTH);
 }
 
 static TFD_BOOL
@@ -512,23 +530,61 @@ SimCompleteButtonUp(SIM_DRIVER* drv, TFD_U16 scanTime)
     return TFD_TRUE;
 }
 
-static void
+// Mirrors PtpFilterTryDeliverPendingRelease (Bluetooth) and
+// AmtPtpTryDeliverPendingRelease (USB). Returns TFD_TRUE when no release is
+// pending or in-progress (safe to emit new hardware input).
+static TFD_BOOL
 SimTryDeliverPendingRelease(SIM_DRIVER* drv)
 {
-    TFD_U16 scanTime = 0;
-    TFD_BOOL haveRequest = TFD_FALSE;
+    for (;;) {
+        TFD_U16 scanTime = 0;
+        TFD_BOOL delivered;
 
-    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
-        drv->QueuedReads--;
-        TfdConsumePendingRelease(&drv->State, &scanTime);
-        haveRequest = TFD_TRUE;
-    }
-
-    if (haveRequest) {
-        if (!SimCompleteButtonUp(drv, scanTime)) {
-            TfdRequeuePendingRelease(&drv->State, scanTime);
+        if (TfdIsReleaseInProgress(&drv->State)) {
+            return TFD_FALSE;
         }
+        if (!TfdHasPendingRelease(&drv->State)) {
+            return TFD_TRUE;
+        }
+        if (drv->QueuedReads <= 0) {
+            return TFD_FALSE;
+        }
+
+        drv->QueuedReads--;
+        assert(TfdBeginPendingReleaseDelivery(&drv->State, &scanTime) == TFD_TRUE);
+
+        if (drv->PauseNextComplete) {
+            drv->PauseNextComplete = 0;
+            drv->Paused = 1;
+            drv->PausedScanTime = scanTime;
+            return TFD_FALSE;
+        }
+
+        delivered = SimCompleteButtonUp(drv, scanTime);
+        TfdFinishPendingReleaseDelivery(&drv->State, delivered, scanTime);
     }
+}
+
+static void
+SimResumePausedRelease(SIM_DRIVER* drv, TFD_BOOL succeed)
+{
+    TFD_U16 scanTime;
+    TFD_BOOL delivered;
+
+    assert(drv->Paused == 1);
+    assert(TfdIsReleaseInProgress(&drv->State) == TFD_TRUE);
+    drv->Paused = 0;
+    scanTime = drv->PausedScanTime;
+
+    if (!succeed) {
+        drv->FailNextComplete = 1;
+    }
+    delivered = SimCompleteButtonUp(drv, scanTime);
+    TfdFinishPendingReleaseDelivery(&drv->State, delivered, scanTime);
+
+    // Mirror the loop continuation in TryDeliverPendingRelease: if delivery
+    // failed and another read is already queued, retry immediately.
+    SimTryDeliverPendingRelease(drv);
 }
 
 static void
@@ -536,6 +592,9 @@ SimEnqueueHidRead(SIM_DRIVER* drv)
 {
     drv->QueuedReads++;
     SimTryDeliverPendingRelease(drv);
+    if (drv->Transport == SIM_TRANSPORT_BLUETOOTH) {
+        drv->ReplenishCalls++;
+    }
 }
 
 static void
@@ -543,55 +602,70 @@ SimTimerFire(SIM_DRIVER* drv, TFD_U64 nowMs)
 {
     TFD_ACTION act;
     TFD_U16 scanTime = 0;
-    TFD_BOOL haveRequest = TFD_FALSE;
 
     TfdOnTimeout(&drv->State, nowMs, &act, &scanTime);
-    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
-        drv->QueuedReads--;
-        TfdConsumePendingRelease(&drv->State, &scanTime);
-        haveRequest = TFD_TRUE;
-    }
-
-    if (haveRequest) {
-        if (!SimCompleteButtonUp(drv, scanTime)) {
-            TfdRequeuePendingRelease(&drv->State, scanTime);
-        }
-    }
+    SimTryDeliverPendingRelease(drv);
 }
 
 static void
 SimReset(SIM_DRIVER* drv)
 {
     TFD_U16 scanTime = 0;
-    TFD_BOOL haveRequest = TFD_FALSE;
 
     TfdReset(&drv->State, &scanTime);
-    if (TfdHasPendingRelease(&drv->State) && drv->QueuedReads > 0) {
-        drv->QueuedReads--;
-        TfdConsumePendingRelease(&drv->State, &scanTime);
-        haveRequest = TFD_TRUE;
-    }
-
-    if (haveRequest) {
-        if (!SimCompleteButtonUp(drv, scanTime)) {
-            TfdRequeuePendingRelease(&drv->State, scanTime);
-        }
-    }
+    SimTryDeliverPendingRelease(drv);
 }
 
+// Simulates a hardware touch report arriving. If skipPreCheck is TFD_TRUE,
+// simulates the narrow race where the pre-check passed before a concurrent
+// timer/reset began delivery, so the frame already retrieved a WDFREQUEST and
+// hits the lock check right before TfdProcessFrame.
 static TFD_BOOL
-SimHardwareFrame(SIM_DRIVER* drv, const TFD_CONFIG* cfg, const TFD_INPUT_FRAME* frame)
+SimHardwareFrameEx(
+    SIM_DRIVER* drv,
+    const TFD_CONFIG* cfg,
+    const TFD_INPUT_FRAME* frame,
+    TFD_BOOL skipPreCheck
+)
 {
     TFD_ACTION act;
     SIM_REPORT* r;
 
-    // Mirror driver: drain any pending release before taking a read for new contacts.
-    SimTryDeliverPendingRelease(drv);
+    if (!skipPreCheck) {
+        if (!SimTryDeliverPendingRelease(drv)) {
+            if (drv->Transport == SIM_TRANSPORT_BLUETOOTH) {
+                drv->ReplenishCalls++;
+            }
+            return TFD_FALSE;
+        }
+    }
 
     if (drv->QueuedReads <= 0) {
         return TFD_FALSE;
     }
     drv->QueuedReads--;
+
+    if (TfdIsReleaseInProgress(&drv->State)) {
+        // Mirror WdfRequestRequeue(ptpRequest / Request)
+        drv->QueuedReads++;
+        drv->RequeuedReads++;
+        if (drv->Transport == SIM_TRANSPORT_BLUETOOTH) {
+            drv->ReplenishCalls++;
+        }
+        return TFD_FALSE;
+    }
+
+    if (TfdHasPendingRelease(&drv->State)) {
+        TFD_U16 pendingScanTime = 0;
+        TFD_BOOL delivered;
+        assert(TfdBeginPendingReleaseDelivery(&drv->State, &pendingScanTime) == TFD_TRUE);
+        delivered = SimCompleteButtonUp(drv, pendingScanTime);
+        TfdFinishPendingReleaseDelivery(&drv->State, delivered, pendingScanTime);
+        if (!delivered) {
+            SimTryDeliverPendingRelease(drv);
+        }
+        return delivered;
+    }
 
     TfdProcessFrame(&drv->State, cfg, frame, &act);
 
@@ -618,6 +692,12 @@ SimHardwareFrame(SIM_DRIVER* drv, const TFD_CONFIG* cfg, const TFD_INPUT_FRAME* 
         }
     }
     return TFD_TRUE;
+}
+
+static TFD_BOOL
+SimHardwareFrame(SIM_DRIVER* drv, const TFD_CONFIG* cfg, const TFD_INPUT_FRAME* frame)
+{
+    return SimHardwareFrameEx(drv, cfg, frame, TFD_FALSE);
 }
 
 static void
@@ -896,6 +976,190 @@ TestDisableDuringActiveDragNoQueuedRead(void)
     }
 }
 
+static void
+RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
+{
+    TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+
+    // Case 1: Paused button-up completion followed by concurrent new input
+    // (both pre-check entry and mid-frame lock entry), then completion succeeds.
+    {
+        SIM_DRIVER drv;
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+        int beforeReplenish;
+
+        SimInitTransport(&drv, transport);
+        SimStartActiveDrag(&drv, &cfg);
+
+        // Lift 3 fingers -> LIFT_DELAY
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(130, 1300, 0, 0);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.State.Phase == TFD_STATE_LIFT_DELAY);
+
+        // Queue 2 HID reads, arm pause on CompleteButtonUpRequest, and expire timer.
+        // Delivery begins under lock, releases lock, and pauses before completion.
+        drv.QueuedReads = 2;
+        drv.PauseNextComplete = 1;
+        beforeCount = drv.DeliveredCount;
+        SimTimerFire(&drv, 430);
+        assert(drv.Paused == 1);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_TRUE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.QueuedReads == 1);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Concurrent new 1-finger report arrives at pre-check -> must NOT overtake!
+        beforeReplenish = drv.ReplenishCalls;
+        f = MakeFrame(440, 4400, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2500, 1800, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+        assert(drv.QueuedReads == 1);
+        if (transport == SIM_TRANSPORT_BLUETOOTH) {
+            assert(drv.ReplenishCalls == beforeReplenish + 1);
+        }
+
+        // Concurrent new 3-finger report already retrieved a request before the lock ->
+        // must requeue the request and NOT overtake!
+        f = MakeFrame(445, 4450, 0, 3);
+        f.Contacts[0] = MakeContact(4, 2000, 2000, 1, 1);
+        f.Contacts[1] = MakeContact(5, 2200, 2000, 1, 1);
+        f.Contacts[2] = MakeContact(6, 2400, 2000, 1, 1);
+        assert(SimHardwareFrameEx(&drv, &cfg, &f, TFD_TRUE) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+        assert(drv.RequeuedReads == 1);
+        assert(drv.QueuedReads == 1);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+
+        // Concurrent reset while completion is paused must preserve PendingReleaseInProgress
+        SimReset(&drv);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_TRUE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+
+        // Physical click while still paused -> still blocked
+        f = MakeFrame(448, 4480, 1, 1);
+        f.Contacts[0] = MakeContact(7, 3000, 3000, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Resume paused completion (succeeds) -> button-up delivered FIRST!
+        SimResumePausedRelease(&drv, TFD_TRUE);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ScanTime == 1310);
+
+        // Now new 1-finger input arrives -> delivered cleanly AFTER button-up!
+        f = MakeFrame(450, 4500, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2500, 1800, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount + 2);
+        assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstX == 2500);
+        assert(drv.Delivered[beforeCount + 1].FirstY == 1800);
+    }
+
+    // Case 2: Paused button-up completion FAILS while a concurrent new report
+    // tried to run and another HID read is queued -> requeues and immediately
+    // retries on the queued read before any new input can overtake it.
+    {
+        SIM_DRIVER drv;
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+
+        SimInitTransport(&drv, transport);
+        SimStartActiveDrag(&drv, &cfg);
+
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(130, 1300, 0, 0);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+
+        // 1 read in queue when timer fires and pauses before completion
+        drv.QueuedReads = 1;
+        drv.PauseNextComplete = 1;
+        beforeCount = drv.DeliveredCount;
+        SimTimerFire(&drv, 430);
+        assert(drv.Paused == 1);
+        assert(drv.QueuedReads == 0);
+
+        // A new HID read arrives while completion is paused (stays queued, no second delivery)
+        SimEnqueueHidRead(&drv);
+        assert(drv.QueuedReads == 1);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Concurrent new input arrives while paused -> blocked
+        f = MakeFrame(440, 4400, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2600, 1900, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Paused completion FAILS -> requeues PendingRelease and immediately retries
+        // on the queued read, delivering button-up cleanly!
+        SimResumePausedRelease(&drv, TFD_FALSE);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.QueuedReads == 0);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ScanTime == 1310);
+
+        // Next read + new input succeeds after the retried button-up
+        SimEnqueueHidRead(&drv);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount + 2);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstX == 2600);
+    }
+
+    // Case 3: Paused completion FAILS with NO other read queued -> PendingRelease
+    // remains TRUE, next read delivers button-up ahead of subsequent input.
+    {
+        SIM_DRIVER drv;
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+
+        SimInitTransport(&drv, transport);
+        SimStartActiveDrag(&drv, &cfg);
+
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(130, 1300, 0, 0);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+
+        drv.QueuedReads = 1;
+        drv.PauseNextComplete = 1;
+        beforeCount = drv.DeliveredCount;
+        SimTimerFire(&drv, 430);
+        assert(drv.Paused == 1);
+        assert(drv.QueuedReads == 0);
+
+        // Paused completion FAILS with empty queue -> PendingRelease restored
+        SimResumePausedRelease(&drv, TFD_FALSE);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Next HID read arrives -> delivers button-up immediately
+        SimEnqueueHidRead(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+    }
+}
+
+static void
+TestPausedCompletionAndConcurrentInputOnBothTransports(void)
+{
+    RunPausedCompletionSuiteForTransport(SIM_TRANSPORT_BLUETOOTH);
+    RunPausedCompletionSuiteForTransport(SIM_TRANSPORT_USB);
+}
+
 int
 main(void)
 {
@@ -911,6 +1175,7 @@ main(void)
     TestPendingReleaseOrderedAgainstNewContacts();
     TestReconnectDuringActiveDrag();
     TestDisableDuringActiveDragNoQueuedRead();
+    TestPausedCompletionAndConcurrentInputOnBothTransports();
     printf("All three-finger drag state machine tests passed!\n");
     return 0;
 }

@@ -194,7 +194,7 @@ AmtPtpResetThreeFingerDrag(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
-VOID
+BOOLEAN
 AmtPtpTryDeliverPendingRelease(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
