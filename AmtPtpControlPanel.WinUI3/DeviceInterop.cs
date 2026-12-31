@@ -3,6 +3,8 @@ using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -48,6 +50,9 @@ namespace AmtPtpControlPanel.WinUI3
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
         private const string BatteryPipeName = "AmtPtpBatteryUsbUmInterface";
+
+        internal const int DefaultConnectTimeoutMs = 250;
+        internal const int DefaultIoTimeoutMs = 1500;
 
         private const byte CmdReloadSettings = 0x00;
         private const byte CmdGetBattery = 0x01;
@@ -118,6 +123,19 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static TransportReloadResult ReloadSettingsWithResult()
         {
+            return ReloadSettingsWithResult(
+                PipeName,
+                DefaultConnectTimeoutMs,
+                DefaultIoTimeoutMs,
+                IsTrustedPipeServer);
+        }
+
+        internal static TransportReloadResult ReloadSettingsWithResult(
+            string pipeName,
+            int connectTimeoutMs,
+            int ioTimeoutMs,
+            Func<SafePipeHandle, bool>? validateServer = null)
+        {
             try
             {
                 // Identification allows the UMDF server to verify Admin/SYSTEM group membership
@@ -125,38 +143,25 @@ namespace AmtPtpControlPanel.WinUI3
                 // server from using the client token to access securable objects.
                 using (NamedPipeClientStream pipe = new NamedPipeClientStream(
                     ".",
-                    PipeName,
+                    pipeName,
                     PipeDirection.InOut,
-                    PipeOptions.None,
+                    PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification))
                 {
                     try
                     {
-                        pipe.Connect(250);
+                        pipe.Connect(connectTimeoutMs);
                     }
                     catch (Exception ex)
                     {
                         return ClassifyConnectException(ex);
                     }
 
-                    if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                    Func<SafePipeHandle, bool> serverValidator = validateServer ?? IsTrustedPipeServer;
+                    if (!serverValidator(pipe.SafePipeHandle))
                         return TransportReloadResult.Failed("Untrusted pipe server.");
 
-                    // Send command byte.
-                    pipe.WriteByte(CmdReloadSettings);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
-
+                    byte[] response = ExchangePipeCommand(pipe, CmdReloadSettings, ioTimeoutMs);
                     return ClassifyReloadResponse(response[0]);
                 }
             }
@@ -206,17 +211,34 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool GetBattery(out uint result)
         {
+            return GetBattery(
+                BatteryPipeName,
+                PipeName,
+                DefaultConnectTimeoutMs,
+                DefaultIoTimeoutMs,
+                IsTrustedPipeServer,
+                out result);
+        }
+
+        internal static bool GetBattery(
+            string primaryPipeName,
+            string fallbackPipeName,
+            int connectTimeoutMs,
+            int ioTimeoutMs,
+            Func<SafePipeHandle, bool>? validateServer,
+            out uint result)
+        {
             // Prefer the dedicated read-only interactive-user battery pipe so standard
             // users can read battery without elevation or AllowNonAdminAccess. Fall back
             // to the control pipe for compatibility with older driver versions.
-            object? r = Send(BatteryPipeName, CmdGetBattery);
+            object? r = Send(primaryPipeName, CmdGetBattery, connectTimeoutMs, ioTimeoutMs, validateServer);
             if (r is uint value)
             {
                 result = value;
                 return true;
             }
 
-            r = Send(PipeName, CmdGetBattery);
+            r = Send(fallbackPipeName, CmdGetBattery, connectTimeoutMs, ioTimeoutMs, validateServer);
             if (r is uint fallbackValue)
             {
                 result = fallbackValue;
@@ -227,7 +249,12 @@ namespace AmtPtpControlPanel.WinUI3
             return false;
         }
 
-        private static object? Send(string pipeName, byte cmd)
+        private static object? Send(
+            string pipeName,
+            byte cmd,
+            int connectTimeoutMs,
+            int ioTimeoutMs,
+            Func<SafePipeHandle, bool>? validateServer)
         {
             try
             {
@@ -238,28 +265,16 @@ namespace AmtPtpControlPanel.WinUI3
                     ".",
                     pipeName,
                     PipeDirection.InOut,
-                    PipeOptions.None,
+                    PipeOptions.Asynchronous,
                     TokenImpersonationLevel.Identification))
                 {
-                    pipe.Connect(250);
+                    pipe.Connect(connectTimeoutMs);
 
-                    if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                    Func<SafePipeHandle, bool> serverValidator = validateServer ?? IsTrustedPipeServer;
+                    if (!serverValidator(pipe.SafePipeHandle))
                         return "Untrusted pipe server.";
 
-                    // Send command byte.
-                    pipe.WriteByte(cmd);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
+                    byte[] response = ExchangePipeCommand(pipe, cmd, ioTimeoutMs);
 
                     byte status = response[0];
                     byte payload = response[1];
@@ -284,6 +299,40 @@ namespace AmtPtpControlPanel.WinUI3
             catch (Exception ex)
             {
                 return $"Error: {ex.Message}";
+            }
+        }
+
+        private static byte[] ExchangePipeCommand(NamedPipeClientStream pipe, byte cmd, int ioTimeoutMs)
+        {
+            return ExchangePipeCommandAsync(pipe, cmd, ioTimeoutMs).GetAwaiter().GetResult();
+        }
+
+        private static async Task<byte[]> ExchangePipeCommandAsync(NamedPipeClientStream pipe, byte cmd, int ioTimeoutMs)
+        {
+            using CancellationTokenSource cts = new CancellationTokenSource(ioTimeoutMs);
+            try
+            {
+                // Send command byte.
+                byte[] request = { cmd };
+                await pipe.WriteAsync(request.AsMemory(0, 1), cts.Token).ConfigureAwait(false);
+                await pipe.FlushAsync(cts.Token).ConfigureAwait(false);
+
+                // Read 2-byte response [status][payload].
+                byte[] response = new byte[2];
+                int read = 0;
+                while (read < response.Length)
+                {
+                    int n = await pipe.ReadAsync(response.AsMemory(read, response.Length - read), cts.Token).ConfigureAwait(false);
+                    if (n <= 0)
+                        throw new IOException("Pipe closed before full response.");
+                    read += n;
+                }
+
+                return response;
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                throw new TimeoutException("Timed out waiting for driver pipe response.");
             }
         }
     }

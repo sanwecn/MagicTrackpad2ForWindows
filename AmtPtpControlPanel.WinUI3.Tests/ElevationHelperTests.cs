@@ -1,6 +1,9 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
+using System.IO.Pipes;
+using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.WinUI3;
 
@@ -40,6 +43,10 @@ internal static class ElevationHelperTests
 
         VerifyTransportReloadErrorClassification();
         Console.WriteLine("[PASS] ElevationHelper.TransportReloadErrorClassification");
+        passed++;
+
+        VerifyStalledPipeAndHelperTimeoutWithoutUac();
+        Console.WriteLine("[PASS] ElevationHelper.StalledPipeAndHelperTimeoutWithoutUac");
         passed++;
 
         return passed;
@@ -217,19 +224,61 @@ internal static class ElevationHelperTests
 
     private static void VerifyWorkerRejectsSymlinksAndOversizedPayloads()
     {
+        // 1. Always verify reparse-point / symlink detection logic deterministically,
+        // even on Windows hosts without SeCreateSymbolicLinkPrivilege.
+        Assert(ElevationHelper.IsReparsePointOrSymlink(FileAttributes.ReparsePoint, null), "ReparsePoint attribute must be rejected");
+        Assert(ElevationHelper.IsReparsePointOrSymlink(FileAttributes.Normal, "target"), "Non-null LinkTarget must be rejected");
+        Assert(!ElevationHelper.IsReparsePointOrSymlink(FileAttributes.Normal, null), "Normal file without LinkTarget must be allowed");
+
+        string simulatedSymlinkPath = ElevationHelper.CreateTempPayloadPath();
+        File.WriteAllText(simulatedSymlinkPath, SettingsService.Serialize(new TrackpadSettings()));
+        try
+        {
+            int simulatedCode = ElevationHelper.RunElevatedApply(
+                simulatedSymlinkPath,
+                isElevated: () => true,
+                applyFunc: _ => throw new InvalidOperationException("Reparse point must not be applied"),
+                isReparsePointOrSymlink: _ => true);
+            Assert(simulatedCode == ElevationHelper.ExitCodeInvalidPayload, $"Expected ExitCodeInvalidPayload for reparse point, got {simulatedCode}");
+            Assert(File.Exists(simulatedSymlinkPath), "Worker must not delete rejected reparse-point payload");
+        }
+        finally
+        {
+            if (File.Exists(simulatedSymlinkPath))
+                File.Delete(simulatedSymlinkPath);
+        }
+
+        // 2. Also verify a real OS symbolic link whenever the host permits creating symlinks.
         string targetPath = Path.Combine(Path.GetTempPath(), $"target-{Guid.NewGuid():N}.txt");
         string symlinkPath = ElevationHelper.CreateTempPayloadPath();
         File.WriteAllText(targetPath, SettingsService.Serialize(new TrackpadSettings()));
 
         try
         {
-            File.CreateSymbolicLink(symlinkPath, targetPath);
-            int symlinkCode = ElevationHelper.RunElevatedApply(
-                symlinkPath,
-                isElevated: () => true,
-                applyFunc: _ => throw new InvalidOperationException("Symlink must not be applied"));
-            Assert(symlinkCode == ElevationHelper.ExitCodeInvalidPayload, $"Expected ExitCodeInvalidPayload for symlink, got {symlinkCode}");
-            Assert(File.Exists(targetPath), "Symlink target must remain untouched");
+            bool createdSymlink = false;
+            try
+            {
+                File.CreateSymbolicLink(symlinkPath, targetPath);
+                createdSymlink = true;
+            }
+            catch (UnauthorizedAccessException) when (OperatingSystem.IsWindows())
+            {
+                Console.WriteLine("[INFO] Skipping OS symlink creation check (host lacks symlink privileges); predicate and worker rejection verified above.");
+            }
+            catch (IOException ex) when (OperatingSystem.IsWindows() && (ex.HResult & 0xFFFF) == 1314)
+            {
+                Console.WriteLine("[INFO] Skipping OS symlink creation check (ERROR_PRIVILEGE_NOT_HELD); predicate and worker rejection verified above.");
+            }
+
+            if (createdSymlink)
+            {
+                int symlinkCode = ElevationHelper.RunElevatedApply(
+                    symlinkPath,
+                    isElevated: () => true,
+                    applyFunc: _ => throw new InvalidOperationException("Symlink must not be applied"));
+                Assert(symlinkCode == ElevationHelper.ExitCodeInvalidPayload, $"Expected ExitCodeInvalidPayload for symlink, got {symlinkCode}");
+                Assert(File.Exists(targetPath), "Symlink target must remain untouched");
+            }
         }
         finally
         {
@@ -368,6 +417,215 @@ internal static class ElevationHelperTests
         Assert(BtDevice.ClassifyOpenError(3).Status == TransportReloadStatus.NotPresent, "BT ERROR_PATH_NOT_FOUND -> NotPresent");
         Assert(BtDevice.ClassifyOpenError(5).Status == TransportReloadStatus.Failed, "BT ERROR_ACCESS_DENIED -> Failed");
         Assert(BtDevice.ClassifyIoctlError(1).Status == TransportReloadStatus.Failed, "BT IOCTL error -> Failed");
+    }
+
+    private static void VerifyStalledPipeAndHelperTimeoutWithoutUac()
+    {
+        // 1. Stalled USB reload pipe: server accepts connection and never responds.
+        //    UsbDevice.ReloadSettingsWithResult must time out cleanly instead of hanging.
+        string stalledReloadPipe = $"AmtPtpStallReload-{Guid.NewGuid():N}";
+        using (CancellationTokenSource serverCts = new CancellationTokenSource())
+        {
+            Task stalledServer = StartStalledPipeServerAsync(stalledReloadPipe, serverCts.Token);
+            try
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                TransportReloadResult reloadResult = UsbDevice.ReloadSettingsWithResult(
+                    stalledReloadPipe,
+                    connectTimeoutMs: 1000,
+                    ioTimeoutMs: 200,
+                    validateServer: _ => true);
+                sw.Stop();
+
+                Assert(reloadResult.Status == TransportReloadStatus.Failed, $"Stalled reload pipe must return Failed, got {reloadResult.Status}");
+                Assert(reloadResult.Detail != null && reloadResult.Detail.Contains("Timed out", StringComparison.OrdinalIgnoreCase),
+                    $"Expected timeout detail, got '{reloadResult.Detail}'");
+                Assert(sw.ElapsedMilliseconds < 3000, $"Stalled reload pipe took too long: {sw.ElapsedMilliseconds} ms");
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { stalledServer.Wait(1000); } catch { }
+            }
+        }
+
+        // 2. Stalled primary battery pipe must time out and fall back to a responsive pipe.
+        string stalledBatteryPipe = $"AmtPtpStallBat-{Guid.NewGuid():N}";
+        string healthyFallbackPipe = $"AmtPtpHealthyBat-{Guid.NewGuid():N}";
+        using (CancellationTokenSource serverCts = new CancellationTokenSource())
+        {
+            Task stalledPrimary = StartStalledPipeServerAsync(stalledBatteryPipe, serverCts.Token);
+            Task healthyFallback = StartSingleResponsePipeServerAsync(healthyFallbackPipe, new byte[] { 0x00, 77 }, serverCts.Token);
+            try
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                bool ok = UsbDevice.GetBattery(
+                    stalledBatteryPipe,
+                    healthyFallbackPipe,
+                    connectTimeoutMs: 1000,
+                    ioTimeoutMs: 200,
+                    validateServer: _ => true,
+                    out uint battery);
+                sw.Stop();
+
+                Assert(ok, "GetBattery should fall back to healthy pipe when primary stalls");
+                Assert(battery == 77, $"Expected battery=77 from fallback pipe, got {battery}");
+                Assert(sw.ElapsedMilliseconds < 3000, $"Stalled battery fallback took too long: {sw.ElapsedMilliseconds} ms");
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { Task.WhenAll(stalledPrimary, healthyFallback).Wait(1000); } catch { }
+            }
+        }
+
+        // 3. Elevated apply flow against a stalled USB endpoint (without triggering UAC):
+        //    worker returns bounded PartialSuccess and caller deletes the temp payload.
+        string stalledApplyPipe = $"AmtPtpStallApply-{Guid.NewGuid():N}";
+        string? applyTempPath = null;
+        using (CancellationTokenSource serverCts = new CancellationTokenSource())
+        {
+            Task stalledServer = StartStalledPipeServerAsync(stalledApplyPipe, serverCts.Token);
+            try
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                ApplyResult applyResult = ElevationHelper.ApplySettingsElevatedAsync(
+                    new TrackpadSettings(),
+                    (tempPath, _) =>
+                    {
+                        applyTempPath = tempPath;
+                        int exitCode = ElevationHelper.RunElevatedApply(
+                            tempPath,
+                            isElevated: () => true,
+                            applyFunc: settings => ElevationHelper.ApplySettingsInProcess(
+                                settings,
+                                saveAction: _ => { },
+                                reloadUsb: () => UsbDevice.ReloadSettingsWithResult(
+                                    stalledApplyPipe,
+                                    connectTimeoutMs: 1000,
+                                    ioTimeoutMs: 200,
+                                    validateServer: _ => true),
+                                reloadBluetooth: () => TransportReloadResult.NotPresent()));
+                        return Task.FromResult(exitCode);
+                    },
+                    helperTimeout: TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                sw.Stop();
+
+                Assert(applyResult.Outcome == ApplyOutcome.PartialSuccess, $"Expected PartialSuccess for stalled USB endpoint, got {applyResult.Outcome}");
+                Assert(applyResult.SettingsSaved, "Expected SettingsSaved=true");
+                Assert(applyResult.Usb.Status == TransportReloadStatus.Failed, $"Expected USB Failed, got {applyResult.Usb.Status}");
+                Assert(applyResult.Bluetooth.Status == TransportReloadStatus.NotPresent, $"Expected BT NotPresent, got {applyResult.Bluetooth.Status}");
+                Assert(applyTempPath != null && !File.Exists(applyTempPath), "Caller must delete temp payload after stalled endpoint apply");
+                Assert(sw.ElapsedMilliseconds < 3000, $"Stalled endpoint apply took too long: {sw.ElapsedMilliseconds} ms");
+            }
+            finally
+            {
+                serverCts.Cancel();
+                try { stalledServer.Wait(1000); } catch { }
+            }
+        }
+
+        // 4. Stalled helper wait in ApplySettingsElevatedAsync must time out and clean up temp file without UAC.
+        string? hungTempPath = null;
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            ApplyResult timeoutResult = ElevationHelper.ApplySettingsElevatedAsync(
+                new TrackpadSettings(),
+                async (tempPath, ct) =>
+                {
+                    hungTempPath = tempPath;
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return 0;
+                },
+                helperTimeout: TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
+            sw.Stop();
+
+            Assert(timeoutResult.Outcome == ApplyOutcome.Failed, $"Expected Failed on helper timeout, got {timeoutResult.Outcome}");
+            Assert(!timeoutResult.SettingsSaved, "Timed-out helper must report SettingsSaved=false");
+            Assert(timeoutResult.ErrorMessage != null && timeoutResult.ErrorMessage.Contains("Timed out", StringComparison.OrdinalIgnoreCase),
+                $"Expected timeout error message, got '{timeoutResult.ErrorMessage}'");
+            Assert(hungTempPath != null && !File.Exists(hungTempPath), "Caller must delete temp payload after helper timeout");
+            Assert(sw.ElapsedMilliseconds < 3000, $"Helper timeout took too long: {sw.ElapsedMilliseconds} ms");
+        }
+
+        // 5. WaitForProcessExitAsync must bound a real unprivileged child process and terminate it on timeout (no UAC).
+        ProcessStartInfo sleepPsi = OperatingSystem.IsWindows()
+            ? new ProcessStartInfo("cmd.exe", "/c ping -n 30 127.0.0.1 >nul") { UseShellExecute = false, CreateNoWindow = true }
+            : new ProcessStartInfo("/bin/sleep", "30") { UseShellExecute = false, CreateNoWindow = true };
+
+        using (Process? child = Process.Start(sleepPsi))
+        {
+            Assert(child != null, "Failed to start unprivileged sleep child process");
+            using CancellationTokenSource cts = new CancellationTokenSource(200);
+            bool timedOut = false;
+            Stopwatch sw = Stopwatch.StartNew();
+            try
+            {
+                ElevationHelper.WaitForProcessExitAsync(child!, cts.Token).GetAwaiter().GetResult();
+            }
+            catch (TimeoutException)
+            {
+                timedOut = true;
+            }
+            sw.Stop();
+
+            Assert(timedOut, "WaitForProcessExitAsync must throw TimeoutException when child stalls");
+            Assert(sw.ElapsedMilliseconds < 3000, $"WaitForProcessExitAsync took too long: {sw.ElapsedMilliseconds} ms");
+            Assert(child!.WaitForExit(2000), "Timed-out child process should be terminated");
+        }
+    }
+
+    private static Task StartStalledPipeServerAsync(string pipeName, CancellationToken ct)
+    {
+        return Task.Run(async () =>
+        {
+            using NamedPipeServerStream server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+
+            try
+            {
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                // Accept the connection and deliberately stall without responding until cancelled.
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when test finishes.
+            }
+        }, CancellationToken.None);
+    }
+
+    private static Task StartSingleResponsePipeServerAsync(string pipeName, byte[] response, CancellationToken ct)
+    {
+        return Task.Run(async () =>
+        {
+            using NamedPipeServerStream server = new NamedPipeServerStream(
+                pipeName,
+                PipeDirection.InOut,
+                1,
+                PipeTransmissionMode.Byte,
+                PipeOptions.Asynchronous);
+
+            try
+            {
+                await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                byte[] cmd = new byte[1];
+                int read = await server.ReadAsync(cmd.AsMemory(0, 1), ct).ConfigureAwait(false);
+                if (read > 0)
+                {
+                    await server.WriteAsync(response.AsMemory(0, response.Length), ct).ConfigureAwait(false);
+                    await server.FlushAsync(ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected if cancelled.
+            }
+        }, CancellationToken.None);
     }
 
     private static void Assert(bool condition, string message)

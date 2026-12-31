@@ -254,6 +254,8 @@ static struct {
     MOCK_CLIENT_IDENTITY impersonatedId;
     int          activeSids;
     int          activeEvents;
+    int          activeControlPipeHandles;
+    int          activeBatteryPipeHandles;
     int          activePipeHandles;
     int          activeSdAllocs;
 
@@ -591,6 +593,11 @@ static HANDLE CreateNamedPipeW(
         g_mock.lastMaxInstances = maxInst;
         g_mock.lastPipeHadCustomSd = (sec != NULL && sec->lpSecurityDescriptor != NULL) ? TRUE : FALSE;
     }
+    if (isBattery) {
+        g_mock.activeBatteryPipeHandles++;
+    } else {
+        g_mock.activeControlPipeHandles++;
+    }
     g_mock.activePipeHandles++;
     pthread_mutex_unlock(&g_mock.mu);
     return isBattery ? (HANDLE)&g_batteryPipeToken : (HANDLE)&g_pipeToken;
@@ -890,6 +897,11 @@ static BOOL MockCloseHandle(HANDLE hHandle)
     }
     if (hHandle == (HANDLE)&g_pipeToken || hHandle == (HANDLE)&g_batteryPipeToken) {
         pthread_mutex_lock(&g_mock.mu);
+        if (hHandle == (HANDLE)&g_batteryPipeToken) {
+            g_mock.activeBatteryPipeHandles--;
+        } else {
+            g_mock.activeControlPipeHandles--;
+        }
         g_mock.activePipeHandles--;
         pthread_mutex_unlock(&g_mock.mu);
         return TRUE;
@@ -1000,6 +1012,12 @@ static void test_elevated_reload(void)
     assert(!g_mock.impersonating);
     assert(g_mock.createNamedPipeCount == 1);
     assert(g_mock.activeSids == 0);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
     assert(g_mock.activeSdAllocs == 0);
@@ -1139,11 +1157,16 @@ static void test_revert_to_self_failure_fails_closed(void)
     g_mock.sessionCount = 2;
 
     assert(AmtPtpControlPanelPipeStart(&ctx) == STATUS_SUCCESS);
-    /* Worker must exit on its own without needing Stop to wake it */
+    assert(ctx.ControlPanelPipeThread != NULL);
+    assert(ctx.BatteryPipeThread != NULL);
+
+    /* Both workers must exit on their own without needing Stop to wake them */
     WaitForSingleObject(ctx.ControlPanelPipeThread, INFINITE);
+    WaitForSingleObject(ctx.BatteryPipeThread, INFINITE);
 
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(g_mock.loadSettingsCount == 0);
     assert(g_mock.setHapticFeedbackCount == 0);
     assert(ctx.Settings.Generation == 1);
@@ -1151,13 +1174,21 @@ static void test_revert_to_self_failure_fails_closed(void)
     assert(!g_mock.sessions[0].gotResponse);
     assert(!g_mock.sessions[1].gotResponse);
     assert(g_mock.sessionIndex == 0);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeSids == 0);
 
-    /* Calling Stop afterward must still clean up thread & stop event cleanly */
+    /* Calling Stop afterward must still clean up both threads & stop event cleanly */
     AmtPtpControlPanelPipeStop(&ctx);
     assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
     assert(g_mock.activeSdAllocs == 0);
     printf("PASS: test_revert_to_self_failure_fails_closed\n");
@@ -1246,9 +1277,13 @@ static void test_orderly_stop(void)
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeThread == NULL);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.cancelIoExCallCount >= 1);
     assert(g_mock.reapGetOverlappedCount >= 1);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
 
@@ -1277,8 +1312,12 @@ static void test_orderly_stop(void)
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeThread == NULL);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.sessions[0].disconnected);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
 
@@ -1352,8 +1391,12 @@ static void test_battery_pipe_unprivileged_access(void)
     assert((g_mock.lastOpenMode & FILE_FLAG_FIRST_PIPE_INSTANCE) != 0);
     assert((g_mock.lastPipeMode & PIPE_REJECT_REMOTE_CLIENTS) != 0);
     assert(g_mock.lastMaxInstances == 1);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
     assert(ctx.BatteryPipeThread == NULL);
     assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
     assert(g_mock.activeSdAllocs == 0);

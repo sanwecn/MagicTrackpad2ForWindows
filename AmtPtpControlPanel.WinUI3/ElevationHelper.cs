@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -99,6 +100,7 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ExitCodeNotElevated = 2;
         internal const int ExitCodeSaveFailed = 3;
         internal const int ExitCodeSavedMask = 0x100;
+        internal static readonly TimeSpan DefaultHelperTimeout = TimeSpan.FromSeconds(15);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct TOKEN_ELEVATION
@@ -195,7 +197,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (string.IsNullOrWhiteSpace(exePath))
                 return Task.FromResult(ApplyResult.Failed("Unable to determine executable path."));
 
-            return ApplySettingsElevatedAsync(settings, async tempFilePath =>
+            return ApplySettingsElevatedAsync(settings, async (tempFilePath, ct) =>
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
@@ -211,14 +213,24 @@ namespace AmtPtpControlPanel.WinUI3
                 if (process == null)
                     return ExitCodeSaveFailed;
 
-                await process.WaitForExitAsync();
-                return process.ExitCode;
-            });
+                return await WaitForProcessExitAsync(process, ct).ConfigureAwait(false);
+            }, DefaultHelperTimeout);
+        }
+
+        internal static Task<ApplyResult> ApplySettingsElevatedAsync(
+            TrackpadSettings settings,
+            Func<string, Task<int>> runElevatedProcess)
+        {
+            return ApplySettingsElevatedAsync(
+                settings,
+                (tempFilePath, _) => runElevatedProcess(tempFilePath),
+                DefaultHelperTimeout);
         }
 
         internal static async Task<ApplyResult> ApplySettingsElevatedAsync(
             TrackpadSettings settings,
-            Func<string, Task<int>> runElevatedProcess)
+            Func<string, CancellationToken, Task<int>> runElevatedProcess,
+            TimeSpan helperTimeout)
         {
             if (!SettingsService.TryValidate(settings, out string? validationError))
                 return ApplyResult.Failed(validationError ?? "Invalid trackpad settings.");
@@ -226,13 +238,23 @@ namespace AmtPtpControlPanel.WinUI3
             string tempFilePath = CreateTempPayloadPath();
             try
             {
-                await File.WriteAllTextAsync(tempFilePath, SettingsService.Serialize(settings), Encoding.UTF8);
-                int exitCode = await runElevatedProcess(tempFilePath);
+                await File.WriteAllTextAsync(tempFilePath, SettingsService.Serialize(settings), Encoding.UTF8).ConfigureAwait(false);
+
+                using CancellationTokenSource cts = new CancellationTokenSource(helperTimeout);
+                int exitCode = await runElevatedProcess(tempFilePath, cts.Token).WaitAsync(cts.Token).ConfigureAwait(false);
                 return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == ERROR_CANCELLED)
             {
                 return ApplyResult.Cancelled();
+            }
+            catch (OperationCanceledException)
+            {
+                return ApplyResult.Failed("Timed out waiting for elevated apply helper.");
+            }
+            catch (TimeoutException ex)
+            {
+                return ApplyResult.Failed(ex.Message);
             }
             catch (Exception ex)
             {
@@ -243,6 +265,20 @@ namespace AmtPtpControlPanel.WinUI3
                 // Cleanup is owned exclusively by the unelevated caller so the elevated
                 // worker never deletes or writes caller-selected filesystem paths.
                 TryDeleteFile(tempFilePath);
+            }
+        }
+
+        internal static async Task<int> WaitForProcessExitAsync(Process process, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await process.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+                return process.ExitCode;
+            }
+            catch (OperationCanceledException)
+            {
+                TryKillProcess(process);
+                throw new TimeoutException("Timed out waiting for elevated apply helper.");
             }
         }
 
@@ -263,7 +299,8 @@ namespace AmtPtpControlPanel.WinUI3
         internal static int RunElevatedApply(
             string? payloadPath,
             Func<bool> isElevated,
-            Func<TrackpadSettings, ApplyResult> applyFunc)
+            Func<TrackpadSettings, ApplyResult> applyFunc,
+            Func<string, bool>? isReparsePointOrSymlink = null)
         {
             if (!IsAllowedTempPayloadPath(payloadPath, out string? normalizedPath) || normalizedPath == null)
                 return ExitCodeInvalidPayload;
@@ -271,7 +308,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (!isElevated())
                 return ExitCodeNotElevated;
 
-            string? content = ReadPayloadReadOnly(normalizedPath);
+            string? content = ReadPayloadReadOnly(normalizedPath, isReparsePointOrSymlink);
             if (content == null)
                 return ExitCodeInvalidPayload;
 
@@ -374,7 +411,12 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private static string? ReadPayloadReadOnly(string filePath)
+        internal static bool IsReparsePointOrSymlink(FileAttributes attributes, string? linkTarget)
+        {
+            return (attributes & FileAttributes.ReparsePoint) != 0 || linkTarget != null;
+        }
+
+        private static string? ReadPayloadReadOnly(string filePath, Func<string, bool>? isReparsePointOrSymlink = null)
         {
             try
             {
@@ -382,8 +424,11 @@ namespace AmtPtpControlPanel.WinUI3
                     return null;
 
                 FileInfo info = new FileInfo(filePath);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.LinkTarget != null)
+                if (IsReparsePointOrSymlink(info.Attributes, info.LinkTarget) ||
+                    (isReparsePointOrSymlink != null && isReparsePointOrSymlink(filePath)))
+                {
                     return null;
+                }
 
                 if (info.Length <= 0 || info.Length > MaxPayloadBytes)
                     return null;
@@ -398,6 +443,19 @@ namespace AmtPtpControlPanel.WinUI3
             catch
             {
                 return null;
+            }
+        }
+
+        private static void TryKillProcess(Process process)
+        {
+            try
+            {
+                if (!process.HasExited)
+                    process.Kill(entireProcessTree: true);
+            }
+            catch
+            {
+                // Best-effort termination for a hung helper process.
             }
         }
 

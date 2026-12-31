@@ -482,6 +482,9 @@ AmtPtpRunPipeServer(
             AMTPTP_PIPE_AUTH_RESULT authResult = AmtPtpIsPipeClientPrivileged(hPipe);
             if (authResult == AmtPtpPipeAuthRevertFailed) {
                 InterlockedExchange(&devCtx->ControlPanelPipeRunning, 0);
+                if (devCtx->ControlPanelStopEvent != NULL) {
+                    SetEvent(devCtx->ControlPanelStopEvent);
+                }
                 goto exit_thread;
             }
             if (authResult != AmtPtpPipeAuthAllowed) {
@@ -513,6 +516,9 @@ AmtPtpRunPipeServer(
                 AMTPTP_PIPE_AUTH_RESULT authResult = AmtPtpIsPipeClientPrivileged(hPipe);
                 if (authResult == AmtPtpPipeAuthRevertFailed) {
                     InterlockedExchange(&devCtx->ControlPanelPipeRunning, 0);
+                    if (devCtx->ControlPanelStopEvent != NULL) {
+                        SetEvent(devCtx->ControlPanelStopEvent);
+                    }
                     goto exit_thread;
                 }
                 if (authResult != AmtPtpPipeAuthAllowed) {
