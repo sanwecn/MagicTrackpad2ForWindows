@@ -76,7 +76,25 @@ typedef struct _MOCK_OBJECT {
     EVT_WDF_TIMER *TimerCb;
     IRP Irp;
     pthread_mutex_t SpinLock;
+    volatile LONG SpinLockOwnerTid;
 } MOCK_OBJECT;
+
+static volatile LONG gNextMockTid = 0;
+static _Thread_local LONG gMockTid = 0;
+
+static LONG GetMockThreadId(VOID)
+{
+    if (gMockTid == 0) {
+        gMockTid = InterlockedIncrement(&gNextMockTid);
+    }
+    return gMockTid;
+}
+
+static BOOLEAN IsSpinLockHeldByCurrentThread(WDFSPINLOCK lock)
+{
+    return lock != NULL &&
+        __atomic_load_n(&lock->SpinLockOwnerTid, __ATOMIC_ACQUIRE) == GetMockThreadId();
+}
 
 struct _IO_WORKITEM {
     PDEVICE_OBJECT DeviceObject;
@@ -108,6 +126,7 @@ typedef struct _HANDOFF_RACE_STATE {
 typedef struct _LOCK_PAUSE_STATE {
     WDFWAITLOCK TargetLock;
     BOOLEAN Armed;
+    LONG SkipCount;
     BOOLEAN Paused;
     BOOLEAN AllowProceed;
     pthread_mutex_t Lock;
@@ -123,6 +142,10 @@ static struct {
     LONG FormatIoctlCalls;
     LONG RequestSendCalls;
     LONG TimerStartCalls;
+    LONG TimerStopCalls;
+    LONG TfdTimerStartCalls;
+    LONG TfdTimerStopCalls;
+    volatile LONG TfdTimerArmed;
     LONG WorkItemEnqueueCalls;
     LONG DeviceSetFailedCalls;
     LONG TargetPurgeCalls;
@@ -173,6 +196,7 @@ static struct {
     ULONG RegistryFeedbackRelease;
     NTSTATUS (*OnSyncFeatureReport)(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd);
     LOCK_PAUSE_STATE LockPause;
+    LOCK_PAUSE_STATE SpinReleasePause;
 } gMock;
 
 static VOID InitMockOnce(VOID)
@@ -186,6 +210,8 @@ static VOID InitMockOnce(VOID)
         pthread_cond_init(&gMock.Race.Cond, NULL);
         pthread_mutex_init(&gMock.LockPause.Lock, NULL);
         pthread_cond_init(&gMock.LockPause.Cond, NULL);
+        pthread_mutex_init(&gMock.SpinReleasePause.Lock, NULL);
+        pthread_cond_init(&gMock.SpinReleasePause.Cond, NULL);
         initialized = TRUE;
     }
 }
@@ -201,6 +227,10 @@ static VOID ResetMockCounters(VOID)
     gMock.FormatIoctlCalls = 0;
     gMock.RequestSendCalls = 0;
     gMock.TimerStartCalls = 0;
+    gMock.TimerStopCalls = 0;
+    gMock.TfdTimerStartCalls = 0;
+    gMock.TfdTimerStopCalls = 0;
+    __atomic_store_n(&gMock.TfdTimerArmed, 0, __ATOMIC_SEQ_CST);
     gMock.WorkItemEnqueueCalls = 0;
     gMock.DeviceSetFailedCalls = 0;
     gMock.TargetPurgeCalls = 0;
@@ -235,6 +265,13 @@ static VOID ResetMockCounters(VOID)
     gMock.LockPause.Paused = FALSE;
     gMock.LockPause.AllowProceed = FALSE;
     pthread_mutex_unlock(&gMock.LockPause.Lock);
+    pthread_mutex_lock(&gMock.SpinReleasePause.Lock);
+    gMock.SpinReleasePause.TargetLock = NULL;
+    gMock.SpinReleasePause.Armed = FALSE;
+    gMock.SpinReleasePause.SkipCount = 0;
+    gMock.SpinReleasePause.Paused = FALSE;
+    gMock.SpinReleasePause.AllowProceed = FALSE;
+    pthread_mutex_unlock(&gMock.SpinReleasePause.Lock);
 }
 
 static VOID CheckPoolIdle(PDEVICE_CONTEXT ctx)
@@ -696,16 +733,31 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
-    UNREFERENCED_PARAMETER(timer);
     UNREFERENCED_PARAMETER(dueTime);
     InterlockedIncrement(&gMock.TimerStartCalls);
+    if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
+        PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
+        if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
+            CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+            InterlockedIncrement(&gMock.TfdTimerStartCalls);
+            __atomic_store_n(&gMock.TfdTimerArmed, 1, __ATOMIC_SEQ_CST);
+        }
+    }
     return TRUE;
 }
 
 BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 {
-    UNREFERENCED_PARAMETER(timer);
-    UNREFERENCED_PARAMETER(wait);
+    InterlockedIncrement(&gMock.TimerStopCalls);
+    if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
+        PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
+        if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
+            CHECK(wait == FALSE);
+            CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+            InterlockedIncrement(&gMock.TfdTimerStopCalls);
+            __atomic_store_n(&gMock.TfdTimerArmed, 0, __ATOMIC_SEQ_CST);
+        }
+    }
     return TRUE;
 }
 
@@ -732,12 +784,30 @@ VOID WdfSpinLockAcquire(WDFSPINLOCK lock)
 {
     CHECK(lock != NULL);
     CHECK(pthread_mutex_lock(&lock->SpinLock) == 0);
+    __atomic_store_n(&lock->SpinLockOwnerTid, GetMockThreadId(), __ATOMIC_RELEASE);
 }
 
 VOID WdfSpinLockRelease(WDFSPINLOCK lock)
 {
     CHECK(lock != NULL);
+    CHECK(__atomic_load_n(&lock->SpinLockOwnerTid, __ATOMIC_RELAXED) == GetMockThreadId());
+    __atomic_store_n(&lock->SpinLockOwnerTid, 0, __ATOMIC_RELEASE);
     CHECK(pthread_mutex_unlock(&lock->SpinLock) == 0);
+
+    pthread_mutex_lock(&gMock.SpinReleasePause.Lock);
+    if (gMock.SpinReleasePause.Armed && gMock.SpinReleasePause.TargetLock == lock) {
+        if (gMock.SpinReleasePause.SkipCount > 0) {
+            gMock.SpinReleasePause.SkipCount--;
+        } else {
+            gMock.SpinReleasePause.Armed = FALSE;
+            gMock.SpinReleasePause.Paused = TRUE;
+            pthread_cond_broadcast(&gMock.SpinReleasePause.Cond);
+            while (!gMock.SpinReleasePause.AllowProceed) {
+                pthread_cond_wait(&gMock.SpinReleasePause.Cond, &gMock.SpinReleasePause.Lock);
+            }
+        }
+    }
+    pthread_mutex_unlock(&gMock.SpinReleasePause.Lock);
 }
 
 WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM workItem)
@@ -2675,6 +2745,259 @@ static VOID TestSleepWakeStaleCompletionReplenishment(VOID)
     printf("PASS: TestSleepWakeStaleCompletionReplenishment\n");
 }
 
+/* Test 13: Three-finger drag timer calls must execute while holding ThreeFingerDragLock
+ * with Wait == FALSE, preventing stale TFD_TIMER_STOP from cancelling a newer lift timer
+ * and preventing a concurrent frame from re-arming the timer after reset. */
+static size_t BuildMt2BtReport(
+    UCHAR *buf,
+    size_t bufCap,
+    UINT32 timestamp,
+    UCHAR fingerCount,
+    INT baseX,
+    INT baseY)
+{
+    size_t needed = sizeof(TRACKPAD_REPORT_TYPE5) + (size_t)fingerCount * sizeof(TRACKPAD_FINGER_TYPE5);
+    CHECK(needed <= bufCap);
+    memset(buf, 0, needed);
+
+    TRACKPAD_REPORT_TYPE5 *mt = (TRACKPAD_REPORT_TYPE5 *)buf;
+    mt->ReportId = 0x31;
+    mt->Button = 0;
+    mt->TimestampLow = timestamp & 0x1FU;
+    mt->TimestampHigh = (UINT16)((timestamp >> 5) & 0x1FFFU);
+
+    TRACKPAD_FINGER_TYPE5 *fingers = (TRACKPAD_FINGER_TYPE5 *)(buf + sizeof(TRACKPAD_REPORT_TYPE5));
+    for (UCHAR i = 0; i < fingerCount; i++) {
+        INT fx = baseX + (INT)i * 600;
+        INT fy = baseY;
+        fingers[i].AbsoluteX = (UINT32)(fx & 0x1FFF);
+        fingers[i].AbsoluteY = (UINT32)(fy & 0x1FFF);
+        fingers[i].Finger = 1;
+        fingers[i].State = 4; /* valid active touch */
+        fingers[i].TouchMajor = 10;
+        fingers[i].TouchMinor = 10;
+        fingers[i].Size = 10;
+        fingers[i].Pressure = 50;
+        fingers[i].Id = (UCHAR)(i + 1);
+        fingers[i].Orientation = 0;
+    }
+    return needed;
+}
+
+static VOID SubmitMt2BtFrame(WDFDEVICE dev, const UCHAR *report, size_t reportLen)
+{
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    CHECK(PtpFilterInputIssueTransportRequest(dev));
+    WDFREQUEST req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, report, reportLen);
+}
+
+typedef struct _TFD_FRAME_THREAD_ARGS {
+    WDFREQUEST Req;
+    UCHAR Report[sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+    size_t ReportLen;
+} TFD_FRAME_THREAD_ARGS;
+
+static void *CompleteMt2FrameThread(void *arg)
+{
+    TFD_FRAME_THREAD_ARGS *args = (TFD_FRAME_THREAD_ARGS *)arg;
+    CompleteTransportRequest(args->Req, STATUS_SUCCESS, args->Report, args->ReportLen);
+    return NULL;
+}
+
+static VOID ArmSpinReleasePause(WDFSPINLOCK targetLock, LONG skipCount)
+{
+    pthread_mutex_lock(&gMock.SpinReleasePause.Lock);
+    gMock.SpinReleasePause.TargetLock = targetLock;
+    gMock.SpinReleasePause.Armed = TRUE;
+    gMock.SpinReleasePause.SkipCount = skipCount;
+    gMock.SpinReleasePause.Paused = FALSE;
+    gMock.SpinReleasePause.AllowProceed = FALSE;
+    pthread_mutex_unlock(&gMock.SpinReleasePause.Lock);
+}
+
+static VOID WaitForSpinReleasePause(VOID)
+{
+    pthread_mutex_lock(&gMock.SpinReleasePause.Lock);
+    while (!gMock.SpinReleasePause.Paused) {
+        pthread_cond_wait(&gMock.SpinReleasePause.Cond, &gMock.SpinReleasePause.Lock);
+    }
+    pthread_mutex_unlock(&gMock.SpinReleasePause.Lock);
+}
+
+static VOID ReleaseSpinReleasePause(VOID)
+{
+    pthread_mutex_lock(&gMock.SpinReleasePause.Lock);
+    gMock.SpinReleasePause.AllowProceed = TRUE;
+    pthread_cond_broadcast(&gMock.SpinReleasePause.Cond);
+    pthread_mutex_unlock(&gMock.SpinReleasePause.Lock);
+}
+
+static VOID TestThreeFingerDragTimerLockSerialization(VOID)
+{
+    UCHAR report[sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+    size_t len;
+    UINT32 ts = 100;
+
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    ctx->X.min = -3678;
+    ctx->X.max = 3934;
+    ctx->Y.min = -2478;
+    ctx->Y.max = 2587;
+    drvCtx->ThreeFingerDrag = TRUE;
+    drvCtx->ThreeFingerDragReleaseDelayMs = 300;
+
+    /* Sub-case A: Direct lock-held + Wait==FALSE checks across input, timer callback, and reset. */
+    ResetMockCounters();
+    gMock.InterruptTime = 1000ULL * 10000ULL;
+
+    /* 1. 3-finger touch -> ARMED */
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_ARMED);
+
+    /* 2. 3-finger move past deadzone -> DRAGGING (triggers WdfTimerStop under lock) */
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 400, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.TfdTimerStopCalls == 1);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
+
+    /* 3. 0-finger lift -> LIFT_DELAY (triggers WdfTimerStart under lock) */
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 0, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(gMock.TfdTimerStartCalls == 1);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 1);
+
+    /* 4. Early timer callback -> re-arms timer via WdfTimerStart under lock */
+    gMock.InterruptTime += 50ULL * 10000ULL;
+    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDragTimer);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(gMock.TfdTimerStartCalls == 2);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 1);
+
+    /* 5. Reset -> stops timer via WdfTimerStop(..., FALSE) under lock */
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    PtpFilterResetThreeFingerDrag(dev);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(gMock.TfdTimerStopCalls == 2);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
+
+    /* Sub-case B: Deterministic stale TFD_TIMER_STOP frame vs newer lift (TFD_TIMER_START) race.
+     * Start in LIFT_DELAY, then advance time past release delay so Thread 1's frame transitions
+     * LIFT_DELAY -> IDLE with TFD_TIMER_STOP (and IsButtonClicked == 0, so no synthetic down).
+     * Pause Thread 1 immediately after releasing ThreeFingerDragLock while main thread starts a
+     * new 3-finger drag and lifts into LIFT_DELAY (arming the timer). When Thread 1 resumes, its
+     * TFD_TIMER_STOP must already have executed under the lock and must NOT cancel the new timer. */
+    gMock.InterruptTime = 5000ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 400, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 0, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 1);
+
+    /* Issue Thread 1's transport request before launching Thread 1. */
+    gMock.InterruptTime += 400ULL * 10000ULL; /* past 300 ms release delay */
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    CHECK(PtpFilterInputIssueTransportRequest(dev));
+    TFD_FRAME_THREAD_ARGS stopArgs;
+    memset(&stopArgs, 0, sizeof(stopArgs));
+    stopArgs.Req = DequeueInFlight();
+    CHECK(stopArgs.Req != NULL);
+    stopArgs.ReportLen = BuildMt2BtReport(stopArgs.Report, sizeof(stopArgs.Report), ts++, 0, 0, 0);
+
+    ArmSpinReleasePause(ctx->ThreeFingerDragLock, 1);
+    pthread_t stopThread;
+    CHECK(pthread_create(&stopThread, NULL, CompleteMt2FrameThread, &stopArgs) == 0);
+    WaitForSpinReleasePause();
+
+    /* Thread 1 just released ThreeFingerDragLock after transitioning LIFT_DELAY -> IDLE.
+     * Now perform a new 3-finger drag + lift into LIFT_DELAY on the main thread. */
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 400, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 0, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 1);
+
+    /* Resume Thread 1: it must NOT cancel the newer lift-delay timer. */
+    ReleaseSpinReleasePause();
+    CHECK(pthread_join(stopThread, NULL) == 0);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 1);
+
+    /* Cleanly reset before Sub-case C. */
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    PtpFilterResetThreeFingerDrag(dev);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
+
+    /* Sub-case C: Deterministic lift-frame vs reset race.
+     * Enter DRAGGING, then start Thread 1 with a 0-finger lift frame (TFD_TIMER_START) and
+     * pause Thread 1 right after releasing ThreeFingerDragLock. Run PtpFilterResetThreeFingerDrag
+     * while Thread 1 is paused, then resume Thread 1. The timer must remain disarmed after reset. */
+    gMock.InterruptTime = 10000ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 0, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    len = BuildMt2BtReport(report, sizeof(report), ts++, 3, 400, 0);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+
+    gMock.InterruptTime += 10ULL * 10000ULL;
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    CHECK(PtpFilterInputIssueTransportRequest(dev));
+    TFD_FRAME_THREAD_ARGS liftArgs;
+    memset(&liftArgs, 0, sizeof(liftArgs));
+    liftArgs.Req = DequeueInFlight();
+    CHECK(liftArgs.Req != NULL);
+    liftArgs.ReportLen = BuildMt2BtReport(liftArgs.Report, sizeof(liftArgs.Report), ts++, 0, 0, 0);
+
+    ArmSpinReleasePause(ctx->ThreeFingerDragLock, 1);
+    pthread_t liftThread;
+    CHECK(pthread_create(&liftThread, NULL, CompleteMt2FrameThread, &liftArgs) == 0);
+    WaitForSpinReleasePause();
+
+    /* Thread 1 transitioned DRAGGING -> LIFT_DELAY and released ThreeFingerDragLock.
+     * Reset now: stops the timer and resets state to IDLE under ThreeFingerDragLock. */
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    PtpFilterResetThreeFingerDrag(dev);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
+
+    /* Resume Thread 1: it must NOT re-arm the timer after reset. */
+    ReleaseSpinReleasePause();
+    CHECK(pthread_join(liftThread, NULL) == 0);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
+    CHECK(!TfdHasPendingRelease(&ctx->ThreeFingerDragState));
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -2689,6 +3012,7 @@ int main(void)
     TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
     TestGuardedReloadTransactionBatteryAndSuspendCancellation();
     TestSleepWakeStaleCompletionReplenishment();
+    TestThreeFingerDragTimerLockSerialization();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

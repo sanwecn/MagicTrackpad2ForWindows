@@ -65,8 +65,10 @@ typedef struct _LARGE_INTEGER {
 #define FALSE 0
 
 #define STATUS_SUCCESS            ((NTSTATUS)0x00000000)
+#define STATUS_INVALID_PARAMETER  ((NTSTATUS)0xC000000D)
 #define STATUS_NO_MORE_ENTRIES    ((NTSTATUS)0x8000001A)
 #define STATUS_UNKNOWN_REVISION   ((NTSTATUS)0xC0000058)
+#define STATUS_INVALID_BUFFER_SIZE ((NTSTATUS)0xC0000206)
 #define NT_SUCCESS(st)            (((NTSTATUS)(st)) >= 0)
 
 #define WDF_REL_TIMEOUT_IN_MS(ms) (-(LONGLONG)(ms) * 10000LL)
@@ -596,13 +598,13 @@ static size_t BuildSingleFingerCombinedReport(
 	f->Finger = 2;
 
 	/*
-	 * Note: AmtPtpServiceTouchInputInterruptType5 computes:
-	 *   raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_REPORT_TYPE5))
+	 * AmtPtpServiceTouchInputInterruptType5 computes:
+	 *   raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5))
 	 *           / sizeof(struct TRACKPAD_FINGER_TYPE5)
-	 * Pass sizeof(TRACKPAD_REPORT_TYPE5) + 1 * sizeof(TRACKPAD_FINGER_TYPE5)
+	 * Pass sizeof(TRACKPAD_COMBINED_REPORT_TYPE5) + 1 * sizeof(TRACKPAD_FINGER_TYPE5)
 	 * so raw_n == 1.
 	 */
-	return sizeof(struct TRACKPAD_REPORT_TYPE5) + sizeof(struct TRACKPAD_FINGER_TYPE5);
+	return sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + sizeof(struct TRACKPAD_FINGER_TYPE5);
 }
 
 /* -------------------------------------------------------------------------
