@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -53,7 +54,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// parser, so it follows the report descriptor and needs no access to the drivers.
     /// Raw Input is delivered to the given window, which is subclassed while reading.
     /// </summary>
-    public sealed class TouchpadReader : IDisposable
+    public sealed partial class TouchpadReader : IDisposable
     {
         /// <summary>
         /// Raised when a complete touchpad frame has been decoded.
@@ -65,6 +66,7 @@ namespace AmtPtpControlPanel.WinUI3
         public event Action<bool>? ConnectionChanged;
         public event Action<string>? ErrorOccurred;
 
+        private const uint WM_NCDESTROY = 0x0082;
         private const uint WM_INPUT_DEVICE_CHANGE = 0x00FE;
         private const uint WM_INPUT = 0x00FF;
         private const uint GIDC_ARRIVAL = 1;
@@ -107,12 +109,24 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly int RawInputHeaderDeviceOffset = (int)Marshal.OffsetOf<RAWINPUTHEADER>(nameof(RAWINPUTHEADER.hDevice));
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
-        private SubclassProc? _subclassProc;
+        private readonly object _subclassLock = new object();
+        private readonly Dictionary<IntPtr, GCHandle> _subclassHandles = new Dictionary<IntPtr, GCHandle>();
+        private readonly IWindowSubclassApi? _interop;
         private IntPtr _hwnd;
+        private bool _disposed;
         private IntPtr _buffer;
         private int _bufferSize;
         private long _lastErrorReportTick = long.MinValue;
         private int _runtimeErrorCount;
+
+        public TouchpadReader()
+        {
+        }
+
+        internal TouchpadReader(IWindowSubclassApi interop)
+        {
+            _interop = interop ?? throw new ArgumentNullException(nameof(interop));
+        }
 
         public bool IsRunning => _hwnd != IntPtr.Zero;
         public bool HasConnectedTouchpad { get; private set; }
@@ -120,8 +134,26 @@ namespace AmtPtpControlPanel.WinUI3
         public string? LastErrorMessage { get; private set; }
         public int RuntimeErrorCount => _runtimeErrorCount;
 
+        internal int ActiveSubclassHandleCount
+        {
+            get
+            {
+                lock (_subclassLock)
+                    return _subclassHandles.Count;
+            }
+        }
+
+        internal bool HasActiveSubclassHandle(IntPtr hwnd)
+        {
+            lock (_subclassLock)
+                return _subclassHandles.TryGetValue(hwnd, out GCHandle handle) && handle.IsAllocated;
+        }
+
         public bool Start(IntPtr hwnd)
         {
+            if (_disposed)
+                return false;
+
             if (IsRunning)
                 return true;
 
@@ -130,68 +162,92 @@ namespace AmtPtpControlPanel.WinUI3
             _lastErrorReportTick = long.MinValue;
             _runtimeErrorCount = 0;
 
-            _subclassProc = WndProc;
-            if (!SetWindowSubclass(hwnd, _subclassProc, SubclassId, UIntPtr.Zero))
+            GCHandle handle;
+            bool reused;
+            lock (_subclassLock)
             {
-                LastErrorCode = Marshal.GetLastWin32Error();
-                LastErrorMessage = FormatWin32Error(LastErrorCode);
-                _subclassProc = null;
-                return false;
-            }
-
-            RAWINPUTDEVICE[] rid =
-            {
-                new RAWINPUTDEVICE
+                if (_subclassHandles.TryGetValue(hwnd, out handle))
                 {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-                    hwndTarget = hwnd,
-                },
-            };
+                    reused = true;
+                }
+                else
+                {
+                    handle = GCHandle.Alloc(this);
+                    _subclassHandles[hwnd] = handle;
+                    reused = false;
+                }
+            }
 
-            if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
+            bool subclassed;
+            unsafe
+            {
+                subclassed = InvokeSetWindowSubclass(hwnd, &SubclassWndProc, SubclassId, unchecked((nuint)GCHandle.ToIntPtr(handle)));
+            }
+
+            if (!subclassed)
             {
                 LastErrorCode = Marshal.GetLastWin32Error();
                 LastErrorMessage = FormatWin32Error(LastErrorCode);
-                RemoveWindowSubclass(hwnd, _subclassProc, SubclassId);
-                _subclassProc = null;
+                if (!reused)
+                    ReleaseSubclassHandle(hwnd, handle);
                 return false;
             }
 
-            _hwnd = hwnd;
-            RefreshConnectedDevices();
+            if (!InvokeRegisterRawInputDevices(hwnd, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY))
+            {
+                LastErrorCode = Marshal.GetLastWin32Error();
+                LastErrorMessage = FormatWin32Error(LastErrorCode);
+                // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+                TryRemoveWindowSubclass(hwnd);
+                return false;
+            }
+
+            lock (_subclassLock)
+            {
+                if (!_subclassHandles.ContainsKey(hwnd))
+                    return false;
+
+                _hwnd = hwnd;
+            }
+
+            if (_interop == null)
+                RefreshConnectedDevices();
             return true;
         }
 
         public void Stop()
         {
-            if (!IsRunning)
+            IntPtr hwnd = _hwnd;
+            if (hwnd == IntPtr.Zero)
                 return;
 
-            RAWINPUTDEVICE[] rid =
-            {
-                new RAWINPUTDEVICE
-                {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_REMOVE,
-                    hwndTarget = IntPtr.Zero,
-                },
-            };
-            RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-
-            if (_subclassProc != null)
-                RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
+            InvokeRegisterRawInputDevices(IntPtr.Zero, RIDEV_REMOVE);
 
             _hwnd = IntPtr.Zero;
             ClearDevices();
             HasConnectedTouchpad = false;
+
+            // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+            TryRemoveWindowSubclass(hwnd);
         }
 
         public void Dispose()
         {
+            _disposed = true;
             Stop();
+            // Retry removal for any windows whose earlier RemoveWindowSubclass failed.
+            // Handles whose removal still fails remain allocated until WM_NCDESTROY.
+            IntPtr[] remainingHwnds;
+            lock (_subclassLock)
+            {
+                remainingHwnds = _subclassHandles.Count > 0
+                    ? new List<IntPtr>(_subclassHandles.Keys).ToArray()
+                    : Array.Empty<IntPtr>();
+            }
+
+            foreach (IntPtr hwnd in remainingHwnds)
+                TryRemoveWindowSubclass(hwnd);
+
             ClearDevices();
 
             if (_buffer != IntPtr.Zero)
@@ -200,38 +256,152 @@ namespace AmtPtpControlPanel.WinUI3
                 _buffer = IntPtr.Zero;
                 _bufferSize = 0;
             }
-
-            _subclassProc = null;
         }
 
-        private IntPtr WndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        private bool IsActiveWindow(IntPtr hwnd) => !_disposed && _hwnd == hwnd && hwnd != IntPtr.Zero;
+
+        private unsafe bool InvokeSetWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
-            if (uMsg == WM_INPUT)
+            return _interop != null
+                ? _interop.SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData)
+                : SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData);
+        }
+
+        private unsafe bool InvokeRemoveWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass)
+        {
+            return _interop != null
+                ? _interop.RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass)
+                : RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass);
+        }
+
+        private bool InvokeRegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags)
+        {
+            if (_interop != null)
+                return _interop.RegisterRawInputDevices(hwndTarget, dwFlags);
+
+            RAWINPUTDEVICE[] rid =
             {
-                try
+                new RAWINPUTDEVICE
                 {
-                    HandleRawInput(lParam);
-                }
-                catch (Exception ex)
+                    usUsagePage = PageDigitizer,
+                    usUsage = UsageTouchPad,
+                    dwFlags = dwFlags,
+                    hwndTarget = hwndTarget,
+                },
+            };
+
+            return RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+        }
+
+        private bool TryRemoveWindowSubclass(IntPtr hwnd)
+        {
+            bool removed;
+            unsafe
+            {
+                removed = InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, SubclassId);
+            }
+
+            if (removed)
+                ReleaseSubclassHandle(hwnd);
+
+            return removed;
+        }
+
+        private void ReleaseSubclassHandle(IntPtr hwnd, GCHandle? expectedHandle = null)
+        {
+            GCHandle handleToFree = default;
+            lock (_subclassLock)
+            {
+                if (_subclassHandles.TryGetValue(hwnd, out GCHandle existing) &&
+                    (expectedHandle == null || GCHandle.ToIntPtr(existing) == GCHandle.ToIntPtr(expectedHandle.Value)))
                 {
-                    // Never let a malformed report take down the window procedure.
-                    ReportRuntimeError(ex);
+                    _subclassHandles.Remove(hwnd);
+                    handleToFree = existing;
                 }
             }
-            else if (uMsg == WM_INPUT_DEVICE_CHANGE)
+
+            if (handleToFree.IsAllocated)
+                handleToFree.Free();
+        }
+
+        private void HandleWindowDestroyed(IntPtr hwnd, UIntPtr uIdSubclass, GCHandle handle)
+        {
+            if (_hwnd == hwnd)
             {
+                _hwnd = IntPtr.Zero;
+                ClearDevices();
+                HasConnectedTouchpad = false;
+            }
+
+            unsafe
+            {
+                InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, uIdSubclass);
+            }
+
+            ReleaseSubclassHandle(hwnd, handle);
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+        private static IntPtr SubclassWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        {
+            IWindowSubclassApi? interop = null;
+
+            if (dwRefData != UIntPtr.Zero && (uMsg == WM_INPUT || uMsg == WM_INPUT_DEVICE_CHANGE || uMsg == WM_NCDESTROY))
+            {
+                TouchpadReader? activeReader = null;
                 try
                 {
-                    HandleDeviceChange((uint)wParam, lParam);
+                    GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
+                    if (handle.Target is TouchpadReader reader)
+                    {
+                        activeReader = reader;
+                        interop = reader._interop;
+
+                        if (uMsg == WM_INPUT)
+                        {
+                            if (reader.IsActiveWindow(hWnd))
+                                reader.HandleRawInput(lParam);
+                        }
+                        else if (uMsg == WM_INPUT_DEVICE_CHANGE)
+                        {
+                            if (reader.IsActiveWindow(hWnd))
+                                reader.HandleDeviceChange((uint)wParam, lParam);
+                        }
+                        else if (uMsg == WM_NCDESTROY)
+                        {
+                            reader.HandleWindowDestroyed(hWnd, uIdSubclass, handle);
+                        }
+                    }
                 }
                 catch (Exception ex)
                 {
-                    ReportRuntimeError(ex);
+                    // Never let a malformed report or teardown error take down the window procedure.
+                    if (uMsg != WM_NCDESTROY && activeReader != null && activeReader.IsActiveWindow(hWnd))
+                    {
+                        try
+                        {
+                            activeReader.ReportRuntimeError(ex);
+                        }
+                        catch
+                        {
+                            // Never let an error subscriber escape an UnmanagedCallersOnly callback.
+                        }
+                    }
                 }
             }
 
             // WM_INPUT must still reach DefWindowProc so the system can clean up.
-            return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            return interop != null
+                ? interop.DefSubclassProc(hWnd, uMsg, wParam, lParam)
+                : DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        }
+
+        internal unsafe interface IWindowSubclassApi
+        {
+            bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+            bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
+            IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+            bool RegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags);
         }
 
         private void HandleDeviceChange(uint changeType, IntPtr hDevice)
@@ -845,8 +1015,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         // ---- Win32 ----
 
-        private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
-
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
         {
@@ -873,15 +1041,14 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct HIDP_CAPS
+        private unsafe struct HIDP_CAPS
         {
             public ushort Usage;
             public ushort UsagePage;
             public ushort InputReportByteLength;
             public ushort OutputReportByteLength;
             public ushort FeatureReportByteLength;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
-            public ushort[] Reserved;
+            public fixed ushort Reserved[17];
             public ushort NumberLinkCollectionNodes;
             public ushort NumberInputButtonCaps;
             public ushort NumberInputValueCaps;
@@ -981,40 +1148,43 @@ namespace AmtPtpControlPanel.WinUI3
             public bool On => (RawValue & 0xFF) != 0;
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
 
-        [DllImport("user32.dll")]
-        private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+        [LibraryImport("user32.dll")]
+        private static partial uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
 
-        [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
-        private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
+        [LibraryImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
+        private static partial uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
-        [DllImport("user32.dll")]
-        private static extern uint GetRawInputDeviceList(IntPtr pRawInputDeviceList, ref uint puiNumDevices, uint cbSize);
+        [LibraryImport("user32.dll")]
+        private static partial uint GetRawInputDeviceList(IntPtr pRawInputDeviceList, ref uint puiNumDevices, uint cbSize);
 
-        [DllImport("comctl32.dll", SetLastError = true)]
-        private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+        [LibraryImport("comctl32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
-        [DllImport("comctl32.dll")]
-        private static extern bool RemoveWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass);
+        [LibraryImport("comctl32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
 
-        [DllImport("comctl32.dll")]
-        private static extern IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+        [LibraryImport("comctl32.dll")]
+        private static partial IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetButtonCaps(int ReportType, [Out] HIDP_BUTTON_CAPS[] ButtonCaps, ref ushort ButtonCapsLength, IntPtr PreparsedData);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetButtonCaps(int ReportType, [Out] HIDP_BUTTON_CAPS[] ButtonCaps, ref ushort ButtonCapsLength, IntPtr PreparsedData);
 
-        [DllImport("hid.dll")]
-        private static extern uint HidP_MaxDataListLength(int ReportType, IntPtr PreparsedData);
+        [LibraryImport("hid.dll")]
+        private static partial uint HidP_MaxDataListLength(int ReportType, IntPtr PreparsedData);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetData(int ReportType, [Out] HIDP_DATA[] DataList, ref uint DataLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetData(int ReportType, [Out] HIDP_DATA[] DataList, ref uint DataLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
     }
 }
