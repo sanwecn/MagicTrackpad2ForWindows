@@ -40,6 +40,7 @@ typedef struct _DEVICE_CONTEXT
 	BOOL                        IsWellspringModeOn;
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
+	UCHAR                       RequestedInputMode;
 
 	LARGE_INTEGER				PerfCounter;
 

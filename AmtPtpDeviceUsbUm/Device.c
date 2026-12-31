@@ -361,6 +361,7 @@ AmtPtpEvtDevicePrepareHardware(
 	// Set default settings
 	pDeviceContext->IsButtonReportOn = TRUE;
 	pDeviceContext->IsSurfaceReportOn = TRUE;
+	pDeviceContext->RequestedInputMode = PTP_COLLECTION_MOUSE;
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
@@ -1071,8 +1072,11 @@ AmtPtpEvtDeviceD0Entry(
 	}
 	pDeviceContext->SettingsInitialized = TRUE;
 
-	// Check wellspring mode
-	if (pDeviceContext->IsSurfaceReportOn || pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
+	// Restore Wellspring mode only when the host requested the Windows PTP
+	// collection (or Wellspring mode is already active). Selective-report flags
+	// (IsSurfaceReportOn / IsButtonReportOn) are left unchanged on Mouse mode
+	// switches and must not force Wellspring mode back on across sleep/wake.
+	if (pDeviceContext->RequestedInputMode == PTP_COLLECTION_WINDOWS || pDeviceContext->IsWellspringModeOn) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,

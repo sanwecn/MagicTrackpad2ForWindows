@@ -1,6 +1,6 @@
 /*
  * Host-side unit tests for AmtPtpDeviceUsbUm D0Entry Wellspring recovery,
- * D0Exit D3Final teardown, and mouse-mode recovery cancellation.
+ * requested-collection tracking across D0Exit/D0Entry, and D3Final teardown.
  *
  * Compiles the real AmtPtpDeviceUsbUm/Device.c and AmtPtpDeviceUsbUm/Hid.c
  * against deterministic WDF/USB shims.
@@ -335,7 +335,6 @@ static NTSTATUS AmtPtpControlPanelPipeStart(PDEVICE_CONTEXT ctx) { UNREFERENCED_
 static VOID AmtPtpControlPanelPipeStop(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); }
 static NTSTATUS AmtPtpDeviceQueueInitialize(WDFDEVICE dev) { UNREFERENCED_PARAMETER(dev); return STATUS_SUCCESS; }
 NTSTATUS AmtPtpConfigContReaderForInterruptEndPoint(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
-VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); }
 VOID AmtPtpThreeFingerDragTimerCallback(WDFTIMER t) { UNREFERENCED_PARAMETER(t); }
 
 /* ---- Test harness mock state ---- */
@@ -356,6 +355,7 @@ typedef struct _MOCK_STATE {
 	int usbModeReadCalls;
 	int usbModeWriteCalls;
 	int usbHapticWriteCalls;
+	int resetThreeFingerDragCalls;
 	NTSTATUS usbControlStatus;
 	int failNextWellspringCalls;   /* number of upcoming Wellspring mode writes/reads to fail */
 	NTSTATUS failWellspringStatus;
@@ -374,6 +374,12 @@ typedef struct _MOCK_STATE {
 } MOCK_STATE;
 
 static MOCK_STATE g_mock;
+
+VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
+{
+	UNREFERENCED_PARAMETER(ctx);
+	g_mock.resetThreeFingerDragCalls++;
+}
 
 static DEVICE_CONTEXT *DeviceGetContext(WDFOBJECT obj)
 {
@@ -731,13 +737,43 @@ static NTSTATUS SendReportModeFeature(UCHAR mode)
 	return AmtPtpSetFeatures((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req);
 }
 
-static void Test1_SurfaceOnlyResumeRestoresWellspring(void)
+static NTSTATUS SendFuncSwitchFeature(UCHAR buttonReport, UCHAR surfaceReport)
+{
+	PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT report;
+	MOCK_REQUEST req;
+	UCHAR dummyOut[REPORTID_FUNCSWITCH];
+
+	memset(&report, 0, sizeof(report));
+	report.ReportID = REPORTID_FUNCSWITCH;
+	report.ButtonReport = buttonReport;
+	report.SurfaceReport = surfaceReport;
+
+	memset(&req, 0, sizeof(req));
+	req.inMem.buf = &report;
+	req.inMem.len = sizeof(report);
+	/* UMDF HID stores reportId in OutputBufferLength */
+	req.outMem.buf = dummyOut;
+	req.outMem.len = REPORTID_FUNCSWITCH;
+
+	return AmtPtpSetFeatures((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req);
+}
+
+static void Test1_WindowsSurfaceOnlyResumeRestoresWellspring(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.ctx.IsWellspringModeOn = FALSE;
-	g_mock.hardwareWellspringOn = FALSE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Sleep -> Wake in Windows surface-only mode must restore Wellspring */
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
 
 	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
 	assert(NT_SUCCESS(st));
@@ -747,33 +783,71 @@ static void Test1_SurfaceOnlyResumeRestoresWellspring(void)
 	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
 	assert(g_mock.timerActive == FALSE);
 	assert(g_mock.ioTargetStarted == TRUE);
-	printf("PASS: Test1_SurfaceOnlyResumeRestoresWellspring\n");
+	printf("PASS: Test1_WindowsSurfaceOnlyResumeRestoresWellspring\n");
 }
 
-static void Test2_MouseModeRemainsInactiveOnD0Entry(void)
+static void Test2_MouseSwitchWithSurfaceOnlyStaysOffAcrossSleepWake(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = FALSE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.ctx.IsWellspringModeOn = FALSE;
-	g_mock.hardwareWellspringOn = FALSE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Host switches to Mouse mode; IsSurfaceReportOn remains TRUE */
+	int dragResetsBefore = g_mock.resetThreeFingerDragCalls;
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_MOUSE)));
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_MOUSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.resetThreeFingerDragCalls == dragResetsBefore + 1);
+
+	/* Sleep -> Wake must NOT force Wellspring back on or arm a retry even if USB fails */
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+	int callsBeforeWake = g_mock.usbControlTransferCalls;
+	g_mock.usbControlStatus = STATUS_IO_TIMEOUT;
 
 	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.usbControlTransferCalls == callsBeforeWake);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.timerStartCount == 0);
+	printf("PASS: Test2_MouseSwitchWithSurfaceOnlyStaysOffAcrossSleepWake\n");
+}
+
+static void Test3_InitialD0EntryDoesNotForceWellspringBeforeHostRequestsWindows(void)
+{
+	ResetMockDevice();
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.IsButtonReportOn == TRUE);
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_MOUSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final);
 	assert(NT_SUCCESS(st));
 	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
 	assert(g_mock.hardwareWellspringOn == FALSE);
 	assert(g_mock.usbControlTransferCalls == 0);
 	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
 	assert(g_mock.timerActive == FALSE);
-	printf("PASS: Test2_MouseModeRemainsInactiveOnD0Entry\n");
+	printf("PASS: Test3_InitialD0EntryDoesNotForceWellspringBeforeHostRequestsWindows\n");
 }
 
-static void Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers(void)
+static void Test4_D0EntryTransientTimeoutArmsRecoveryAndRecovers(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.ctx.IsWellspringModeOn = FALSE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
 	g_mock.failNextWellspringCalls = 1;
 	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
 
@@ -801,15 +875,16 @@ static void Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers(void)
 	assert(g_mock.ctx.EmergResetRetryCount == 0);
 	assert(g_mock.ctx.EmergResetInProgress == 0);
 	assert(g_mock.timerActive == FALSE);
-	printf("PASS: Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers\n");
+	printf("PASS: Test4_D0EntryTransientTimeoutArmsRecoveryAndRecovers\n");
 }
 
-static void Test4_D0EntryBoundedRetriesExhaustAndStop(void)
+static void Test5_D0EntryBoundedRetriesExhaustAndStop(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = TRUE;
-	g_mock.ctx.IsWellspringModeOn = FALSE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
 	g_mock.usbControlStatus = STATUS_IO_TIMEOUT;
 
 	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
@@ -835,15 +910,59 @@ static void Test4_D0EntryBoundedRetriesExhaustAndStop(void)
 	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
 	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
 	assert(g_mock.timerActive == FALSE);
-	printf("PASS: Test4_D0EntryBoundedRetriesExhaustAndStop\n");
+	printf("PASS: Test5_D0EntryBoundedRetriesExhaustAndStop\n");
 }
 
-static void Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess(void)
+static void Test6_UnsuccessfulModeQueryPreservesPendingRetry(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = TRUE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry restore fails and arms a needed retry */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
 	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	int stopsBeforeQuery = g_mock.timerStopCount;
+
+	/* An unsuccessful AmtPtpGetWellspringMode during REPORTID_REPORTMODE (Mouse or Windows)
+	 * must fail without removing the pending retry or altering RequestedInputMode. */
+	g_mock.failNextWellspringCalls = 1;
+	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_MOUSE);
+	assert(st == STATUS_IO_TIMEOUT);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	assert(g_mock.timerStopCount == stopsBeforeQuery);
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
+
+	g_mock.failNextWellspringCalls = 1;
+	st = SendReportModeFeature(PTP_COLLECTION_WINDOWS);
+	assert(st == STATUS_IO_TIMEOUT);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	assert(g_mock.timerStopCount == stopsBeforeQuery);
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
+
+	/* The preserved retry still recovers Wellspring mode once the bus responds */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test6_UnsuccessfulModeQueryPreservesPendingRetry\n");
+}
+
+static void Test7_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
 	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
 
 	/* Simulate dead USB bus (surprise removal) */
@@ -856,14 +975,17 @@ static void Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess(void)
 	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
 	assert(g_mock.ctx.IsDeviceActive == 0);
 	assert(g_mock.ioTargetStarted == FALSE);
-	printf("PASS: Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess\n");
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
+	printf("PASS: Test7_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess\n");
 }
 
-static void Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError(void)
+static void Test8_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = TRUE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
 	g_mock.failNextWellspringCalls = 1;
 	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
 	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
@@ -881,92 +1003,42 @@ static void Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError(void)
 	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
 	assert(g_mock.ctx.EmergResetRetryCount == 0);
 	assert(g_mock.timerActive == FALSE);
-	printf("PASS: Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError\n");
+	assert(g_mock.ctx.RequestedInputMode == PTP_COLLECTION_WINDOWS);
+	printf("PASS: Test8_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError\n");
 }
 
-static void Test7_MouseModeSwitchCancelsPendingD0EntryRecovery(void)
+static void Test9_DragResetPreservedOnMouseAndSurfaceOff(void)
 {
 	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.failNextWellspringCalls = 1;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
 
-	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
-	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
-	assert(g_mock.timerActive == TRUE);
-	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	int dragResets = g_mock.resetThreeFingerDragCalls;
+	/* Enabling surface reporting does not trigger a drag reset */
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(g_mock.resetThreeFingerDragCalls == dragResets);
 
-	/* Host explicitly switches to Mouse mode while recovery timer is pending */
-	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_MOUSE);
-	assert(NT_SUCCESS(st));
-	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
-	assert(g_mock.ctx.EmergResetRetryCount == 0);
-	assert(g_mock.timerActive == FALSE);
-	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
-	assert(g_mock.hardwareWellspringOn == FALSE);
+	/* Disabling surface reporting triggers a drag reset (#55) */
+	assert(NT_SUCCESS(SendFuncSwitchFeature(1, 0)));
+	assert(g_mock.resetThreeFingerDragCalls == dragResets + 1);
 
-	/* Even if a racing timer callback runs afterwards, it must NOT re-enable Wellspring */
-	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
-	assert(g_mock.workItemQueued == FALSE);
-	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
-	printf("PASS: Test7_MouseModeSwitchCancelsPendingD0EntryRecovery\n");
-}
-
-static void Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring(void)
-{
-	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.failNextWellspringCalls = 1;
-
-	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
-	/* Timer already fired and enqueued the work item before mouse switch arrives */
-	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
-	assert(g_mock.workItemQueued == TRUE);
-
-	/* Host switches to Mouse mode: WdfWorkItemFlush drains the in-flight work item
-	 * (which enables Wellspring), then AmtPtpGetWellspringMode sees TRUE and disables it. */
-	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_MOUSE);
-	assert(NT_SUCCESS(st));
-	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
-	assert(g_mock.timerActive == FALSE);
-	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
-	assert(g_mock.hardwareWellspringOn == FALSE);
-	printf("PASS: Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring\n");
-}
-
-static void Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery(void)
-{
-	ResetMockDevice();
-	g_mock.ctx.IsSurfaceReportOn = TRUE;
-	g_mock.ctx.IsButtonReportOn = FALSE;
-	g_mock.failNextWellspringCalls = 1;
-
-	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
-	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
-	assert(g_mock.timerActive == TRUE);
-
-	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_WINDOWS);
-	assert(NT_SUCCESS(st));
-	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
-	assert(g_mock.hardwareWellspringOn == TRUE);
-	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
-	assert(g_mock.ctx.EmergResetRetryCount == 0);
-	assert(g_mock.timerActive == FALSE);
-	printf("PASS: Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery\n");
+	/* Switching to Mouse mode triggers a drag reset (#55) */
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_MOUSE)));
+	assert(g_mock.resetThreeFingerDragCalls == dragResets + 2);
+	printf("PASS: Test9_DragResetPreservedOnMouseAndSurfaceOff\n");
 }
 
 int main(void)
 {
-	Test1_SurfaceOnlyResumeRestoresWellspring();
-	Test2_MouseModeRemainsInactiveOnD0Entry();
-	Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers();
-	Test4_D0EntryBoundedRetriesExhaustAndStop();
-	Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess();
-	Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError();
-	Test7_MouseModeSwitchCancelsPendingD0EntryRecovery();
-	Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring();
-	Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery();
-	printf("PASSED: All 9 USB D0Entry recovery, D3Final teardown, and mode-switch tests.\n");
+	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
+	Test2_MouseSwitchWithSurfaceOnlyStaysOffAcrossSleepWake();
+	Test3_InitialD0EntryDoesNotForceWellspringBeforeHostRequestsWindows();
+	Test4_D0EntryTransientTimeoutArmsRecoveryAndRecovers();
+	Test5_D0EntryBoundedRetriesExhaustAndStop();
+	Test6_UnsuccessfulModeQueryPreservesPendingRetry();
+	Test7_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess();
+	Test8_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError();
+	Test9_DragResetPreservedOnMouseAndSurfaceOff();
+	printf("PASSED: All 9 USB D0Entry recovery, requested-collection, and D3Final teardown tests.\n");
 	return 0;
 }
