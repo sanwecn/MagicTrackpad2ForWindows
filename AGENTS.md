@@ -16,7 +16,7 @@ CI builds run on `windows-2022` (`.github/workflows/build.yml`). To build locall
 1. **Windows 10 / 11** (or Windows Server 2022).
 2. **Visual Studio 2022** with:
    - *Desktop development with C++* workload (including MSVC x64 and ARM64 build tools and Spectre-mitigated libraries).
-   - **MSBuild** (`msbuild.exe`) available on `PATH` (for example, via *Developer Command Prompt for VS 2022* or *Developer PowerShell for VS 2022*).
+   - **64-bit MSBuild** (`msbuild.exe` from `MSBuild\Current\Bin\amd64`, e.g. via *x64 Native Tools Command Prompt for VS 2022*) available on `PATH`. Running 32-bit MSBuild under WOW64 sets `PROCESSOR_ARCHITECTURE=x86`, causing WDK `10.0.26100.6584` `ApiValidator` to look for a non-existent `bin\10.0.26100.0\x86\ApiValidator.exe`.
    - Windows Driver Kit (WDK) / Windows SDK C++ NuGet packages (`10.0.26100.6584`) are restored into `.\packages` by `nuget restore`.
 3. **NuGet CLI** (`nuget`) available on `PATH`.
 4. **.NET 8 SDK** (`dotnet`) with Windows App SDK / WinUI 3 support targeting `net8.0-windows10.0.19041.0`.
@@ -35,7 +35,7 @@ nuget restore ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -PackagesDirectory .\pac
 
 ### 2. Build Drivers (MSBuild — Release, x64 and ARM64)
 
-In CI, API Validator is disabled before invoking MSBuild. Locally, you can pass `-p:ApiValidator_Enable=false` to avoid modifying `.vcxproj` files, or run the exact MSBuild commands used in `.github/workflows/build.yml`:
+Run the exact MSBuild commands used in `.github/workflows/build.yml`:
 
 ```bash
 msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration=Release -p:Platform=x64
@@ -44,7 +44,7 @@ msbuild.exe ./AmtPtpDeviceUsbUm/MagicTrackpad2PtpDevice.vcxproj -p:Configuration
 msbuild.exe ./AmtPtpHidFilter/AmtPtpHidFilter.vcxproj -p:Configuration=Release -p:Platform=ARM64
 ```
 
-*(If WDK API Validator fails on a local machine without full WDK validation tooling, append `-p:ApiValidator_Enable=false` to each `msbuild.exe` command.)*
+`ApiValidator_Enable` **must remain enabled** (its default state in both `.vcxproj` files) during both local and CI driver builds. Do not disable `ApiValidator_Enable` via MSBuild properties or `.vcxproj` edits; if ApiValidator reports a Universal DDI violation, replace the non-Universal API call or library dependency with a Universal-compliant equivalent so local and CI builds remain consistent.
 
 ### 3. Publish WinUI 3 Control Panel (`dotnet publish`)
 

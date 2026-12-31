@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Source Files">
@@ -34,7 +34,16 @@
     <ClInclude Include="include\Hid.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="include\HidCommon.h">
+    <ClInclude Include="..\common\include\HidCommon.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\WindowsHidCommon.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\PtpProtocol.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\Mt2Decoder.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\ModernTrace.h">
@@ -67,7 +76,7 @@
     <ClInclude Include="include\DeviceFamily\WellspringCommon.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>
-    <ClInclude Include="include\DeviceFamily\WellspringMt2.h">
+    <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>
   </ItemGroup>

@@ -140,7 +140,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
-    public static class BtDevice
+    public static partial class BtDevice
     {
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
@@ -168,8 +168,8 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ERROR_DEV_NOT_EXIST = 55;
         internal const int ERROR_DEVICE_NOT_CONNECTED = 1167;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern SafeFileHandle CreateFile(
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial SafeFileHandle CreateFile(
             string lpFileName,
             uint dwDesiredAccess,
             uint dwShareMode,
@@ -178,13 +178,26 @@ namespace AmtPtpControlPanel.WinUI3
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
             SafeFileHandle hDevice,
             uint dwIoControlCode,
             IntPtr lpInBuffer,
             uint nInBufferSize,
             IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            out uint lpOutBuffer,
             uint nOutBufferSize,
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
@@ -228,55 +241,53 @@ namespace AmtPtpControlPanel.WinUI3
         private static DeviceReloadResult ExecuteIoctl(uint code, out uint result, bool expectData)
         {
             result = 0;
-            SafeFileHandle? hDevice = null;
-            IntPtr pOutBuffer = IntPtr.Zero;
 
-            try
+            using SafeFileHandle hDevice = CreateFile(
+                @"\\.\AmtPtpControlDeviceUm",
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                0,
+                IntPtr.Zero);
+
+            if (hDevice.IsInvalid)
+                return ClassifyOpenError(Marshal.GetLastPInvokeError());
+
+            bool success;
+            if (expectData)
             {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero);
-
-                if (hDevice.IsInvalid)
-                    return ClassifyOpenError(Marshal.GetLastWin32Error());
-
-                uint outBufferSize = 0;
-                if (expectData)
-                {
-                    outBufferSize = sizeof(uint);
-                    pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
-                }
-
-                bool success = DeviceIoControl(
+                success = DeviceIoControl(
                     hDevice,
                     code,
                     IntPtr.Zero,
                     0,
-                    pOutBuffer,
-                    outBufferSize,
+                    out uint outValue,
+                    sizeof(uint),
                     out _,
                     IntPtr.Zero);
 
                 if (!success)
-                    return ClassifyIoctlError(Marshal.GetLastWin32Error());
+                    return ClassifyIoctlError(Marshal.GetLastPInvokeError());
 
-                if (expectData)
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
-
+                result = outValue;
                 return DeviceReloadResult.Ok();
             }
-            finally
-            {
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
 
-                hDevice?.Dispose();
-            }
+            success = DeviceIoControl(
+                hDevice,
+                code,
+                IntPtr.Zero,
+                0,
+                IntPtr.Zero,
+                0,
+                out _,
+                IntPtr.Zero);
+
+            if (!success)
+                return ClassifyIoctlError(Marshal.GetLastPInvokeError());
+
+            return DeviceReloadResult.Ok();
         }
     }
 }
