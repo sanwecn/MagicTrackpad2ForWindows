@@ -37,6 +37,19 @@ PtpFilterHapticTrackpadRemoved(
     _In_ WDFDEVICE Device
 );
 
+// Battery cache source lifetime, independent of HapticIoTarget readiness:
+// Started in self-managed I/O init/restart, Stopped in self-managed I/O suspend/cleanup
+// (and also cleared by PtpFilterHapticTrackpadRemoved in the device cleanup callback).
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+);
+
+VOID
+PtpFilterBatteryTrackpadStopped(
+    _In_ WDFDEVICE Device
+);
+
 //
 // IOCTLs
 //

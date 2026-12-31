@@ -21,13 +21,14 @@ typedef struct _DRIVER_CONTEXT {
 	// \\.\AmtPtpHapticDeviceUm. Unlike the control device it is not deleted with the trackpad
 	// while an app holds it open: the app's handle keeps working across a reconnect, and the
 	// name stays free for the next trackpad. HapticLock guards only short in-memory updates
-	// to HapticDevice, HapticHandles, Trackpads, HapticTrackpad, and HapticGeneration (never
-	// held across sleeps or blocking I/O).
+	// to HapticDevice, HapticHandles, Trackpads, HapticTrackpad, BatteryTrackpad, and
+	// HapticGeneration (never held across sleeps or blocking I/O).
 	WDFWAITLOCK HapticLock;
 	WDFDEVICE HapticDevice;
 	LONG HapticHandles;           // open file objects on HapticDevice
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
-	WDFDEVICE HapticTrackpad;     // started trackpad that IOCTL_PTPFILTER_ACTUATE sends to
+	WDFDEVICE HapticTrackpad;     // started trackpad with an open/started HapticIoTarget for IOCTL_PTPFILTER_ACTUATE
+	WDFDEVICE BatteryTrackpad;    // started trackpad that IOCTL_PTPFILTER_GET_BATTERY reads from (independent of HapticIoTarget)
 	volatile LONG HapticGeneration; // bumped whenever HapticTrackpad is published or unpublished
 
 	// Serializes LastActuateTime pacing and PtpFilterActuate across both control devices.

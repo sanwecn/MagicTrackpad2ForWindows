@@ -330,6 +330,7 @@ PtpFilterSelfManagedIoInit(
     deviceContext->DeviceConfigured = TRUE;
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -348,6 +349,7 @@ PtpFilterSelfManagedIoSuspend(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     deviceContext = PtpFilterGetContext(Device);
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
     // Unpublish HapticTrackpad and bump HapticGeneration before purging so no new or
     // queued actuation can select this device, then purge HapticIoTarget to cancel any
@@ -380,6 +382,7 @@ PtpFilterSelfManagedIoCleanup(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     deviceContext = PtpFilterGetContext(Device);
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
     // Clear HapticTrackpad before purging so no new actuation can pick this device,
     // purge HapticIoTarget to cancel any actuation already in flight without waiting,
@@ -432,6 +435,7 @@ PtpFilterSelfManagedIoRestart(
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
