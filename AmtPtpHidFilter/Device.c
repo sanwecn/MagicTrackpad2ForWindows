@@ -8,16 +8,36 @@
 #endif
 
 static VOID
+PtpFilterReopenThreeFingerDragTimer(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    if (DeviceContext->ThreeFingerDragLock != NULL) {
+        WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+        DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+        WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+    }
+    else {
+        DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+    }
+}
+
+static VOID
 PtpFilterStartTransportRecovery(
     _In_ PDEVICE_CONTEXT DeviceContext
 )
 {
+    // Reopen three-finger drag timer operations before activating PowerEpoch
+    // (outside RecoveryLock to avoid nesting RecoveryLock and ThreeFingerDragLock).
+    PtpFilterReopenThreeFingerDragTimer(DeviceContext);
+
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-    if ((DeviceContext->PowerEpoch & 1) == 0) {
+    if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) == 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
         DeviceContext->ActiveEpochTransportReads = 0;
     }
     PtpFilterAdvanceHapticGeneration(DeviceContext);
+    InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
@@ -38,11 +58,12 @@ PtpFilterStopTransportRecovery(
     // afterwards sees the updated epoch and will neither touch DeviceConfigured nor
     // arm/stop the timer or enqueue the work item.
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-    if ((DeviceContext->PowerEpoch & 1) != 0) {
+    if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
         DeviceContext->ActiveEpochTransportReads = 0;
     }
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
@@ -57,6 +78,45 @@ PtpFilterStopTransportRecovery(
 
     if (DeviceContext->HidTransportRecoveryWorkItem != NULL) {
         WdfWorkItemFlush(DeviceContext->HidTransportRecoveryWorkItem);
+    }
+}
+
+static VOID
+PtpFilterStopThreeFingerDragTimer(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ BOOLEAN WaitForCallbacks
+)
+{
+    BOOLEAN alreadyStopping = FALSE;
+
+    if (DeviceContext->ThreeFingerDragTimer == NULL) {
+        return;
+    }
+
+    // Publish the stopping gate and cancel any armed timer under ThreeFingerDragLock
+    // after PowerEpoch has been closed so neither PtpFilterThreeFingerDragTimerCallback,
+    // PtpFilterResetThreeFingerDrag, nor input parsing can start or stop the timer
+    // concurrently with the synchronous drain below.
+    if (DeviceContext->ThreeFingerDragLock != NULL) {
+        WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+        alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+        DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+        if (!alreadyStopping) {
+            WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        }
+        WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+    }
+    else {
+        alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+        DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+        if (!alreadyStopping) {
+            WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        }
+    }
+
+    // Blocking waits must run at PASSIVE_LEVEL outside ThreeFingerDragLock and RecoveryLock.
+    if (WaitForCallbacks) {
+        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, TRUE);
     }
 }
 
@@ -254,11 +314,13 @@ PtpFilterCreateDevice(
     deviceContext->VersionNumber = 0;
     InterlockedExchange(&deviceContext->PowerEpoch, 0);
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
     deviceContext->ActiveEpochTransportReads = 0;
     deviceContext->HapticGeneration = 1;
     deviceContext->AppliedFeedbackClickGeneration = 0;
     deviceContext->AppliedFeedbackReleaseGeneration = 0;
     deviceContext->HapticFeedbackEnabled = FALSE;
+    deviceContext->ThreeFingerDragTimerStopping = FALSE;
 
     // Initialize IO queue
     status = PtpFilterIoQueueInitialize(device);
@@ -318,6 +380,7 @@ PtpFilterPrepareHardware(
         deviceContext->ActiveEpochTransportReads = 0;
     }
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
     deviceContext->RecoveryDragResetGeneration = deviceContext->TransportFailureGeneration;
     PtpFilterAdvanceHapticGeneration(deviceContext);
     WdfSpinLockRelease(deviceContext->RecoveryLock);
@@ -583,6 +646,7 @@ PtpFilterSelfManagedIoSuspend(
     // before closing the power epoch so no feature write can span a power transition.
     PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
+    PtpFilterStopThreeFingerDragTimer(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
 
@@ -608,8 +672,9 @@ PtpFilterSelfManagedIoCleanup(
     // Synchronously drain recovery timer and work item before device teardown, and
     // advance PowerEpoch to even so any remaining haptic path aborts promptly.
     PtpFilterStopTransportRecovery(deviceContext, TRUE);
+    PtpFilterStopThreeFingerDragTimer(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
-    (void)PtpBatterySuspend(Device);
+    PtpBatteryCleanup(Device);
 
     // Wait for any in-flight PtpFilterSetHapticFeedback on this device and prevent any
     // late haptic configuration write from touching an I/O target during teardown.
@@ -1280,6 +1345,7 @@ PtpFilterRecoveryTimerCallback(
                 deviceContext->RecoveryDragResetGeneration = failedGeneration;
                 InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
                 PtpFilterAdvanceHapticGeneration(deviceContext);
+                InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
                 InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
                 shouldReplenish = TRUE;
             }
@@ -1292,6 +1358,7 @@ PtpFilterRecoveryTimerCallback(
         else {
             InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
             PtpFilterAdvanceHapticGeneration(deviceContext);
+            InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
             InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
             shouldReplenish = TRUE;
         }

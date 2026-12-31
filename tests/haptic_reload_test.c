@@ -1213,6 +1213,11 @@ NTSTATUS PtpBatterySuspend(WDFDEVICE Device)
     return STATUS_SUCCESS;
 }
 
+VOID PtpBatteryCleanup(WDFDEVICE Device)
+{
+    (void)PtpBatterySuspend(Device);
+}
+
 /* Test helpers */
 static WDFDRIVER CreateTestDriver(VOID)
 {
