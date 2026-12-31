@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -21,13 +22,13 @@ namespace AmtPtpControlPanel.WinUI3
         private const double LiveViewToolbarStackThresholdDip = 920;
 
         private sealed record LastApplyContext(
-            DeviceOperationResult? UsbResult,
-            DeviceOperationResult? BtResult,
+            DeviceReloadResult? ReloadResult,
             bool AllowNonAdminChanged,
             string? RegistryError);
 
-        private readonly CancellationTokenSource _windowCts = new CancellationTokenSource();
+        private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
         private bool _isClosed;
+        private bool _startupStarted;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
@@ -190,6 +191,11 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_startupStarted || _isClosed)
+                return;
+
+            _startupStarted = true;
+
             UpdateTitleBarButtonColors();
             LoadAboutAndUpdateInfo();
             UpdateMainPaneLayout(MainPane.ActualWidth);
@@ -198,20 +204,22 @@ namespace AmtPtpControlPanel.WinUI3
             PopulateLanguageCombo();
             LoadLiveViewOptions();
 
-            CancellationToken ct = _windowCts.Token;
+            CancellationToken ct = _closeCts.Token;
             try
             {
                 // Installing or updating the driver empties the USB driver's settings, so it
                 // falls back to its defaults while Bluetooth keeps the user's settings. Copy
                 // anything missing across and let the drivers pick it up off the UI thread.
-                bool synced = await Task.Run(SettingsService.SyncMissingValues, ct);
-                if (synced)
-                    await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
+                if (await SettingsService.SyncMissingValuesAsync(ct))
+                {
+                    await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                }
 
+                TrackpadSettings settings = await SettingsService.LoadAsync(ct);
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                LoadSettings();
+                ApplySettingsToControls(settings);
 
                 await UpdateBatteryAsync(showErrorOnFailure: false);
 
@@ -505,9 +513,8 @@ namespace AmtPtpControlPanel.WinUI3
                 RenderApplyFeedback(_lastApplyContext);
         }
 
-        private void LoadSettings()
+        private void ApplySettingsToControls(TrackpadSettings s)
         {
-            TrackpadSettings s = SettingsService.Load();
             ApplySettingsToUi(s);
 
             _savedSettings = TryBuildSettingsFromControls(out TrackpadSettings normalized)
@@ -568,7 +575,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (_checkingForUpdates || _isClosed)
                 return;
 
-            CancellationToken ct = _windowCts.Token;
+            CancellationToken ct = _closeCts.Token;
             _checkingForUpdates = true;
             CheckUpdatesButton.IsEnabled = false;
             if (!isStartupCheck)
@@ -752,8 +759,7 @@ namespace AmtPtpControlPanel.WinUI3
         private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
             _isClosed = true;
-            _windowCts.Cancel();
-            _windowCts.Dispose();
+            _closeCts.Cancel();
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
@@ -1121,13 +1127,13 @@ namespace AmtPtpControlPanel.WinUI3
             bool allowNonAdminChanged = _savedSettings != null
                 && SettingsUiLogic.ShouldShowReconnectNotice(_savedSettings.AllowNonAdminAccess, current.AllowNonAdminAccess);
 
-            CancellationToken ct = _windowCts.Token;
+            CancellationToken ct = _closeCts.Token;
             SetApplyingState(true);
             try
             {
                 try
                 {
-                    await Task.Run(() => SettingsService.Save(current), ct);
+                    await SettingsService.SaveAsync(current, ct);
                 }
                 catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
                 {
@@ -1138,7 +1144,7 @@ namespace AmtPtpControlPanel.WinUI3
                     if (_isClosed)
                         return;
 
-                    _lastApplyContext = new LastApplyContext(null, null, allowNonAdminChanged, ex.Message);
+                    _lastApplyContext = new LastApplyContext(null, allowNonAdminChanged, ex.Message);
                     RenderApplyFeedback(_lastApplyContext);
                     return;
                 }
@@ -1150,14 +1156,13 @@ namespace AmtPtpControlPanel.WinUI3
                 UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                 UpdateDirtyState();
 
-                TransportReloadResults reloadResults = await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
+                DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
 
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
                 _lastApplyContext = new LastApplyContext(
-                    reloadResults.Usb,
-                    reloadResults.Bluetooth,
+                    reloadResult,
                     allowNonAdminChanged,
                     null);
                 RenderApplyFeedback(_lastApplyContext);
@@ -1180,18 +1185,17 @@ namespace AmtPtpControlPanel.WinUI3
             if (_isApplying || _isClosed)
                 return;
 
-            CancellationToken ct = _windowCts.Token;
+            CancellationToken ct = _closeCts.Token;
             SetApplyingState(true);
             try
             {
-                TransportReloadResults reloadResults = await DeviceIpcCoordinator.Default.ReloadAllAsync(ct);
+                DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
 
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
                 _lastApplyContext = new LastApplyContext(
-                    reloadResults.Usb,
-                    reloadResults.Bluetooth,
+                    reloadResult,
                     allowNonAdminChanged,
                     null);
                 RenderApplyFeedback(_lastApplyContext);
@@ -1214,8 +1218,7 @@ namespace AmtPtpControlPanel.WinUI3
             ApplyFeedback feedback = context.RegistryError != null
                 ? ApplyOutcomeEvaluator.EvaluateRegistrySaveError(context.RegistryError, T)
                 : ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-                    context.UsbResult!,
-                    context.BtResult!,
+                    context.ReloadResult!.Value,
                     context.AllowNonAdminChanged,
                     T);
 
@@ -1285,7 +1288,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (_isUpdatingBattery || _isClosed)
                 return;
 
-            CancellationToken ct = _windowCts.Token;
+            CancellationToken ct = _closeCts.Token;
             _isUpdatingBattery = true;
             UpdateBatteryButton.IsEnabled = false;
             BatteryProgressRing.IsActive = true;
@@ -1293,14 +1296,14 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                DeviceOperationResult? result = await DeviceIpcCoordinator.Default.GetBatteryAsync(ct);
+                BatteryQueryResult result = await DeviceIpcClient.Default.GetBatteryAsync(ct);
 
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                if (result is { Succeeded: true, Value: uint level })
+                if (result.Success)
                 {
-                    ShowBattery(result.Transport, level);
+                    ShowBattery(result.SourceName, result.Level);
                     return;
                 }
 
@@ -1308,7 +1311,9 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
-                        T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
+                        result.TimedOut
+                            ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                            : T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
                 }
             }
             catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
@@ -1317,13 +1322,13 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
+                _isUpdatingBattery = false;
                 if (!_isClosed)
                 {
                     BatteryProgressRing.IsActive = false;
                     BatteryProgressRing.Visibility = Visibility.Collapsed;
                     UpdateBatteryButton.IsEnabled = true;
                 }
-                _isUpdatingBattery = false;
             }
         }
 
@@ -1431,6 +1436,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task ShowErrorAsync(string title, string message)
         {
+            if (_isClosed || RootGrid.XamlRoot == null)
+                return;
+
             ContentDialog dialog = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using AmtPtpControlPanel.Shared;
 
 namespace AmtPtpControlPanel.WinUI3
 {
@@ -42,8 +43,7 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         public static ApplyFeedback EvaluateReloadOutcome(
-            DeviceOperationResult usb,
-            DeviceOperationResult bt,
+            DeviceReloadResult reloadResult,
             bool allowNonAdminChanged,
             Func<string, string, string> localize)
         {
@@ -51,16 +51,19 @@ namespace AmtPtpControlPanel.WinUI3
                 "Status.ReconnectNonAdminReminder",
                 "Reconnect your trackpad for non-admin driver access to take effect.");
 
-            if (usb.Failed || bt.Failed)
+            bool usbFailed = IsFailure(reloadResult.UsbSucceeded, reloadResult.UsbFailureKind);
+            bool btFailed = IsFailure(reloadResult.BluetoothSucceeded, reloadResult.BluetoothFailureKind);
+
+            if (usbFailed || btFailed)
             {
                 string summary;
-                if (usb.Succeeded && bt.Failed)
+                if (reloadResult.UsbSucceeded && btFailed)
                 {
                     summary = localize(
                         "Status.AppliedUsbBtFailed",
                         "Settings applied to USB, but reloading the Bluetooth driver failed.");
                 }
-                else if (bt.Succeeded && usb.Failed)
+                else if (reloadResult.BluetoothSucceeded && usbFailed)
                 {
                     summary = localize(
                         "Status.AppliedBtUsbFailed",
@@ -77,10 +80,10 @@ namespace AmtPtpControlPanel.WinUI3
                     summary = $"{summary} {reconnectReminder}";
 
                 List<string> details = new List<string>();
-                if (usb.Failed)
-                    details.Add(FormatErrorDetail(usb));
-                if (bt.Failed)
-                    details.Add(FormatErrorDetail(bt));
+                if (usbFailed)
+                    details.Add(FormatFailureDetail("USB", reloadResult.UsbFailureKind));
+                if (btFailed)
+                    details.Add(FormatFailureDetail("Bluetooth", reloadResult.BluetoothFailureKind));
 
                 return new ApplyFeedback(
                     ApplyStatusSeverity.Error,
@@ -89,7 +92,7 @@ namespace AmtPtpControlPanel.WinUI3
                     ApplyRetryAction.RetryReload);
             }
 
-            if (usb.Succeeded && bt.Succeeded)
+            if (reloadResult.UsbSucceeded && reloadResult.BluetoothSucceeded)
             {
                 if (allowNonAdminChanged)
                 {
@@ -112,7 +115,7 @@ namespace AmtPtpControlPanel.WinUI3
                     ApplyRetryAction.None);
             }
 
-            if (bt.Succeeded)
+            if (reloadResult.BluetoothSucceeded)
             {
                 if (allowNonAdminChanged)
                 {
@@ -135,7 +138,7 @@ namespace AmtPtpControlPanel.WinUI3
                     ApplyRetryAction.None);
             }
 
-            if (usb.Succeeded)
+            if (reloadResult.UsbSucceeded)
             {
                 if (allowNonAdminChanged)
                 {
@@ -179,15 +182,21 @@ namespace AmtPtpControlPanel.WinUI3
                 ApplyRetryAction.RetryReload);
         }
 
-        private static string FormatErrorDetail(DeviceOperationResult result)
+        private static bool IsFailure(bool succeeded, DeviceIpcFailureKind failureKind)
         {
-            if (!string.IsNullOrWhiteSpace(result.ErrorMessage))
-                return $"{result.Transport}: {result.ErrorMessage}";
+            return !succeeded
+                && failureKind != DeviceIpcFailureKind.None
+                && failureKind != DeviceIpcFailureKind.Disconnected;
+        }
 
-            if (result.Win32ErrorCode is int code)
-                return $"{result.Transport}: Win32 error {code}";
-
-            return $"{result.Transport}: Unknown error";
+        private static string FormatFailureDetail(string transport, DeviceIpcFailureKind failureKind)
+        {
+            return failureKind switch
+            {
+                DeviceIpcFailureKind.TimedOut => $"{transport}: Timed out waiting for driver response",
+                DeviceIpcFailureKind.DeviceError => $"{transport}: Driver error",
+                _ => $"{transport}: Unknown error"
+            };
         }
     }
 }

@@ -20,10 +20,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ApplyOutcome.cs" Link="ApplyOutcome.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
-    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
