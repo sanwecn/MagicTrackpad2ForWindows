@@ -1425,6 +1425,133 @@ TestPausedCompletionAndConcurrentInputOnBothTransports(void)
     RunPausedCompletionSuiteForTransport(SIM_TRANSPORT_USB);
 }
 
+static void
+TestUsbModeSwitchAndSurfaceOffReset(void)
+{
+    // Subtest A: Without TfdReset, an active drag frozen during Mouse mode or
+    // surface-off causes the next 1-finger frame after resume to hold
+    // IsButtonClicked = 1.
+    {
+        TFD_STATE state;
+        TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+        TFD_INPUT_FRAME f;
+        TFD_ACTION act;
+
+        TfdInit(&state);
+
+        // Enter TFD_STATE_ARMED -> TFD_STATE_DRAGGING with 3 fingers
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_ARMED);
+
+        f.NowMs = 110;
+        f.ScanTime = 1100;
+        f.Contacts[0].X += 100;
+        f.Contacts[1].X += 100;
+        f.Contacts[2].X += 100;
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_DRAGGING);
+        assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+        assert(act.Report.IsButtonClicked == 1);
+
+        // Surface reporting or PTP mode resumes without TfdReset:
+        // a 1-finger touch still holds IsButtonClicked = 1.
+        f = MakeFrame(500, 5000, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2400, 1600, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_DRAGGING);
+        assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+        assert(act.Report.IsButtonClicked == 1);
+    }
+
+    // Subtest B: With TfdReset on mode switch / surface-off, a pending release
+    // is queued and clean 1-finger passthrough is restored on resume.
+    {
+        TFD_STATE state;
+        TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+        TFD_INPUT_FRAME f;
+        TFD_ACTION act;
+        TFD_U16 scanTime = 0;
+
+        TfdInit(&state);
+
+        // Enter TFD_STATE_DRAGGING
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+
+        f.NowMs = 110;
+        f.ScanTime = 1100;
+        f.Contacts[0].X += 100;
+        f.Contacts[1].X += 100;
+        f.Contacts[2].X += 100;
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_DRAGGING);
+
+        // Mode switch / surface-off triggers TfdReset
+        assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+        assert(state.Phase == TFD_STATE_IDLE);
+        assert(TfdHasPendingRelease(&state) == TFD_TRUE);
+        assert(scanTime == 1110);
+
+        // Deliver the queued synthetic button-up release
+        scanTime = 0;
+        assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
+        assert(scanTime == 1110);
+        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+
+        // Resume with 1-finger touch -> clean passthrough with button up
+        f = MakeFrame(500, 5000, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2400, 1600, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_IDLE);
+        assert(act.ReportAction == TFD_ACTION_PASSTHROUGH);
+    }
+
+    // Subtest C: End-to-end USB transport simulation when InputQueue is empty
+    // at reset time -> pending release flushes on next HID read and subsequent
+    // 1-finger contact passes through cleanly with IsButtonClicked = 0.
+    {
+        SIM_DRIVER drv;
+        TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+
+        SimInitTransport(&drv, SIM_TRANSPORT_USB);
+        SimStartActiveDrag(&drv, &cfg);
+        assert(drv.QueuedReads == 0);
+
+        beforeCount = drv.DeliveredCount;
+        SimReset(&drv);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Next HID read flushes the synthetic button-up
+        SimEnqueueHidRead(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+
+        // Resumed 1-finger touch passes through cleanly
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(500, 5000, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2400, 1600, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount + 2);
+        assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstX == 2400);
+        assert(drv.Delivered[beforeCount + 1].FirstY == 1600);
+    }
+}
+
 int
 main(void)
 {
@@ -1441,6 +1568,7 @@ main(void)
     TestReconnectDuringActiveDrag();
     TestDisableDuringActiveDragNoQueuedRead();
     TestPausedCompletionAndConcurrentInputOnBothTransports();
+    TestUsbModeSwitchAndSurfaceOffReset();
     printf("All three-finger drag state machine tests passed!\n");
     return 0;
 }
