@@ -185,6 +185,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">A previous driver restart is still finishing in the background. Please wait before trying again.</String>
     <String id="Diagnostics.RestartUnknownState">The driver restart timed out before confirming whether the device was disabled. Wait for the background operation to finish or check Device Manager.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Trackpad driver restart timed out</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows requires a reboot to finish restarting the trackpad driver. Save your work and restart Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Windows restart required</String>
     <String id="Diagnostics.RestartBackgroundFinished">Background PnP restart finished. Refreshing device and connection status...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Administrator privileges required</String>
     <String id="Diagnostics.RestartRequiresAdmin">Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.</String>
@@ -402,6 +404,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Un riavvio precedente del driver è ancora in corso in background. Attendi prima di riprovare.</String>
     <String id="Diagnostics.RestartUnknownState">Il riavvio del driver è scaduto prima di confermare se il dispositivo è stato disabilitato. Attendi il completamento in background o controlla Gestione dispositivi.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Riavvio del driver del trackpad scaduto</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows richiede un riavvio per completare il riavvio del driver del trackpad. Salva il tuo lavoro e riavvia Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Riavvio di Windows necessario</String>
     <String id="Diagnostics.RestartBackgroundFinished">Riavvio PnP in background completato. Aggiornamento stato dispositivo e connessione...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Privilegi di amministratore richiesti</String>
     <String id="Diagnostics.RestartRequiresAdmin">Per riavviare il driver del trackpad è necessario eseguire il Pannello di controllo come amministratore. La diagnostica in sola lettura e l'esportazione dei log rimangono disponibili senza privilegi elevati.</String>
@@ -619,6 +623,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Un reinicio anterior del controlador aún está finalizando en segundo plano. Espera antes de volver a intentarlo.</String>
     <String id="Diagnostics.RestartUnknownState">El reinicio del controlador agotó el tiempo antes de confirmar si el dispositivo se deshabilitó. Espera a que finalice en segundo plano o revisa el Administrador de dispositivos.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Tiempo agotado al reiniciar el controlador del trackpad</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows requiere un reinicio para terminar de reiniciar el controlador del trackpad. Guarda tu trabajo y reinicia Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Se requiere reiniciar Windows</String>
     <String id="Diagnostics.RestartBackgroundFinished">El reinicio PnP en segundo plano finalizó. Actualizando estado del dispositivo y conexión...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Se requieren privilegios de administrador</String>
     <String id="Diagnostics.RestartRequiresAdmin">Reiniciar el controlador del trackpad requiere ejecutar el Panel de control como administrador. Los diagnósticos de solo lectura y la exportación de registros siguen disponibles sin elevación.</String>
@@ -836,6 +842,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Un redémarrage précédent du pilote est encore en cours en arrière-plan. Veuillez patienter avant de réessayer.</String>
     <String id="Diagnostics.RestartUnknownState">Le redémarrage du pilote a expiré avant de confirmer si le périphérique a été désactivé. Attendez la fin de l'opération en arrière-plan ou vérifiez le Gestionnaire de périphériques.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Délai dépassé lors du redémarrage du pilote du trackpad</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows nécessite un redémarrage pour terminer le redémarrage du pilote du trackpad. Enregistrez votre travail et redémarrez Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Redémarrage de Windows requis</String>
     <String id="Diagnostics.RestartBackgroundFinished">Le redémarrage PnP en arrière-plan est terminé. Actualisation de l'état du périphérique et de la connexion...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Privilèges d'administrateur requis</String>
     <String id="Diagnostics.RestartRequiresAdmin">Le redémarrage du pilote du trackpad nécessite d'exécuter le Panneau de configuration en tant qu'administrateur. Les diagnostics en lecture seule et l'exportation des journaux restent disponibles sans élévation.</String>
@@ -1053,6 +1061,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Ein vorheriger Treiberneustart wird noch im Hintergrund abgeschlossen. Bitte warten Sie, bevor Sie es erneut versuchen.</String>
     <String id="Diagnostics.RestartUnknownState">Zeitüberschreitung beim Treiberneustart, bevor bestätigt wurde, ob das Gerät deaktiviert wurde. Warten Sie auf den Abschluss im Hintergrund oder prüfen Sie den Geräte-Manager.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Zeitüberschreitung beim Neustart des Trackpad-Treibers</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows erfordert einen Neustart, um den Neustart des Trackpad-Treibers abzuschließen. Speichern Sie Ihre Arbeit und starten Sie Windows neu.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Windows-Neustart erforderlich</String>
     <String id="Diagnostics.RestartBackgroundFinished">Hintergrund-PnP-Neustart abgeschlossen. Geräte- und Verbindungsstatus werden aktualisiert...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Administratorrechte erforderlich</String>
     <String id="Diagnostics.RestartRequiresAdmin">Zum Neustarten des Trackpad-Treibers muss das Kontrollfeld als Administrator ausgeführt werden. Schreibgeschützte Diagnosen und der Protokollexport bleiben ohne erhöhte Rechte verfügbar.</String>
@@ -1270,6 +1280,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Uma reinicialização anterior do driver ainda está sendo concluída em segundo plano. Aguarde antes de tentar novamente.</String>
     <String id="Diagnostics.RestartUnknownState">A reinicialização do driver expirou antes de confirmar se o dispositivo foi desabilitado. Aguarde a conclusão em segundo plano ou verifique o Gerenciador de Dispositivos.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Tempo esgotado ao reiniciar o driver do trackpad</String>
+    <String id="Diagnostics.RestartRebootRequired">O Windows requer uma reinicialização para concluir o reinício do driver do trackpad. Salve seu trabalho e reinicie o Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Reinicialização do Windows necessária</String>
     <String id="Diagnostics.RestartBackgroundFinished">Reinicialização PnP em segundo plano concluída. Atualizando status do dispositivo e da conexão...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Privilégios de administrador necessários</String>
     <String id="Diagnostics.RestartRequiresAdmin">Reiniciar o driver do trackpad requer executar o Painel de Controle como administrador. Diagnósticos somente leitura e a exportação de logs continuam disponíveis sem elevação.</String>
@@ -1487,6 +1499,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">Предыдущий перезапуск драйвера всё ещё завершается в фоновом режиме. Подождите перед повторной попыткой.</String>
     <String id="Diagnostics.RestartUnknownState">Время ожидания перезапуска драйвера истекло до подтверждения отключения устройства. Дождитесь завершения фоновой операции или проверьте Диспетчер устройств.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">Превышено время ожидания перезапуска драйвера трекпада</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows требуется перезагрузка для завершения перезапуска драйвера трекпада. Сохраните работу и перезагрузите Windows.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Требуется перезагрузка Windows</String>
     <String id="Diagnostics.RestartBackgroundFinished">Фоновый перезапуск PnP завершён. Обновление состояния устройства и подключения...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">Требуются права администратора</String>
     <String id="Diagnostics.RestartRequiresAdmin">Для перезапуска драйвера трекпада необходимо запустить панель управления от имени администратора. Диагностика только для чтения и экспорт журналов доступны без повышения прав.</String>
@@ -1704,6 +1718,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">上一次驱动程序重启仍在后台完成中，请稍候再试。</String>
     <String id="Diagnostics.RestartUnknownState">驱动程序重启在确认设备是否已禁用前超时。请等待后台操作完成或检查设备管理器。</String>
     <String id="Diagnostics.RestartUnknownStateTitle">触控板驱动程序重启超时</String>
+    <String id="Diagnostics.RestartRebootRequired">Windows 需要重新启动以完成触控板驱动程序的重启。请保存工作并重启 Windows。</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">需要重启 Windows</String>
     <String id="Diagnostics.RestartBackgroundFinished">后台 PnP 重启已完成，正在刷新设备和连接状态...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">需要管理员权限</String>
     <String id="Diagnostics.RestartRequiresAdmin">重启触控板驱动程序需要以管理员身份运行控制面板。只读诊断和日志导出无需管理员权限即可使用。</String>
@@ -1921,6 +1937,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">前回のドライバー再起動がバックグラウンドで終了処理中です。完了までお待ちください。</String>
     <String id="Diagnostics.RestartUnknownState">デバイスが無効化されたか確認される前にドライバー再起動がタイムアウトしました。バックグラウンド処理の完了を待つか、デバイスマネージャーを確認してください。</String>
     <String id="Diagnostics.RestartUnknownStateTitle">トラックパッドドライバーの再起動がタイムアウトしました</String>
+    <String id="Diagnostics.RestartRebootRequired">トラックパッドドライバーの再起動を完了するには Windows の再起動が必要です。作業内容を保存して Windows を再起動してください。</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Windows の再起動が必要です</String>
     <String id="Diagnostics.RestartBackgroundFinished">バックグラウンドの PnP 再起動が完了しました。デバイスと接続状態を更新しています...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">管理者権限が必要です</String>
     <String id="Diagnostics.RestartRequiresAdmin">トラックパッドドライバーを再起動するには、コントロールパネルを管理者として実行する必要があります。読み取り専用の診断とログのエクスポートは管理者権限なしで引き続き利用できます。</String>
@@ -2138,6 +2156,8 @@
     <String id="Diagnostics.RestartAlreadyInProgress">이전 드라이버 다시 시작이 백그라운드에서 아직 완료 중입니다. 잠시 후 다시 시도하세요.</String>
     <String id="Diagnostics.RestartUnknownState">장치가 비활성화되었는지 확인되기 전에 드라이버 다시 시작 시간이 초과되었습니다. 백그라운드 작업이 끝날 때까지 기다리거나 장치 관리자를 확인하세요.</String>
     <String id="Diagnostics.RestartUnknownStateTitle">트랙패드 드라이버 다시 시작 시간 초과</String>
+    <String id="Diagnostics.RestartRebootRequired">트랙패드 드라이버 다시 시작을 완료하려면 Windows를 다시 시작해야 합니다. 작업을 저장하고 Windows를 다시 시작하세요.</String>
+    <String id="Diagnostics.RestartRebootRequiredTitle">Windows 다시 시작 필요</String>
     <String id="Diagnostics.RestartBackgroundFinished">백그라운드 PnP 다시 시작이 완료되었습니다. 장치 및 연결 상태를 새로 고치는 중...</String>
     <String id="Diagnostics.RestartRequiresAdminTitle">관리자 권한 필요</String>
     <String id="Diagnostics.RestartRequiresAdmin">트랙패드 드라이버를 다시 시작하려면 제어판을 관리자 권한으로 실행해야 합니다. 읽기 전용 진단 및 로그 내보내기는 관리자 권한 없이 계속 사용할 수 있습니다.</String>
