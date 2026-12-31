@@ -36,7 +36,9 @@ internal static class Program
         await RunAsync("Fake PnP backend: second click is rejected while hung worker is running and allowed after worker exits", TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit);
         Run("DiagnosticRedactor redacts device-specific suffixes and profile segments including spaces", TestDiagnosticRedactorSyntheticData);
         await RunAsync("Diagnostics TXT/JSON/ZIP exports redact fake device suffixes and spaced profile paths while local matching keeps full IDs", TestDiagnosticsExportsRedactFakeIdentifiers);
+        await RunAsync("Diagnostics ZIP export filters mixed System event records and excludes account identifiers", TestMixedSystemEventRecordsZipExport);
         await RunAsync("TrackpadDeviceProbe delegates battery and reload probes to shared DeviceIpcClient", TestTrackpadDeviceProbeUsesSharedIpcClient);
+        Run("Reload warning stays open on partial timeout or failure and clears only on clean reload", TestReloadWarningRetainsPartialFailure);
 
         Console.WriteLine();
         Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
@@ -998,8 +1000,15 @@ internal static class Program
                 ErrorDetail = $@"Failed reading C:\Users\{fakeProfile}\Documents\state.txt and C:\Users\{otherApostropheProfile}\Downloads\driver.zip for USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
             },
             Devices = new[] { usbDevice, btDevice },
-            Settings = new DriverSettingsSnapshot(),
-            SystemEventsExcerpt = $@"Kernel-PnP: BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip",
+            Settings = new DriverSettingsSnapshot
+            {
+                Effective = new TrackpadSettings
+                {
+                    ThreeFingerDrag = 1,
+                    ThreeFingerDragReleaseDelayMs = 450
+                }
+            },
+            SystemEventsExcerpt = $@"Kernel-PnP (AmtPtp): BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip",
             SetupApiExcerpt = setupApiExcerpt,
             RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} (installer: C:\Users\{otherParenProfile}\Downloads\driver.zip)"
         };
@@ -1065,14 +1074,193 @@ internal static class Program
             }
 
             AssertTrue(entryContents["summary.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP summary.txt must contain redacted path for non-current punctuated profile.");
+            AssertTrue(entryContents["summary.txt"].Contains("ThreeFingerDrag=1, ThreeFingerDragReleaseDelayMs=450", StringComparison.Ordinal), "ZIP summary.txt must include both #46 three-finger drag effective settings.");
             AssertTrue(entryContents["system-events.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP system-events.txt must contain redacted path for non-current punctuated profiles.");
             AssertTrue(entryContents["setupapi-excerpt.log"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP setupapi-excerpt.log must contain redacted path for non-current punctuated profiles.");
+
+            using (JsonDocument settingsDoc = JsonDocument.Parse(entryContents["settings.json"]))
+            {
+                JsonElement effectiveElem = settingsDoc.RootElement.GetProperty("Effective");
+                AssertEqual(1, effectiveElem.GetProperty("ThreeFingerDrag").GetInt32(), "settings.json Effective must include ThreeFingerDrag.");
+                AssertEqual(450, effectiveElem.GetProperty("ThreeFingerDragReleaseDelayMs").GetInt32(), "settings.json Effective must include ThreeFingerDragReleaseDelayMs.");
+            }
         }
         finally
         {
             if (File.Exists(zipPath))
                 File.Delete(zipPath);
         }
+    }
+
+    private static async Task TestMixedSystemEventRecordsZipExport()
+    {
+        string mixedEvents = string.Join("\r\n", new[]
+        {
+            "Event[0]:",
+            "  Log Name: System",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T01:00:00.0000000Z",
+            "  Event ID: 410",
+            "  Task: N/A",
+            "  Level: Information",
+            "  Opcode: Info",
+            "  Keyword: N/A",
+            @"  User: DEMODOMAIN\OtherProfile",
+            @"  User Name: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
+            @"Device USB\VID_05AC&PID_0265&MI_01\DEMO123456 was started.",
+            @"Package staged from C:\Users\O'Connor\Downloads\driver.zip by S-1-5-21-1234567890-123456789-987654321-1001.",
+            "",
+            "Event[1]:",
+            "  Log Name: System",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T01:01:00.0000000Z",
+            "  Event ID: 410",
+            "  Task: N/A",
+            "  Level: Information",
+            @"  User: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
+            @"Device USBPRINT\HP_LaserJet_Pro\PRN99999 was started.",
+            "",
+            "Event[2]:",
+            "  Log Name: System",
+            "  Source: Microsoft-Windows-Power-Troubleshooter",
+            "  Date: 2026-12-31T01:02:00.0000000Z",
+            "  Event ID: 1",
+            "  Level: Information",
+            @"  User: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
+            "The system has returned from a low power state.",
+            "",
+            "Event[3]:",
+            "  Log Name: System",
+            "  Source: AmtPtpHidFilter",
+            "  Date: 2026-12-31T01:03:00.0000000Z",
+            "  Event ID: 100",
+            "  Level: Warning",
+            @"  User: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
+            "Bluetooth filter reinitialized after link reset."
+        });
+
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 12, 31, 1, 5, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11 (Build 26100)",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "1.0.0-test",
+            Settings = new DriverSettingsSnapshot(),
+            SystemEventsExcerpt = mixedEvents
+        };
+
+        string zipPath = Path.Combine(Path.GetTempPath(), $"mt2-mixed-events-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await DiagnosticsService.ExportZipAsync(bundle, zipPath);
+            AssertTrue(File.Exists(zipPath), "Mixed-record ZIP export should create ZIP file.");
+
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            ZipArchiveEntry? eventsEntry = archive.GetEntry("system-events.txt");
+            AssertTrue(eventsEntry != null, "ZIP must contain system-events.txt.");
+
+            string exportedEvents;
+            using (StreamReader reader = new StreamReader(eventsEntry!.Open()))
+                exportedEvents = reader.ReadToEnd();
+
+            // Relevant trackpad records are preserved with necessary fields only.
+            AssertTrue(exportedEvents.Contains("Event[0]:", StringComparison.Ordinal), "Relevant Kernel-PnP trackpad event must be exported as Event[0].");
+            AssertTrue(exportedEvents.Contains("Source: Microsoft-Windows-Kernel-PnP", StringComparison.Ordinal), "Relevant event Source must be preserved.");
+            AssertTrue(exportedEvents.Contains("Date: 2026-12-31T01:00:00.0000000Z", StringComparison.Ordinal), "Relevant event Date must be preserved.");
+            AssertTrue(exportedEvents.Contains("Event ID: 410", StringComparison.Ordinal), "Relevant event ID must be preserved.");
+            AssertTrue(exportedEvents.Contains("Level: Information", StringComparison.Ordinal), "Relevant event Level must be preserved.");
+            AssertTrue(exportedEvents.Contains(@"USB\VID_05AC&PID_0265&MI_01\<REDACTED>", StringComparison.Ordinal), "Trackpad device ID must be preserved with redacted suffix.");
+            AssertTrue(exportedEvents.Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "Apostrophe profile path must be redacted.");
+            AssertTrue(exportedEvents.Contains("Event[1]:", StringComparison.Ordinal), "Relevant AmtPtpHidFilter event must be exported as Event[1].");
+            AssertTrue(exportedEvents.Contains("Source: AmtPtpHidFilter", StringComparison.Ordinal), "AmtPtpHidFilter provider event must be preserved.");
+            AssertTrue(exportedEvents.Contains("Bluetooth filter reinitialized after link reset.", StringComparison.Ordinal), "AmtPtpHidFilter description must be preserved.");
+            AssertFalse(exportedEvents.Contains("Event[2]:", StringComparison.Ordinal), "Only the 2 relevant records should be exported.");
+
+            // Unrelated system records must be dropped.
+            AssertFalse(exportedEvents.Contains("USBPRINT", StringComparison.OrdinalIgnoreCase), "Unrelated printer record must not be exported.");
+            AssertFalse(exportedEvents.Contains("HP_LaserJet_Pro", StringComparison.OrdinalIgnoreCase), "Unrelated printer model must not be exported.");
+            AssertFalse(exportedEvents.Contains("PRN99999", StringComparison.OrdinalIgnoreCase), "Unrelated printer serial must not be exported.");
+            AssertFalse(exportedEvents.Contains("Power-Troubleshooter", StringComparison.OrdinalIgnoreCase), "Unrelated Power-Troubleshooter record must not be exported.");
+            AssertFalse(exportedEvents.Contains("low power state", StringComparison.OrdinalIgnoreCase), "Unrelated Power-Troubleshooter description must not be exported.");
+
+            // Account, profile, host, SID, and non-essential fields must be excluded or masked.
+            AssertFalse(exportedEvents.Contains("DEMODOMAIN", StringComparison.OrdinalIgnoreCase), "Account domain must not be exported.");
+            AssertFalse(exportedEvents.Contains("OtherProfile", StringComparison.OrdinalIgnoreCase), "Account name must not be exported.");
+            AssertFalse(exportedEvents.Contains("User:", StringComparison.OrdinalIgnoreCase), "User field header must be excluded.");
+            AssertFalse(exportedEvents.Contains("User Name:", StringComparison.OrdinalIgnoreCase), "User Name field header must be excluded.");
+            AssertFalse(exportedEvents.Contains("Computer:", StringComparison.OrdinalIgnoreCase), "Computer field header must be excluded.");
+            AssertFalse(exportedEvents.Contains("WORKSTATION-99", StringComparison.OrdinalIgnoreCase), "Machine name must be excluded.");
+            AssertFalse(exportedEvents.Contains("O'Connor", StringComparison.OrdinalIgnoreCase), "Apostrophe profile name must not leak.");
+            AssertFalse(exportedEvents.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "Device serial suffix must not leak.");
+            AssertFalse(exportedEvents.Contains("S-1-5-21-", StringComparison.OrdinalIgnoreCase), "Windows SID must be redacted.");
+            AssertFalse(exportedEvents.Contains("Log Name:", StringComparison.OrdinalIgnoreCase), "Unnecessary Log Name header should be omitted.");
+
+            // Sanitizer must be idempotent.
+            AssertEqual(exportedEvents, SystemEventLogSanitizer.Sanitize(exportedEvents), "SystemEventLogSanitizer.Sanitize must be idempotent.");
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+        }
+    }
+
+    private static void TestReloadWarningRetainsPartialFailure()
+    {
+        // USB succeeded but Bluetooth timed out -> warning MUST stay open.
+        var usbOkBtTimeout = new DeviceReloadResult(
+            usbSucceeded: true,
+            bluetoothSucceeded: false,
+            usbFailureKind: DeviceIpcFailureKind.None,
+            bluetoothFailureKind: DeviceIpcFailureKind.TimedOut);
+        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOkBtTimeout), "Warning must not be cleared when USB succeeds but Bluetooth times out.");
+
+        // Bluetooth succeeded but USB timed out -> warning MUST stay open.
+        var btOkUsbTimeout = new DeviceReloadResult(
+            usbSucceeded: false,
+            bluetoothSucceeded: true,
+            usbFailureKind: DeviceIpcFailureKind.TimedOut,
+            bluetoothFailureKind: DeviceIpcFailureKind.None);
+        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(btOkUsbTimeout), "Warning must not be cleared when Bluetooth succeeds but USB times out.");
+
+        // USB succeeded but Bluetooth reported a driver error -> warning MUST stay open.
+        var usbOkBtError = new DeviceReloadResult(
+            usbSucceeded: true,
+            bluetoothSucceeded: false,
+            usbFailureKind: DeviceIpcFailureKind.None,
+            bluetoothFailureKind: DeviceIpcFailureKind.DeviceError);
+        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOkBtError), "Warning must not be cleared when Bluetooth fails with DeviceError.");
+
+        // Neither connected -> warning MUST stay open.
+        var neitherConnected = new DeviceReloadResult(
+            usbSucceeded: false,
+            bluetoothSucceeded: false,
+            usbFailureKind: DeviceIpcFailureKind.Disconnected,
+            bluetoothFailureKind: DeviceIpcFailureKind.Disconnected);
+        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(neitherConnected), "Warning must be shown when neither driver responded.");
+
+        // Clean single-transport or dual-transport reload -> warning clears.
+        var usbOnlyClean = new DeviceReloadResult(
+            usbSucceeded: true,
+            bluetoothSucceeded: false,
+            usbFailureKind: DeviceIpcFailureKind.None,
+            bluetoothFailureKind: DeviceIpcFailureKind.Disconnected);
+        AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOnlyClean), "Warning should clear when USB succeeds and Bluetooth is simply disconnected.");
+
+        var bothClean = new DeviceReloadResult(
+            usbSucceeded: true,
+            bluetoothSucceeded: true,
+            usbFailureKind: DeviceIpcFailureKind.None,
+            bluetoothFailureKind: DeviceIpcFailureKind.None);
+        AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(bothClean), "Warning should clear when both transports succeed.");
     }
 
     private static async Task TestTrackpadDeviceProbeUsesSharedIpcClient()

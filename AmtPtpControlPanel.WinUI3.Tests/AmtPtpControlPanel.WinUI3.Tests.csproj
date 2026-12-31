@@ -23,6 +23,7 @@
 
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/ApplyOutcome.cs" Link="Sources/ApplyOutcome.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="Sources/SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="Sources/TouchpadReader.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/HapticPreviewController.cs" Link="Sources/HapticPreviewController.cs" />

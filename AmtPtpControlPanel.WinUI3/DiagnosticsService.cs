@@ -54,7 +54,15 @@ namespace AmtPtpControlPanel.WinUI3
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex BluetoothMacDeviceIdRegex = new Regex(
-            @"(?<prefix>\bDEV_)[0-9A-Fa-f]{12}\b",
+            @"(?<prefix>\bDEV_)[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex WindowsSidRegex = new Regex(
+            @"\bS-1-\d+(?:-\d+){2,}\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex AccountFieldValueRegex = new Regex(
+            @"(?<prefix>\b(?:User(?:\s+Name)?|UserId|Account(?:\s+Name|\s+Domain)?|Logon\s+Account|Security\s+ID)\s*:\s*)(?!<REDACTED>)[^\r\n]+",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static string Redact(string? input, string? userName = null, string? machineName = null)
@@ -67,6 +75,8 @@ namespace AmtPtpControlPanel.WinUI3
             text = PnpInstanceSuffixRegex.Replace(text, "${prefix}<REDACTED>");
             text = PnpInterfacePathSuffixRegex.Replace(text, "${prefix}<REDACTED>");
             text = BluetoothMacDeviceIdRegex.Replace(text, "${prefix}<REDACTED>");
+            text = WindowsSidRegex.Replace(text, "<REDACTED_SID>");
+            text = AccountFieldValueRegex.Replace(text, "${prefix}<REDACTED>");
 
             string? effectiveUser = userName ?? SafeGetUserName();
             if (!string.IsNullOrWhiteSpace(effectiveUser) && effectiveUser.Length >= 3)
@@ -221,6 +231,321 @@ namespace AmtPtpControlPanel.WinUI3
         }
     }
 
+    /// <summary>
+    /// Filters Windows System event log text to Magic Trackpad 2 / AmtPtp records only
+    /// and exports an allowlisted set of diagnostic fields, excluding unrelated system
+    /// records and account/machine identifiers.
+    /// </summary>
+    public static class SystemEventLogSanitizer
+    {
+        public const string DefaultEmptyMessage = "No relevant System event log entries collected.";
+        public const string NoMatchingEventsMessage = "No relevant Magic Trackpad 2 System event log entries found.";
+        private const int MaxExportedEvents = 25;
+        private const int MaxTotalChars = 128 * 1024;
+
+        private static readonly string[] DedicatedTrackpadProviders =
+        {
+            "AmtPtpHidFilter",
+            "AmtPtpDeviceUsbUm"
+        };
+
+        private static readonly string[] TrackpadRelevanceTokens =
+        {
+            "AmtPtp",
+            "Magic Trackpad",
+            "PID_0265",
+            "PID&0265",
+            "PID_0324",
+            "PID&0324"
+        };
+
+        private static readonly string[] StatusMessagePrefixes =
+        {
+            "No relevant ",
+            "No recent ",
+            "Windows System event log is only available",
+            "Failed to start wevtutil.exe",
+            "Timed out reading Windows System event log",
+            "Unable to query Windows System event log:",
+            "Event log query returned no entries:"
+        };
+
+        private static readonly Regex EventHeaderRegex = new Regex(
+            @"^\s*Event\[\d+\]\s*:",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ExcludedFieldLineRegex = new Regex(
+            @"^\s*(?:User(?:\s+Name)?|UserId|Account(?:\s+Name|\s+Domain)?|Security\s+ID|Logon\s+(?:ID|Account)|SID|Computer)\s*:",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private sealed class ParsedEventRecord
+        {
+            public string Source { get; set; } = "";
+            public string Date { get; set; } = "";
+            public string EventId { get; set; } = "";
+            public string Level { get; set; } = "";
+            public List<string> DescriptionLines { get; } = new List<string>();
+        }
+
+        public static string Sanitize(string? rawEvents)
+        {
+            if (string.IsNullOrWhiteSpace(rawEvents))
+                return DefaultEmptyMessage;
+
+            string trimmed = rawEvents.Trim();
+            if (IsKnownStatusMessage(trimmed))
+                return DiagnosticRedactor.Redact(trimmed);
+
+            string[] lines = trimmed.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            if (TryParseStructuredRecords(lines, out List<ParsedEventRecord> records))
+            {
+                return FormatRelevantRecords(records);
+            }
+
+            // Fallback for unstructured text: retain only Magic Trackpad 2 relevant lines
+            // and exclude any account/user/computer identifier lines.
+            List<string> relevantLines = new List<string>();
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (string.IsNullOrEmpty(line) || ExcludedFieldLineRegex.IsMatch(line))
+                    continue;
+
+                if (ContainsTrackpadToken(line))
+                    relevantLines.Add(DiagnosticRedactor.Redact(line));
+            }
+
+            if (relevantLines.Count == 0)
+                return NoMatchingEventsMessage;
+
+            return string.Join(Environment.NewLine, relevantLines);
+        }
+
+        private static bool IsKnownStatusMessage(string text)
+        {
+            if (text.Contains('\n'))
+                return false;
+
+            foreach (string prefix in StatusMessagePrefixes)
+            {
+                if (text.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryParseStructuredRecords(string[] lines, out List<ParsedEventRecord> records)
+        {
+            records = new List<ParsedEventRecord>();
+
+            bool hasEventHeaders = lines.Any(l => EventHeaderRegex.IsMatch(l));
+            bool hasFieldHeaders = lines.Any(l =>
+                TryMatchField(l, "Source", out _) ||
+                TryMatchField(l, "Provider", out _) ||
+                TryMatchField(l, "Log Name", out _) ||
+                TryMatchField(l, "Event ID", out _));
+
+            if (!hasEventHeaders && !hasFieldHeaders)
+                return false;
+
+            ParsedEventRecord? current = null;
+            bool inDescription = false;
+            bool prevLineBlank = true;
+
+            foreach (string rawLine in lines)
+            {
+                string trimmed = rawLine.Trim();
+
+                if (EventHeaderRegex.IsMatch(rawLine))
+                {
+                    if (current != null)
+                        records.Add(current);
+                    current = new ParsedEventRecord();
+                    inDescription = false;
+                    prevLineBlank = false;
+                    continue;
+                }
+
+                if (!hasEventHeaders && prevLineBlank &&
+                    (TryMatchField(rawLine, "Log Name", out _) ||
+                     TryMatchField(rawLine, "Source", out _) ||
+                     TryMatchField(rawLine, "Provider", out _)))
+                {
+                    if (current != null)
+                        records.Add(current);
+                    current = new ParsedEventRecord();
+                    inDescription = false;
+                }
+
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    prevLineBlank = true;
+                    continue;
+                }
+
+                prevLineBlank = false;
+                current ??= new ParsedEventRecord();
+
+                if (!inDescription)
+                {
+                    if (TryMatchField(rawLine, "Source", out string source) ||
+                        TryMatchField(rawLine, "Provider", out source))
+                    {
+                        current.Source = source;
+                        continue;
+                    }
+
+                    if (TryMatchField(rawLine, "Date", out string date) ||
+                        TryMatchField(rawLine, "TimeCreated", out date))
+                    {
+                        current.Date = date;
+                        continue;
+                    }
+
+                    if (TryMatchField(rawLine, "Event ID", out string eventId) ||
+                        TryMatchField(rawLine, "Id", out eventId))
+                    {
+                        current.EventId = eventId;
+                        continue;
+                    }
+
+                    if (TryMatchField(rawLine, "Level", out string level))
+                    {
+                        current.Level = level;
+                        continue;
+                    }
+
+                    if (TryMatchField(rawLine, "Description", out string inlineDescription) ||
+                        TryMatchField(rawLine, "Message", out inlineDescription))
+                    {
+                        inDescription = true;
+                        if (!string.IsNullOrWhiteSpace(inlineDescription) &&
+                            !ExcludedFieldLineRegex.IsMatch(inlineDescription))
+                        {
+                            current.DescriptionLines.Add(inlineDescription);
+                        }
+                        continue;
+                    }
+
+                    // All other header fields (Log Name, Task, Opcode, Keyword, User,
+                    // User Name, UserId, Account Name, Computer, etc.) are intentionally omitted.
+                    continue;
+                }
+
+                if (!ExcludedFieldLineRegex.IsMatch(trimmed))
+                {
+                    current.DescriptionLines.Add(trimmed);
+                }
+            }
+
+            if (current != null)
+                records.Add(current);
+
+            return records.Count > 0;
+        }
+
+        private static string FormatRelevantRecords(List<ParsedEventRecord> records)
+        {
+            StringBuilder output = new StringBuilder();
+            int exportedCount = 0;
+
+            foreach (ParsedEventRecord record in records)
+            {
+                if (!IsRelevantRecord(record))
+                    continue;
+
+                if (exportedCount >= MaxExportedEvents)
+                    break;
+
+                StringBuilder entry = new StringBuilder();
+                entry.AppendLine($"Event[{exportedCount}]:");
+                if (!string.IsNullOrWhiteSpace(record.Source))
+                    entry.AppendLine($"  Source: {DiagnosticRedactor.Redact(record.Source)}");
+                if (!string.IsNullOrWhiteSpace(record.Date))
+                    entry.AppendLine($"  Date: {record.Date}");
+                if (!string.IsNullOrWhiteSpace(record.EventId))
+                    entry.AppendLine($"  Event ID: {record.EventId}");
+                if (!string.IsNullOrWhiteSpace(record.Level))
+                    entry.AppendLine($"  Level: {record.Level}");
+
+                if (record.DescriptionLines.Count > 0)
+                {
+                    entry.AppendLine("  Description:");
+                    foreach (string descLine in record.DescriptionLines)
+                    {
+                        string redactedLine = DiagnosticRedactor.Redact(descLine);
+                        if (!string.IsNullOrWhiteSpace(redactedLine))
+                            entry.AppendLine($"    {redactedLine}");
+                    }
+                }
+
+                if (output.Length + entry.Length > MaxTotalChars)
+                    break;
+
+                if (output.Length > 0)
+                    output.AppendLine();
+                output.Append(entry.ToString().TrimEnd());
+                exportedCount++;
+            }
+
+            return exportedCount == 0
+                ? NoMatchingEventsMessage
+                : output.ToString();
+        }
+
+        private static bool IsRelevantRecord(ParsedEventRecord record)
+        {
+            if (!string.IsNullOrWhiteSpace(record.Source))
+            {
+                foreach (string provider in DedicatedTrackpadProviders)
+                {
+                    if (string.Equals(record.Source, provider, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                if (ContainsTrackpadToken(record.Source))
+                    return true;
+            }
+
+            foreach (string line in record.DescriptionLines)
+            {
+                if (ContainsTrackpadToken(line))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool ContainsTrackpadToken(string text)
+        {
+            foreach (string token in TrackpadRelevanceTokens)
+            {
+                if (text.Contains(token, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryMatchField(string rawLine, string fieldName, out string value)
+        {
+            string trimmed = rawLine.TrimStart();
+            if (trimmed.StartsWith(fieldName, StringComparison.OrdinalIgnoreCase))
+            {
+                int colonIndex = fieldName.Length;
+                if (colonIndex < trimmed.Length && trimmed[colonIndex] == ':')
+                {
+                    value = trimmed.Substring(colonIndex + 1).Trim();
+                    return true;
+                }
+            }
+
+            value = "";
+            return false;
+        }
+    }
+
     public static class DiagnosticsService
     {
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
@@ -309,7 +634,7 @@ namespace AmtPtpControlPanel.WinUI3
             TrackpadSettings eff = bundle.Settings.Effective;
             sb.AppendLine(string.Format(
                 CultureInfo.InvariantCulture,
-                "Effective: ButtonDisabled={0}, FeedbackClick=0x{1:X6}, FeedbackRelease=0x{2:X6}, StopPressure={3}, StopSize={4}, IgnoreButtonFinger={5}, IgnoreNearFingers={6}, PalmRejection={7}, InvertMovement={8}, AllowNonAdminAccess={9}",
+                "Effective: ButtonDisabled={0}, FeedbackClick=0x{1:X6}, FeedbackRelease=0x{2:X6}, StopPressure={3}, StopSize={4}, IgnoreButtonFinger={5}, IgnoreNearFingers={6}, PalmRejection={7}, InvertMovement={8}, AllowNonAdminAccess={9}, ThreeFingerDrag={10}, ThreeFingerDragReleaseDelayMs={11}",
                 eff.ButtonDisabled,
                 eff.FeedbackClick,
                 eff.FeedbackRelease,
@@ -319,7 +644,9 @@ namespace AmtPtpControlPanel.WinUI3
                 eff.IgnoreNearFingers,
                 eff.PalmRejection,
                 eff.InvertMovement,
-                eff.AllowNonAdminAccess));
+                eff.AllowNonAdminAccess,
+                eff.ThreeFingerDrag,
+                eff.ThreeFingerDragReleaseDelayMs));
 
             if (!string.IsNullOrWhiteSpace(bundle.RecoveryLog))
             {
@@ -368,7 +695,9 @@ namespace AmtPtpControlPanel.WinUI3
                         bundle.Settings.Effective.IgnoreNearFingers,
                         bundle.Settings.Effective.PalmRejection,
                         bundle.Settings.Effective.InvertMovement,
-                        bundle.Settings.Effective.AllowNonAdminAccess
+                        bundle.Settings.Effective.AllowNonAdminAccess,
+                        bundle.Settings.Effective.ThreeFingerDrag,
+                        bundle.Settings.Effective.ThreeFingerDragReleaseDelayMs
                     }
                 }, JsonOptions);
                 WriteTextEntry(archive, "settings.json", settingsJson);
@@ -376,9 +705,7 @@ namespace AmtPtpControlPanel.WinUI3
                 WriteTextEntry(
                     archive,
                     "system-events.txt",
-                    string.IsNullOrWhiteSpace(bundle.SystemEventsExcerpt)
-                        ? "No relevant System event log entries collected."
-                        : DiagnosticRedactor.Redact(bundle.SystemEventsExcerpt));
+                    SystemEventLogSanitizer.Sanitize(bundle.SystemEventsExcerpt));
 
                 WriteTextEntry(
                     archive,
@@ -472,14 +799,14 @@ namespace AmtPtpControlPanel.WinUI3
                 return "Windows System event log is only available on Windows.";
 
             const string xpath =
-                "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP' or @Name='BTHUSB' or @Name='HidBth' or @Name='Microsoft-Windows-DriverFrameworks-UserMode' or @Name='Microsoft-Windows-Power-Troubleshooter' or @Name='AmtPtpHidFilter' or @Name='AmtPtpDeviceUsbUm']]]";
+                "*[System[Provider[@Name='Microsoft-Windows-Kernel-PnP' or @Name='BTHUSB' or @Name='HidBth' or @Name='Microsoft-Windows-DriverFrameworks-UserMode' or @Name='AmtPtpHidFilter' or @Name='AmtPtpDeviceUsbUm']]]";
 
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = "wevtutil.exe",
-                    Arguments = $"qe System /c:40 /rd:true /f:text /q:\"{xpath}\"",
+                    Arguments = $"qe System /c:100 /rd:true /f:text /q:\"{xpath}\"",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
@@ -510,7 +837,7 @@ namespace AmtPtpControlPanel.WinUI3
                         : DiagnosticRedactor.Redact($"Event log query returned no entries: {stderr.Trim()}");
                 }
 
-                return DiagnosticRedactor.Redact(stdout.Trim());
+                return SystemEventLogSanitizer.Sanitize(stdout);
             }
             catch (Exception ex)
             {

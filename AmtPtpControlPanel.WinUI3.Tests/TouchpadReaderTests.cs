@@ -579,6 +579,7 @@ static class TouchpadReaderTests
             AmtPtpControlPanel.WinUI3.Tests.WindowMinSizeSubclassTests.RunAll(Pass);
 
             _passed += SettingsUiLogicTests.RunAll();
+            _passed += ApplyOutcomeTests.RunAll();
             _passed += HapticPreviewTests.RunAll();
 
             Console.WriteLine($"ALL {_passed} TESTS PASSED.");

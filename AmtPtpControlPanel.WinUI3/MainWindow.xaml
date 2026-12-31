@@ -91,6 +91,7 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="*" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
                         <!-- Update notification -->
@@ -178,12 +179,23 @@
                                     Visibility="Collapsed" />
                             </StackPanel>
 
-                            <Button
-                                x:Name="UpdateBatteryButton"
+                            <StackPanel
                                 Grid.Column="1"
-                                VerticalAlignment="Center"
-                                Click="UpdateBatteryButton_Click"
-                                Content="Update Battery" />
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <ProgressRing
+                                    x:Name="BatteryProgressRing"
+                                    Width="16"
+                                    Height="16"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                                <Button
+                                    x:Name="UpdateBatteryButton"
+                                    VerticalAlignment="Center"
+                                    Click="UpdateBatteryButton_Click"
+                                    Content="Update Battery" />
+                            </StackPanel>
                         </Grid>
                     </StackPanel>
                 </Border>
@@ -618,7 +630,8 @@
                                 SmallChange="50"
                                 LargeChange="100"
                                 SpinButtonPlacementMode="Compact"
-                                Value="300" />
+                                Value="300"
+                                ValueChanged="ThreeFingerDragDelayValue_ValueChanged" />
                             <TextBlock
                                 x:Name="ThreeFingerDragDelayUnitText"
                                 Grid.Column="2"
@@ -644,14 +657,6 @@
                         </StackPanel>
                     </StackPanel>
                 </Expander>
-
-                <!-- Inline reconnect notice for AllowNonAdminAccess changes -->
-                <InfoBar
-                    x:Name="ReconnectInfoBar"
-                    IsClosable="True"
-                    IsOpen="False"
-                    Severity="Informational"
-                    Message="Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver." />
 
                 <!-- About and updates -->
                 <Expander
@@ -753,15 +758,39 @@
                                 Content="Check for updates on startup" />
                         </StackPanel>
                     </Expander>
-
                             </StackPanel>
                         </ScrollViewer>
 
+                        <!-- Inline status feedback -->
+                        <InfoBar
+                            x:Name="StatusInfoBar"
+                            Grid.Row="2"
+                            Margin="32,0,32,8"
+                            IsClosable="True"
+                            IsOpen="False">
+                            <InfoBar.ActionButton>
+                                <Button
+                                    x:Name="StatusInfoBarRetryButton"
+                                    Click="StatusInfoBarRetryButton_Click"
+                                    Content="Retry reload" />
+                            </InfoBar.ActionButton>
+                            <InfoBar.Content>
+                                <TextBlock
+                                    x:Name="StatusInfoBarDetailText"
+                                    Margin="0,0,0,12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap"
+                                    Visibility="Collapsed" />
+                            </InfoBar.Content>
+                        </InfoBar>
+
                         <!-- Footer actions -->
-                        <Grid Grid.Row="2" Padding="32,8,32,24" ColumnSpacing="12">
+                        <Grid Grid.Row="3" Padding="32,8,32,24" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
@@ -772,18 +801,38 @@
                                 Click="ResetDefaultsButton_Click"
                                 Content="Reset to defaults" />
 
+                            <TextBlock
+                                x:Name="DirtyStateText"
+                                Grid.Column="2"
+                                VerticalAlignment="Center"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="All changes saved" />
+
                             <Button
                                 x:Name="TouchpadSettingsButton"
-                                Grid.Column="2"
+                                Grid.Column="3"
                                 Click="TouchpadSettingsButton_Click"
                                 Content="Windows Touchpad Settings" />
 
-                            <Button
-                                x:Name="ApplyButton"
-                                Grid.Column="3"
-                                Click="ApplyButton_Click"
-                                Content="Apply"
-                                Style="{StaticResource AccentButtonStyle}" />
+                            <StackPanel
+                                Grid.Column="4"
+                                Orientation="Horizontal"
+                                Spacing="8"
+                                VerticalAlignment="Center">
+                                <ProgressRing
+                                    x:Name="ApplyProgressRing"
+                                    Width="16"
+                                    Height="16"
+                                    IsActive="False"
+                                    Visibility="Collapsed" />
+                                <Button
+                                    x:Name="ApplyButton"
+                                    Click="ApplyButton_Click"
+                                    Content="Apply"
+                                    IsEnabled="False"
+                                    Style="{StaticResource AccentButtonStyle}" />
+                            </StackPanel>
                         </Grid>
                     </Grid>
 

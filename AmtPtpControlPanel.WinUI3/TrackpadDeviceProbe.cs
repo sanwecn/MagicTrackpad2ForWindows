@@ -34,6 +34,16 @@ namespace AmtPtpControlPanel.WinUI3
         public bool AnyTimedOut =>
             UsbFailureKind == DeviceIpcFailureKind.TimedOut ||
             BluetoothFailureKind == DeviceIpcFailureKind.TimedOut;
+        public bool UsbFailed =>
+            !UsbReloaded &&
+            UsbFailureKind != DeviceIpcFailureKind.None &&
+            UsbFailureKind != DeviceIpcFailureKind.Disconnected;
+        public bool BluetoothFailed =>
+            !BluetoothReloaded &&
+            BluetoothFailureKind != DeviceIpcFailureKind.None &&
+            BluetoothFailureKind != DeviceIpcFailureKind.Disconnected;
+        public bool AnyFailed => UsbFailed || BluetoothFailed;
+        public bool NeedsAttention => !AnyReloaded || AnyFailed;
     }
 
     /// <summary>
@@ -41,6 +51,18 @@ namespace AmtPtpControlPanel.WinUI3
     /// </summary>
     public static class TrackpadDeviceProbe
     {
+        public static bool ShouldShowReloadWarning(DeviceReloadResult reload)
+        {
+            bool usbFailed = !reload.UsbSucceeded
+                && reload.UsbFailureKind != DeviceIpcFailureKind.None
+                && reload.UsbFailureKind != DeviceIpcFailureKind.Disconnected;
+            bool btFailed = !reload.BluetoothSucceeded
+                && reload.BluetoothFailureKind != DeviceIpcFailureKind.None
+                && reload.BluetoothFailureKind != DeviceIpcFailureKind.Disconnected;
+            bool anyReloaded = reload.UsbSucceeded || reload.BluetoothSucceeded;
+
+            return !anyReloaded || usbFailed || btFailed;
+        }
         public static async Task<BatteryProbeResult> ProbeConnectionAsync(
             CancellationToken cancellationToken = default,
             DeviceIpcClient? client = null)
