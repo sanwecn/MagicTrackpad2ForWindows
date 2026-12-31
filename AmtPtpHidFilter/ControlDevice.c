@@ -21,7 +21,7 @@ PtpFilterControlActuate(
 	PDEVICE_CONTEXT deviceContext = NULL;
 
 	// The input is optional: without it the actuator fires with the current FeedbackClick setting.
-	feedback = DriverContext->FeedbackClick;
+	PtpFilterReadHapticSettings(DriverContext, &feedback, NULL);
 	if (InputBufferLength != 0) {
 		status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID*)&pInputBuffer, NULL);
 		if (!NT_SUCCESS(status)) {
@@ -104,12 +104,8 @@ PtpFilterEvtIoDeviceControl(
     case IOCTL_PTPFILTER_RELOAD_SETTINGS:
     {
         WDFDEVICE targetDevice = NULL;
-        ULONG feedbackClick;
-        ULONG feedbackRelease;
 
         PtpFilterReadSettings(driverContext);
-        feedbackClick = driverContext->FeedbackClick;
-        feedbackRelease = driverContext->FeedbackRelease;
 
         WdfWaitLockAcquire(driverContext->HapticLock, NULL);
         targetDevice = driverContext->HapticTrackpad;
@@ -122,11 +118,7 @@ PtpFilterEvtIoDeviceControl(
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
             status = STATUS_DEVICE_NOT_CONNECTED;
         } else {
-            status = PtpFilterSetHapticFeedback(
-                targetDevice,
-                feedbackClick,
-                feedbackRelease
-            );
+            status = PtpFilterApplyHapticFeedback(targetDevice);
             WdfObjectDereference(targetDevice);
         }
         break;

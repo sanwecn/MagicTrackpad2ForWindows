@@ -185,6 +185,11 @@ PtpFilterAdvanceHapticGeneration(
 }
 
 NTSTATUS
+PtpFilterApplyHapticFeedback(
+    _In_ WDFDEVICE Device
+);
+
+NTSTATUS
 PtpFilterSetHapticFeedback(
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,

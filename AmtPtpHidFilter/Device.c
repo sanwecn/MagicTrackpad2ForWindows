@@ -765,21 +765,132 @@ PtpFilterSendHidOutputReport(
     return PtpFilterSendHidReport(PtpFilterGetContext(Device)->HapticIoTarget, IOCTL_HID_WRITE_REPORT, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(3));
 }
 
-NTSTATUS
-PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
+static NTSTATUS
+PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
     _In_ WDFDEVICE Device,
+    _In_ PDEVICE_CONTEXT DeviceContext,
     _In_ ULONG FeedbackClick,
     _In_ ULONG FeedbackRelease
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
-    PDEVICE_CONTEXT deviceContext;
     LONG epoch;
     LONG generation;
     BOOLEAN updateClick;
     BOOLEAN updateRelease;
     BYTE mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
     BYTE mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
+
+    PAGED_CODE();
+
+    if (!DeviceContext->HapticFeedbackEnabled || DeviceContext->HidIoTarget == NULL) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device is stopping or not started");
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    epoch = InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0);
+    if ((epoch & 1) == 0) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device not in active power epoch (%ld)", epoch);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    generation = InterlockedCompareExchange(&DeviceContext->HapticGeneration, 0, 0);
+    updateClick = (DeviceContext->AppliedFeedbackClickGeneration != generation ||
+                   DeviceContext->AppliedFeedbackClick != FeedbackClick);
+    updateRelease = (DeviceContext->AppliedFeedbackReleaseGeneration != generation ||
+                     DeviceContext->AppliedFeedbackRelease != FeedbackRelease);
+
+    if (updateClick) {
+        mt2Click[2] = (BYTE)(FeedbackClick >> 0);
+        mt2Click[5] = (BYTE)(FeedbackClick >> 8);
+        mt2Click[10] = (BYTE)(FeedbackClick >> 16);
+
+        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (click) failed: %!STATUS!", status);
+            return status;
+        }
+
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during click report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        DeviceContext->AppliedFeedbackClick = FeedbackClick;
+        DeviceContext->AppliedFeedbackClickGeneration = generation;
+    }
+
+    if (updateRelease) {
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed before release report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
+        mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
+        mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
+
+        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (release) failed: %!STATUS!", status);
+            return status;
+        }
+
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during release report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        DeviceContext->AppliedFeedbackRelease = FeedbackRelease;
+        DeviceContext->AppliedFeedbackReleaseGeneration = generation;
+    }
+
+    return status;
+}
+
+NTSTATUS
+PtpFilterApplyHapticFeedback(
+    _In_ WDFDEVICE Device
+)
+{
+    NTSTATUS status;
+    PDEVICE_CONTEXT deviceContext;
+    PDRIVER_CONTEXT driverContext;
+    ULONG feedbackClick = 0;
+    ULONG feedbackRelease = 0;
+
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    if (Device == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    deviceContext = PtpFilterGetContext(Device);
+    driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+
+    // Read the latest coherent settings pair under HapticFeedbackLock so a deferred
+    // recovery worker paused before acquiring the lock cannot overwrite a newer Apply.
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+    PtpFilterReadHapticSettings(driverContext, &feedbackClick, &feedbackRelease);
+    status = PtpFilterSetHapticFeedbackLocked(Device, deviceContext, feedbackClick, feedbackRelease);
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
+
+Exit:
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
+    return status;
+}
+
+NTSTATUS
+PtpFilterSetHapticFeedback(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG FeedbackClick,
+    _In_ ULONG FeedbackRelease
+)
+{
+    NTSTATUS status;
+    PDEVICE_CONTEXT deviceContext;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
@@ -791,79 +902,10 @@ PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic
 
     deviceContext = PtpFilterGetContext(Device);
     WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
-
-    if (!deviceContext->HapticFeedbackEnabled || deviceContext->HidIoTarget == NULL) {
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device is stopping or not started");
-        status = STATUS_DEVICE_NOT_CONNECTED;
-        goto ReleaseLock;
-    }
-
-    epoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
-    if ((epoch & 1) == 0) {
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device not in active power epoch (%ld)", epoch);
-        status = STATUS_DEVICE_NOT_READY;
-        goto ReleaseLock;
-    }
-
-    generation = InterlockedCompareExchange(&deviceContext->HapticGeneration, 0, 0);
-    updateClick = (deviceContext->AppliedFeedbackClickGeneration != generation ||
-                   deviceContext->AppliedFeedbackClick != FeedbackClick);
-    updateRelease = (deviceContext->AppliedFeedbackReleaseGeneration != generation ||
-                     deviceContext->AppliedFeedbackRelease != FeedbackRelease);
-
-    if (updateClick) {
-        mt2Click[2] = (BYTE)(FeedbackClick >> 0);
-        mt2Click[5] = (BYTE)(FeedbackClick >> 8);
-        mt2Click[10] = (BYTE)(FeedbackClick >> 16);
-
-        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
-        if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (click) failed: %!STATUS!", status);
-            goto ReleaseLock;
-        }
-
-        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during click report (%ld)", epoch);
-            status = STATUS_DEVICE_NOT_READY;
-            goto ReleaseLock;
-        }
-
-        deviceContext->AppliedFeedbackClick = FeedbackClick;
-        deviceContext->AppliedFeedbackClickGeneration = generation;
-    }
-
-    if (updateRelease) {
-        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed before release report (%ld)", epoch);
-            status = STATUS_DEVICE_NOT_READY;
-            goto ReleaseLock;
-        }
-
-        mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
-        mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
-        mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
-
-        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
-        if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (release) failed: %!STATUS!", status);
-            goto ReleaseLock;
-        }
-
-        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during release report (%ld)", epoch);
-            status = STATUS_DEVICE_NOT_READY;
-            goto ReleaseLock;
-        }
-
-        deviceContext->AppliedFeedbackRelease = FeedbackRelease;
-        deviceContext->AppliedFeedbackReleaseGeneration = generation;
-    }
-
-ReleaseLock:
+    status = PtpFilterSetHapticFeedbackLocked(Device, deviceContext, FeedbackClick, FeedbackRelease);
     WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
 Exit:
-
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
     return status;
 }
@@ -1044,7 +1086,6 @@ PtpFilterHapticWorkItemCallback(
 {
     WDFDEVICE device;
     PDEVICE_CONTEXT deviceContext;
-    PDRIVER_CONTEXT driverContext;
 
     PAGED_CODE();
 
@@ -1058,12 +1099,7 @@ PtpFilterHapticWorkItemCallback(
     if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) != 0 &&
         InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) != FALSE &&
         deviceContext->VendorID == HID_VID_APPLE_BT) {
-        driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(device));
-        (void)PtpFilterSetHapticFeedback(
-            device,
-            driverContext->FeedbackClick,
-            driverContext->FeedbackRelease
-        );
+        (void)PtpFilterApplyHapticFeedback(device);
     }
 }
 

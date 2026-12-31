@@ -47,6 +47,12 @@ DriverEntry(
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfWaitLockCreate failed %!STATUS!", status);
         return status;
     }
+
+    PtpFilterPublishHapticSettings(
+        PtpFilterDriverGetContext(driver),
+        PTP_DEFAULT_FEEDBACK_CLICK,
+        PTP_DEFAULT_FEEDBACK_RELEASE
+    );
 	
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Driver Initialized");
     return STATUS_SUCCESS;
@@ -139,6 +145,9 @@ PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext
 )
 {
+	ULONG feedbackClick;
+	ULONG feedbackRelease;
+
 	DriverContext->ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
 	DriverContext->StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
 	DriverContext->StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
@@ -146,6 +155,8 @@ PtpFilterReadSettings(
 	DriverContext->IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
 	DriverContext->PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
 	DriverContext->InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-	DriverContext->FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
-	DriverContext->FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
+	feedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
+	feedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
+
+	PtpFilterPublishHapticSettings(DriverContext, feedbackClick, feedbackRelease);
 }

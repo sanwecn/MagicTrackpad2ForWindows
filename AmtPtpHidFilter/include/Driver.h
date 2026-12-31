@@ -37,11 +37,45 @@ typedef struct _DRIVER_CONTEXT {
 	BOOLEAN IgnoreNearFingers;
 	BOOLEAN PalmRejection;
 	BOOLEAN InvertMovement;
-	ULONG FeedbackClick;
-	ULONG FeedbackRelease;
+	// Coherent (FeedbackClick, FeedbackRelease) pair: low 32 bits = FeedbackClick,
+	// high 32 bits = FeedbackRelease. Published atomically by PtpFilterReadSettings
+	// and read under deviceContext->HapticFeedbackLock.
+	volatile LONG64 HapticFeedbackSettings;
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
 
+#define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
+#define PTP_DEFAULT_FEEDBACK_RELEASE 0x020218UL
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DRIVER_CONTEXT, PtpFilterDriverGetContext)
+
+FORCEINLINE
+VOID
+PtpFilterPublishHapticSettings(
+	_Inout_ PDRIVER_CONTEXT DriverContext,
+	_In_ ULONG FeedbackClick,
+	_In_ ULONG FeedbackRelease
+)
+{
+	LONG64 packed = (LONG64)(((ULONGLONG)FeedbackRelease << 32) | (ULONGLONG)FeedbackClick);
+	InterlockedExchange64(&DriverContext->HapticFeedbackSettings, packed);
+}
+
+FORCEINLINE
+VOID
+PtpFilterReadHapticSettings(
+	_In_ PDRIVER_CONTEXT DriverContext,
+	_Out_opt_ PULONG FeedbackClick,
+	_Out_opt_ PULONG FeedbackRelease
+)
+{
+	ULONGLONG packed = (ULONGLONG)InterlockedCompareExchange64(&DriverContext->HapticFeedbackSettings, 0, 0);
+	if (FeedbackClick != NULL) {
+		*FeedbackClick = (ULONG)packed;
+	}
+	if (FeedbackRelease != NULL) {
+		*FeedbackRelease = (ULONG)(packed >> 32);
+	}
+}
 
 VOID
 PtpFilterReadSettings(
