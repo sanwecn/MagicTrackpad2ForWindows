@@ -2,6 +2,8 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -57,6 +59,10 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorFileNotFound = 2;
         private const int ErrorPathNotFound = 3;
         private const int ErrorAccessDenied = 5;
+        private const int ErrorTimeout = 1460;
+        private const int ConnectTimeoutMs = 250;
+
+        internal static readonly TimeSpan DefaultReloadTimeout = TimeSpan.FromSeconds(3);
 
         public static bool ReloadSettings()
         {
@@ -65,36 +71,50 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static TransportReloadResult ReloadSettingsWithResult()
         {
+            return ReloadSettingsWithResult(DefaultReloadTimeout);
+        }
+
+        internal static TransportReloadResult ReloadSettingsWithResult(TimeSpan timeout)
+        {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    PipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous))
                 {
                     try
                     {
-                        pipe.Connect(250);
+                        pipe.Connect(ConnectTimeoutMs);
                     }
                     catch (Exception ex)
                     {
                         return ClassifyConnectException(ex);
                     }
 
-                    // Send command byte.
-                    pipe.WriteByte(CmdReloadSettings);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
-
-                    return ClassifyReloadResponse(response[0]);
+                    return ReloadSettingsFromStream(pipe, timeout);
                 }
+            }
+            catch (Exception ex)
+            {
+                return TransportReloadResult.Failed($"Error: {ex.Message}");
+            }
+        }
+
+        internal static TransportReloadResult ReloadSettingsFromStream(Stream stream, TimeSpan timeout)
+        {
+            if (timeout <= TimeSpan.Zero)
+                return TransportReloadResult.Failed("Timed out waiting for USB driver reload response.", ErrorTimeout);
+
+            try
+            {
+                byte[] response = ExchangeCommandWithTimeout(stream, CmdReloadSettings, timeout);
+                return ClassifyReloadResponse(response[0]);
+            }
+            catch (TimeoutException)
+            {
+                return TransportReloadResult.Failed("Timed out waiting for USB driver reload response.", ErrorTimeout);
             }
             catch (Exception ex)
             {
@@ -157,25 +177,15 @@ namespace AmtPtpControlPanel.WinUI3
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    PipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous))
                 {
-                    pipe.Connect(250);
+                    pipe.Connect(ConnectTimeoutMs);
 
-                    // Send command byte.
-                    pipe.WriteByte(cmd);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            throw new IOException("Pipe closed before full response.");
-                        read += n;
-                    }
-
+                    byte[] response = ExchangeCommandWithTimeout(pipe, cmd, DefaultReloadTimeout);
                     byte status = response[0];
                     byte payload = response[1];
 
@@ -200,6 +210,86 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 return $"Error: {ex.Message}";
             }
+        }
+
+        private static byte[] ExchangeCommandWithTimeout(Stream stream, byte cmd, TimeSpan timeout)
+        {
+            using CancellationTokenSource cts = new CancellationTokenSource(timeout);
+            using CancellationTokenRegistration cancelRegistration = cts.Token.Register(() =>
+            {
+                try
+                {
+                    stream.Dispose();
+                }
+                catch
+                {
+                    // Best-effort abort of pending pipe I/O.
+                }
+            });
+
+            Task<byte[]> ioTask = ExchangeCommandAsync(stream, cmd, cts.Token);
+            try
+            {
+                return ioTask.WaitAsync(cts.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested)
+            {
+                TryDisposeStream(stream);
+                ObserveFaultedTask(ioTask);
+                throw new TimeoutException("Timed out waiting for driver pipe.");
+            }
+            catch (ObjectDisposedException) when (cts.IsCancellationRequested)
+            {
+                TryDisposeStream(stream);
+                ObserveFaultedTask(ioTask);
+                throw new TimeoutException("Timed out waiting for driver pipe.");
+            }
+            catch (IOException) when (cts.IsCancellationRequested)
+            {
+                TryDisposeStream(stream);
+                ObserveFaultedTask(ioTask);
+                throw new TimeoutException("Timed out waiting for driver pipe.");
+            }
+        }
+
+        private static void TryDisposeStream(Stream stream)
+        {
+            try
+            {
+                stream.Dispose();
+            }
+            catch
+            {
+                // Best-effort abort of pending pipe I/O.
+            }
+        }
+
+        private static async Task<byte[]> ExchangeCommandAsync(Stream stream, byte cmd, CancellationToken cancellationToken)
+        {
+            byte[] command = new[] { cmd };
+            await stream.WriteAsync(command, 0, 1, cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            byte[] response = new byte[2];
+            int read = 0;
+            while (read < response.Length)
+            {
+                int n = await stream.ReadAsync(response, read, response.Length - read, cancellationToken).ConfigureAwait(false);
+                if (n <= 0)
+                    throw new IOException("Pipe closed before full response.");
+                read += n;
+            }
+
+            return response;
+        }
+
+        private static void ObserveFaultedTask(Task task)
+        {
+            _ = task.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
@@ -228,6 +318,10 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+
+        internal static readonly TimeSpan DefaultReloadTimeout = TimeSpan.FromSeconds(3);
+        private const int CancelWaitTimeoutMs = 250;
 
         [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         private static partial SafeFileHandle CreateFile(
@@ -251,9 +345,101 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool CancelIoEx(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped);
+
         private const int ERROR_FILE_NOT_FOUND = 2;
         private const int ERROR_PATH_NOT_FOUND = 3;
         private const int ERROR_ACCESS_DENIED = 5;
+        internal const int ERROR_IO_PENDING = 997;
+        internal const int ERROR_TIMEOUT = 1460;
+
+        internal interface IBtOverlappedIoctlTransport
+        {
+            bool TryOpen(out IDisposable? handle, out int openError);
+            bool TryStartIoctl(IDisposable handle, uint code, IntPtr overlapped, out int ioctlError);
+            bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout);
+            bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError);
+            void CancelIo(IDisposable handle, IntPtr overlapped);
+        }
+
+        private sealed class Win32BtOverlappedIoctlTransport : IBtOverlappedIoctlTransport
+        {
+            public static readonly Win32BtOverlappedIoctlTransport Instance = new Win32BtOverlappedIoctlTransport();
+
+            public bool TryOpen(out IDisposable? handle, out int openError)
+            {
+                SafeFileHandle hDevice = CreateFile(
+                    @"\\.\AmtPtpControlDeviceUm",
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    IntPtr.Zero);
+
+                if (hDevice.IsInvalid)
+                {
+                    openError = Marshal.GetLastWin32Error();
+                    hDevice.Dispose();
+                    handle = null;
+                    return false;
+                }
+
+                openError = 0;
+                handle = hDevice;
+                return true;
+            }
+
+            public bool TryStartIoctl(IDisposable handle, uint code, IntPtr overlapped, out int ioctlError)
+            {
+                bool success = DeviceIoControl(
+                    (SafeFileHandle)handle,
+                    code,
+                    IntPtr.Zero,
+                    0,
+                    IntPtr.Zero,
+                    0,
+                    out _,
+                    overlapped);
+
+                ioctlError = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout)
+            {
+                return waitHandle.WaitOne(timeout);
+            }
+
+            public bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError)
+            {
+                bool success = GetOverlappedResult(
+                    (SafeFileHandle)handle,
+                    overlapped,
+                    out _,
+                    false);
+
+                resultError = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public void CancelIo(IDisposable handle, IntPtr overlapped)
+            {
+                CancelIoEx((SafeFileHandle)handle, overlapped);
+            }
+        }
 
         [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -284,41 +470,71 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static TransportReloadResult ReloadSettingsWithResult()
         {
-            return SendIoctlWithResult(IOCTL_RELOAD_SETTINGS);
+            return SendIoctlWithResult(IOCTL_RELOAD_SETTINGS, DefaultReloadTimeout);
         }
 
         public static TransportReloadResult SendIoctlWithResult(uint code)
         {
-            SafeFileHandle? hDevice = null;
+            return SendIoctlWithResult(code, DefaultReloadTimeout);
+        }
+
+        internal static TransportReloadResult SendIoctlWithResult(uint code, TimeSpan timeout)
+        {
+            return SendIoctlWithResult(code, timeout, Win32BtOverlappedIoctlTransport.Instance);
+        }
+
+        internal static TransportReloadResult SendIoctlWithResult(
+            uint code,
+            TimeSpan timeout,
+            IBtOverlappedIoctlTransport transport)
+        {
+            if (timeout <= TimeSpan.Zero)
+                return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
+
+            IDisposable? handle = null;
+            ManualResetEvent? waitEvent = null;
+            bool eventRefAdded = false;
+            IntPtr pOverlapped = IntPtr.Zero;
+            bool canFreeOverlapped = true;
 
             try
             {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero);
+                if (!transport.TryOpen(out handle, out int openError) || handle == null)
+                    return ClassifyOpenError(openError);
 
-                if (hDevice.IsInvalid)
-                    return ClassifyOpenError(Marshal.GetLastWin32Error());
+                waitEvent = new ManualResetEvent(false);
+                waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
 
-                bool success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    IntPtr.Zero,
-                    0,
-                    out _,
-                    IntPtr.Zero);
+                int overlappedSize = Marshal.SizeOf<NativeOverlapped>();
+                pOverlapped = Marshal.AllocHGlobal(overlappedSize);
+                NativeOverlapped overlapped = new NativeOverlapped
+                {
+                    EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
+                };
+                Marshal.StructureToPtr(overlapped, pOverlapped, false);
 
-                if (success)
+                if (transport.TryStartIoctl(handle, code, pOverlapped, out int ioctlError))
                     return TransportReloadResult.Succeeded();
 
-                return ClassifyIoctlError(Marshal.GetLastWin32Error());
+                if (ioctlError != ERROR_IO_PENDING)
+                    return ClassifyIoctlError(ioctlError);
+
+                if (transport.WaitForCompletion(waitEvent, timeout))
+                {
+                    if (transport.TryGetOverlappedResult(handle, pOverlapped, out int resultError))
+                        return TransportReloadResult.Succeeded();
+
+                    return ClassifyIoctlError(resultError);
+                }
+
+                transport.CancelIo(handle, pOverlapped);
+                if (!transport.WaitForCompletion(waitEvent, TimeSpan.FromMilliseconds(CancelWaitTimeoutMs)))
+                {
+                    // Driver ignored CancelIoEx; do not free OVERLAPPED or close the event handle while I/O is still live.
+                    canFreeOverlapped = false;
+                }
+
+                return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
             }
             catch (Exception ex)
             {
@@ -326,7 +542,21 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                hDevice?.Dispose();
+                handle?.Dispose();
+
+                if (canFreeOverlapped)
+                {
+                    if (pOverlapped != IntPtr.Zero)
+                        Marshal.FreeHGlobal(pOverlapped);
+
+                    if (waitEvent != null)
+                    {
+                        if (eventRefAdded)
+                            waitEvent.SafeWaitHandle.DangerousRelease();
+
+                        waitEvent.Dispose();
+                    }
+                }
             }
         }
 

@@ -55,7 +55,7 @@
             Grid.RowSpan="2"
             IsBackButtonVisible="Collapsed"
             IsPaneOpen="False"
-            IsSettingsVisible="False"
+            IsSettingsVisible="True"
             Loaded="NavView_Loaded"
             ItemInvoked="NavView_ItemInvoked"
             PaneDisplayMode="Left"
@@ -178,46 +178,70 @@
                     </StackPanel>
                 </Border>
 
-                <!-- macOS click options -->
+                <!-- Click feedback (unified) -->
                 <Expander
+                    x:Name="ClickFeedbackExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
-                    IsExpanded="False">
-                        <Expander.Header>
-                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
-                                <Border Style="{StaticResource SettingsIconTileStyle}">
-                                    <Path
-                                        Width="24"
-                                        Height="24"
-                                        Stretch="Uniform"
-                                        Data="M 12.152,6.896 C 11.204,6.896 9.737,5.818 8.192,5.856 C 6.152,5.883 4.282,7.039 3.231,8.87 C 1.114,12.545 2.685,17.973 4.75,20.96 C 5.763,22.414 6.958,24.05 8.542,23.999 C 10.062,23.934 10.632,23.012 12.477,23.012 C 14.308,23.012 14.827,23.999 16.437,23.96 C 18.074,23.934 19.113,22.48 20.113,21.012 C 21.269,19.324 21.749,17.687 21.775,17.597 C 21.736,17.584 18.593,16.376 18.555,12.74 C 18.529,9.7 21.035,8.246 21.152,8.181 C 19.723,6.091 17.529,5.857 16.762,5.805 C 14.762,5.649 13.087,6.895 12.152,6.895 Z M 15.53,3.83 C 16.373,2.818 16.93,1.403 16.775,0 C 15.568,0.052 14.113,0.805 13.243,1.818 C 12.463,2.714 11.789,4.156 11.97,5.532 C 13.308,5.636 14.685,4.844 15.529,3.831 Z"
-                                        Stroke="{ThemeResource TextFillColorPrimaryBrush}"
-                                        StrokeThickness="1.2"
-                                        Fill="Transparent"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                                </Border>
+                    IsExpanded="True">
+                    <Expander.Header>
+                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,12,0,12">
+                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                <FontIcon
+                                    Glyph="&#xE815;"
+                                    FontFamily="Segoe MDL2 Assets"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Border>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
                                 <TextBlock
                                     x:Name="ClickFeedbackTitle"
                                     Margin="0"
                                     Style="{StaticResource CardTitleStyle}"
-                                    VerticalAlignment="Center"
-                                    Text="MacOS click options" />
+                                    Text="Click feedback" />
+                                <TextBlock
+                                    x:Name="ClickFeedbackSummaryText"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap" />
                             </StackPanel>
-                        </Expander.Header>
-                        <StackPanel Spacing="12">
-
-                        <RadioButton
-                            x:Name="MacOSClickOptions"
-                            Content="Use macOS Click Options:"
-                            Checked="ClickOptions_Checked" />
+                        </StackPanel>
+                    </Expander.Header>
+                    <StackPanel Spacing="12">
+                        <RadioButtons
+                            x:Name="ClickModeRadioButtons"
+                            SelectionChanged="ClickModeRadioButtons_SelectionChanged">
+                            <RadioButton
+                                x:Name="MacOSClickOptions"
+                                Content="Standard macOS click" />
+                            <RadioButton
+                                x:Name="MaximumFeedback"
+                                Content="Maximum haptic feedback (very clicky and loud)" />
+                            <RadioButton
+                                x:Name="DisableFeedback"
+                                Content="Disable haptic feedback and force touch button completely" />
+                        </RadioButtons>
 
                         <StackPanel x:Name="MacOSOptionsPanel" Padding="28,0,0,0" Orientation="Horizontal" Spacing="48">
                             <StackPanel Spacing="8">
-                                <TextBlock
-                                    x:Name="ClickStrengthLabel"
-                                    Style="{StaticResource BodyTextBlockStyle}"
-                                    Text="Click strength" />
+                                <Grid Width="360" HorizontalAlignment="Left">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock
+                                        x:Name="ClickStrengthLabel"
+                                        Style="{StaticResource BodyTextBlockStyle}"
+                                        Text="Click strength" />
+                                    <TextBlock
+                                        x:Name="ClickStrengthReadoutText"
+                                        Grid.Column="1"
+                                        FontWeight="SemiBold"
+                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                        Style="{StaticResource BodyTextBlockStyle}"
+                                        Text="Firm" />
+                                </Grid>
 
                                 <Slider
                                     x:Name="FeedbackSlider"
@@ -228,7 +252,8 @@
                                     SnapsTo="Ticks"
                                     StepFrequency="1"
                                     TickFrequency="1"
-                                    Value="1" />
+                                    Value="2"
+                                    ValueChanged="FeedbackSlider_ValueChanged" />
 
                                 <Grid Width="360" HorizontalAlignment="Left">
                                     <Grid.ColumnDefinitions>
@@ -258,79 +283,53 @@
                                 </Grid>
                             </StackPanel>
 
-                            <CheckBox x:Name="SilentClicking" Content="Silent clicking" VerticalAlignment="Center" />
+                            <CheckBox
+                                x:Name="SilentClicking"
+                                Content="Silent clicking"
+                                VerticalAlignment="Center"
+                                Click="ClickOptionsControl_Changed" />
                         </StackPanel>
                     </StackPanel>
-                    </Expander>
-
-                <!-- Non-macOS click options -->
-                <Expander
-                    HorizontalAlignment="Stretch"
-                    HorizontalContentAlignment="Stretch"
-                    IsExpanded="False">
-                        <Expander.Header>
-                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
-                                <Border Style="{StaticResource SettingsIconTileStyle}">
-                                    <FontIcon
-                                        Glyph="&#xE90F;"
-                                        FontFamily="Segoe MDL2 Assets"
-                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                                </Border>
-                                <TextBlock
-                                    x:Name="ClickFeedbackOtherTitle"
-                                    Margin="0"
-                                    Style="{StaticResource CardTitleStyle}"
-                                    VerticalAlignment="Center"
-                                    Text="Click options not available in macOS" />
-                            </StackPanel>
-                        </Expander.Header>
-                        <StackPanel Spacing="12">
-
-                        <RadioButton
-                            x:Name="DisableFeedback"
-                            Content="Disable haptic feedback and force touch button completely"
-                            Checked="ClickOptions_Checked" />
-
-                        <RadioButton
-                            x:Name="MaximumFeedback"
-                            Content="Maximum haptic feedback (very clicky and loud!)"
-                            Checked="ClickOptions_Checked" />
-                    </StackPanel>
-                    </Expander>
+                </Expander>
 
                 <!-- Lift finger behavior -->
                 <Expander
+                    x:Name="LiftFingerExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="False">
-                        <Expander.Header>
-                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
-                                <Border Style="{StaticResource SettingsIconTileStyle}">
-                                    <FontIcon
-                                        Glyph="&#xED5F;"
-                                        FontFamily="Segoe MDL2 Assets"
-                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                                </Border>
+                    <Expander.Header>
+                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,12,0,12">
+                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                <FontIcon
+                                    Glyph="&#xED5F;"
+                                    FontFamily="Segoe MDL2 Assets"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Border>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
                                 <TextBlock
                                     x:Name="LiftFingerTitle"
                                     Margin="0"
                                     Style="{StaticResource CardTitleStyle}"
-                                    VerticalAlignment="Center"
-                                    Text="When you lift your finger from the trackpad" />
+                                    Text="When you lift your finger" />
+                                <TextBlock
+                                    x:Name="LiftFingerSummaryText"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap" />
                             </StackPanel>
-                        </Expander.Header>
-                        <StackPanel Spacing="12">
-
+                        </StackPanel>
+                    </Expander.Header>
+                    <StackPanel Spacing="12">
                         <RadioButton
                             x:Name="StopDoNothing"
+                            GroupName="LiftFingerOptions"
                             Content="Do nothing"
                             Checked="StopOptions_Checked" />
 
-                        <RadioButton x:Name="StopPressure" Checked="StopOptions_Checked">
+                        <RadioButton x:Name="StopPressure" GroupName="LiftFingerOptions" Checked="StopOptions_Checked">
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
@@ -353,20 +352,26 @@
                                         Width="110"
                                         Margin="0,-6,0,0"
                                         VerticalAlignment="Top"
+                                        AutomationProperties.Name="Pressure threshold (0 to 255)"
+                                        LargeChange="10"
+                                        Maximum="255"
                                         Minimum="0"
+                                        SmallChange="1"
                                         SpinButtonPlacementMode="Compact"
-                                        Value="0" />
+                                        Value="0"
+                                        ValueChanged="LiftThresholdValue_ValueChanged" />
                                     <TextBlock
                                         x:Name="StopPressureLabelText"
                                         Grid.Column="1"
                                         VerticalAlignment="Top"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                         TextWrapping="Wrap"
-                                        Text="units. (0 means no pressure; 0 is a good value)" />
+                                        Text="on the 0-255 pressure scale (0 means no pressure; 0 is recommended)" />
                                 </Grid>
                             </Grid>
                         </RadioButton>
 
-                        <RadioButton x:Name="StopSize" Checked="StopOptions_Checked">
+                        <RadioButton x:Name="StopSize" GroupName="LiftFingerOptions" Checked="StopOptions_Checked">
                             <Grid ColumnSpacing="8">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
@@ -389,82 +394,131 @@
                                         Width="110"
                                         Margin="0,-6,0,0"
                                         VerticalAlignment="Top"
+                                        AutomationProperties.Name="Touch area size threshold (0 to 255)"
+                                        LargeChange="10"
+                                        Maximum="255"
                                         Minimum="0"
+                                        SmallChange="1"
                                         SpinButtonPlacementMode="Compact"
-                                        Value="7" />
+                                        Value="7"
+                                        ValueChanged="LiftThresholdValue_ValueChanged" />
                                     <TextBlock
                                         x:Name="StopSizeLabelText"
                                         Grid.Column="1"
                                         VerticalAlignment="Top"
+                                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                         TextWrapping="Wrap"
-                                        Text="units. (7 is a good value)" />
+                                        Text="on the 0-255 touch area scale (7 is recommended)" />
                                 </Grid>
                             </Grid>
                         </RadioButton>
-                    </StackPanel>
-                    </Expander>
 
-                <!-- Other options -->
+                        <Button
+                            x:Name="OpenLiveViewDetailsButton"
+                            HorizontalAlignment="Left"
+                            Click="OpenLiveViewDetailsButton_Click"
+                            Content="Measure live values in Live view" />
+                    </StackPanel>
+                </Expander>
+
+                <!-- Touch and advanced options -->
                 <Expander
+                    x:Name="OtherOptionsExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="False">
-                        <Expander.Header>
-                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
-                                <Border Style="{StaticResource SettingsIconTileStyle}">
-                                    <FontIcon
-                                        Glyph="&#xE713;"
-                                        FontFamily="Segoe MDL2 Assets"
-                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                        HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" />
-                                </Border>
+                    <Expander.Header>
+                        <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,12,0,12">
+                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                <FontIcon
+                                    Glyph="&#xE9E9;"
+                                    FontFamily="Segoe MDL2 Assets"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                    HorizontalAlignment="Center"
+                                    VerticalAlignment="Center" />
+                            </Border>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
                                 <TextBlock
                                     x:Name="OtherOptionsTitle"
                                     Margin="0"
                                     Style="{StaticResource CardTitleStyle}"
-                                    VerticalAlignment="Center"
-                                    Text="Other options" />
+                                    Text="Touch and advanced options" />
+                                <TextBlock
+                                    x:Name="OtherOptionsSummaryText"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap" />
                             </StackPanel>
-                        </Expander.Header>
-                        <StackPanel Spacing="12">
+                        </StackPanel>
+                    </Expander.Header>
+                    <StackPanel Spacing="12">
+                        <StackPanel Spacing="2">
+                            <CheckBox
+                                x:Name="IgnoreNearFingers"
+                                Click="AdvancedOption_Click"
+                                Content="Ignore input from fingers not touching the trackpad surface" />
+                            <TextBlock
+                                x:Name="IgnoreNearFingersDescription"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Prevents hovering fingers from moving the pointer before they make contact."
+                                TextWrapping="Wrap" />
+                        </StackPanel>
 
-                        <CheckBox x:Name="IgnoreNearFingers" Content="Ignore input from fingers not touching the trackpad surface" />
-                        <CheckBox x:Name="PalmRejection" Content="Palm Rejection" />
+                        <StackPanel Spacing="2">
+                            <CheckBox
+                                x:Name="PalmRejection"
+                                Click="AdvancedOption_Click"
+                                Content="Palm rejection" />
+                            <TextBlock
+                                x:Name="PalmRejectionDescription"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Ignores accidental palm touches while resting your hand on the trackpad."
+                                TextWrapping="Wrap" />
+                        </StackPanel>
 
-                        <CheckBox x:Name="IgnoreButtonFinger">
+                        <CheckBox x:Name="IgnoreButtonFinger" Click="AdvancedOption_Click">
                             <TextBlock
                                 x:Name="IgnoreButtonFingerText"
                                 Text="Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)"
                                 TextWrapping="Wrap" />
                         </CheckBox>
 
-                        <CheckBox x:Name="InvertMovement">
+                        <CheckBox x:Name="InvertMovement" Click="AdvancedOption_Click">
                             <TextBlock
                                 x:Name="InvertMovementText"
                                 Text="Invert up/down and left/right (for upside-down use)"
                                 TextWrapping="Wrap" />
                         </CheckBox>
 
-                        <CheckBox x:Name="AllowNonAdminAccess">
+                        <StackPanel Spacing="2">
+                            <CheckBox x:Name="AllowNonAdminAccess" Click="AdvancedOption_Click">
+                                <TextBlock
+                                    x:Name="AllowNonAdminAccessText"
+                                    Text="ADVANCED: Let non-admin apps communicate with the drivers"
+                                    TextWrapping="Wrap" />
+                            </CheckBox>
                             <TextBlock
-                                x:Name="AllowNonAdminAccessText"
-                                Text="ADVANCED: Let non-admin apps communicate with the drivers"
+                                x:Name="AllowNonAdminAccessDescription"
+                                Margin="28,0,0,0"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying."
                                 TextWrapping="Wrap" />
-                        </CheckBox>
-
-                        <TextBlock
-                            x:Name="LanguageLabel"
-                            Style="{StaticResource BodyTextBlockStyle}"
-                            Text="UI language" />
-
-                        <ComboBox
-                            x:Name="LanguageComboBox"
-                            HorizontalAlignment="Left"
-                            MinWidth="180"
-                            SelectionChanged="LanguageComboBox_SelectionChanged" />
+                        </StackPanel>
                     </StackPanel>
-                    </Expander>
+                </Expander>
+
+                <!-- Inline reconnect notice for AllowNonAdminAccess changes -->
+                <InfoBar
+                    x:Name="ReconnectInfoBar"
+                    IsClosable="True"
+                    IsOpen="False"
+                    Severity="Informational"
+                    Message="Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver." />
 
                             </StackPanel>
                         </ScrollViewer>
@@ -472,20 +526,27 @@
                         <!-- Footer actions -->
                         <Grid Grid.Row="1" Padding="32,8,32,24" ColumnSpacing="12">
                             <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
                             <Button
+                                x:Name="ResetDefaultsButton"
+                                Grid.Column="0"
+                                Click="ResetDefaultsButton_Click"
+                                Content="Reset to defaults" />
+
+                            <Button
                                 x:Name="TouchpadSettingsButton"
-                                Grid.Column="1"
+                                Grid.Column="2"
                                 Click="TouchpadSettingsButton_Click"
                                 Content="Windows Touchpad Settings" />
 
                             <Button
                                 x:Name="ApplyButton"
-                                Grid.Column="2"
+                                Grid.Column="3"
                                 Click="ApplyButton_Click"
                                 Style="{StaticResource AccentButtonStyle}">
                                 <StackPanel Orientation="Horizontal" Spacing="8">
@@ -549,6 +610,52 @@
                                         Click="LiveViewOption_Click"
                                         Content="Show touch details" />
                                 </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+                    <!-- App settings pane -->
+                    <Grid x:Name="SettingsPane" Visibility="Collapsed">
+                        <ScrollViewer Padding="32,8,32,16">
+                            <StackPanel Spacing="12">
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                <FontIcon
+                                                    Glyph="&#xE774;"
+                                                    FontFamily="Segoe MDL2 Assets"
+                                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock
+                                                x:Name="AppSettingsTitle"
+                                                Margin="0"
+                                                Style="{StaticResource CardTitleStyle}"
+                                                VerticalAlignment="Center"
+                                                Text="App settings" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock
+                                                x:Name="LanguageLabel"
+                                                Style="{StaticResource BodyTextBlockStyle}"
+                                                Text="UI language" />
+                                            <TextBlock
+                                                x:Name="LanguageDescriptionText"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="Changes take effect immediately and are saved automatically."
+                                                TextWrapping="Wrap" />
+                                        </StackPanel>
+
+                                        <ComboBox
+                                            x:Name="LanguageComboBox"
+                                            HorizontalAlignment="Left"
+                                            MinWidth="200"
+                                            SelectionChanged="LanguageComboBox_SelectionChanged" />
+                                    </StackPanel>
+                                </Border>
                             </StackPanel>
                         </ScrollViewer>
                     </Grid>

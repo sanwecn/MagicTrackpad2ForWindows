@@ -3,6 +3,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -130,10 +131,16 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ExitCodeInvalidPayload = 1;
         internal const int ExitCodeNotElevated = 2;
         internal const int ExitCodeSaveFailed = 3;
+        internal const int ExitCodeTimedOut = 4;
         internal const int ExitCodeSavedMask = 0x100;
+
+        internal static readonly TimeSpan DefaultElevatedProcessTimeout = TimeSpan.FromSeconds(15);
 
         public static bool IsRunningAsAdministrator()
         {
+            if (!OperatingSystem.IsWindows())
+                return false;
+
             try
             {
                 using WindowsIdentity identity = WindowsIdentity.GetCurrent();
@@ -286,6 +293,9 @@ namespace AmtPtpControlPanel.WinUI3
                 }
             }
 
+            if (exitCode == ExitCodeTimedOut)
+                return ApplyResult.Failed("Timed out waiting for elevated apply helper.");
+
             return ApplyResult.Failed($"Elevated apply failed with exit code {exitCode}.");
         }
 
@@ -350,14 +360,30 @@ namespace AmtPtpControlPanel.WinUI3
                 if (process == null)
                     return ExitCodeSaveFailed;
 
-                await process.WaitForExitAsync();
-                return process.ExitCode;
-            });
+                using CancellationTokenSource cts = new CancellationTokenSource(DefaultElevatedProcessTimeout);
+                try
+                {
+                    await process.WaitForExitAsync(cts.Token);
+                    return process.ExitCode;
+                }
+                catch (OperationCanceledException)
+                {
+                    return ExitCodeTimedOut;
+                }
+            }, DefaultElevatedProcessTimeout);
+        }
+
+        internal static Task<ApplyResult> ApplySettingsElevatedAsync(
+            TrackpadSettings settings,
+            Func<string, Task<int>> runElevatedProcess)
+        {
+            return ApplySettingsElevatedAsync(settings, runElevatedProcess, DefaultElevatedProcessTimeout);
         }
 
         internal static async Task<ApplyResult> ApplySettingsElevatedAsync(
             TrackpadSettings settings,
-            Func<string, Task<int>> runElevatedProcess)
+            Func<string, Task<int>> runElevatedProcess,
+            TimeSpan processTimeout)
         {
             if (!SettingsService.TryValidate(settings, out string? error))
                 return ApplyResult.Failed(error ?? "Invalid trackpad settings.");
@@ -366,7 +392,23 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 File.WriteAllText(tempFilePath, SettingsService.Serialize(settings));
-                int exitCode = await runElevatedProcess(tempFilePath);
+
+                Task<int> processTask = runElevatedProcess(tempFilePath);
+                int exitCode;
+                try
+                {
+                    exitCode = await processTask.WaitAsync(processTimeout);
+                }
+                catch (TimeoutException)
+                {
+                    _ = processTask.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    return DecodeExitCode(ExitCodeTimedOut);
+                }
+
                 return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
