@@ -247,6 +247,7 @@ static VOID ResetMockCounters(VOID)
 static VOID CheckPoolIdle(PDEVICE_CONTEXT ctx)
 {
     CHECK(__atomic_load_n(&ctx->OutstandingTransportReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(__atomic_load_n(&ctx->ActiveEpochTransportReads, __ATOMIC_SEQ_CST) == 0);
     for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
         CHECK(__atomic_load_n(&ctx->HidReadRequestPool[i].OwnerMask, __ATOMIC_SEQ_CST) == HID_READ_SLOT_FREE);
     }
@@ -2693,6 +2694,179 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     printf("PASS: TestThreeFingerDragResetOnTransportRecovery\n");
 }
 
+/* Test 13: Sleep/wake with 1 and 2 stale prior-epoch reads completing after resume
+ * (modeled on S4 host simulation): active-epoch reads are replenished immediately on
+ * wake without waiting for prior-epoch cancellations, stale completions in active
+ * configured epochs enqueue HidTransportRecoveryWorkItem without inline recursion,
+ * and stale completions while suspended or unconfigured drop silently. */
+static VOID TestSleepWakeStaleCompletionReplenishment(VOID)
+{
+    UCHAR report[4] = { 0x31, 0x00, 0x00, 0x00 };
+
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    LONG epoch1 = ctx->PowerEpoch;
+    CHECK((epoch1 & 1) == 1);
+    CHECK(ctx->DeviceConfigured != FALSE);
+
+    /* Subcase A: 2 stale in-flight reads survive sleep->wake (Epoch 1 -> 3). */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+
+    WDFREQUEST staleReq1 = DequeueInFlight();
+    WDFREQUEST staleReq2 = DequeueInFlight();
+    CHECK(staleReq1 != NULL && staleReq2 != NULL);
+    CHECK(WorkerRequestGetContext(staleReq1)->PowerEpoch == epoch1);
+    CHECK(WorkerRequestGetContext(staleReq2)->PowerEpoch == epoch1);
+
+    /* Sleep: PowerEpoch advances to even, ActiveEpochTransportReads resets to 0,
+     * while the 2 stale reads remain in flight (OutstandingTransportReads == 2). */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(gMock.QueuedUpstreamReads == 0);
+
+    /* Wake into Epoch 3: upstream queues 2 reads and replenish must immediately
+     * issue 2 active-epoch reads without waiting for the 2 stale Epoch-1 reads. */
+    ResetMockCounters();
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    LONG epoch3 = ctx->PowerEpoch;
+    CHECK((epoch3 & 1) == 1 && epoch3 != epoch1);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 2);
+
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 4);
+    CHECK(gMock.InFlightCount == 2);
+
+    WDFREQUEST activeReq1 = DequeueInFlight();
+    WDFREQUEST activeReq2 = DequeueInFlight();
+    CHECK(activeReq1 != NULL && activeReq2 != NULL);
+    CHECK(WorkerRequestGetContext(activeReq1)->PowerEpoch == epoch3);
+    CHECK(WorkerRequestGetContext(activeReq2)->PowerEpoch == epoch3);
+
+    /* Complete both stale Epoch-1 reads while Epoch 3 is active and configured:
+     * must enqueue recovery work item asynchronously (no inline send), ignore
+     * stale payload, and keep ActiveEpochTransportReads == 2. */
+    LONG sendsBeforeStale = gMock.RequestSendCalls;
+    gMock.WorkItemEnqueueCalls = 0;
+    CompleteTransportRequest(staleReq1, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 1);
+    CHECK(gMock.RequestSendCalls == sendsBeforeStale);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 3);
+
+    CompleteTransportRequest(staleReq2, STATUS_SUCCESS, report, sizeof(report));
+    CHECK(gMock.WorkItemEnqueueCalls == 2);
+    CHECK(gMock.RequestSendCalls == sendsBeforeStale);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(gMock.QueuedUpstreamReads == 2);
+
+    /* Running the enqueued work item must not over-issue when already at depth 2. */
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(gMock.RequestSendCalls == sendsBeforeStale);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 2);
+
+    /* Complete both active Epoch-3 reads and verify normal delivery & idle pool. */
+    CompleteTransportRequest(activeReq1, STATUS_SUCCESS, report, sizeof(report));
+    CompleteTransportRequest(activeReq2, STATUS_SUCCESS, report, sizeof(report));
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase B: 1 stale in-flight read completing after resume triggers deferred
+     * replenishment via HidTransportRecoveryWorkItem when upstream reads are queued. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->ActiveEpochTransportReads == 1);
+    CHECK(ctx->OutstandingTransportReads == 1);
+    WDFREQUEST staleSingle = DequeueInFlight();
+    CHECK(staleSingle != NULL);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 1);
+
+    ResetMockCounters();
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    LONG epoch5 = ctx->PowerEpoch;
+    CHECK((epoch5 & 1) == 1 && epoch5 != epoch3);
+
+    /* Upstream has 2 reads waiting, 0 active transport reads issued yet. */
+    gMock.QueuedUpstreamReads = 2;
+    CompleteTransportRequest(staleSingle, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 1);
+    CHECK(gMock.RequestSendCalls == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+
+    /* Deferred work item replenishes both active-epoch transport reads. */
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+    for (int i = 0; i < 2; i++) {
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CHECK(WorkerRequestGetContext(req)->PowerEpoch == epoch5);
+        CompleteTransportRequest(req, STATUS_SUCCESS, report, sizeof(report));
+    }
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase C: Stale completions while suspended (even epoch) or while
+     * DeviceConfigured == FALSE must drop silently without enqueuing work items. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    WDFREQUEST staleWhileEven = DequeueInFlight();
+    WDFREQUEST staleWhileUnconfigured = DequeueInFlight();
+    CHECK(staleWhileEven != NULL && staleWhileUnconfigured != NULL);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK((ctx->PowerEpoch & 1) == 0);
+
+    ResetMockCounters();
+    CompleteTransportRequest(staleWhileEven, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+    CHECK(gMock.RequestSendCalls == 0);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 1);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK((ctx->PowerEpoch & 1) == 1);
+    InterlockedExchange(&ctx->DeviceConfigured, FALSE);
+
+    ResetMockCounters();
+    CompleteTransportRequest(staleWhileUnconfigured, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+    CHECK(gMock.RequestSendCalls == 0);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CheckPoolIdle(ctx);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestSleepWakeStaleCompletionReplenishment\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -2707,6 +2881,7 @@ int main(void)
     TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
     TestGuardedReloadTransactionBatteryAndSuspendCancellation();
     TestThreeFingerDragResetOnTransportRecovery();
+    TestSleepWakeStaleCompletionReplenishment();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
