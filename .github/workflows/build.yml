@@ -6,6 +6,11 @@ on:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 2.3.0). Defaults to git tag if building a tag, or 0.0.0-dev.'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -71,6 +76,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Generate and Validate Driver INF Files
+        shell: powershell
+        run: |
+          .\build\generate_inf.ps1
+          .\build\generate_inf.ps1 -Flat -ValidateOnly
+          .\build\test_generate_inf.ps1
+
+      - name: Test Driver INF Generator (pwsh)
+        shell: pwsh
+        run: |
+          ./build/test_generate_inf.ps1
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
         with:
@@ -101,7 +118,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         shell: bash
         run: |
-          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=${{ matrix.cab_name }}\n.Set DestinationDir=${{ matrix.arch_dir }}\nbuild\\AmtPtpDevice_${{ matrix.arch_dir }}.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.pdb\n' > ${{ matrix.ddf_name }}
+          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=${{ matrix.cab_name }}\n.Set DestinationDir=${{ matrix.arch_dir }}\nbuild\\result\\${{ matrix.arch_dir }}\\AmtPtpDevice.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.pdb\n' > ${{ matrix.ddf_name }}
           makecab -f ${{ matrix.ddf_name }}
 
       - name: Upload Driver Package
@@ -142,8 +159,35 @@ jobs:
 
       - name: Publish Control Panel
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=${{ matrix.publish_profile }}
+          RAW_VERSION="${INPUT_VERSION:-}"
+          if [ -z "$RAW_VERSION" ] && [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            RAW_VERSION="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$RAW_VERSION" ]; then
+            RAW_VERSION="$(git describe --tags --exact-match 2>/dev/null || true)"
+          fi
+          APP_VERSION="${RAW_VERSION#v}"
+          APP_VERSION="${APP_VERSION#V}"
+          if [ -z "$APP_VERSION" ]; then
+            APP_VERSION="0.0.0-dev"
+          fi
+          if [[ ! "$APP_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid version '${APP_VERSION}'. Expected SemVer format such as 2.3.0 or 2.3.0-beta.1." >&2
+            exit 1
+          fi
+          UPDATE_CHANNEL="${RELEASE_REPOSITORY:-sanwecn/MagicTrackpad2ForWindows}"
+          if [[ ! "$UPDATE_CHANNEL" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid release repository '${UPDATE_CHANNEL}'. Expected 'owner/repo'." >&2
+            exit 1
+          fi
+          CORE_VERSION="${APP_VERSION%%[-+]*}"
+          IFS='.' read -r V_MAJ V_MIN V_PAT V_REV <<< "$CORE_VERSION"
+          NUMERIC_VERSION="${V_MAJ}.${V_MIN:-0}.${V_PAT:-0}.${V_REV:-0}"
+          dotnet publish ./AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj -c Release -p:PublishProfile=${{ matrix.publish_profile }} -p:Version="${APP_VERSION}" -p:InformationalVersion="${APP_VERSION}" -p:AssemblyVersion="${NUMERIC_VERSION}" -p:FileVersion="${NUMERIC_VERSION}" -p:UpdateChannelRepository="${UPDATE_CHANNEL}"
 
       - name: Stage Control Panel Artifact
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')

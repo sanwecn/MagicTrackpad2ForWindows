@@ -133,6 +133,16 @@ typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
     } Packet;
 } WDF_USB_CONTROL_SETUP_PACKET, *PWDF_USB_CONTROL_SETUP_PACKET;
 
+typedef struct _WDF_REQUEST_SEND_OPTIONS {
+    ULONG    Size;
+    ULONG    Flags;
+    LONGLONG Timeout;
+} WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
+
+#define WDF_REQUEST_SEND_OPTION_TIMEOUT 0x00000001u
+#define WDF_REL_TIMEOUT_IN_SEC(Time)    ((LONGLONG)(Time) * -10000000LL)
+#define AMT_PTP_USB_CONTROL_TIMEOUT     WDF_REL_TIMEOUT_IN_SEC(3)
+
 #define BmRequestDeviceToHost 1
 #define BmRequestToInterface  1
 #define BmRequestClass        1
@@ -142,6 +152,19 @@ typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
 
 #define WDF_USB_CONTROL_SETUP_PACKET_INIT(pkt, dir, rec, req, val, idx) \
     do { (void)(pkt); (void)(dir); (void)(rec); (void)(req); (void)(val); (void)(idx); } while (0)
+
+#define WDF_REQUEST_SEND_OPTIONS_INIT(opts, flags) \
+    do { \
+        RtlZeroMemory((opts), sizeof(WDF_REQUEST_SEND_OPTIONS)); \
+        (opts)->Size = sizeof(WDF_REQUEST_SEND_OPTIONS); \
+        (opts)->Flags = (flags); \
+    } while (0)
+
+#define WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(opts, timeout) \
+    do { \
+        (opts)->Flags |= WDF_REQUEST_SEND_OPTION_TIMEOUT; \
+        (opts)->Timeout = (timeout); \
+    } while (0)
 
 typedef struct _PTP_SETTINGS {
     BOOL      ButtonDisabled;
@@ -277,6 +300,10 @@ static struct {
     int          actuateCount;
     ULONG        lastActuateStrength;
     int          batteryControlTransferCount;
+    BOOL         lastBatteryTransferHadOptions;
+    ULONG        lastBatteryTransferOptionsSize;
+    ULONG        lastBatteryTransferFlags;
+    LONGLONG     lastBatteryTransferTimeout;
 
     /* Blocking hook for orderly stop tests */
     BOOL         blockConnectUntilStop;
@@ -400,15 +427,25 @@ static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
 static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     WDFUSBDEVICE dev,
     PVOID req,
-    PVOID opts,
+    PWDF_REQUEST_SEND_OPTIONS opts,
     PWDF_USB_CONTROL_SETUP_PACKET pkt,
     PWDF_MEMORY_DESCRIPTOR mem,
     ULONG* cbTransferred)
 {
     UCHAR* buf;
-    (void)dev; (void)req; (void)opts; (void)pkt;
+    (void)dev; (void)req; (void)pkt;
     assert(!g_mock.impersonating);
     g_mock.batteryControlTransferCount++;
+    g_mock.lastBatteryTransferHadOptions = (opts != NULL);
+    if (opts != NULL) {
+        g_mock.lastBatteryTransferOptionsSize = opts->Size;
+        g_mock.lastBatteryTransferFlags = opts->Flags;
+        g_mock.lastBatteryTransferTimeout = opts->Timeout;
+    } else {
+        g_mock.lastBatteryTransferOptionsSize = 0;
+        g_mock.lastBatteryTransferFlags = 0;
+        g_mock.lastBatteryTransferTimeout = 0;
+    }
     buf = (UCHAR*)mem->Buffer;
     buf[0] = 0;
     buf[1] = 0;
@@ -941,6 +978,10 @@ static void test_elevated_reload(void)
     assert(g_mock.sessions[1].responseBytes[0] == CONTROLPANEL_STATUS_OK);
     assert(g_mock.sessions[1].responseBytes[1] == 87);
     assert(g_mock.batteryControlTransferCount == 1);
+    assert(g_mock.lastBatteryTransferHadOptions);
+    assert(g_mock.lastBatteryTransferOptionsSize == sizeof(WDF_REQUEST_SEND_OPTIONS));
+    assert((g_mock.lastBatteryTransferFlags & WDF_REQUEST_SEND_OPTION_TIMEOUT) != 0);
+    assert(g_mock.lastBatteryTransferTimeout == AMT_PTP_USB_CONTROL_TIMEOUT);
 
     assert(g_mock.impersonateCallCount == 2);
     assert(g_mock.revertCallCount == 2);
