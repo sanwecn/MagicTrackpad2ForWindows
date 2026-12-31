@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
@@ -26,7 +27,8 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
-        private bool _suppressDirtyTracking;
+        private bool _loadingSettings;
+        private bool _showingResetDialog;
         private bool _isDirty;
         private bool _isApplying;
         private bool _isUpdatingBattery;
@@ -183,7 +185,19 @@ namespace AmtPtpControlPanel.WinUI3
         {
             // NavigationView can reset IsPaneOpen when its template is first applied,
             // so close the pane once it is loaded to ensure it starts minimized.
-            DispatcherQueue.TryEnqueue(() => NavView.IsPaneOpen = false);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                NavView.IsPaneOpen = false;
+                LocalizeSettingsNavItem();
+            });
+        }
+
+        private void LocalizeSettingsNavItem()
+        {
+            if (NavView.SettingsItem is NavigationViewItem settingsItem)
+            {
+                settingsItem.Content = T("Section.Settings", "Settings");
+            }
         }
 
         private void PopulateLanguageCombo()
@@ -264,33 +278,40 @@ namespace AmtPtpControlPanel.WinUI3
             Title = T("Main", "Magic Trackpad 2 Control Panel");
             TitleText.Text = Title;
 
-            ClickFeedbackTitle.Text = T("Section.ClickFeedbackMacOS", "MacOS click options");
-            MacOSClickOptions.Content = T("ctlMacOSClickOptions", "Use macOS Click Options:");
+            ClickFeedbackTitle.Text = T("Section.ClickFeedback", "Click feedback");
+            MacOSClickOptions.Content = T("ctlMacOSClickOptions", "Standard macOS click");
             SilentClicking.Content = T("ctlSilentClicking", "Silent clicking");
             ClickStrengthLabel.Text = T("Section.ClickStrength", "Click strength");
             LightLabel.Text = T("ctlLightLabel", "Light");
             MediumLabel.Text = T("ctlMediumLabel", "Medium");
             FirmLabel.Text = T("ctlFirmLabel", "Firm");
-
-            ClickFeedbackOtherTitle.Text = T("Section.ClickFeedbackOther", "Click options not available in macOS");
             DisableFeedback.Content = T("ctlDisableFeedback", "Disable haptic feedback and force touch button completely");
-            MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud!)");
+            MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud)");
 
-            LiftFingerTitle.Text = T("groupBox3", "When you lift your finger from the trackpad");
+            LiftFingerTitle.Text = T("groupBox3", "When you lift your finger");
             StopDoNothing.Content = T("ctlStopDoNothing", "Do nothing");
             StopPressureText.Text = T("ctlStopPressure", "Stop the pointer if the pressure is less than or equal to");
-            StopPressureLabelText.Text = T("ctlStopPressureLabel", "units. (0 means no pressure; 0 is a good value)");
+            StopPressureLabelText.Text = T("ctlStopPressureLabel", "on the 0-255 pressure scale (0 means no pressure; 0 is recommended)");
             StopSizeText.Text = T("ctlStopSize", "Stop the pointer if the size of the touch area is less than or equal to");
-            StopSizeLabelText.Text = T("ctlStopSizeLabel", "units. (7 is a good value)");
+            StopSizeLabelText.Text = T("ctlStopSizeLabel", "on the 0-255 touch area scale (7 is recommended)");
+            AutomationProperties.SetName(StopPressureValue, T("Accessible.StopPressureValue", "Pressure threshold (0 to 255)"));
+            AutomationProperties.SetName(StopSizeValue, T("Accessible.StopSizeValue", "Touch area size threshold (0 to 255)"));
+            OpenLiveViewDetailsButton.Content = T("ctlOpenLiveViewDetails", "Measure live values in Live view");
 
-            OtherOptionsTitle.Text = T("groupBox4", "Other options");
+            OtherOptionsTitle.Text = T("groupBox4", "Touch and advanced options");
             IgnoreNearFingers.Content = T("ctlIgnoreNearFingers", "Ignore input from fingers not touching the trackpad surface");
+            IgnoreNearFingersDescription.Text = T("ctlIgnoreNearFingersDesc", "Prevents hovering fingers from moving the pointer before they make contact.");
             IgnoreButtonFingerText.Text = T("ctlIgnoreButtonFinger", "Ignore input from the finger used to click the force touch button (useful for dragging, if you use your thumb to click the button and your index finger to move the pointer, for example)");
-            PalmRejection.Content = T("ctlPalmRejection", "Palm Rejection");
+            PalmRejection.Content = T("ctlPalmRejection", "Palm rejection");
+            PalmRejectionDescription.Text = T("ctlPalmRejectionDesc", "Ignores accidental palm touches while resting your hand on the trackpad.");
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
-            AllowNonAdminAccessHint.Text = T("ctlAllowNonAdminAccessHint", "Requires reconnecting the trackpad to take effect.");
+            AllowNonAdminAccessDescription.Text = T("ctlAllowNonAdminAccessDesc", "Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.");
+
+            AppSettingsTitle.Text = T("Section.AppSettings", "App settings");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
+            LanguageDescriptionText.Text = T("ctlLanguageDesc", "Changes take effect immediately and are saved automatically.");
+            LocalizeSettingsNavItem();
 
             BatteryTitle.Text = _batteryLevel is uint level
                 ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
@@ -308,7 +329,7 @@ namespace AmtPtpControlPanel.WinUI3
             ShowDetailsCheckBox.Content = T("LiveView.ShowDetails", "Show touch details");
             LiveViewStopWarning.Text = string.Format(
                 T("LiveView.StopWarning", "Fingers may look stuck as they lift, because \"{0}\" is not set to \"{1}\"."),
-                T("groupBox3", "When you lift your finger from the trackpad"),
+                T("groupBox3", "When you lift your finger"),
                 T("ctlStopDoNothing", "Do nothing"));
             LiveView.ApplyLocalization();
 
@@ -316,6 +337,7 @@ namespace AmtPtpControlPanel.WinUI3
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButton.Content = T("ctlApply", "Apply");
             UpdateDirtyStateLabel();
+            UpdateAllSummaries();
 
             if (StatusInfoBar.IsOpen && _lastApplyContext != null)
                 RenderApplyFeedback(_lastApplyContext);
@@ -324,7 +346,7 @@ namespace AmtPtpControlPanel.WinUI3
         private void LoadSettings()
         {
             TrackpadSettings s = SettingsService.Load();
-            ApplySettingsToControls(s);
+            ApplySettingsToUi(s);
 
             _savedSettings = TryBuildSettingsFromControls(out TrackpadSettings normalized)
                 ? normalized
@@ -334,30 +356,24 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateDirtyState();
         }
 
-        private void ApplySettingsToControls(TrackpadSettings s)
+        private void ApplySettingsToUi(TrackpadSettings s)
         {
-            _suppressDirtyTracking = true;
+            _loadingSettings = true;
             try
             {
                 if (s.ButtonDisabled != 0)
                 {
-                    DisableFeedback.IsChecked = true;
-                    MacOSClickOptions.IsChecked = false;
-                    MaximumFeedback.IsChecked = false;
+                    ClickModeRadioButtons.SelectedItem = DisableFeedback;
                     SilentClicking.IsChecked = false;
                 }
                 else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
                 {
-                    MaximumFeedback.IsChecked = true;
-                    MacOSClickOptions.IsChecked = false;
-                    DisableFeedback.IsChecked = false;
+                    ClickModeRadioButtons.SelectedItem = MaximumFeedback;
                     SilentClicking.IsChecked = false;
                 }
                 else
                 {
-                    MacOSClickOptions.IsChecked = true;
-                    DisableFeedback.IsChecked = false;
-                    MaximumFeedback.IsChecked = false;
+                    ClickModeRadioButtons.SelectedItem = MacOSClickOptions;
 
                     SilentClicking.IsChecked = (s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0;
 
@@ -369,35 +385,24 @@ namespace AmtPtpControlPanel.WinUI3
                         FeedbackSlider.Value = 1;
                 }
 
-                bool macEnabled = MacOSClickOptions.IsChecked == true;
-                SilentClicking.IsEnabled = macEnabled;
-                FeedbackSlider.IsEnabled = macEnabled;
-
                 if (s.StopPressure == -1 && s.StopSize == -1)
                 {
                     StopDoNothing.IsChecked = true;
-                    StopPressure.IsChecked = false;
-                    StopSize.IsChecked = false;
                     StopPressureValue.Value = 0;
                     StopSizeValue.Value = 7;
                 }
                 else if (s.StopPressure != -1)
                 {
                     StopPressure.IsChecked = true;
-                    StopDoNothing.IsChecked = false;
-                    StopSize.IsChecked = false;
-                    StopPressureValue.Value = s.StopPressure;
+                    StopPressureValue.Value = SettingsUiLogic.ClampThreshold(s.StopPressure);
+                    StopSizeValue.Value = 7;
                 }
                 else
                 {
                     StopSize.IsChecked = true;
-                    StopDoNothing.IsChecked = false;
-                    StopPressure.IsChecked = false;
-                    StopSizeValue.Value = s.StopSize;
+                    StopPressureValue.Value = 0;
+                    StopSizeValue.Value = SettingsUiLogic.ClampThreshold(s.StopSize);
                 }
-
-                StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
-                StopSizeValue.IsEnabled = StopSize.IsChecked == true;
 
                 IgnoreButtonFinger.IsChecked = s.IgnoreButtonFinger != 0;
                 IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
@@ -407,8 +412,13 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                _suppressDirtyTracking = false;
+                _loadingSettings = false;
             }
+
+            UpdateClickControlsState();
+            UpdateLiftControlsState();
+            UpdateAllSummaries();
+            UpdateDirtyState();
         }
 
         private void LoadLiveViewOptions()
@@ -493,9 +503,17 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
         {
-            if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
+            if (args.IsSettingsSelected)
+            {
+                UpdateLiveViewState();
+                MainPane.Visibility = Visibility.Collapsed;
+                LiveViewPane.Visibility = Visibility.Collapsed;
+                SettingsPane.Visibility = Visibility.Visible;
+            }
+            else if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
             {
                 MainPane.Visibility = Visibility.Collapsed;
+                SettingsPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
                 UpdateLiveViewState();
             }
@@ -503,6 +521,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 UpdateLiveViewState();
                 LiveViewPane.Visibility = Visibility.Collapsed;
+                SettingsPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
 
@@ -574,88 +593,68 @@ namespace AmtPtpControlPanel.WinUI3
             LiveViewSettings.ShowDetails = showDetails;
         }
 
-        private void ClickOptions_Checked(object sender, RoutedEventArgs e)
+        private void ClickModeRadioButtons_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (sender is not RadioButton radio || radio.IsChecked != true)
+            if (_loadingSettings)
                 return;
 
-            if (ReferenceEquals(radio, MacOSClickOptions))
-            {
-                MaximumFeedback.IsChecked = false;
-                DisableFeedback.IsChecked = false;
-            }
-            else if (ReferenceEquals(radio, MaximumFeedback))
-            {
-                MacOSClickOptions.IsChecked = false;
-                DisableFeedback.IsChecked = false;
-            }
-            else if (ReferenceEquals(radio, DisableFeedback))
-            {
-                MacOSClickOptions.IsChecked = false;
-                MaximumFeedback.IsChecked = false;
-            }
-
-            bool macEnabled = MacOSClickOptions.IsChecked == true;
-            SilentClicking.IsEnabled = macEnabled;
-            FeedbackSlider.IsEnabled = macEnabled;
-
-            if (!_suppressDirtyTracking)
-                UpdateDirtyState();
-        }
-
-        private void StopOptions_Checked(object sender, RoutedEventArgs e)
-        {
-            if (sender is not RadioButton radio || radio.IsChecked != true)
-                return;
-
-            if (ReferenceEquals(radio, StopDoNothing))
-            {
-                StopPressure.IsChecked = false;
-                StopSize.IsChecked = false;
-            }
-            else if (ReferenceEquals(radio, StopPressure))
-            {
-                StopDoNothing.IsChecked = false;
-                StopSize.IsChecked = false;
-            }
-            else if (ReferenceEquals(radio, StopSize))
-            {
-                StopDoNothing.IsChecked = false;
-                StopPressure.IsChecked = false;
-            }
-
-            StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
-            StopSizeValue.IsEnabled = StopSize.IsChecked == true;
-
-            if (!_suppressDirtyTracking)
-                UpdateDirtyState();
-        }
-
-        private void SettingControl_Changed(object sender, RoutedEventArgs e)
-        {
-            if (!_suppressDirtyTracking)
-                UpdateDirtyState();
+            UpdateClickControlsState();
+            UpdateClickSummary();
+            UpdateDirtyState();
         }
 
         private void FeedbackSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
         {
-            if (!_suppressDirtyTracking)
-                UpdateDirtyState();
-        }
-
-        private void NumberBox_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
-        {
-            if (!_suppressDirtyTracking)
-                UpdateDirtyState();
-        }
-
-        private void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (_isApplying)
+            if (_loadingSettings)
                 return;
 
-            ApplySettingsToControls(new TrackpadSettings());
+            UpdateClickSummary();
             UpdateDirtyState();
+        }
+
+        private void ClickOptionsControl_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateClickSummary();
+            UpdateDirtyState();
+        }
+
+        private void UpdateClickControlsState()
+        {
+            bool macEnabled = GetSelectedClickMode() == ClickMode.StandardMacOS;
+            SilentClicking.IsEnabled = macEnabled;
+            FeedbackSlider.IsEnabled = macEnabled;
+            MacOSOptionsPanel.Opacity = macEnabled ? 1.0 : 0.5;
+        }
+
+        private ClickMode GetSelectedClickMode()
+        {
+            if (ReferenceEquals(ClickModeRadioButtons.SelectedItem, DisableFeedback) || DisableFeedback.IsChecked == true)
+                return ClickMode.Disabled;
+            if (ReferenceEquals(ClickModeRadioButtons.SelectedItem, MaximumFeedback) || MaximumFeedback.IsChecked == true)
+                return ClickMode.MaximumFeedback;
+            return ClickMode.StandardMacOS;
+        }
+
+        private void StopOptions_Checked(object sender, RoutedEventArgs e)
+        {
+            if (_loadingSettings)
+                return;
+
+            if (sender is not RadioButton radio || radio.IsChecked != true)
+                return;
+
+            UpdateLiftControlsState();
+            UpdateLiftSummary();
+            UpdateDirtyState();
+        }
+
+        private void UpdateLiftControlsState()
+        {
+            StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
+            StopSizeValue.IsEnabled = StopSize.IsChecked == true;
         }
 
         private void UpdateDirtyState()
@@ -694,6 +693,108 @@ namespace AmtPtpControlPanel.WinUI3
             StatusInfoBarRetryButton.IsEnabled = !applying;
         }
 
+        private void LiftThresholdValue_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateLiftSummary();
+            UpdateDirtyState();
+        }
+
+        private void OpenLiveViewDetailsButton_Click(object sender, RoutedEventArgs e)
+        {
+            _updatingLiveViewOptions = true;
+            ShowDetailsCheckBox.IsChecked = true;
+            _updatingLiveViewOptions = false;
+
+            LiveView.ShowDetails = true;
+            LiveViewSettings.ShowDetails = true;
+            NavView.SelectedItem = NavLiveViewItem;
+        }
+
+        private void AdvancedOption_Click(object sender, RoutedEventArgs e)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateAdvancedSummary();
+            UpdateDirtyState();
+        }
+
+        private void UpdateAllSummaries()
+        {
+            UpdateClickSummary();
+            UpdateLiftSummary();
+            UpdateAdvancedSummary();
+        }
+
+        private void UpdateClickSummary()
+        {
+            int strength = (int)Math.Round(FeedbackSlider.Value);
+            ClickStrengthReadoutText.Text = SettingsUiLogic.FormatClickStrengthName(strength, T);
+            ClickFeedbackSummaryText.Text = SettingsUiLogic.FormatClickFeedbackSummary(
+                GetSelectedClickMode(),
+                strength,
+                SilentClicking.IsChecked == true,
+                T);
+        }
+
+        private void UpdateLiftSummary()
+        {
+            LiftFingerMode mode = StopPressure.IsChecked == true
+                ? LiftFingerMode.StopPressure
+                : StopSize.IsChecked == true
+                    ? LiftFingerMode.StopSize
+                    : LiftFingerMode.DoNothing;
+
+            int pressure = TryReadInt(StopPressureValue, out int p) ? p : 0;
+            int size = TryReadInt(StopSizeValue, out int sz) ? sz : 7;
+
+            LiftFingerSummaryText.Text = SettingsUiLogic.FormatLiftFingerSummary(mode, pressure, size, T);
+        }
+
+        private void UpdateAdvancedSummary()
+        {
+            OtherOptionsSummaryText.Text = SettingsUiLogic.FormatAdvancedOptionsSummary(
+                IgnoreNearFingers.IsChecked == true,
+                PalmRejection.IsChecked == true,
+                IgnoreButtonFinger.IsChecked == true,
+                InvertMovement.IsChecked == true,
+                AllowNonAdminAccess.IsChecked == true,
+                T);
+        }
+
+        private async void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isApplying || _showingResetDialog)
+                return;
+
+            _showingResetDialog = true;
+            try
+            {
+                ContentDialog dialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = T("Message.ResetDefaultsTitle", "Reset to defaults"),
+                    Content = T("Message.ResetDefaultsMessage", "Restore all trackpad settings to their default values? Click Apply afterwards to save the changes."),
+                    PrimaryButtonText = T("ctlResetDefaults", "Reset to defaults"),
+                    CloseButtonText = T("Message.Cancel", "Cancel"),
+                    DefaultButton = ContentDialogButton.Close
+                };
+
+                ContentDialogResult result = await dialog.ShowAsync();
+                if (result == ContentDialogResult.Primary)
+                {
+                    ApplySettingsToUi(new TrackpadSettings());
+                }
+            }
+            finally
+            {
+                _showingResetDialog = false;
+            }
+        }
+
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
             await ApplySettingsAsync();
@@ -726,19 +827,19 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
-                        T("Message.PressureInvalid", "Pressure must be greater than or equal to 0."));
+                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."));
                 }
                 else
                 {
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
-                        T("Message.SizeInvalid", "Size must be greater than or equal to 0."));
+                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."));
                 }
                 return;
             }
 
             bool allowNonAdminChanged = _savedSettings != null
-                && current.AllowNonAdminAccess != _savedSettings.AllowNonAdminAccess;
+                && SettingsUiLogic.ShouldShowReconnectNotice(_savedSettings.AllowNonAdminAccess, current.AllowNonAdminAccess);
 
             CancellationToken ct = _windowCts.Token;
             SetApplyingState(true);
@@ -980,13 +1081,14 @@ namespace AmtPtpControlPanel.WinUI3
         {
             s = new TrackpadSettings();
 
-            if (DisableFeedback.IsChecked == true)
+            ClickMode clickMode = GetSelectedClickMode();
+            if (clickMode == ClickMode.Disabled)
             {
                 s.ButtonDisabled = 1;
                 s.FeedbackClick = 0;
                 s.FeedbackRelease = 0;
             }
-            else if (MaximumFeedback.IsChecked == true)
+            else if (clickMode == ClickMode.MaximumFeedback)
             {
                 s.ButtonDisabled = 0;
                 s.FeedbackClick = 0xffffff;
@@ -1016,14 +1118,14 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 s.StopSize = -1;
 
-                if (!TryReadInt(StopPressureValue, out s.StopPressure) || s.StopPressure < 0)
+                if (!TryReadInt(StopPressureValue, out s.StopPressure) || !SettingsUiLogic.IsValidThreshold(s.StopPressure))
                     return false;
             }
             else
             {
                 s.StopPressure = -1;
 
-                if (!TryReadInt(StopSizeValue, out s.StopSize) || s.StopSize < 0)
+                if (!TryReadInt(StopSizeValue, out s.StopSize) || !SettingsUiLogic.IsValidThreshold(s.StopSize))
                     return false;
             }
 

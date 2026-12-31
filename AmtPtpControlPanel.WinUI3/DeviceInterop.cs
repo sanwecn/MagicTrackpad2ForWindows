@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -332,7 +333,116 @@ namespace AmtPtpControlPanel.WinUI3
     {
         internal const string TransportName = "Bluetooth";
         internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromSeconds(2);
-        private const int CancelDrainTimeoutMs = 500;
+        internal const int CancelDrainTimeoutMs = 500;
+        internal const int ForceCloseDrainTimeoutMs = 100;
+
+        /// <summary>
+        /// Owns the unmanaged OVERLAPPED/output buffers and retained event handle reference for
+        /// an overlapped DeviceIoControl call. If the IRP completes or drains synchronously,
+        /// Dispose frees the resources immediately; if the IRP is still pending after both drain
+        /// deadlines, HandOffForLateCompletion registers a thread-pool wait on the event so the
+        /// buffers and retained event reference are released when the late completion arrives.
+        /// </summary>
+        internal sealed class PendingOverlappedOwner : IDisposable
+        {
+            private static readonly ConcurrentDictionary<PendingOverlappedOwner, byte> ActiveOwners = new();
+
+            private readonly WaitHandle _ioEvent;
+            private readonly Action _cleanup;
+            private readonly object _gate = new object();
+            private RegisteredWaitHandle? _registeredWait;
+            private int _cleanedUp;
+            private bool _handedOff;
+
+            internal static int ActiveOwnerCount => ActiveOwners.Count;
+
+            public PendingOverlappedOwner(WaitHandle ioEvent, Action cleanup)
+            {
+                _ioEvent = ioEvent ?? throw new ArgumentNullException(nameof(ioEvent));
+                _cleanup = cleanup ?? throw new ArgumentNullException(nameof(cleanup));
+            }
+
+            public bool IsCleanedUp => Volatile.Read(ref _cleanedUp) != 0;
+
+            public bool IsHandedOff
+            {
+                get
+                {
+                    lock (_gate)
+                        return _handedOff;
+                }
+            }
+
+            public void Dispose()
+            {
+                ExecuteCleanupOnce();
+            }
+
+            public void HandOffForLateCompletion()
+            {
+                lock (_gate)
+                {
+                    if (_handedOff || IsCleanedUp)
+                        return;
+
+                    _handedOff = true;
+                    ActiveOwners.TryAdd(this, 0);
+
+                    try
+                    {
+                        _registeredWait = ThreadPool.RegisterWaitForSingleObject(
+                            _ioEvent,
+                            static (state, _) => ((PendingOverlappedOwner)state!).OnLateCompletion(),
+                            this,
+                            Timeout.Infinite,
+                            executeOnlyOnce: true);
+                    }
+                    catch
+                    {
+                        ActiveOwners.TryRemove(this, out _);
+                        _handedOff = false;
+                        throw;
+                    }
+                }
+            }
+
+            private void OnLateCompletion()
+            {
+                RegisteredWaitHandle? waitHandle;
+                lock (_gate)
+                {
+                    waitHandle = _registeredWait;
+                    _registeredWait = null;
+                }
+
+                try
+                {
+                    waitHandle?.Unregister(null);
+                }
+                catch
+                {
+                }
+
+                ExecuteCleanupOnce();
+            }
+
+            private void ExecuteCleanupOnce()
+            {
+                if (Interlocked.Exchange(ref _cleanedUp, 1) != 0)
+                    return;
+
+                ActiveOwners.TryRemove(this, out _);
+
+                try
+                {
+                    _cleanup();
+                }
+                catch
+                {
+                    // Never allow late cleanup exceptions to crash a ThreadPool wait callback.
+                }
+            }
+        }
 
         private const int ErrorFileNotFound = 2;
         private const int ErrorPathNotFound = 3;
@@ -446,7 +556,9 @@ namespace AmtPtpControlPanel.WinUI3
             bool eventRefAdded = false;
             IntPtr pOutBuffer = IntPtr.Zero;
             IntPtr pOverlapped = IntPtr.Zero;
-            bool safeToFreeBuffers = true;
+            PendingOverlappedOwner? pendingOwner = null;
+            bool irpPending = false;
+            bool handedOffToOwner = false;
 
             try
             {
@@ -482,6 +594,15 @@ namespace AmtPtpControlPanel.WinUI3
                 };
                 Marshal.StructureToPtr(overlapped, pOverlapped, fDeleteOld: false);
 
+                IntPtr ownedOverlapped = pOverlapped;
+                IntPtr ownedOutBuffer = pOutBuffer;
+                ManualResetEvent ownedEvent = ioEvent;
+                bool ownedEventRefAdded = eventRefAdded;
+
+                pendingOwner = new PendingOverlappedOwner(
+                    ownedEvent,
+                    () => FreeOverlappedResources(ownedOverlapped, ownedOutBuffer, ownedEvent, ownedEventRefAdded));
+
                 bool success = DeviceIoControl(
                     hDevice,
                     code,
@@ -506,7 +627,7 @@ namespace AmtPtpControlPanel.WinUI3
                     return CreateIoctlFailureResult(ioctlError);
 
                 // The IRP is pending in the driver; do not free buffers until it completes or drains.
-                safeToFreeBuffers = false;
+                irpPending = true;
 
                 return WaitPendingOverlapped(
                     ioEvent,
@@ -517,7 +638,7 @@ namespace AmtPtpControlPanel.WinUI3
                     {
                         if (hDevice != null && !hDevice.IsClosed)
                             GetOverlappedResult(hDevice, pOverlapped, out _, bWait: false);
-                        safeToFreeBuffers = true;
+                        irpPending = false;
                     },
                     onForceClose: () =>
                     {
@@ -527,7 +648,7 @@ namespace AmtPtpControlPanel.WinUI3
                     onCompleted: () =>
                     {
                         bool ovSuccess = GetOverlappedResult(hDevice, pOverlapped, out _, bWait: true);
-                        safeToFreeBuffers = true;
+                        irpPending = false;
 
                         if (!ovSuccess)
                             return CreateIoctlFailureResult(Marshal.GetLastWin32Error());
@@ -537,6 +658,11 @@ namespace AmtPtpControlPanel.WinUI3
                             TransportName,
                             DeviceOperationStatus.Succeeded,
                             Value: value);
+                    },
+                    onHandOffToCompletionOwner: () =>
+                    {
+                        handedOffToOwner = true;
+                        pendingOwner.HandOffForLateCompletion();
                     });
             }
             catch (OperationCanceledException)
@@ -552,22 +678,44 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                if (safeToFreeBuffers)
+                if (pendingOwner != null)
                 {
-                    if (pOverlapped != IntPtr.Zero)
-                        Marshal.FreeHGlobal(pOverlapped);
-
-                    if (pOutBuffer != IntPtr.Zero)
-                        Marshal.FreeHGlobal(pOutBuffer);
-
-                    if (eventRefAdded && ioEvent != null)
-                        ioEvent.SafeWaitHandle.DangerousRelease();
-
-                    ioEvent?.Dispose();
+                    if (!irpPending)
+                    {
+                        pendingOwner.Dispose();
+                    }
+                    else if (!handedOffToOwner)
+                    {
+                        // Defensive fallback: if an unexpected error occurred while the IRP was
+                        // still pending, transfer ownership so buffers are freed on late completion.
+                        pendingOwner.HandOffForLateCompletion();
+                    }
+                }
+                else
+                {
+                    FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
                 }
 
                 hDevice?.Dispose();
             }
+        }
+
+        internal static void FreeOverlappedResources(
+            IntPtr pOverlapped,
+            IntPtr pOutBuffer,
+            ManualResetEvent? ioEvent,
+            bool eventRefAdded)
+        {
+            if (pOverlapped != IntPtr.Zero)
+                Marshal.FreeHGlobal(pOverlapped);
+
+            if (pOutBuffer != IntPtr.Zero)
+                Marshal.FreeHGlobal(pOutBuffer);
+
+            if (eventRefAdded && ioEvent != null)
+                ioEvent.SafeWaitHandle.DangerousRelease();
+
+            ioEvent?.Dispose();
         }
 
         internal static DeviceOperationResult WaitPendingOverlapped(
@@ -578,7 +726,9 @@ namespace AmtPtpControlPanel.WinUI3
             Action onDrainComplete,
             Action onForceClose,
             Func<DeviceOperationResult> onCompleted,
-            int cancelDrainTimeoutMs = CancelDrainTimeoutMs)
+            Action? onHandOffToCompletionOwner = null,
+            int cancelDrainTimeoutMs = CancelDrainTimeoutMs,
+            int forceCloseDrainTimeoutMs = ForceCloseDrainTimeoutMs)
         {
             using CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             ioCts.CancelAfter(ioTimeout);
@@ -597,8 +747,14 @@ namespace AmtPtpControlPanel.WinUI3
             else
             {
                 onForceClose();
-                if (ioEvent.WaitOne(100))
+                if (ioEvent.WaitOne(forceCloseDrainTimeoutMs))
+                {
                     onDrainComplete();
+                }
+                else
+                {
+                    onHandOffToCompletionOwner?.Invoke();
+                }
             }
 
             if (cancellationToken.IsCancellationRequested)
