@@ -780,6 +780,61 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(fallbackStream != null && fallbackStream.LastCommand == UsbPipeClient.CmdGetBattery,
                 $"Expected CmdGetBattery on fallback control pipe, got {fallbackStream?.LastCommand}");
 
+            // 2b) Battery pipe StatusFail does not fall back to the control pipe and preserves IsAccessDenied == false.
+            var statusFailPipes = new List<string>();
+            var statusFailUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                statusFailPipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusFail, 0 }));
+                return Task.FromException<Stream>(new UnauthorizedAccessException("Control pipe access denied"));
+            }));
+            UsbPipeResult statusFailRes = await statusFailUsb.GetBatteryAsync();
+            Assert(!statusFailRes.Success && statusFailRes.FailureKind == DeviceIpcFailureKind.DeviceError && !statusFailRes.IsAccessDenied,
+                $"Expected DeviceError with IsAccessDenied=false on battery pipe StatusFail, got Success={statusFailRes.Success}, Kind={statusFailRes.FailureKind}, IsAccessDenied={statusFailRes.IsAccessDenied}");
+            Assert(statusFailPipes.Count == 1 &&
+                   string.Equals(statusFailPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected battery pipe StatusFail not to fall back to control pipe, got [{string.Join(", ", statusFailPipes)}]");
+
+            // 2c) Battery pipe read timeout does not fall back to the control pipe and finishes within one ReadTimeout budget.
+            var timeoutOptions = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(200),
+                ReadTimeout = TimeSpan.FromMilliseconds(250)
+            };
+            var timeoutPipes = new List<string>();
+            var timeoutUsb = new UsbPipeClient(timeoutOptions, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                timeoutPipes.Add(pipeName);
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 55 }, honorCancellation: true));
+            }));
+            var timeoutSw = Stopwatch.StartNew();
+            UsbPipeResult timeoutRes = await timeoutUsb.GetBatteryAsync();
+            timeoutSw.Stop();
+            Assert(!timeoutRes.Success && timeoutRes.TimedOut && timeoutRes.FailureKind == DeviceIpcFailureKind.TimedOut,
+                $"Expected TimedOut on stalled battery pipe, got Success={timeoutRes.Success}, Kind={timeoutRes.FailureKind}");
+            Assert(timeoutPipes.Count == 1 &&
+                   string.Equals(timeoutPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected stalled battery pipe not to fall back to control pipe, got [{string.Join(", ", timeoutPipes)}]");
+            Assert(timeoutSw.ElapsedMilliseconds < 450,
+                $"Expected stalled battery pipe to finish within one ReadTimeout budget (< 450ms), took {timeoutSw.ElapsedMilliseconds}ms");
+
+            // 2d) Battery pipe UnauthorizedAccessException does not fall back to the control pipe and preserves IsAccessDenied == true.
+            var accessDeniedPipes = new List<string>();
+            var accessDeniedUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                accessDeniedPipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new UnauthorizedAccessException("Battery pipe access denied"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 77 }));
+            }));
+            UsbPipeResult accessDeniedRes = await accessDeniedUsb.GetBatteryAsync();
+            Assert(!accessDeniedRes.Success && accessDeniedRes.FailureKind == DeviceIpcFailureKind.DeviceError && accessDeniedRes.IsAccessDenied,
+                $"Expected DeviceError with IsAccessDenied=true on battery pipe UnauthorizedAccessException, got Success={accessDeniedRes.Success}, Kind={accessDeniedRes.FailureKind}, IsAccessDenied={accessDeniedRes.IsAccessDenied}");
+            Assert(accessDeniedPipes.Count == 1 &&
+                   string.Equals(accessDeniedPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected battery pipe UnauthorizedAccessException not to fall back to control pipe, got [{string.Join(", ", accessDeniedPipes)}]");
+
             // 3) ReloadSettingsAsync targets the control pipe directly and never reaches the read-only battery pipe.
             var reloadPipes = new List<string>();
             FakeDelayedPipeStream? reloadStream = null;

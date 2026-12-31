@@ -31,7 +31,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private readonly object _gate = new();
         private readonly Func<uint, CancellationToken, Task<HapticActuationStatus>> _actuateAsync;
-        private readonly Action<bool, HapticActuationStatus> _onCompleted;
+        private readonly Action<bool, HapticActuationStatus, int> _onCompleted;
         private readonly TimeSpan _operationTimeout;
         private readonly TimeSpan _disposeDrainTimeout;
         private readonly CancellationTokenSource _disposeCts = new();
@@ -44,7 +44,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         public HapticPreviewController(
             Func<uint, CancellationToken, Task<HapticActuationStatus>> actuateAsync,
-            Action<bool, HapticActuationStatus> onCompleted,
+            Action<bool, HapticActuationStatus, int> onCompleted,
             TimeSpan? operationTimeout = null,
             TimeSpan? disposeDrainTimeout = null)
         {
@@ -52,6 +52,21 @@ namespace AmtPtpControlPanel.WinUI3
             _onCompleted = onCompleted ?? throw new ArgumentNullException(nameof(onCompleted));
             _operationTimeout = operationTimeout ?? DefaultOperationTimeout;
             _disposeDrainTimeout = disposeDrainTimeout ?? DefaultDisposeDrainTimeout;
+        }
+
+        public HapticPreviewController(
+            Func<uint, CancellationToken, Task<HapticActuationStatus>> actuateAsync,
+            Action<bool, HapticActuationStatus> onCompleted,
+            TimeSpan? operationTimeout = null,
+            TimeSpan? disposeDrainTimeout = null)
+            : this(
+                actuateAsync,
+                onCompleted is null
+                    ? throw new ArgumentNullException(nameof(onCompleted))
+                    : (forMaximumOption, status, _) => onCompleted(forMaximumOption, status),
+                operationTimeout,
+                disposeDrainTimeout)
+        {
         }
 
         public void Enqueue(uint feedbackClick, bool forMaximumOption)
@@ -95,6 +110,18 @@ namespace AmtPtpControlPanel.WinUI3
 
                 _pending = null;
                 _version++;
+            }
+        }
+
+        /// <summary>
+        /// Returns whether <paramref name="version"/> is still the latest active preview request
+        /// and the controller has not been disposed.
+        /// </summary>
+        public bool IsCurrentVersion(int version)
+        {
+            lock (_gate)
+            {
+                return !_disposed && _version == version;
             }
         }
 
@@ -259,7 +286,7 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (shouldReport)
                 {
-                    _onCompleted(current.ForMaximumOption, status);
+                    _onCompleted(current.ForMaximumOption, status, current.Version);
                 }
 
                 return;

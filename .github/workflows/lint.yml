@@ -34,6 +34,15 @@ jobs:
       - name: Run pre-commit hooks
         run: pre-commit run --all-files
 
+      - name: Check driver .vcxproj DriverSign parity
+        run: python tools/check_driver_vcxproj_parity.py
+
+      - name: Verify cross-module protocol contracts
+        run: python tools/check_protocol_contracts.py
+
+      - name: Run Python tool unit tests
+        run: python -m unittest discover -s tools -p "test_*.py" -v
+
       - name: Set up .NET
         uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
