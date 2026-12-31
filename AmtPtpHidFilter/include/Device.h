@@ -64,6 +64,11 @@ typedef struct _DEVICE_CONTEXT
     // System HID transport
     WDFIOTARGET HidIoTarget;
     BOOLEAN     IsHidIoDetourCompleted;
+    // Dedicated I/O target and teardown coordination for off-lock settings reload.
+    WDFIOTARGET HapticIoTarget;
+    BOOLEAN     HapticStopping;
+    LONG        HapticReloadInFlight;
+    KEVENT      HapticReloadDone;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
@@ -124,6 +129,13 @@ PtpFilterRecoveryTimerCallback(
 NTSTATUS
 PtpFilterSetHapticFeedback(
     _In_ WDFDEVICE Device,
+    _In_ ULONG FeedbackClick,
+    _In_ ULONG FeedbackRelease
+);
+
+NTSTATUS
+PtpFilterSetHapticFeedbackOnTarget(
+    _In_ WDFIOTARGET IoTarget,
     _In_ ULONG FeedbackClick,
     _In_ ULONG FeedbackRelease
 );
