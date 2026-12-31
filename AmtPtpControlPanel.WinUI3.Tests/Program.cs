@@ -871,12 +871,45 @@ internal static class Program
         AssertFalse(redactedProfile.Contains("Example", StringComparison.OrdinalIgnoreCase), "Profile first token must not remain.");
         AssertFalse(redactedProfile.Contains(" User", StringComparison.OrdinalIgnoreCase), "Profile trailing token after space must not remain.");
 
+        // Profile names with valid Windows filename punctuation (apostrophes, commas, parentheses)
+        // for accounts other than the current user must be fully consumed up to the next separator.
+        string apostropheProfilePath = @"C:\Users\O'Connor\Downloads\driver.zip";
+        string redactedApostrophe = DiagnosticRedactor.Redact(apostropheProfilePath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST");
+        AssertEqual(@"C:\Users\<REDACTED>\Downloads\driver.zip", redactedApostrophe, "Profile with apostrophe must be fully redacted.");
+        AssertFalse(redactedApostrophe.Contains("Connor", StringComparison.OrdinalIgnoreCase), "Remainder after apostrophe must not leak.");
+
+        string commaProfilePath = @"C:\Users\Doe, Jane\Downloads\driver.zip";
+        string redactedComma = DiagnosticRedactor.Redact(commaProfilePath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST");
+        AssertEqual(@"C:\Users\<REDACTED>\Downloads\driver.zip", redactedComma, "Profile with comma must be fully redacted.");
+        AssertFalse(redactedComma.Contains("Jane", StringComparison.OrdinalIgnoreCase), "Remainder after comma must not leak.");
+
+        string parenProfilePath = @"C:\Users\Jane (Work)\Downloads\driver.zip";
+        string redactedParen = DiagnosticRedactor.Redact(parenProfilePath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST");
+        AssertEqual(@"C:\Users\<REDACTED>\Downloads\driver.zip", redactedParen, "Profile with parentheses must be fully redacted.");
+        AssertFalse(redactedParen.Contains("Work", StringComparison.OrdinalIgnoreCase), "Parenthesized profile suffix must not leak.");
+
+        string combinedPunctuationPath = @"C:\Users\O'Connor, Jane (Work)\AppData\Local\driver.zip";
+        string redactedCombined = DiagnosticRedactor.Redact(combinedPunctuationPath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST");
+        AssertEqual(@"C:\Users\<REDACTED>\AppData\Local\driver.zip", redactedCombined, "Profile combining apostrophe, comma, and parentheses must be fully redacted.");
+
+        string forwardSlashPunctuationPath = @"C:/Users/O'Connor, Jane (Work)/Downloads/driver.zip";
+        AssertEqual(@"C:/Users/<REDACTED>/Downloads/driver.zip", DiagnosticRedactor.Redact(forwardSlashPunctuationPath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "Forward-slash profile path with punctuation must be fully redacted.");
+
+        string ntDevicePunctuationPath = @"\Device\HarddiskVolume3\Users\O'Connor\Downloads\driver.zip";
+        AssertEqual(@"\Device\HarddiskVolume3\Users\<REDACTED>\Downloads\driver.zip", DiagnosticRedactor.Redact(ntDevicePunctuationPath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "NT device profile path with apostrophe must be fully redacted.");
+
         string uncSpacedProfilePath = @"\\WORKSTATION-01\Users\Example User\Desktop\AmtPtp.inf";
         string redactedUnc = DiagnosticRedactor.Redact(uncSpacedProfilePath, userName: "OtherAccount", machineName: "DEMO-HOST");
         AssertEqual(@"\\<REDACTED>\Users\<REDACTED>\Desktop\AmtPtp.inf", redactedUnc, "UNC host and full spaced profile segment must be redacted.");
 
+        string uncPunctuationProfilePath = @"\\WORKSTATION-01\Users\O'Connor, Jane (Work)\Downloads\driver.zip";
+        AssertEqual(@"\\<REDACTED>\Users\<REDACTED>\Downloads\driver.zip", DiagnosticRedactor.Redact(uncPunctuationProfilePath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "UNC path with apostrophe, comma, and parentheses in profile must be fully redacted.");
+
         string quotedProfilePath = "\"C:\\Users\\Example User\"";
         AssertEqual("\"C:\\Users\\<REDACTED>\"", DiagnosticRedactor.Redact(quotedProfilePath, userName: "OtherAccount", machineName: "DEMO-HOST"), "Quoted profile path with spaces must be redacted.");
+
+        string quotedApostrophePath = "\"C:\\Users\\O'Connor\"";
+        AssertEqual("\"C:\\Users\\<REDACTED>\"", DiagnosticRedactor.Redact(quotedApostrophePath, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "Quoted profile path with apostrophe must be redacted.");
 
         // 2-segment hardware IDs (no instance suffix) must remain intact.
         string hwidOnly = @"USB\VID_05AC&PID_0324&MI_01";
@@ -885,6 +918,7 @@ internal static class Program
         // Redaction must be idempotent.
         AssertEqual(redactedUsb, DiagnosticRedactor.Redact(redactedUsb, userName: "Example User", machineName: "DEMO-HOST"), "Redaction must be idempotent for PnP IDs.");
         AssertEqual(redactedProfile, DiagnosticRedactor.Redact(redactedProfile, userName: "OtherAccount", machineName: "DEMO-HOST"), "Redaction must be idempotent for profile paths.");
+        AssertEqual(redactedApostrophe, DiagnosticRedactor.Redact(redactedApostrophe, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "Redaction must be idempotent for punctuation profile paths.");
     }
 
     private static async Task TestDiagnosticsExportsRedactFakeIdentifiers()
@@ -893,6 +927,14 @@ internal static class Program
         const string fakeBtSuffix = "8&FAKEBT9988&0&0000";
         const string fakeBtMac = "AABBCCDDEEFF";
         const string fakeProfile = "Example User";
+        // Profiles distinct from the current OS account containing valid Windows filename punctuation.
+        const string otherApostropheProfile = "O'Connor";
+        const string otherCommaProfile = "Doe, Jane";
+        const string otherParenProfile = "Jane (Work)";
+
+        AssertFalse(string.Equals(Environment.UserName, otherApostropheProfile, StringComparison.OrdinalIgnoreCase), "Synthetic apostrophe profile must differ from current account.");
+        AssertFalse(string.Equals(Environment.UserName, otherCommaProfile, StringComparison.OrdinalIgnoreCase), "Synthetic comma profile must differ from current account.");
+        AssertFalse(string.Equals(Environment.UserName, otherParenProfile, StringComparison.OrdinalIgnoreCase), "Synthetic parenthesized profile must differ from current account.");
 
         var usbDevice = new PnpDeviceInfo
         {
@@ -902,7 +944,7 @@ internal static class Program
             Service = "WUDFRd",
             DriverVersion = "4.0.0.1",
             DriverProvider = "Apple",
-            DriverInfPath = $@"C:\Users\{fakeProfile}\Downloads\AmtPtpDevice.inf",
+            DriverInfPath = $@"C:\Users\{otherApostropheProfile}\Downloads\AmtPtpDevice.inf",
             IsPresent = true,
             StatusSummary = "Started",
             ProblemDescription = "None",
@@ -917,7 +959,7 @@ internal static class Program
             Service = "AmtPtpHidFilter",
             DriverVersion = "4.0.0.1",
             DriverProvider = "Apple",
-            DriverInfPath = "oem12.inf",
+            DriverInfPath = $@"C:\Users\{otherCommaProfile}\Downloads\oem12.inf",
             IsPresent = true,
             StatusSummary = "Started",
             ProblemDescription = "None",
@@ -934,6 +976,8 @@ internal static class Program
         {
             $@">>>  [Device Install - USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}]",
             $@"     Installing from C:\Users\{fakeProfile}\Documents\AmtPtpDevice.inf",
+            $@"     Package staged at C:\Users\{otherApostropheProfile}\Downloads\driver.zip",
+            $@"     Backup archive at C:\Users\{otherParenProfile}\Downloads\driver.zip",
             $@"     Interface \\?\USB#VID_05AC&PID_0324&MI_01#{fakeUsbSuffix}#{{a5dcbf10-6530-11d2-901f-00c04fb951ed}}",
             "<<<  [Exit status: SUCCESS]"
         });
@@ -951,13 +995,13 @@ internal static class Program
             {
                 State = ConnectionState.Error,
                 Transport = "USB",
-                ErrorDetail = $@"Failed reading C:\Users\{fakeProfile}\Documents\state.txt for USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
+                ErrorDetail = $@"Failed reading C:\Users\{fakeProfile}\Documents\state.txt and C:\Users\{otherApostropheProfile}\Downloads\driver.zip for USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
             },
             Devices = new[] { usbDevice, btDevice },
             Settings = new DriverSettingsSnapshot(),
-            SystemEventsExcerpt = $@"Kernel-PnP: BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents",
+            SystemEventsExcerpt = $@"Kernel-PnP: BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip",
             SetupApiExcerpt = setupApiExcerpt,
-            RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
+            RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} (installer: C:\Users\{otherParenProfile}\Downloads\driver.zip)"
         };
 
         void AssertNoLeaks(string label, string content)
@@ -969,6 +1013,12 @@ internal static class Program
             AssertFalse(content.Contains(fakeProfile, StringComparison.OrdinalIgnoreCase), $"{label} must not leak full spaced profile name.");
             AssertFalse(content.Contains("Example", StringComparison.OrdinalIgnoreCase), $"{label} must not leak profile first word.");
             AssertFalse(content.Contains(@"Users\<REDACTED> User", StringComparison.OrdinalIgnoreCase), $"{label} must not retain trailing space+word of profile name.");
+            AssertFalse(content.Contains(otherApostropheProfile, StringComparison.OrdinalIgnoreCase), $"{label} must not leak apostrophe profile name.");
+            AssertFalse(content.Contains("Connor", StringComparison.OrdinalIgnoreCase), $"{label} must not leak trailing portion of apostrophe profile name.");
+            AssertFalse(content.Contains(otherCommaProfile, StringComparison.OrdinalIgnoreCase), $"{label} must not leak comma profile name.");
+            AssertFalse(content.Contains("Doe", StringComparison.OrdinalIgnoreCase), $"{label} must not leak leading portion of comma profile name.");
+            AssertFalse(content.Contains("Jane", StringComparison.OrdinalIgnoreCase), $"{label} must not leak comma/parenthesized profile token.");
+            AssertFalse(content.Contains("(Work)", StringComparison.OrdinalIgnoreCase), $"{label} must not leak parenthesized profile token.");
         }
 
         // 1. TXT export assertions
@@ -977,6 +1027,9 @@ internal static class Program
         AssertTrue(txtSummary.Contains(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "TXT summary should retain redacted USB VID/PID/MI_01.");
         AssertTrue(txtSummary.Contains(@"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\<REDACTED>", StringComparison.Ordinal), "TXT summary should retain redacted BT Col01.");
         AssertTrue(txtSummary.Contains(@"C:\Users\<REDACTED>\Documents\state.txt", StringComparison.Ordinal), "TXT summary should redact spaced profile path.");
+        AssertTrue(txtSummary.Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "TXT summary should redact punctuated profile path for other account.");
+        AssertTrue(txtSummary.Contains(@"C:\Users\<REDACTED>\Downloads\AmtPtpDevice.inf", StringComparison.Ordinal), "TXT summary should redact apostrophe profile in INF path.");
+        AssertTrue(txtSummary.Contains(@"C:\Users\<REDACTED>\Downloads\oem12.inf", StringComparison.Ordinal), "TXT summary should redact comma profile in INF path.");
 
         // 2. JSON export assertions
         string devicesJson = DiagnosticsService.FormatDevicesJson(bundle);
@@ -986,8 +1039,9 @@ internal static class Program
             JsonElement devicesElem = doc.RootElement.GetProperty("Devices");
             AssertEqual(2, devicesElem.GetArrayLength(), "JSON export should contain 2 devices.");
             AssertEqual(@"USB\VID_05AC&PID_0324&MI_01\<REDACTED>", devicesElem[0].GetProperty("InstanceId").GetString(), "JSON USB InstanceId must be redacted.");
-            AssertEqual(@"C:\Users\<REDACTED>\Downloads\AmtPtpDevice.inf", devicesElem[0].GetProperty("DriverInfPath").GetString(), "JSON DriverInfPath must redact spaced profile path.");
+            AssertEqual(@"C:\Users\<REDACTED>\Downloads\AmtPtpDevice.inf", devicesElem[0].GetProperty("DriverInfPath").GetString(), "JSON DriverInfPath must redact apostrophe profile path.");
             AssertEqual(@"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\<REDACTED>", devicesElem[1].GetProperty("InstanceId").GetString(), "JSON BT InstanceId must be redacted.");
+            AssertEqual(@"C:\Users\<REDACTED>\Downloads\oem12.inf", devicesElem[1].GetProperty("DriverInfPath").GetString(), "JSON BT DriverInfPath must redact comma profile path.");
         }
 
         // 3. ZIP export assertions
@@ -999,6 +1053,7 @@ internal static class Program
 
             using ZipArchive archive = ZipFile.OpenRead(zipPath);
             string[] expectedEntries = { "summary.txt", "devices.json", "settings.json", "system-events.txt", "setupapi-excerpt.log" };
+            var entryContents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (string entryName in expectedEntries)
             {
                 ZipArchiveEntry? entry = archive.GetEntry(entryName);
@@ -1006,7 +1061,12 @@ internal static class Program
                 using StreamReader entryReader = new StreamReader(entry!.Open());
                 string entryText = entryReader.ReadToEnd();
                 AssertNoLeaks($"ZIP/{entryName}", entryText);
+                entryContents[entryName] = entryText;
             }
+
+            AssertTrue(entryContents["summary.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP summary.txt must contain redacted path for non-current punctuated profile.");
+            AssertTrue(entryContents["system-events.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP system-events.txt must contain redacted path for non-current punctuated profiles.");
+            AssertTrue(entryContents["setupapi-excerpt.log"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP setupapi-excerpt.log must contain redacted path for non-current punctuated profiles.");
         }
         finally
         {

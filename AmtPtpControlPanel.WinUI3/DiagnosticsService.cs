@@ -31,17 +31,18 @@ namespace AmtPtpControlPanel.WinUI3
     }
 
     /// <summary>
-    /// Redacts user-identifying paths (including profile names with spaces), usernames,
+    /// Redacts user-identifying paths (including profile names with spaces and valid
+    /// punctuation such as apostrophes, commas, and parentheses), usernames,
     /// machine names, and device-specific PnP instance suffixes from diagnostic text.
     /// </summary>
     public static class DiagnosticRedactor
     {
         private static readonly Regex WindowsUserPathRegex = new Regex(
-            @"(?<prefix>(?:[A-Za-z]:|\\Device\\[^\\/\r\n""'\s<>|]+)[\\/]Users[\\/])(?!<REDACTED>)[^\\/\r\n""'<>|;,\)\]]+?(?=[\\/]|['""<>|;,\)\]\r\n]|$)",
+            @"(?<prefix>(?:[A-Za-z]:|\\Device\\[^\\/\x00-\x1F""'\s<>|]+)[\\/]Users[\\/])(?!<REDACTED>)[^\\/\x00-\x1F""<>|:*?]+",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex UncUserPathRegex = new Regex(
-            @"(?<prefix>\\\\[^\\/\r\n""'\s<>|]+[\\/]Users[\\/])(?!<REDACTED>)[^\\/\r\n""'<>|;,\)\]]+?(?=[\\/]|['""<>|;,\)\]\r\n]|$)",
+            @"(?<prefix>\\\\[^\\/\x00-\x1F""'\s<>|]+[\\/]Users[\\/])(?!<REDACTED>)[^\\/\x00-\x1F""<>|:*?]+",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex PnpInstanceSuffixRegex = new Regex(
