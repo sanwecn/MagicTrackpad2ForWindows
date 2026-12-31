@@ -4,8 +4,7 @@ using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Threading;
-using LegacyUsbDevice = AmtPtpControlPanel.UsbDevice;
-using WinUI3UsbDevice = AmtPtpControlPanel.WinUI3.UsbDevice;
+using AmtPtpControlPanel.Shared;
 
 namespace WindowsPipeContractTests
 {
@@ -18,6 +17,8 @@ namespace WindowsPipeContractTests
         private const byte StatusOk = 0x00;
         private const byte StatusFail = 0xFF;
         private const byte ExpectedBatteryLevel = 77;
+        private const uint WdfRequestSendOptionTimeout = 0x00000001u;
+        private const long ExpectedUsbControlTimeout = -30_000_000L; // WDF_REL_TIMEOUT_IN_SEC(3)
 
         [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -32,6 +33,11 @@ namespace WindowsPipeContractTests
             out uint batteryCount,
             out uint actuateCount,
             out uint lastActuateFeedback);
+
+        [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern void PipeTest_GetLastBatteryTransferOptions(
+            out uint flags,
+            out long timeout);
 
         [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -78,33 +84,45 @@ namespace WindowsPipeContractTests
 
         private static void TestActualIdentificationClients(bool isPrivileged)
         {
+            var client = new UsbPipeClient();
+
             if (isPrivileged)
             {
-                // Elevated process: both actual Identification clients must pass
-                // IsTrustedPipeServer (owner is Administrators/SYSTEM) and pass
-                // the server's real ImpersonateNamedPipeClient + CheckTokenMembership check.
-                Assert(WinUI3UsbDevice.ReloadSettings(), "WinUI3 UsbDevice.ReloadSettings() should succeed when elevated");
-                Assert(WinUI3UsbDevice.GetBattery(out uint winUi3Battery), "WinUI3 UsbDevice.GetBattery() should succeed when elevated");
-                Assert(winUi3Battery == ExpectedBatteryLevel, $"Expected WinUI3 battery {ExpectedBatteryLevel}, got {winUi3Battery}");
+                // Elevated process: the shared Identification client (used by both WinUI 3 and
+                // WinForms) must pass IsTrustedPipeServer (owner is Administrators/SYSTEM) and
+                // pass the server's real ImpersonateNamedPipeClient + CheckTokenMembership check.
+                UsbPipeResult reloadResult = client.ReloadSettingsAsync().GetAwaiter().GetResult();
+                Assert(reloadResult.Success, $"Shared UsbPipeClient.ReloadSettingsAsync() should succeed when elevated (error: {reloadResult.ErrorMessage})");
 
-                Assert(LegacyUsbDevice.ReloadSettings(), "Legacy UsbDevice.ReloadSettings() should succeed when elevated");
-                Assert(LegacyUsbDevice.GetBattery(out uint legacyBattery), "Legacy UsbDevice.GetBattery() should succeed when elevated");
-                Assert(legacyBattery == ExpectedBatteryLevel, $"Expected Legacy battery {ExpectedBatteryLevel}, got {legacyBattery}");
+                UsbPipeResult batteryResult = client.GetBatteryAsync().GetAwaiter().GetResult();
+                Assert(batteryResult.Success, $"Shared UsbPipeClient.GetBatteryAsync() should succeed when elevated (error: {batteryResult.ErrorMessage})");
+                Assert(batteryResult.Payload == ExpectedBatteryLevel, $"Expected battery {ExpectedBatteryLevel}, got {batteryResult.Payload}");
 
                 PipeTest_GetStats(out uint reloadCount, out uint batteryCount, out _, out _);
-                Assert(reloadCount == 2, $"Expected reloadCount=2, got {reloadCount}");
-                Assert(batteryCount == 2, $"Expected batteryCount=2, got {batteryCount}");
+                Assert(reloadCount == 1, $"Expected reloadCount=1, got {reloadCount}");
+                Assert(batteryCount == 1, $"Expected batteryCount=1, got {batteryCount}");
 
-                Console.WriteLine("PASS: actual Identification clients (WinUI3 + Legacy) authorized by real server token check");
+                PipeTest_GetLastBatteryTransferOptions(out uint batteryFlags, out long batteryTimeout);
+                Assert(
+                    (batteryFlags & WdfRequestSendOptionTimeout) != 0,
+                    $"Expected WDF_REQUEST_SEND_OPTION_TIMEOUT flag, got 0x{batteryFlags:X8}");
+                Assert(
+                    batteryTimeout == ExpectedUsbControlTimeout,
+                    $"Expected battery control transfer timeout {ExpectedUsbControlTimeout}, got {batteryTimeout}");
+
+                Console.WriteLine("PASS: actual shared Identification client authorized by real server token check");
             }
             else
             {
                 // Standard-user process:
-                // 1) Both actual Identification clients must reject the user-owned pipe via IsTrustedPipeServer.
-                Assert(!WinUI3UsbDevice.ReloadSettings(), "WinUI3 UsbDevice.ReloadSettings() must reject user-owned pipe");
-                Assert(!WinUI3UsbDevice.GetBattery(out _), "WinUI3 UsbDevice.GetBattery() must reject user-owned pipe");
-                Assert(!LegacyUsbDevice.ReloadSettings(), "Legacy UsbDevice.ReloadSettings() must reject user-owned pipe");
-                Assert(!LegacyUsbDevice.GetBattery(out _), "Legacy UsbDevice.GetBattery() must reject user-owned pipe");
+                // 1) The shared Identification client must reject the user-owned pipe via IsTrustedPipeServer.
+                UsbPipeResult reloadResult = client.ReloadSettingsAsync().GetAwaiter().GetResult();
+                Assert(!reloadResult.Success, "Shared UsbPipeClient.ReloadSettingsAsync() must reject user-owned pipe");
+                Assert(reloadResult.FailureKind == DeviceIpcFailureKind.DeviceError, $"Expected DeviceError for untrusted pipe server, got {reloadResult.FailureKind}");
+
+                UsbPipeResult batteryResult = client.GetBatteryAsync().GetAwaiter().GetResult();
+                Assert(!batteryResult.Success, "Shared UsbPipeClient.GetBatteryAsync() must reject user-owned pipe");
+                Assert(batteryResult.FailureKind == DeviceIpcFailureKind.DeviceError, $"Expected DeviceError for untrusted pipe server, got {batteryResult.FailureKind}");
 
                 // 2) Direct Identification client bypassing client-side owner check must still be
                 //    rejected by the server's real ImpersonateNamedPipeClient + CheckTokenMembership check.
@@ -118,7 +136,7 @@ namespace WindowsPipeContractTests
                 Assert(reloadCount == 0, $"Expected reloadCount=0 for non-admin process, got {reloadCount}");
                 Assert(batteryCount == 0, $"Expected batteryCount=0 for non-admin process, got {batteryCount}");
 
-                Console.WriteLine("PASS: non-admin Identification clients rejected by IsTrustedPipeServer and real server token check");
+                Console.WriteLine("PASS: non-admin Identification client rejected by IsTrustedPipeServer and real server token check");
             }
         }
 
@@ -168,7 +186,9 @@ namespace WindowsPipeContractTests
 
             if (isPrivileged)
             {
-                Assert(WinUI3UsbDevice.ReloadSettings(), "WinUI3 UsbDevice.ReloadSettings() should recover after stalled client timeout");
+                var client = new UsbPipeClient();
+                UsbPipeResult recoveryResult = client.ReloadSettingsAsync().GetAwaiter().GetResult();
+                Assert(recoveryResult.Success, $"Shared UsbPipeClient.ReloadSettingsAsync() should recover after stalled client timeout (error: {recoveryResult.ErrorMessage})");
             }
             else
             {

@@ -79,6 +79,9 @@ typedef struct _DEVICE_CONTEXT
 
     // System HID transport
     WDFIOTARGET HidIoTarget;
+    WDFIOTARGET HapticIoTarget;
+    EX_RUNDOWN_REF HapticRundown;
+    volatile LONG HapticStopped;
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
