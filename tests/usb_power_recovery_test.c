@@ -416,7 +416,10 @@ typedef struct _MOCK_STATE {
 	/* Deterministic pause gates for concurrency tests */
 	MOCK_PAUSE_GATE pauseBeforeWellspringOnWrite;
 	MOCK_PAUSE_GATE pauseAfterWellspringOffLockRelease;
+	MOCK_PAUSE_GATE pauseAfterFailedEmergResetLockRelease;
+	MOCK_PAUSE_GATE pauseBeforeRetryTimerStart;
 	BOOLEAN sawWellspringOffWrite;
+	int failedWellspringWriteCount;
 } MOCK_STATE;
 
 static MOCK_STATE g_mock;
@@ -562,9 +565,13 @@ static void WdfWaitLockRelease(WDFWAITLOCK l)
 	if (isWellspringLock) {
 		pthread_mutex_lock(&g_mock.stateLock);
 		BOOLEAN offDone = g_mock.sawWellspringOffWrite;
+		int failedWrites = g_mock.failedWellspringWriteCount;
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (offDone) {
 			PauseGateHitIfArmed(&g_mock.pauseAfterWellspringOffLockRelease);
+		}
+		if (failedWrites >= 2) {
+			PauseGateHitIfArmed(&g_mock.pauseAfterFailedEmergResetLockRelease);
 		}
 	}
 }
@@ -629,6 +636,7 @@ static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 {
 	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(dueTime);
+	PauseGateHitIfArmed(&g_mock.pauseBeforeRetryTimerStart);
 	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.timerStartCount++;
 	g_mock.timerActive = TRUE;
@@ -817,6 +825,9 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	/* Wellspring mode read/write */
 	if (g_mock.failNextWellspringCalls > 0) {
 		g_mock.failNextWellspringCalls--;
+		if (SetupPacket->Packet.bm.Request.Direction == BmRequestHostToDevice) {
+			g_mock.failedWellspringWriteCount++;
+		}
 		NTSTATUS failSt = g_mock.failWellspringStatus;
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
@@ -828,6 +839,7 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	if (SetupPacket->Packet.bm.Request.Direction == BmRequestHostToDevice &&
 		g_mock.failNextWellspringWriteCalls > 0) {
 		g_mock.failNextWellspringWriteCalls--;
+		g_mock.failedWellspringWriteCount++;
 		NTSTATUS failSt = g_mock.failWellspringStatus;
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
@@ -837,6 +849,9 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	}
 
 	if (!NT_SUCCESS(g_mock.usbControlStatus)) {
+		if (SetupPacket->Packet.bm.Request.Direction == BmRequestHostToDevice) {
+			g_mock.failedWellspringWriteCount++;
+		}
 		NTSTATUS errSt = g_mock.usbControlStatus;
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
@@ -892,6 +907,8 @@ static void CleanupMockDevice(void)
 	if (g_mock.stateLockInitialized) {
 		PauseGateDestroy(&g_mock.pauseBeforeWellspringOnWrite);
 		PauseGateDestroy(&g_mock.pauseAfterWellspringOffLockRelease);
+		PauseGateDestroy(&g_mock.pauseAfterFailedEmergResetLockRelease);
+		PauseGateDestroy(&g_mock.pauseBeforeRetryTimerStart);
 		pthread_mutex_destroy(&g_mock.stateLock);
 		g_mock.stateLockInitialized = FALSE;
 	}
@@ -905,6 +922,8 @@ static void ResetMockDevice(void)
 	g_mock.stateLockInitialized = TRUE;
 	PauseGateInit(&g_mock.pauseBeforeWellspringOnWrite);
 	PauseGateInit(&g_mock.pauseAfterWellspringOffLockRelease);
+	PauseGateInit(&g_mock.pauseAfterFailedEmergResetLockRelease);
+	PauseGateInit(&g_mock.pauseBeforeRetryTimerStart);
 	g_mock.usbControlStatus = STATUS_SUCCESS;
 	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
 	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
@@ -1697,6 +1716,186 @@ static void Test18_FailedHostModeWritePreservesPendingD0Retry(void)
 	printf("PASS: Test18_FailedHostModeWritePreservesPendingD0Retry\n");
 }
 
+typedef struct _REPORT_MODE_THREAD_ARGS {
+	UCHAR mode;
+	NTSTATUS status;
+	volatile LONG started;
+	volatile LONG finished;
+} REPORT_MODE_THREAD_ARGS;
+
+static void *ReportModeSwitchThreadProc(void *arg)
+{
+	REPORT_MODE_THREAD_ARGS *args = (REPORT_MODE_THREAD_ARGS *)arg;
+	InterlockedExchange(&args->started, 1);
+	args->status = SendReportModeFeature(args->mode);
+	InterlockedExchange(&args->finished, 1);
+	return NULL;
+}
+
+static void SimulateMalformedInterruptAndVerifyRecovery(void)
+{
+	/* Mirror InputInterrupt.c lines 130-140 */
+	int writesBefore = g_mock.usbModeWriteCalls;
+	int dragResetsBefore = g_mock.resetThreeFingerDragCalls;
+	LONG generation = InterlockedCompareExchange(&g_mock.ctx.EmergResetGeneration, 0, 0);
+
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.IsDeviceActive, 0, 0) != 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) <= AMT_PTP_EMERG_RESET_MAX_RETRIES);
+	assert(g_mock.ctx.EmergResetWorkItem != NULL);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 1, 0) == 0);
+
+	InterlockedExchange(&g_mock.ctx.EmergResetQueuedGeneration, generation);
+	InterlockedExchange(&g_mock.ctx.EmergResetQueuedFromRetry, 0);
+	WdfWorkItemEnqueue(g_mock.ctx.EmergResetWorkItem);
+	assert(g_mock.workItemQueued == TRUE);
+
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+
+	assert(g_mock.usbModeWriteCalls == writesBefore + 2);
+	assert(g_mock.resetThreeFingerDragCalls == dragResetsBefore + 1);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+	assert(g_mock.timerActive == FALSE);
+}
+
+static void Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry Windows restore times out -> arms retry timer */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Retry timer fires and queues the worker */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 1);
+	g_mock.workItemQueued = FALSE;
+
+	/* Let both mode transfers (OFF and ON) of the retry worker time out, then pause
+	 * the worker immediately before AmtPtpEvtEmergResetWorkItem's failure-path
+	 * generation check and retry-state update. */
+	pthread_mutex_lock(&g_mock.stateLock);
+	g_mock.failedWellspringWriteCount = 0;
+	g_mock.failNextWellspringWriteCalls = 2;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.stateLock);
+
+	WORKER_THREAD_ARGS workerArgs = { &g_mock.pauseAfterFailedEmergResetLockRelease };
+	pthread_t workerThread;
+	assert(pthread_create(&workerThread, NULL, EmergResetWorkerThreadProc, &workerArgs) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseAfterFailedEmergResetLockRelease);
+
+	/* On a second thread, complete REPORTMODE WINDOWS successfully and verify
+	 * that pending, retryCount, and timer are clear. */
+	REPORT_MODE_THREAD_ARGS hostArgs = { PTP_COLLECTION_WINDOWS, STATUS_UNSUCCESSFUL, 0, 0 };
+	pthread_t hostThread;
+	assert(pthread_create(&hostThread, NULL, ReportModeSwitchThreadProc, &hostArgs) == 0);
+	assert(pthread_join(hostThread, NULL) == 0);
+
+	assert(NT_SUCCESS(hostArgs.status));
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	assert(g_mock.timerActive == FALSE);
+
+	/* Resume the timed-out stale worker; it must NOT republish pending=1 or retryCount=1 */
+	PauseGateResume(&g_mock.pauseAfterFailedEmergResetLockRelease);
+	assert(pthread_join(workerThread, NULL) == 0);
+
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.workItemQueued == FALSE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+
+	/* A new malformed interrupt must still be able to queue and run recovery */
+	SimulateMalformedInterruptAndVerifyRecovery();
+	printf("PASS: Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending\n");
+}
+
+static void Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry Windows restore times out -> arms retry timer */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Retry timer fires and queues the worker */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 1);
+	g_mock.workItemQueued = FALSE;
+
+	/* Let both mode transfers of the retry worker time out and pause the worker
+	 * inside its failure-path WellspringModeLock critical section right before WdfTimerStart. */
+	pthread_mutex_lock(&g_mock.stateLock);
+	g_mock.failedWellspringWriteCount = 0;
+	g_mock.failNextWellspringWriteCalls = 2;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.stateLock);
+
+	WORKER_THREAD_ARGS workerArgs = { &g_mock.pauseBeforeRetryTimerStart };
+	pthread_t workerThread;
+	assert(pthread_create(&workerThread, NULL, EmergResetWorkerThreadProc, &workerArgs) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseBeforeRetryTimerStart);
+
+	/* Start REPORTMODE WINDOWS on a second thread: it must serialize behind the
+	 * worker's WellspringModeLock critical section rather than racing with it. */
+	REPORT_MODE_THREAD_ARGS hostArgs = { PTP_COLLECTION_WINDOWS, STATUS_UNSUCCESSFUL, 0, 0 };
+	pthread_t hostThread;
+	assert(pthread_create(&hostThread, NULL, ReportModeSwitchThreadProc, &hostArgs) == 0);
+
+	while (InterlockedCompareExchange(&hostArgs.started, 0, 0) == 0) {
+		SleepMilliseconds(1);
+	}
+	SleepMilliseconds(20);
+	assert(InterlockedCompareExchange(&hostArgs.finished, 0, 0) == 0);
+
+	/* Resume the worker; once it releases WellspringModeLock, the host transition
+	 * completes and clears pending, retryCount, and timerActive cleanly. */
+	PauseGateResume(&g_mock.pauseBeforeRetryTimerStart);
+	assert(pthread_join(workerThread, NULL) == 0);
+	assert(pthread_join(hostThread, NULL) == 0);
+
+	assert(NT_SUCCESS(hostArgs.status));
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.workItemQueued == FALSE);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 0, 0) == 0);
+
+	/* A new malformed interrupt must still be able to queue and run recovery */
+	SimulateMalformedInterruptAndVerifyRecovery();
+	printf("PASS: Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1717,7 +1916,9 @@ int main(void)
 	Test16_QueuedStaleRetryWorkerSkippedAfterSuccessfulWindowsSwitch();
 	Test17_NewInterruptTriggeredResetRunsAfterRetiredStaleRetry();
 	Test18_FailedHostModeWritePreservesPendingD0Retry();
+	Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending();
+	Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch();
 	CleanupMockDevice();
-	printf("PASSED: All 18 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
+	printf("PASSED: All 20 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
 	return 0;
 }
