@@ -367,8 +367,8 @@ AmtPtpRunPipeServer(
     }
 
     //
-    // Publish the handle so the stop routine can CancelIoEx it.
-    // The worker remains the sole owner and will close it on exit.
+    // Publish the handle for external readiness inspection.
+    // The worker remains the sole owner and will cancel/reap I/O and close it on exit.
     //
     InterlockedExchangePointer(
         (PVOID volatile*)publishedHandle,
@@ -764,7 +764,6 @@ AmtPtpControlPanelPipeStop(
 )
 {
     HANDLE hThread;
-    HANDLE hPipe;
 
     PAGED_CODE();
 
@@ -785,22 +784,9 @@ AmtPtpControlPanelPipeStop(
     }
 
     //
-    // 3. Cancel any in-flight overlapped I/O on the published handles.
-    //    Each worker still owns its handle and will close it in cleanup.
-    //
-    hPipe = (HANDLE)DeviceContext->ControlPanelPipeHandle;
-    if (hPipe != NULL && hPipe != INVALID_HANDLE_VALUE) {
-        CancelIoEx(hPipe, NULL);
-    }
-
-    hPipe = (HANDLE)DeviceContext->BatteryPipeHandle;
-    if (hPipe != NULL && hPipe != INVALID_HANDLE_VALUE) {
-        CancelIoEx(hPipe, NULL);
-    }
-
-    //
-    // 4. Now it is safe to wait indefinitely: the stop event guarantees
-    //    the workers will not stay blocked in ConnectNamedPipe/ReadFile.
+    // 3. Now it is safe to wait indefinitely: the stop event guarantees
+    //    each worker cancels and reaps its own overlapped I/O before closing
+    //    its pipe handle.
     //
     if (DeviceContext->ControlPanelPipeThread != NULL) {
         hThread = DeviceContext->ControlPanelPipeThread;

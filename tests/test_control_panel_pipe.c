@@ -842,13 +842,19 @@ static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wai
 
 static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
 {
-    (void)ov;
-    if (!is_target_pipe(hPipe)) {
-        return TRUE;
-    }
+    assert(ov != NULL);
     pthread_mutex_lock(&g_mock.mu);
-    g_mock.cancelIoExCallCount++;
-    g_mock.pendingOpCancelled = TRUE;
+    if (hPipe == (HANDLE)&g_batteryPipeToken) {
+        assert(g_mock.activeBatteryPipeHandles > 0);
+    } else if (hPipe == (HANDLE)&g_pipeToken) {
+        assert(g_mock.activeControlPipeHandles > 0);
+    } else {
+        assert(FALSE && "CancelIoEx called with unknown pipe handle");
+    }
+    if (is_target_pipe(hPipe)) {
+        g_mock.cancelIoExCallCount++;
+        g_mock.pendingOpCancelled = TRUE;
+    }
     pthread_mutex_unlock(&g_mock.mu);
     return TRUE;
 }
@@ -933,7 +939,9 @@ static HANDLE MockCreateThread(
     LPVOID param, DWORD flags, DWORD* tidOut)
 {
     HANDLE h = CreateThread(sec, stackSize, fn, param, flags, tidOut);
+    pthread_mutex_lock(&g_mock.mu);
     g_activeThreads[g_activeThreadCount++] = (MOCK_THREAD*)h;
+    pthread_mutex_unlock(&g_mock.mu);
     return h;
 }
 
@@ -956,13 +964,17 @@ static BOOL MockCloseHandle(HANDLE hHandle)
         pthread_mutex_unlock(&g_mock.mu);
         return TRUE;
     }
+    pthread_mutex_lock(&g_mock.mu);
     for (i = 0; i < g_activeThreadCount; i++) {
         if ((HANDLE)g_activeThreads[i] == hHandle) {
-            free(g_activeThreads[i]);
+            MOCK_THREAD* th = g_activeThreads[i];
             g_activeThreads[i] = g_activeThreads[--g_activeThreadCount];
+            pthread_mutex_unlock(&g_mock.mu);
+            free(th);
             return TRUE;
         }
     }
+    pthread_mutex_unlock(&g_mock.mu);
     /* Otherwise it's a MOCK_EVENT */
     {
         MOCK_EVENT* ev = (MOCK_EVENT*)hHandle;
@@ -1334,8 +1346,8 @@ static void test_orderly_stop(void)
     assert(ctx.BatteryPipeThread == NULL);
     assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
-    assert(g_mock.cancelIoExCallCount >= 1);
-    assert(g_mock.reapGetOverlappedCount >= 1);
+    assert(g_mock.cancelIoExCallCount == 1);
+    assert(g_mock.reapGetOverlappedCount == 1);
     assert(g_mock.activeControlPipeHandles == 0);
     assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
@@ -1370,6 +1382,8 @@ static void test_orderly_stop(void)
     assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.sessions[0].disconnected);
+    assert(g_mock.cancelIoExCallCount == 1);
+    assert(g_mock.reapGetOverlappedCount == 1);
     assert(g_mock.activeControlPipeHandles == 0);
     assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
