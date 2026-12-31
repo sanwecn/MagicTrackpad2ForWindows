@@ -329,10 +329,8 @@ PtpFilterSelfManagedIoInit(
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
-    deviceContext->X.snratio = 250;
     deviceContext->X.min = -3678;
     deviceContext->X.max = 3934;
-    deviceContext->Y.snratio = 250;
     deviceContext->Y.min = -2479;
     deviceContext->Y.max = 2586;
 
@@ -345,9 +343,6 @@ PtpFilterSelfManagedIoInit(
     // held the start (and the touch pad above it) until the Bluetooth link dropped. Allow
     // reads now: the pad may still be in multitouch mode from its previous host.
     WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
-
-    // Stamp last query performance counter
-    KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
@@ -395,9 +390,6 @@ PtpFilterSelfManagedIoRestart(
         status = STATUS_INVALID_STATE_TRANSITION;
         goto exit;
     }
-
-    // Stamp last query performance counter
-    KeQueryPerformanceCounter(&deviceContext->LastReportTime);
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
@@ -805,7 +797,6 @@ PtpFilterRecoveryTimerCallback(
     // never does, then holds up only this callback.
     status = PtpFilterConfigureMultiTouch(device);
     if (NT_SUCCESS(status)) {
-        KeQueryPerformanceCounter(&deviceContext->LastReportTime);
         deviceContext->DeviceConfigured = TRUE;
     }
     else {

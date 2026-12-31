@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <PtpProtocol.h>
+
 EXTERN_C_START
 
 // {FF969022-3111-4441-8F88-875440172C2E} for the device interface
@@ -22,17 +24,9 @@ DEFINE_GUID(GUID_DEVICEINTERFACE_AmtPtpHidFilter,
 
 /* device-specific parameters */
 typedef struct _BCM5974_PARAM {
-    int snratio;		/* signal-to-noise ratio */
     int min;			/* device minimum reading */
     int max;			/* device maximum reading */
 } BCM5974_PARAM, *PBCM5974_PARAM;
-
-// for locking the pointer:
-typedef struct _PTP_REPORT_AUX {
-	USHORT      X, Y;
-	UINT32      Id;
-	UCHAR		TipSwitch;
-} PTP_REPORT_AUX, * PPTP_REPORT_AUX;
 
 // Only one battery sample (including its property write) can be in flight.
 typedef struct _BATTERY_CONTEXT {
@@ -101,12 +95,6 @@ typedef struct _DEVICE_CONTEXT
     // transport failure until the recovery timer has reconfigured the device.
     BOOLEAN DeviceConfigured;
 
-    // PTP report specific
-    LARGE_INTEGER   LastReportTime;
-    BOOLEAN         PtpInputOn;
-    BOOLEAN         PtpReportTouch;
-    BOOLEAN         PtpReportButton;
-	
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
