@@ -82,6 +82,7 @@ typedef struct _DEVICE_CONTEXT
     WDFIOTARGET HapticIoTarget;
     EX_RUNDOWN_REF HapticRundown;
     volatile LONG HapticStopped;
+    BOOLEAN     HapticStopping;
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
@@ -183,6 +184,12 @@ PtpFilterAdvanceHapticGeneration(
     }
     return generation;
 }
+
+NTSTATUS
+PtpFilterApplyHapticFeedbackOnTarget(
+    _In_ WDFDEVICE Device,
+    _In_ WDFIOTARGET IoTarget
+);
 
 NTSTATUS
 PtpFilterApplyHapticFeedback(

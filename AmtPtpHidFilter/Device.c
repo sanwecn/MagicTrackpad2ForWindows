@@ -63,6 +63,7 @@ PtpFilterEvtDeviceContextCleanup(
 {
 	WDFDRIVER driver;
 	PDRIVER_CONTEXT driverContext;
+	WDFDEVICE controlDevice = NULL;
 	
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Cleanup");
@@ -72,9 +73,17 @@ PtpFilterEvtDeviceContextCleanup(
 	// delete the control device
 	driver = WdfDeviceGetDriver((WDFDEVICE)DeviceObject);
 	driverContext = PtpFilterDriverGetContext(driver);
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
 	if (driverContext->CDFirstDevice == (WDFDEVICE)DeviceObject) {
-		PtpFilterDeleteControlDevice((WDFOBJECT)driver);
+		controlDevice = driverContext->ControlDevice;
+		driverContext->ControlDevice = NULL;
 		driverContext->CDFirstDevice = NULL;
+	}
+	WdfWaitLockRelease(driverContext->HapticLock);
+
+	if (controlDevice != NULL) {
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Control Device");
+		WdfObjectDelete(controlDevice);
 	}
 }
 
@@ -228,6 +237,7 @@ PtpFilterCreateDevice(
 	// Create the control device. Only the Control Panel talks to it, so a failure here
 	// is not fatal: the trackpad must keep working without the settings interface.
 	driverContext = PtpFilterDriverGetContext(Driver);
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
 	if (driverContext->CDFirstDevice == NULL && driverContext->ControlDevice == NULL) {
 		status = PtpFilterCreateControlDevice(Driver);
 		if (!NT_SUCCESS(status)) {
@@ -238,6 +248,7 @@ PtpFilterCreateDevice(
 			driverContext->CDFirstDevice = device;
 		}
 	}
+	WdfWaitLockRelease(driverContext->HapticLock);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -527,10 +538,12 @@ PtpFilterSelfManagedIoSuspend(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
+    // Unpublish and quiesce haptics (reload, deferred recovery haptics, and actuation)
+    // before closing the power epoch so no feature write can span a power transition.
+    PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    PtpFilterHapticTrackpadStopped(Device);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -547,17 +560,18 @@ PtpFilterSelfManagedIoCleanup(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
+    // Unpublish and quiesce haptics before the device and its I/O targets are deleted.
+    // HapticLock is never held across haptic I/O and HapticIoTarget is purged before
+    // waiting on HapticRundown, so in-flight reload/actuation cancels promptly.
+    PtpFilterHapticTrackpadStopped(Device);
     // Synchronously drain recovery timer and work item before device teardown, and
-    // advance PowerEpoch to even so any in-flight haptic reload stops before a second write.
+    // advance PowerEpoch to even so any remaining haptic path aborts promptly.
     PtpFilterStopTransportRecovery(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    // Before the device and its I/O target are deleted. HapticLock is never held
-    // across haptic settings I/O, so this returns without waiting on 0xF2 writes.
-    PtpFilterHapticTrackpadStopped(Device);
 
     // Wait for any in-flight PtpFilterSetHapticFeedback on this device and prevent any
-    // already-referenced reload IOCTL from touching HidIoTarget during teardown.
+    // late haptic configuration write from touching an I/O target during teardown.
     WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
     deviceContext->HapticFeedbackEnabled = FALSE;
     WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
@@ -767,8 +781,8 @@ PtpFilterSendHidOutputReport(
 
 static NTSTATUS
 PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
-    _In_ WDFDEVICE Device,
     _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_opt_ WDFIOTARGET IoTarget,
     _In_ ULONG FeedbackClick,
     _In_ ULONG FeedbackRelease
 )
@@ -783,7 +797,7 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
 
     PAGED_CODE();
 
-    if (!DeviceContext->HapticFeedbackEnabled || DeviceContext->HidIoTarget == NULL) {
+    if (!DeviceContext->HapticFeedbackEnabled || IoTarget == NULL) {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device is stopping or not started");
         return STATUS_DEVICE_NOT_CONNECTED;
     }
@@ -805,9 +819,15 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
         mt2Click[5] = (BYTE)(FeedbackClick >> 8);
         mt2Click[10] = (BYTE)(FeedbackClick >> 16);
 
-        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
+        status = PtpFilterSendHidReport(
+            IoTarget,
+            IOCTL_HID_SET_FEATURE,
+            0xF2,
+            mt2Click,
+            sizeof(mt2Click),
+            WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
         if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (click) failed: %!STATUS!", status);
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (click) failed: %!STATUS!", status);
             return status;
         }
 
@@ -830,9 +850,15 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
         mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
         mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
 
-        status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
+        status = PtpFilterSendHidReport(
+            IoTarget,
+            IOCTL_HID_SET_FEATURE,
+            0xF2,
+            mt2Release,
+            sizeof(mt2Release),
+            WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
         if (!NT_SUCCESS(status)) {
-            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport (release) failed: %!STATUS!", status);
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (release) failed: %!STATUS!", status);
             return status;
         }
 
@@ -849,8 +875,9 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
 }
 
 NTSTATUS
-PtpFilterApplyHapticFeedback(
-    _In_ WDFDEVICE Device
+PtpFilterApplyHapticFeedbackOnTarget(
+    _In_ WDFDEVICE Device,
+    _In_ WDFIOTARGET IoTarget
 )
 {
     NTSTATUS status;
@@ -874,12 +901,25 @@ PtpFilterApplyHapticFeedback(
     // recovery worker paused before acquiring the lock cannot overwrite a newer Apply.
     WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
     PtpFilterReadHapticSettings(driverContext, &feedbackClick, &feedbackRelease);
-    status = PtpFilterSetHapticFeedbackLocked(Device, deviceContext, feedbackClick, feedbackRelease);
+    status = PtpFilterSetHapticFeedbackLocked(deviceContext, IoTarget, feedbackClick, feedbackRelease);
     WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
 Exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
     return status;
+}
+
+NTSTATUS
+PtpFilterApplyHapticFeedback(
+    _In_ WDFDEVICE Device
+)
+{
+    PAGED_CODE();
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return PtpFilterApplyHapticFeedbackOnTarget(Device, PtpFilterGetContext(Device)->HidIoTarget);
 }
 
 NTSTATUS
@@ -902,7 +942,7 @@ PtpFilterSetHapticFeedback(
 
     deviceContext = PtpFilterGetContext(Device);
     WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
-    status = PtpFilterSetHapticFeedbackLocked(Device, deviceContext, FeedbackClick, FeedbackRelease);
+    status = PtpFilterSetHapticFeedbackLocked(deviceContext, deviceContext->HidIoTarget, FeedbackClick, FeedbackRelease);
     WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
 Exit:
@@ -1086,6 +1126,7 @@ PtpFilterHapticWorkItemCallback(
 {
     WDFDEVICE device;
     PDEVICE_CONTEXT deviceContext;
+    WDFIOTARGET target = NULL;
 
     PAGED_CODE();
 
@@ -1096,10 +1137,17 @@ PtpFilterHapticWorkItemCallback(
     // re-enqueue the work item for the new generation.
     InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
 
-    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) != 0 &&
-        InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) != FALSE &&
-        deviceContext->VendorID == HID_VID_APPLE_BT) {
-        (void)PtpFilterApplyHapticFeedback(device);
+    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0 ||
+        InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE ||
+        deviceContext->VendorID != HID_VID_APPLE_BT) {
+        return;
+    }
+
+    if (deviceContext->HapticIoTarget != NULL &&
+        ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+        target = deviceContext->HapticIoTarget;
+        (void)PtpFilterApplyHapticFeedbackOnTarget(device, target);
+        ExReleaseRundownProtection(&deviceContext->HapticRundown);
     }
 }
 
