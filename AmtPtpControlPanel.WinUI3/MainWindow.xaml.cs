@@ -321,6 +321,8 @@ namespace AmtPtpControlPanel.WinUI3
             DiagnosticsRecoveryDescription.Text = T("Diagnostics.RecoveryDescription", "Restart matched Apple Magic Trackpad 2 USB (MI_01) and Bluetooth (Col01) PnP driver instances (PID_0265 / PID_0324) and re-check trackpad connectivity.");
             RestartTargetsTitle.Text = T("Diagnostics.RestartTargetsTitle", "Target device(s) to restart:");
             RestartDriverButton.Content = T("Diagnostics.RestartDriver", "Restart Trackpad Driver");
+            RestartRecoveryInfoBar.Title = T("Diagnostics.RestartRemainsDisabledTitle", "Trackpad driver remains disabled");
+            OpenDeviceManagerButton.Content = T("Diagnostics.OpenDeviceManager", "Open Device Manager");
             DiagnosticsExportTitle.Text = T("Diagnostics.ExportTitle", "Diagnostic Logs and Support");
             DiagnosticsExportDescription.Text = T("Diagnostics.ExportDescription", "Export a redacted diagnostic ZIP (device status, driver versions, settings, System event excerpts, and setupapi.dev.log excerpts) or copy a plain-text summary for GitHub issues.");
             ExportDiagnosticsButton.Content = T("Diagnostics.ExportZip", "Export Diagnostics ZIP");
@@ -1142,6 +1144,7 @@ namespace AmtPtpControlPanel.WinUI3
 
                 RestartDriverProgressRing.IsActive = true;
                 RestartDriverProgressRing.Visibility = Visibility.Visible;
+                RestartRecoveryInfoBar.IsOpen = false;
                 RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
                 RestartDriverStatusText.Visibility = Visibility.Visible;
 
@@ -1161,10 +1164,25 @@ namespace AmtPtpControlPanel.WinUI3
                 }
                 else
                 {
+                    List<PnpDeviceRestartOutcome> disabledOutcomes = new List<PnpDeviceRestartOutcome>();
                     foreach (PnpDeviceRestartOutcome outcome in result.Outcomes)
                     {
-                        string prefix = outcome.Succeeded ? "OK" : (outcome.TimedOut ? "TIMEOUT" : "FAILED");
+                        string prefix = outcome.Succeeded
+                            ? "OK"
+                            : outcome.RemainsDisabled
+                                ? "DISABLED"
+                                : outcome.TimedOut
+                                    ? "TIMEOUT"
+                                    : "FAILED";
                         AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [{prefix}] [{outcome.Transport}] {outcome.InstanceId}: {outcome.Message}");
+                        if (outcome.RemainsDisabled)
+                        {
+                            disabledOutcomes.Add(outcome);
+                            if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
+                            {
+                                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [RECOVERY] {outcome.RecoveryGuidance}");
+                            }
+                        }
                     }
 
                     // Give Windows a brief moment to finish starting the re-enabled driver before probing.
@@ -1172,7 +1190,23 @@ namespace AmtPtpControlPanel.WinUI3
 
                     await RefreshDiagnosticsAsync();
 
-                    if (result.TimedOut)
+                    if (disabledOutcomes.Count > 0)
+                    {
+                        RestartDriverStatusText.Text = T(
+                            "Diagnostics.RestartRemainsDisabled",
+                            "Trackpad driver could not be re-enabled and may remain disabled. Follow the recovery steps below.");
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartRemainsDisabledTitle",
+                            "Trackpad driver remains disabled");
+                        RestartRecoveryInfoBar.Message = string.Join(
+                            "\n\n",
+                            disabledOutcomes.Select(o =>
+                                string.IsNullOrWhiteSpace(o.RecoveryGuidance)
+                                    ? $"{o.InstanceId}: {o.Message}"
+                                    : $"{o.Message}\n{o.RecoveryGuidance}"));
+                        RestartRecoveryInfoBar.IsOpen = true;
+                    }
+                    else if (result.TimedOut)
                     {
                         RestartDriverStatusText.Text = T("Diagnostics.RestartTimeout", "Driver restart timed out. Check the recovery log below.");
                     }
@@ -1207,6 +1241,21 @@ namespace AmtPtpControlPanel.WinUI3
                 RestartDriverButton.IsEnabled = true;
                 RefreshDiagnosticsButton.IsEnabled = true;
                 _isRestartingDriver = false;
+            }
+        }
+
+        private void OpenDeviceManagerButton_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("devmgmt.msc")
+                {
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception ex)
+            {
+                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] ERROR opening Device Manager: {ex.Message}");
             }
         }
 

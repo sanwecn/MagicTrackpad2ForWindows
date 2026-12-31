@@ -116,6 +116,9 @@
     <String id="Diagnostics.RestartSucceeded">Restarted {0} trackpad driver instance(s) and refreshed connection status.</String>
     <String id="Diagnostics.RestartPartial">Restarted {0} of {1} trackpad driver instance(s). See log for details.</String>
     <String id="Diagnostics.RestartError">Driver restart failed: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Trackpad driver could not be re-enabled and may remain disabled. Follow the recovery steps below.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">Trackpad driver remains disabled</String>
+    <String id="Diagnostics.OpenDeviceManager">Open Device Manager</String>
     <String id="Diagnostics.ExportTitle">Diagnostic Logs and Support</String>
     <String id="Diagnostics.ExportDescription">Export a redacted diagnostic ZIP (device status, driver versions, settings, System event excerpts, and setupapi.dev.log excerpts) or copy a plain-text summary for GitHub issues.</String>
     <String id="Diagnostics.ExportZip">Export Diagnostics ZIP</String>
@@ -244,6 +247,9 @@
     <String id="Diagnostics.RestartSucceeded">Riavviate {0} istanze del driver del trackpad e stato connessione aggiornato.</String>
     <String id="Diagnostics.RestartPartial">Riavviate {0} di {1} istanze del driver del trackpad. Vedi il log per i dettagli.</String>
     <String id="Diagnostics.RestartError">Riavvio del driver non riuscito: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Impossibile riabilitare il driver del trackpad; il dispositivo potrebbe rimanere disabilitato. Segui i passaggi di ripristino qui sotto.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">Il driver del trackpad rimane disabilitato</String>
+    <String id="Diagnostics.OpenDeviceManager">Apri Gestione dispositivi</String>
     <String id="Diagnostics.ExportTitle">Log di diagnostica e supporto</String>
     <String id="Diagnostics.ExportDescription">Esporta un archivio ZIP diagnostico oscurato (stato dispositivo, versioni driver, impostazioni, estratti del registro di sistema e di setupapi.dev.log) o copia un riepilogo testuale per GitHub.</String>
     <String id="Diagnostics.ExportZip">Esporta ZIP diagnostica</String>
@@ -372,6 +378,9 @@
     <String id="Diagnostics.RestartSucceeded">Se reiniciaron {0} instancia(s) del controlador y se actualizó el estado de conexión.</String>
     <String id="Diagnostics.RestartPartial">Se reiniciaron {0} de {1} instancia(s) del controlador. Consulta el registro.</String>
     <String id="Diagnostics.RestartError">Error al reiniciar el controlador: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">No se pudo volver a habilitar el controlador del trackpad y puede permanecer deshabilitado. Sigue los pasos de recuperación de abajo.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">El controlador del trackpad sigue deshabilitado</String>
+    <String id="Diagnostics.OpenDeviceManager">Abrir Administrador de dispositivos</String>
     <String id="Diagnostics.ExportTitle">Registros de diagnóstico y soporte</String>
     <String id="Diagnostics.ExportDescription">Exporta un archivo ZIP de diagnóstico redactado (estado del dispositivo, versiones del controlador, configuración, eventos del sistema y extractos de setupapi.dev.log) o copia un resumen para GitHub.</String>
     <String id="Diagnostics.ExportZip">Exportar ZIP de diagnóstico</String>
@@ -500,6 +509,9 @@
     <String id="Diagnostics.RestartSucceeded">{0} instance(s) du pilote redémarrée(s) et état de connexion actualisé.</String>
     <String id="Diagnostics.RestartPartial">{0} sur {1} instance(s) du pilote redémarrée(s). Voir le journal pour les détails.</String>
     <String id="Diagnostics.RestartError">Échec du redémarrage du pilote : {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Impossible de réactiver le pilote du trackpad ; il peut rester désactivé. Suivez les étapes de récupération ci-dessous.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">Le pilote du trackpad reste désactivé</String>
+    <String id="Diagnostics.OpenDeviceManager">Ouvrir le Gestionnaire de périphériques</String>
     <String id="Diagnostics.ExportTitle">Journaux de diagnostic et support</String>
     <String id="Diagnostics.ExportDescription">Exportez une archive ZIP de diagnostic anonymisée (état de l'appareil, versions des pilotes, paramètres, extraits du journal système et de setupapi.dev.log) ou copiez un résumé pour GitHub.</String>
     <String id="Diagnostics.ExportZip">Exporter le ZIP de diagnostic</String>
@@ -628,6 +640,9 @@
     <String id="Diagnostics.RestartSucceeded">{0} Trackpad-Treiberinstanz(en) neu gestartet und Verbindungsstatus aktualisiert.</String>
     <String id="Diagnostics.RestartPartial">{0} von {1} Trackpad-Treiberinstanz(en) neu gestartet. Details siehe Protokoll.</String>
     <String id="Diagnostics.RestartError">Neustart des Treibers fehlgeschlagen: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Der Trackpad-Treiber konnte nicht wieder aktiviert werden und bleibt möglicherweise deaktiviert. Folgen Sie den Wiederherstellungsschritten unten.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">Trackpad-Treiber bleibt deaktiviert</String>
+    <String id="Diagnostics.OpenDeviceManager">Geräte-Manager öffnen</String>
     <String id="Diagnostics.ExportTitle">Diagnoseprotokolle und Support</String>
     <String id="Diagnostics.ExportDescription">Exportieren Sie ein bereinigtes Diagnose-ZIP (Gerätestatus, Treiberversionen, Einstellungen, Systemereignis- und setupapi.dev.log-Auszüge) oder kopieren Sie eine Textzusammenfassung für GitHub-Issues.</String>
     <String id="Diagnostics.ExportZip">Diagnose-ZIP exportieren</String>
@@ -756,6 +771,9 @@
     <String id="Diagnostics.RestartSucceeded">{0} instância(s) do driver reiniciada(s) e status de conexão atualizado.</String>
     <String id="Diagnostics.RestartPartial">{0} de {1} instância(s) do driver reiniciada(s). Consulte o registro.</String>
     <String id="Diagnostics.RestartError">Falha ao reiniciar o driver: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Não foi possível reativar o driver do trackpad e ele pode permanecer desativado. Siga as etapas de recuperação abaixo.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">O driver do trackpad permanece desativado</String>
+    <String id="Diagnostics.OpenDeviceManager">Abrir Gerenciador de Dispositivos</String>
     <String id="Diagnostics.ExportTitle">Logs de diagnóstico e suporte</String>
     <String id="Diagnostics.ExportDescription">Exporte um ZIP de diagnóstico anonimizado (status do dispositivo, versões do driver, configurações, trechos de eventos do sistema e de setupapi.dev.log) ou copie um resumo em texto para o GitHub.</String>
     <String id="Diagnostics.ExportZip">Exportar ZIP de diagnóstico</String>
@@ -884,6 +902,9 @@
     <String id="Diagnostics.RestartSucceeded">Перезапущено экземпляров драйвера: {0}, статус подключения обновлён.</String>
     <String id="Diagnostics.RestartPartial">Перезапущено {0} из {1} экземпляров драйвера. Подробности в журнале.</String>
     <String id="Diagnostics.RestartError">Ошибка перезапуска драйвера: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">Не удалось повторно включить драйвер трекпада — устройство может оставаться отключённым. Следуйте инструкциям по восстановлению ниже.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">Драйвер трекпада остаётся отключённым</String>
+    <String id="Diagnostics.OpenDeviceManager">Открыть Диспетчер устройств</String>
     <String id="Diagnostics.ExportTitle">Журналы диагностики и поддержка</String>
     <String id="Diagnostics.ExportDescription">Экспортируйте обезличенный ZIP-архив диагностики (статус устройств, версии драйверов, настройки, фрагменты системного журнала и setupapi.dev.log) или скопируйте текстовую сводку для GitHub.</String>
     <String id="Diagnostics.ExportZip">Экспортировать ZIP диагностики</String>
@@ -1012,6 +1033,9 @@
     <String id="Diagnostics.RestartSucceeded">已重启 {0} 个触控板驱动实例并刷新连接状态。</String>
     <String id="Diagnostics.RestartPartial">已重启 {0}/{1} 个触控板驱动实例，详情请见日志。</String>
     <String id="Diagnostics.RestartError">驱动重启失败：{0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">无法重新启用触控板驱动，设备可能仍处于禁用状态。请按照下方的恢复步骤操作。</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">触控板驱动仍处于禁用状态</String>
+    <String id="Diagnostics.OpenDeviceManager">打开设备管理器</String>
     <String id="Diagnostics.ExportTitle">诊断日志与支持</String>
     <String id="Diagnostics.ExportDescription">导出脱敏后的诊断 ZIP 压缩包（设备状态、驱动版本、设置、系统事件日志摘录和 setupapi.dev.log 摘录）或复制纯文本摘要用于 GitHub Issue。</String>
     <String id="Diagnostics.ExportZip">导出诊断 ZIP</String>
@@ -1140,6 +1164,9 @@
     <String id="Diagnostics.RestartSucceeded">{0} 件のトラックパッドドライバーインスタンスを再起動し、接続状態を更新しました。</String>
     <String id="Diagnostics.RestartPartial">{1} 件中 {0} 件のトラックパッドドライバーインスタンスを再起動しました。詳細はログを確認してください。</String>
     <String id="Diagnostics.RestartError">ドライバーの再起動に失敗しました: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">トラックパッドドライバーを再有効化できず、無効なままになっている可能性があります。以下の復旧手順を実行してください。</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">トラックパッドドライバーが無効なままです</String>
+    <String id="Diagnostics.OpenDeviceManager">デバイスマネージャーを開く</String>
     <String id="Diagnostics.ExportTitle">診断ログとサポート</String>
     <String id="Diagnostics.ExportDescription">個人情報をマスクした診断 ZIP（デバイス状態、ドライバーバージョン、設定、システムイベント抜粋、setupapi.dev.log 抜粋）をエクスポートするか、GitHub Issue 用のテキスト要約をコピーします。</String>
     <String id="Diagnostics.ExportZip">診断 ZIP をエクスポート</String>
@@ -1268,6 +1295,9 @@
     <String id="Diagnostics.RestartSucceeded">트랙패드 드라이버 인스턴스 {0}개를 다시 시작하고 연결 상태를 새로 고쳤습니다.</String>
     <String id="Diagnostics.RestartPartial">트랙패드 드라이버 인스턴스 {1}개 중 {0}개를 다시 시작했습니다. 자세한 내용은 로그를 참조하세요.</String>
     <String id="Diagnostics.RestartError">드라이버 다시 시작 실패: {0}</String>
+    <String id="Diagnostics.RestartRemainsDisabled">트랙패드 드라이버를 다시 활성화하지 못해 비활성화 상태로 남아 있을 수 있습니다. 아래 복구 단계를 따르세요.</String>
+    <String id="Diagnostics.RestartRemainsDisabledTitle">트랙패드 드라이버가 비활성화 상태로 남아 있음</String>
+    <String id="Diagnostics.OpenDeviceManager">장치 관리자 열기</String>
     <String id="Diagnostics.ExportTitle">진단 로그 및 지원</String>
     <String id="Diagnostics.ExportDescription">개인정보가 마스킹된 진단 ZIP(장치 상태, 드라이버 버전, 설정, 시스템 이벤트 발췌 및 setupapi.dev.log 발췌)을 내보내거나 GitHub 이슈용 텍스트 요약을 복사합니다.</String>
     <String id="Diagnostics.ExportZip">진단 ZIP 내보내기</String>

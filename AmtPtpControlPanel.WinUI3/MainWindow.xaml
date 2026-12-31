@@ -740,6 +740,20 @@
                                             TextWrapping="Wrap"
                                             Visibility="Collapsed" />
 
+                                        <InfoBar
+                                            x:Name="RestartRecoveryInfoBar"
+                                            IsClosable="True"
+                                            IsOpen="False"
+                                            Severity="Error"
+                                            Title="Trackpad driver remains disabled">
+                                            <InfoBar.ActionButton>
+                                                <Button
+                                                    x:Name="OpenDeviceManagerButton"
+                                                    Click="OpenDeviceManagerButton_Click"
+                                                    Content="Open Device Manager" />
+                                            </InfoBar.ActionButton>
+                                        </InfoBar>
+
                                         <TextBox
                                             x:Name="DiagnosticsRecoveryLogBox"
                                             AcceptsReturn="True"

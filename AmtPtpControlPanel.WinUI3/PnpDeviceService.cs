@@ -32,7 +32,10 @@ namespace AmtPtpControlPanel.WinUI3
         public string Transport { get; init; } = "";
         public bool Succeeded { get; init; }
         public bool TimedOut { get; init; }
+        public bool RemainsDisabled { get; init; }
+        public int EnableAttempts { get; init; }
         public string Message { get; init; } = "";
+        public string RecoveryGuidance { get; init; } = "";
     }
 
     public sealed class PnpRestartResult
@@ -41,7 +44,26 @@ namespace AmtPtpControlPanel.WinUI3
         public bool TimedOut { get; init; }
         public int MatchedCount => Outcomes.Count;
         public int SucceededCount => Outcomes.Count(o => o.Succeeded);
-        public bool AllSucceeded => Outcomes.Count > 0 && Outcomes.All(o => o.Succeeded) && !TimedOut;
+        public bool AnyRemainsDisabled => Outcomes.Any(o => o.RemainsDisabled);
+        public bool AllSucceeded => Outcomes.Count > 0 && Outcomes.All(o => o.Succeeded) && !TimedOut && !AnyRemainsDisabled;
+    }
+
+    public interface IPnpBackend
+    {
+        uint LocateDevNode(string instanceId, uint flags, out uint devInst);
+        uint DisableDevNode(uint devInst, uint flags);
+        uint EnableDevNode(uint devInst, uint flags);
+        uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode);
+        void Sleep(int milliseconds, CancellationToken cancellationToken);
+    }
+
+    public sealed class PnpRestartOptions
+    {
+        public static PnpRestartOptions Default { get; } = new PnpRestartOptions();
+
+        public int MaxEnableRetries { get; init; } = 3;
+        public int PostDisableDelayMs { get; init; } = 500;
+        public int EnableRetryDelayMs { get; init; } = 500;
     }
 
     /// <summary>
@@ -246,15 +268,52 @@ namespace AmtPtpControlPanel.WinUI3
 
     public static class PnpDeviceService
     {
-        private const uint CR_SUCCESS = 0x00000000;
+        public const uint CR_SUCCESS = 0x00000000;
+        public const uint CR_INVALID_DEVNODE = 0x00000005;
+        public const uint CR_NO_SUCH_DEVNODE = 0x0000000D;
         private const uint CR_BUFFER_SMALL = 0x0000001A;
-        private const uint CR_NEED_RESTART = 0x0000002E;
+        public const uint CR_NOT_DISABLEABLE = 0x00000028;
+        public const uint CR_NEED_RESTART = 0x0000002E;
+        public const uint CR_ACCESS_DENIED = 0x00000033;
 
         private const uint CM_GETIDLIST_FILTER_NONE = 0x00000000;
-        private const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
+        public const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
         private const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
-        private const uint CM_DISABLE_POLITE = 0x00000000;
-        private const uint CM_DISABLE_UI_NOT_OK = 0x00000004;
+        public const uint CM_DISABLE_POLITE = 0x00000000;
+        public const uint CM_DISABLE_UI_NOT_OK = 0x00000004;
+
+        private sealed class NativePnpBackend : IPnpBackend
+        {
+            public static readonly NativePnpBackend Instance = new NativePnpBackend();
+
+            public uint LocateDevNode(string instanceId, uint flags, out uint devInst)
+            {
+                return CM_Locate_DevNodeW(out devInst, instanceId, flags);
+            }
+
+            public uint DisableDevNode(uint devInst, uint flags)
+            {
+                return CM_Disable_DevNode(devInst, flags);
+            }
+
+            public uint EnableDevNode(uint devInst, uint flags)
+            {
+                return CM_Enable_DevNode(devInst, flags);
+            }
+
+            public uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode)
+            {
+                return CM_Get_DevNode_Status(out statusFlags, out problemCode, devInst, 0);
+            }
+
+            public void Sleep(int milliseconds, CancellationToken cancellationToken)
+            {
+                if (milliseconds <= 0)
+                    return;
+
+                cancellationToken.WaitHandle.WaitOne(milliseconds);
+            }
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         private struct DEVPROPKEY
@@ -352,19 +411,58 @@ namespace AmtPtpControlPanel.WinUI3
             Func<PnpDeviceInfo, PnpDeviceRestartOutcome>? restartExecutor = null,
             CancellationToken cancellationToken = default)
         {
-            if (restartExecutor == null && !OperatingSystem.IsWindows())
+            if (restartExecutor == null)
             {
-                return new PnpRestartResult();
+                if (!OperatingSystem.IsWindows())
+                {
+                    return new PnpRestartResult();
+                }
+
+                return await RestartTrackpadDriversAsync(
+                    candidateDevices,
+                    timeout,
+                    NativePnpBackend.Instance,
+                    PnpRestartOptions.Default,
+                    cancellationToken);
             }
 
+            return await RestartTrackpadDriversCoreAsync(
+                candidateDevices,
+                timeout,
+                (target, _) => restartExecutor(target),
+                cancellationToken);
+        }
+
+        public static Task<PnpRestartResult> RestartTrackpadDriversAsync(
+            IReadOnlyList<PnpDeviceInfo> candidateDevices,
+            TimeSpan timeout,
+            IPnpBackend pnpBackend,
+            PnpRestartOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (pnpBackend == null)
+                throw new ArgumentNullException(nameof(pnpBackend));
+
+            PnpRestartOptions effectiveOptions = options ?? PnpRestartOptions.Default;
+            return RestartTrackpadDriversCoreAsync(
+                candidateDevices,
+                timeout,
+                (target, token) => RestartSingleDevice(target, pnpBackend, effectiveOptions, token),
+                cancellationToken);
+        }
+
+        private static async Task<PnpRestartResult> RestartTrackpadDriversCoreAsync(
+            IReadOnlyList<PnpDeviceInfo> candidateDevices,
+            TimeSpan timeout,
+            Func<PnpDeviceInfo, CancellationToken, PnpDeviceRestartOutcome> executor,
+            CancellationToken cancellationToken)
+        {
             IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(candidateDevices);
 
             if (targets.Count == 0)
             {
                 return new PnpRestartResult();
             }
-
-            Func<PnpDeviceInfo, PnpDeviceRestartOutcome> executor = restartExecutor ?? RestartSingleDevice;
 
             using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(timeout);
@@ -401,27 +499,41 @@ namespace AmtPtpControlPanel.WinUI3
                     continue;
                 }
 
-                Task<PnpDeviceRestartOutcome> restartTask = Task.Run(() => executor(target));
+                Task<PnpDeviceRestartOutcome> restartTask = Task.Run(() => executor(target, timeoutCts.Token));
                 Task delayTask = Task.Delay(Timeout.Infinite, timeoutCts.Token);
                 Task completed = await Task.WhenAny(restartTask, delayTask);
 
                 if (completed == restartTask)
                 {
-                    outcomes.Add(await restartTask);
+                    PnpDeviceRestartOutcome outcome = await restartTask;
+                    if (outcome.TimedOut)
+                        timedOut = true;
+                    outcomes.Add(outcome);
                 }
                 else
                 {
                     timedOut = !cancellationToken.IsCancellationRequested;
-                    outcomes.Add(new PnpDeviceRestartOutcome
+                    // Give the worker a brief moment to return its cancelled outcome (e.g. if it already disabled the device).
+                    if (await Task.WhenAny(restartTask, Task.Delay(250)) == restartTask)
                     {
-                        InstanceId = target.InstanceId,
-                        Transport = target.Transport,
-                        Succeeded = false,
-                        TimedOut = timedOut,
-                        Message = timedOut
-                            ? $"Timed out after {(int)timeout.TotalSeconds}s waiting for PnP restart."
-                            : "Cancelled."
-                    });
+                        PnpDeviceRestartOutcome cancelledOutcome = await restartTask;
+                        outcomes.Add(cancelledOutcome);
+                    }
+                    else
+                    {
+                        outcomes.Add(new PnpDeviceRestartOutcome
+                        {
+                            InstanceId = target.InstanceId,
+                            Transport = target.Transport,
+                            Succeeded = false,
+                            TimedOut = timedOut,
+                            RemainsDisabled = true,
+                            Message = timedOut
+                                ? $"Timed out after {(int)timeout.TotalSeconds}s waiting for PnP restart."
+                                : "Cancelled.",
+                            RecoveryGuidance = BuildDisabledRecoveryGuidance(target)
+                        });
+                    }
                     break;
                 }
             }
@@ -433,9 +545,13 @@ namespace AmtPtpControlPanel.WinUI3
             };
         }
 
-        private static PnpDeviceRestartOutcome RestartSingleDevice(PnpDeviceInfo target)
+        internal static PnpDeviceRestartOutcome RestartSingleDevice(
+            PnpDeviceInfo target,
+            IPnpBackend backend,
+            PnpRestartOptions options,
+            CancellationToken cancellationToken)
         {
-            uint locateCr = CM_Locate_DevNodeW(out uint devInst, target.InstanceId, CM_LOCATE_DEVNODE_NORMAL);
+            uint locateCr = backend.LocateDevNode(target.InstanceId, CM_LOCATE_DEVNODE_NORMAL, out uint devInst);
             if (locateCr != CR_SUCCESS)
             {
                 return new PnpDeviceRestartOutcome
@@ -443,11 +559,13 @@ namespace AmtPtpControlPanel.WinUI3
                     InstanceId = target.InstanceId,
                     Transport = target.Transport,
                     Succeeded = false,
+                    RemainsDisabled = false,
+                    EnableAttempts = 0,
                     Message = $"Could not locate present device node ({PnpStatusFormatter.FormatConfigRet(locateCr)})."
                 };
             }
 
-            uint disableCr = CM_Disable_DevNode(devInst, CM_DISABLE_POLITE | CM_DISABLE_UI_NOT_OK);
+            uint disableCr = backend.DisableDevNode(devInst, CM_DISABLE_POLITE | CM_DISABLE_UI_NOT_OK);
             if (disableCr != CR_SUCCESS && disableCr != CR_NEED_RESTART)
             {
                 return new PnpDeviceRestartOutcome
@@ -455,35 +573,132 @@ namespace AmtPtpControlPanel.WinUI3
                     InstanceId = target.InstanceId,
                     Transport = target.Transport,
                     Succeeded = false,
+                    RemainsDisabled = false,
+                    EnableAttempts = 0,
                     Message = $"CM_Disable_DevNode failed ({PnpStatusFormatter.FormatConfigRet(disableCr)})."
                 };
             }
 
-            Thread.Sleep(500);
-
-            uint enableCr = CM_Enable_DevNode(devInst, 0);
-            if (enableCr != CR_SUCCESS)
+            if (options.PostDisableDelayMs > 0 && !cancellationToken.IsCancellationRequested)
             {
-                return new PnpDeviceRestartOutcome
-                {
-                    InstanceId = target.InstanceId,
-                    Transport = target.Transport,
-                    Succeeded = false,
-                    Message = $"CM_Enable_DevNode failed ({PnpStatusFormatter.FormatConfigRet(enableCr)})."
-                };
+                backend.Sleep(options.PostDisableDelayMs, cancellationToken);
             }
 
-            string msg = disableCr == CR_NEED_RESTART
-                ? "Restarted (Windows indicated a reboot may still be required)."
-                : "Restarted successfully.";
+            int maxRetries = Math.Max(0, options.MaxEnableRetries);
+            int totalAttempts = 1 + maxRetries;
+            int enableAttempts = 0;
+            bool relocatedDuringRetry = false;
+            string lastFailureDetail = "unknown error";
 
+            for (int attempt = 1; attempt <= totalAttempts; attempt++)
+            {
+                if (attempt > 1)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        break;
+
+                    int retryDelayMs = options.EnableRetryDelayMs * (attempt - 1);
+                    if (retryDelayMs > 0)
+                    {
+                        backend.Sleep(retryDelayMs, cancellationToken);
+                    }
+
+                    if (cancellationToken.IsCancellationRequested)
+                        break;
+
+                    uint relocateCr = backend.LocateDevNode(target.InstanceId, CM_LOCATE_DEVNODE_NORMAL, out uint relocatedDevInst);
+                    if (relocateCr != CR_SUCCESS)
+                    {
+                        enableAttempts++;
+                        lastFailureDetail = $"CM_Locate_DevNodeW returned {PnpStatusFormatter.FormatConfigRet(relocateCr)}";
+                        continue;
+                    }
+
+                    devInst = relocatedDevInst;
+                    relocatedDuringRetry = true;
+                }
+
+                enableAttempts++;
+                uint enableCr = backend.EnableDevNode(devInst, 0);
+                if (enableCr == CR_SUCCESS)
+                {
+                    string msg;
+                    if (relocatedDuringRetry)
+                    {
+                        msg = disableCr == CR_NEED_RESTART
+                            ? $"Restarted after re-locating device and retrying enable (attempt {enableAttempts}/{totalAttempts}; Windows indicated a reboot may still be required)."
+                            : $"Restarted successfully after re-locating device and retrying enable (attempt {enableAttempts}/{totalAttempts}).";
+                    }
+                    else
+                    {
+                        msg = disableCr == CR_NEED_RESTART
+                            ? "Restarted (Windows indicated a reboot may still be required)."
+                            : "Restarted successfully.";
+                    }
+
+                    return new PnpDeviceRestartOutcome
+                    {
+                        InstanceId = target.InstanceId,
+                        Transport = target.Transport,
+                        Succeeded = true,
+                        RemainsDisabled = false,
+                        EnableAttempts = enableAttempts,
+                        Message = msg
+                    };
+                }
+
+                lastFailureDetail = $"CM_Enable_DevNode returned {PnpStatusFormatter.FormatConfigRet(enableCr)}";
+            }
+
+            // Re-check the exact instance's PnP status after bounded retries fail.
+            string statusNote = "";
+            if (backend.LocateDevNode(target.InstanceId, CM_LOCATE_DEVNODE_NORMAL, out uint checkDevInst) == CR_SUCCESS &&
+                backend.GetDevNodeStatus(checkDevInst, out uint statusFlags, out uint problemCode) == CR_SUCCESS)
+            {
+                if ((statusFlags & PnpStatusFormatter.DN_STARTED) != 0 &&
+                    (statusFlags & PnpStatusFormatter.DN_HAS_PROBLEM) == 0 &&
+                    problemCode == 0)
+                {
+                    return new PnpDeviceRestartOutcome
+                    {
+                        InstanceId = target.InstanceId,
+                        Transport = target.Transport,
+                        Succeeded = true,
+                        RemainsDisabled = false,
+                        EnableAttempts = enableAttempts,
+                        Message = $"Device is running after re-enable retry ({enableAttempts}/{totalAttempts})."
+                    };
+                }
+
+                statusNote = $" Current PnP status: {PnpStatusFormatter.FormatStatus(true, statusFlags, problemCode)} ({PnpStatusFormatter.FormatProblemCode(problemCode)}).";
+            }
+
+            string guidance = BuildDisabledRecoveryGuidance(target);
             return new PnpDeviceRestartOutcome
             {
                 InstanceId = target.InstanceId,
                 Transport = target.Transport,
-                Succeeded = true,
-                Message = msg
+                Succeeded = false,
+                TimedOut = cancellationToken.IsCancellationRequested,
+                RemainsDisabled = true,
+                EnableAttempts = enableAttempts,
+                Message = $"Device was disabled, but re-enabling failed after {enableAttempts} attempt(s) ({lastFailureDetail}).{statusNote}",
+                RecoveryGuidance = guidance
             };
+        }
+
+        public static string BuildDisabledRecoveryGuidance(PnpDeviceInfo target)
+        {
+            string reconnectStep = target.Transport.Equals("USB", StringComparison.OrdinalIgnoreCase)
+                ? "Unplug and reconnect the USB cable."
+                : target.Transport.Equals("Bluetooth", StringComparison.OrdinalIgnoreCase)
+                    ? "Turn the Magic Trackpad 2 power switch off and back on, or reconnect it in Windows Bluetooth settings."
+                    : "Disconnect and reconnect the Magic Trackpad 2.";
+
+            return $"Recovery steps for {target.InstanceId}: " +
+                   $"1) Open Device Manager (devmgmt.msc) and re-enable the disabled device, or run `pnputil /enable-device \"{target.InstanceId}\"` in an elevated terminal. " +
+                   $"2) {reconnectStep} " +
+                   "3) If Windows still reports Code 22 (Disabled), restart Windows.";
         }
 
         private static IReadOnlyList<PnpDeviceInfo> EnumerateTrackpadDevices(CancellationToken cancellationToken)

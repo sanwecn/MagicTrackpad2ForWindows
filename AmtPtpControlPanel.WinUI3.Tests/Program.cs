@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using AmtPtpControlPanel.WinUI3;
@@ -22,6 +23,10 @@ internal static class Program
         Run("SetupApiLogExtractor captures both 0265 and 0324 sections", TestSetupApiExtractor0265And0324);
         Run("Shipping INF files stay in sync with PnpHardwareIdMatcher", TestShippingInfAlignment);
         Run("Localization XML has complete key parity across all 10 languages", TestLocalizationParity);
+        await RunAsync("Fake PnP backend: transient CM_Enable_DevNode failure re-locates exact instance and recovers", TestFakePnpTransientEnableFailureRecovers);
+        await RunAsync("Fake PnP backend: transient locate + enable failure recovers within bounded retries", TestFakePnpTransientLocateAndEnableRecovers);
+        await RunAsync("Fake PnP backend: persistent CM_Enable_DevNode failure stops at retry bound and returns actionable recovery", TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance);
+        await RunAsync("Fake PnP backend: CM_Disable_DevNode failure does not retry enable or mark device disabled", TestFakePnpDisableFailureDoesNotRetryEnable);
 
         Console.WriteLine();
         Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
@@ -370,6 +375,261 @@ internal static class Program
             string code = (string)lang.Attribute("id")!;
             HashSet<string> keys = lang.Elements("String").Select(s => (string)s.Attribute("id")!).ToHashSet();
             AssertTrue(enKeys.SetEquals(keys), $"Key mismatch for language '{code}'. Missing: {string.Join(", ", enKeys.Except(keys))}");
+        }
+    }
+
+    private static async Task TestFakePnpTransientEnableFailureRecovers()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 100u),
+                (PnpDeviceService.CR_SUCCESS, 101u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_INVALID_DEVNODE,
+                PnpDeviceService.CR_SUCCESS
+            });
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(result.AllSucceeded, "Expected transient CM_Enable_DevNode failure to recover on retry.");
+        AssertFalse(result.AnyRemainsDisabled, "Recovered device should not be flagged as RemainsDisabled.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertEqual(2, outcome.EnableAttempts, "Expected 2 enable attempts (initial failure + 1 retry).");
+        AssertEqual(2, fake.LocatedInstanceIds.Count, "Expected LocateDevNode to be called initially and again on retry.");
+        AssertEqual(target.InstanceId, fake.LocatedInstanceIds[0], "Initial LocateDevNode must target exact instance ID.");
+        AssertEqual(target.InstanceId, fake.LocatedInstanceIds[1], "Retry LocateDevNode must re-locate exact instance ID.");
+        AssertEqual(100u, fake.EnabledDevInsts[0], "Initial enable should use original devInst.");
+        AssertEqual(101u, fake.EnabledDevInsts[1], "Retry enable must use re-located devInst.");
+    }
+
+    private static async Task TestFakePnpTransientLocateAndEnableRecovers()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01\8&33333333&0&0000",
+            FriendlyName = "Apple Multi-touch Trackpad HID Filter",
+            Transport = "Bluetooth",
+            Service = "AmtPtpHidFilter",
+            IsPresent = true,
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 200u),
+                (PnpDeviceService.CR_NO_SUCH_DEVNODE, 0u),
+                (PnpDeviceService.CR_SUCCESS, 202u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_NO_SUCH_DEVNODE,
+                PnpDeviceService.CR_SUCCESS
+            });
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(result.AllSucceeded, "Expected transient locate + enable failure to recover within bounded retries.");
+        AssertFalse(result.AnyRemainsDisabled, "Recovered Bluetooth device should not be flagged as RemainsDisabled.");
+        AssertEqual(3, result.Outcomes[0].EnableAttempts, "Expected 3 total attempts (initial enable fail + locate fail + locate/enable success).");
+        AssertEqual(3, fake.LocatedInstanceIds.Count, "Expected exact instance to be located 3 times.");
+        AssertTrue(fake.LocatedInstanceIds.All(id => id == target.InstanceId), "All locate calls must target the exact instance ID.");
+        AssertEqual(202u, fake.EnabledDevInsts.Last(), "Final enable must use the newly re-located devInst.");
+    }
+
+    private static async Task TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0265&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 300u),
+                (PnpDeviceService.CR_SUCCESS, 301u),
+                (PnpDeviceService.CR_SUCCESS, 302u),
+                (PnpDeviceService.CR_SUCCESS, 303u),
+                (PnpDeviceService.CR_SUCCESS, 303u) // post-retry status check
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED
+            },
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 22u));
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertFalse(result.AllSucceeded, "Persistent enable failure must not succeed.");
+        AssertTrue(result.AnyRemainsDisabled, "Persistent enable failure after disable must set AnyRemainsDisabled.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertTrue(outcome.RemainsDisabled, "Outcome must report RemainsDisabled.");
+        AssertEqual(4, outcome.EnableAttempts, "Retries must be strictly bounded to 1 initial + 3 retries = 4 attempts.");
+        AssertEqual(4, fake.EnabledDevInsts.Count, "EnableDevNode must be called exactly 4 times.");
+        AssertTrue(outcome.Message.Contains("Code 22", StringComparison.OrdinalIgnoreCase), "Message should include Code 22 status from GetDevNodeStatus.");
+        AssertTrue(outcome.RecoveryGuidance.Contains("devmgmt.msc", StringComparison.OrdinalIgnoreCase), "Recovery guidance must reference Device Manager (devmgmt.msc).");
+        AssertTrue(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "Recovery guidance must include pnputil /enable-device command.");
+        AssertTrue(outcome.RecoveryGuidance.Contains(target.InstanceId, StringComparison.Ordinal), "Recovery guidance must include exact disabled instance ID.");
+        AssertTrue(outcome.RecoveryGuidance.Contains("USB", StringComparison.OrdinalIgnoreCase), "Recovery guidance should include USB reconnect advice.");
+    }
+
+    private static async Task TestFakePnpDisableFailureDoesNotRetryEnable()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0265&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 400u) },
+            disableResults: new[] { PnpDeviceService.CR_NOT_DISABLEABLE },
+            enableResults: Array.Empty<uint>());
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertFalse(result.AllSucceeded, "Disable failure must not succeed.");
+        AssertFalse(result.AnyRemainsDisabled, "Device was never disabled, so AnyRemainsDisabled must be false.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertFalse(outcome.RemainsDisabled, "Outcome must not report RemainsDisabled when disable failed.");
+        AssertEqual(0, outcome.EnableAttempts, "EnableDevNode must not be attempted when disable failed.");
+        AssertEqual(0, fake.EnabledDevInsts.Count, "Fake backend should record 0 enable calls.");
+    }
+
+    private sealed class FakePnpBackend : IPnpBackend
+    {
+        private readonly Queue<(uint Cr, uint DevInst)> _locateQueue;
+        private readonly Queue<uint> _disableQueue;
+        private readonly Queue<uint> _enableQueue;
+        private readonly (uint Cr, uint StatusFlags, uint ProblemCode) _statusResult;
+
+        public List<string> LocatedInstanceIds { get; } = new List<string>();
+        public List<uint> DisabledDevInsts { get; } = new List<uint>();
+        public List<uint> EnabledDevInsts { get; } = new List<uint>();
+        public List<int> SleepDelaysMs { get; } = new List<int>();
+
+        public FakePnpBackend(
+            IEnumerable<(uint Cr, uint DevInst)> locateResults,
+            IEnumerable<uint> disableResults,
+            IEnumerable<uint> enableResults,
+            (uint Cr, uint StatusFlags, uint ProblemCode)? statusResult = null)
+        {
+            _locateQueue = new Queue<(uint, uint)>(locateResults);
+            _disableQueue = new Queue<uint>(disableResults);
+            _enableQueue = new Queue<uint>(enableResults);
+            _statusResult = statusResult ?? (PnpDeviceService.CR_NO_SUCH_DEVNODE, 0u, 0u);
+        }
+
+        public uint LocateDevNode(string instanceId, uint flags, out uint devInst)
+        {
+            LocatedInstanceIds.Add(instanceId);
+            if (_locateQueue.Count > 0)
+            {
+                (uint cr, uint inst) = _locateQueue.Dequeue();
+                devInst = inst;
+                return cr;
+            }
+
+            devInst = 0;
+            return PnpDeviceService.CR_NO_SUCH_DEVNODE;
+        }
+
+        public uint DisableDevNode(uint devInst, uint flags)
+        {
+            DisabledDevInsts.Add(devInst);
+            return _disableQueue.Count > 0 ? _disableQueue.Dequeue() : PnpDeviceService.CR_SUCCESS;
+        }
+
+        public uint EnableDevNode(uint devInst, uint flags)
+        {
+            EnabledDevInsts.Add(devInst);
+            return _enableQueue.Count > 0 ? _enableQueue.Dequeue() : PnpDeviceService.CR_ACCESS_DENIED;
+        }
+
+        public uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode)
+        {
+            statusFlags = _statusResult.StatusFlags;
+            problemCode = _statusResult.ProblemCode;
+            return _statusResult.Cr;
+        }
+
+        public void Sleep(int milliseconds, CancellationToken cancellationToken)
+        {
+            SleepDelaysMs.Add(milliseconds);
         }
     }
 
