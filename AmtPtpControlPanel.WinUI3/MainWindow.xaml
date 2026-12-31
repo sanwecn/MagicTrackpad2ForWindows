@@ -115,6 +115,14 @@
                         <ScrollViewer Grid.Row="1" Padding="32,8,32,16">
                             <StackPanel Spacing="8">
 
+                <!-- Standard user informational banner -->
+                <InfoBar
+                    x:Name="StandardUserInfoBar"
+                    IsClosable="True"
+                    IsOpen="False"
+                    Severity="Informational"
+                    Message="Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval." />
+
                 <!-- Apply reload warning banner -->
                 <InfoBar
                     x:Name="ApplyWarningInfoBar"
@@ -130,74 +138,93 @@
                     </InfoBar.ActionButton>
                 </InfoBar>
 
-                <!-- Battery & Connection Status -->
+                <!-- Device & Battery -->
                 <Border Style="{StaticResource CardStyle}">
-                    <StackPanel Spacing="12">
-                        <StackPanel Orientation="Horizontal" Spacing="12">
-                            <Border Style="{StaticResource SettingsIconTileStyle}">
-                                <FontIcon
-                                    x:Name="BatteryIcon"
-                                    Glyph="&#xE895;"
-                                    FontSize="28"
-                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
-                                    HorizontalAlignment="Center"
+                    <Grid ColumnSpacing="16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+
+                        <Border
+                            Width="40"
+                            Height="40"
+                            CornerRadius="8"
+                            VerticalAlignment="Top"
+                            Background="{ThemeResource SubtleFillColorSecondaryBrush}">
+                            <FontIcon
+                                x:Name="BatteryIcon"
+                                Glyph="&#xF608;"
+                                FontSize="22"
+                                Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center" />
+                        </Border>
+
+                        <StackPanel Grid.Column="1" Spacing="8" VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <TextBlock
+                                    x:Name="BatteryTitle"
+                                    Margin="0"
+                                    Style="{StaticResource CardTitleStyle}"
+                                    VerticalAlignment="Center"
+                                    Text="Device &amp; Battery" />
+                                <TextBlock
+                                    x:Name="DeviceStatusSeparator"
+                                    Text="&#x00B7;"
+                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                     VerticalAlignment="Center" />
-                            </Border>
+                                <TextBlock
+                                    x:Name="DeviceConnectionText"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    VerticalAlignment="Center"
+                                    Text="Checking device status..." />
+                                <Border
+                                    x:Name="BatteryPercentBadge"
+                                    CornerRadius="4"
+                                    Padding="6,2"
+                                    VerticalAlignment="Center"
+                                    Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                    Visibility="Collapsed">
+                                    <TextBlock
+                                        x:Name="BatteryPercentText"
+                                        Style="{StaticResource CaptionTextBlockStyle}"
+                                        FontWeight="SemiBold"
+                                        Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+                                </Border>
+                            </StackPanel>
+
+                            <ProgressBar
+                                x:Name="BatteryProgressBar"
+                                Height="6"
+                                Maximum="100"
+                                Minimum="0"
+                                Value="0"
+                                IsIndeterminate="True" />
+
                             <TextBlock
-                                x:Name="BatteryTitle"
-                                Margin="0"
-                                Style="{StaticResource CardTitleStyle}"
-                                VerticalAlignment="Center"
-                                Text="Battery" />
+                                x:Name="BatteryStatusText"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                TextWrapping="Wrap" />
+
+                            <HyperlinkButton
+                                x:Name="BatteryDiagnosticsLink"
+                                Padding="0"
+                                Click="OpenDiagnosticsButton_Click"
+                                Content="Open Diagnostics and Recovery"
+                                Visibility="Collapsed" />
                         </StackPanel>
 
-                        <Grid ColumnSpacing="16">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
-                                <ColumnDefinition Width="Auto" />
-                            </Grid.ColumnDefinitions>
-
-                            <StackPanel Spacing="6" VerticalAlignment="Center">
-                                <ProgressBar
-                                    x:Name="BatteryProgressBar"
-                                    Height="16"
-                                    IsIndeterminate="True"
-                                    Maximum="100"
-                                    Minimum="0"
-                                    Value="0" />
-                                <TextBlock
-                                    x:Name="BatteryStatusText"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    Text="Checking trackpad connection..."
-                                    TextWrapping="Wrap" />
-                                <HyperlinkButton
-                                    x:Name="BatteryDiagnosticsLink"
-                                    Padding="0"
-                                    Click="OpenDiagnosticsButton_Click"
-                                    Content="Open Diagnostics and Recovery"
-                                    Visibility="Collapsed" />
-                            </StackPanel>
-
-                            <StackPanel
-                                Grid.Column="1"
-                                Orientation="Horizontal"
-                                Spacing="8"
-                                VerticalAlignment="Center">
-                                <ProgressRing
-                                    x:Name="BatteryProgressRing"
-                                    Width="16"
-                                    Height="16"
-                                    IsActive="False"
-                                    Visibility="Collapsed" />
-                                <Button
-                                    x:Name="UpdateBatteryButton"
-                                    VerticalAlignment="Center"
-                                    Click="UpdateBatteryButton_Click"
-                                    Content="Update Battery" />
-                            </StackPanel>
-                        </Grid>
-                    </StackPanel>
+                        <Button
+                            x:Name="UpdateBatteryButton"
+                            Grid.Column="2"
+                            VerticalAlignment="Top"
+                            Click="UpdateBatteryButton_Click"
+                            Content="Update Battery" />
+                    </Grid>
                 </Border>
 
                 <!-- Click feedback (unified) -->
@@ -829,9 +856,22 @@
                                 <Button
                                     x:Name="ApplyButton"
                                     Click="ApplyButton_Click"
-                                    Content="Apply"
                                     IsEnabled="False"
-                                    Style="{StaticResource AccentButtonStyle}" />
+                                    Style="{StaticResource AccentButtonStyle}">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon
+                                            x:Name="ApplyShieldIcon"
+                                            FontFamily="Segoe MDL2 Assets"
+                                            FontSize="14"
+                                            Glyph="&#xEA18;"
+                                            VerticalAlignment="Center"
+                                            Visibility="Collapsed" />
+                                        <TextBlock
+                                            x:Name="ApplyButtonText"
+                                            VerticalAlignment="Center"
+                                            Text="Apply" />
+                                    </StackPanel>
+                                </Button>
                             </StackPanel>
                         </Grid>
                     </Grid>
@@ -1005,6 +1045,14 @@
                                                     IsTextSelectionEnabled="True" />
                                             </StackPanel>
                                         </Border>
+
+                                        <InfoBar
+                                            x:Name="RestartDriverAdminInfoBar"
+                                            IsClosable="False"
+                                            IsOpen="False"
+                                            Severity="Informational"
+                                            Title="Administrator privileges required"
+                                            Message="Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation." />
 
                                         <StackPanel Orientation="Horizontal" Spacing="12">
                                             <Button

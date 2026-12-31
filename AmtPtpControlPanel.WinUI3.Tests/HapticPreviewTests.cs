@@ -381,7 +381,7 @@ static class HapticPreviewTests
 
         Assert(!result.Success && result.TimedOut, "Timed-out stalled IOCTL should report TimedOut");
         AssertEqual(fakeApi.OpenedPaths.Count, 1, "ActuateAsync should open exactly one Bluetooth device");
-        AssertEqual(fakeApi.OpenedPaths[0], DeviceIpcOptions.DefaultBluetoothDevicePath, "ActuateAsync must target the control device, never the battery device");
+        AssertEqual(fakeApi.OpenedPaths[0], DeviceIpcOptions.DefaultBluetoothHapticDevicePath, "ActuateAsync must target the haptic actuation device, never the battery device");
         AssertEqual(DeviceIpcClient.ClassifyBluetoothActuationResult(result), HapticActuationStatus.Failed, "Timed-out actuation maps to Failed");
         Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Caller wait must be bounded, took {sw.ElapsedMilliseconds} ms");
         AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be requested on timeout");
@@ -732,15 +732,15 @@ static class HapticPreviewTests
         AssertEqual(btBatteryFallbackApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT fallback second attempt path");
         AssertEqual(btBatteryFallbackApi.OpenCalls[1].DesiredAccess, GenericReadWrite, "BT fallback control device access");
 
-        // 3. Bluetooth ReloadSettingsAsync and ActuateAsync: control device only (present and absent).
+        // 3. Bluetooth ReloadSettingsAsync (control device) and ActuateAsync (haptic actuation device, fallback to control on older drivers).
         EndpointTrackingNativeApi btControlApi = new(bytesReturned: 0u, outputValue: 0u);
         BluetoothDeviceClient btControl = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btControlApi));
         Assert((await btControl.ReloadSettingsAsync()).Success, "BT ReloadSettingsAsync should succeed");
         Assert((await btControl.ActuateAsync(0x060617u)).Success, "BT ActuateAsync should succeed");
-        AssertEqual(btControlApi.OpenCalls.Count, 2, "BT control operations open count");
+        AssertEqual(btControlApi.OpenCalls.Count, 2, "BT control/haptic operations open count");
         AssertEqual(btControlApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT reload target path");
         AssertEqual(btControlApi.OpenCalls[0].DesiredAccess, GenericReadWrite, "BT reload desired access");
-        AssertEqual(btControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "BT actuate target path");
+        AssertEqual(btControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, "BT actuate target path");
         AssertEqual(btControlApi.OpenCalls[1].DesiredAccess, GenericReadWrite, "BT actuate desired access");
         AssertEqual(btControlApi.IoctlCodes[0], BluetoothDeviceClient.IOCTL_RELOAD_SETTINGS, "BT reload IOCTL");
         AssertEqual(btControlApi.IoctlCodes[1], BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, "BT actuate IOCTL");
@@ -749,15 +749,17 @@ static class HapticPreviewTests
             bytesReturned: 0u,
             outputValue: 0u,
             openErrorResolver: path =>
-                string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(path, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase)
                     ? IoctlResult.ErrorFileNotFound
                     : 0);
         BluetoothDeviceClient btAbsentControl = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(btAbsentControlApi));
         Assert((await btAbsentControl.ReloadSettingsAsync()).IsDisconnected, "BT reload with absent control device should be Disconnected");
-        Assert((await btAbsentControl.ActuateAsync(0x060617u)).IsDisconnected, "BT actuate with absent control device should be Disconnected");
-        AssertEqual(btAbsentControlApi.OpenCalls.Count, 2, "Absent BT control operations must never fall back to battery device");
+        Assert((await btAbsentControl.ActuateAsync(0x060617u)).IsDisconnected, "BT actuate with absent haptic and control devices should be Disconnected");
+        AssertEqual(btAbsentControlApi.OpenCalls.Count, 3, "Absent BT control/haptic operations must never fall back to battery device");
         AssertEqual(btAbsentControlApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "Absent BT reload path");
-        AssertEqual(btAbsentControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "Absent BT actuate path");
+        AssertEqual(btAbsentControlApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, "Absent BT actuate primary haptic path");
+        AssertEqual(btAbsentControlApi.OpenCalls[2].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, "Absent BT actuate fallback control path");
 
         // 4. USB GetBatteryAsync: prefers read-only battery pipe, falls back to control pipe on older drivers.
         List<string> usbPrimaryPipes = new();

@@ -54,11 +54,13 @@ namespace AmtPtpControlPanel.WinUI3
         public bool TimedOut { get; init; }
         public bool AlreadyInProgress { get; init; }
         public bool WorkerStillRunning { get; init; }
+        public bool RequiresElevation { get; init; }
         public int MatchedCount => Outcomes.Count;
         public int SucceededCount => Outcomes.Count(o => o.Succeeded);
         public bool AnyRemainsDisabled => Outcomes.Any(o => o.RemainsDisabled);
         public bool AnyDisabledStateUnknown => Outcomes.Any(o => o.DisabledStateUnknown);
         public bool AllSucceeded =>
+            !RequiresElevation &&
             !AlreadyInProgress &&
             !WorkerStillRunning &&
             Outcomes.Count > 0 &&
@@ -86,6 +88,7 @@ namespace AmtPtpControlPanel.WinUI3
         public int EnableRetryDelayMs { get; init; } = 500;
         public TimeSpan RecoveryBudget { get; init; } = TimeSpan.FromSeconds(5);
         public TimeSpan TimeoutGracePeriod { get; init; } = TimeSpan.FromMilliseconds(250);
+        public Func<bool>? IsElevatedCheck { get; init; }
     }
 
     internal sealed class TargetRestartProgress
@@ -106,8 +109,14 @@ namespace AmtPtpControlPanel.WinUI3
     public sealed class PnpRestartCoordinator
     {
         private readonly object _gate = new object();
+        private readonly Func<bool>? _isElevatedCheck;
         private bool _isRunning;
         private TaskCompletionSource<bool>? _idleTcs;
+
+        public PnpRestartCoordinator(Func<bool>? isElevatedCheck = null)
+        {
+            _isElevatedCheck = isElevatedCheck;
+        }
 
         public bool IsRestartInProgress
         {
@@ -207,6 +216,15 @@ namespace AmtPtpControlPanel.WinUI3
             Func<PnpDeviceInfo, TargetRestartProgress, CancellationToken, PnpDeviceRestartOutcome> executor,
             CancellationToken cancellationToken)
         {
+            Func<bool>? elevationCheck = options.IsElevatedCheck ?? _isElevatedCheck;
+            if (elevationCheck != null && !elevationCheck())
+            {
+                return new PnpRestartResult
+                {
+                    RequiresElevation = true
+                };
+            }
+
             if (!TryEnterGuard())
             {
                 return new PnpRestartResult
@@ -716,6 +734,14 @@ namespace AmtPtpControlPanel.WinUI3
                 return new PnpRestartResult();
             }
 
+            if (!ElevationHelper.IsRunningAsAdministrator())
+            {
+                return new PnpRestartResult
+                {
+                    RequiresElevation = true
+                };
+            }
+
             if (DefaultCoordinator.IsRestartInProgress)
             {
                 return new PnpRestartResult
@@ -742,11 +768,22 @@ namespace AmtPtpControlPanel.WinUI3
                     return new PnpRestartResult();
                 }
 
+                if (!ElevationHelper.IsRunningAsAdministrator())
+                {
+                    return new PnpRestartResult
+                    {
+                        RequiresElevation = true
+                    };
+                }
+
                 return await DefaultCoordinator.RestartTrackpadDriversAsync(
                     candidateDevices,
                     timeout,
                     NativePnpBackend.Instance,
-                    PnpRestartOptions.Default,
+                    new PnpRestartOptions
+                    {
+                        IsElevatedCheck = ElevationHelper.IsRunningAsAdministrator
+                    },
                     cancellationToken);
             }
 

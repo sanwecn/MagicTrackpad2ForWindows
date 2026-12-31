@@ -39,6 +39,8 @@ internal static class Program
         await RunAsync("Diagnostics ZIP export filters mixed System event records and excludes account identifiers", TestMixedSystemEventRecordsZipExport);
         await RunAsync("TrackpadDeviceProbe delegates battery and reload probes to shared DeviceIpcClient", TestTrackpadDeviceProbeUsesSharedIpcClient);
         Run("Reload warning stays open on partial timeout or failure and clears only on clean reload", TestReloadWarningRetainsPartialFailure);
+        await RunAsync("Unelevated PnP restart is gated before invoking backend and never disables a device", TestUnelevatedRestartNeverDisablesDevice);
+        Run("WinUI3 app.manifest keeps asInvoker execution level", TestAppManifestRemainsAsInvoker);
 
         Console.WriteLine();
         Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
@@ -1543,6 +1545,88 @@ internal static class Program
                 cancellationToken.WaitHandle.WaitOne(milliseconds);
             }
         }
+    }
+
+    private static async Task TestUnelevatedRestartNeverDisablesDevice()
+    {
+        var usbTarget = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&12345678&0&0001",
+            FriendlyName = "Apple Magic Trackpad 2",
+            Transport = "USB",
+            Service = "AmtPtpDeviceUsbUm",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0265&MI_01" }
+        };
+        var fastOptions = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+        var fakeBackend = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 100u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS });
+
+        var unelevatedCoordinator = new PnpRestartCoordinator(isElevatedCheck: () => false);
+        PnpRestartResult coordinatorResult = await unelevatedCoordinator.RestartTrackpadDriversAsync(
+            new[] { usbTarget },
+            TimeSpan.FromSeconds(5),
+            fakeBackend,
+            fastOptions);
+
+        AssertTrue(coordinatorResult.RequiresElevation, "Expected unelevated coordinator restart to set RequiresElevation.");
+        AssertFalse(coordinatorResult.AllSucceeded, "Expected unelevated coordinator restart not to report AllSucceeded.");
+        AssertFalse(coordinatorResult.AlreadyInProgress, "Expected unelevated coordinator restart not to report AlreadyInProgress.");
+        AssertFalse(coordinatorResult.AnyRemainsDisabled, "Expected unelevated coordinator restart not to report AnyRemainsDisabled.");
+        AssertEqual(0, coordinatorResult.MatchedCount, "Expected unelevated restart not to produce device outcomes.");
+        AssertFalse(unelevatedCoordinator.IsRestartInProgress, "Expected unelevated restart not to leave single-flight guard held.");
+        AssertEqual(0, fakeBackend.LocatedInstanceIds.Count, "Expected unelevated restart never to locate a PnP devnode.");
+        AssertEqual(0, fakeBackend.GetDisabledCount(), "Expected unelevated restart never to disable a device.");
+        AssertEqual(0, fakeBackend.GetEnabledCount(), "Expected unelevated restart never to enable a device.");
+
+        PnpRestartResult optionsResult = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { usbTarget },
+            TimeSpan.FromSeconds(5),
+            fakeBackend,
+            new PnpRestartOptions
+            {
+                MaxEnableRetries = 1,
+                PostDisableDelayMs = 0,
+                EnableRetryDelayMs = 0,
+                IsElevatedCheck = () => false
+            });
+
+        AssertTrue(optionsResult.RequiresElevation, "Expected unelevated options check to set RequiresElevation.");
+        AssertFalse(optionsResult.AllSucceeded, "Expected unelevated options check not to report AllSucceeded.");
+        AssertEqual(0, fakeBackend.LocatedInstanceIds.Count, "Expected unelevated options check never to locate a PnP devnode.");
+        AssertEqual(0, fakeBackend.GetDisabledCount(), "Expected unelevated options check never to disable a device.");
+        AssertEqual(0, fakeBackend.GetEnabledCount(), "Expected unelevated options check never to enable a device.");
+
+        var elevatedCoordinator = new PnpRestartCoordinator(isElevatedCheck: () => true);
+        PnpRestartResult elevatedResult = await elevatedCoordinator.RestartTrackpadDriversAsync(
+            new[] { usbTarget },
+            TimeSpan.FromSeconds(5),
+            fakeBackend,
+            fastOptions);
+
+        AssertFalse(elevatedResult.RequiresElevation, "Expected elevated coordinator restart to clear RequiresElevation.");
+        AssertTrue(elevatedResult.AllSucceeded, "Expected elevated coordinator restart to succeed.");
+        AssertEqual(1, fakeBackend.GetDisabledCount(), "Expected elevated restart to disable the target once.");
+        AssertEqual(1, fakeBackend.GetEnabledCount(), "Expected elevated restart to re-enable the target once.");
+    }
+
+    private static void TestAppManifestRemainsAsInvoker()
+    {
+        string repoRoot = FindRepoRoot();
+        string manifestPath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3", "app.manifest");
+        AssertTrue(File.Exists(manifestPath), $"Missing WinUI3 manifest at {manifestPath}");
+
+        XDocument doc = XDocument.Load(manifestPath);
+        XElement? levelElement = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "requestedExecutionLevel");
+        AssertTrue(levelElement != null, "Expected requestedExecutionLevel element in app.manifest.");
+        AssertEqual("asInvoker", levelElement!.Attribute("level")?.Value, "WinUI3 app.manifest must remain asInvoker.");
     }
 
     private static string FindRepoRoot()

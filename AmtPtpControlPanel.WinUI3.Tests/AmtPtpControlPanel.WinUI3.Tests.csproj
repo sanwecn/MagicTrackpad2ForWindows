@@ -24,14 +24,17 @@
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ApplyOutcome.cs" Link="Sources/ApplyOutcome.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/ElevationHelper.cs" Link="Sources/ElevationHelper.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="Sources/SettingsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="Sources/SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="Sources/TouchpadReader.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceStatusLogic.cs" Link="Sources/DeviceStatusLogic.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceChangeWatcher.cs" Link="Sources/DeviceChangeWatcher.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/HapticPreviewController.cs" Link="Sources/HapticPreviewController.cs" />
-    <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="Sources/WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="Sources/LiveViewLifecycle.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="Sources/WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/PnpDeviceService.cs" Link="Sources/PnpDeviceService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TrackpadDeviceProbe.cs" Link="Sources/TrackpadDeviceProbe.cs" />
-    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="Sources/SettingsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="Sources/DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="Sources/UpdateService.cs" />
   </ItemGroup>

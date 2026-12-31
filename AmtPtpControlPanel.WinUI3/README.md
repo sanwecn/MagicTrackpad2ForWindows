@@ -20,8 +20,11 @@ controls).
 3. Build and run.
 
 The app is configured as an **unpackaged, self-contained Windows App SDK**
-application and keeps the `requireAdministrator` manifest, because it writes to
-`HKLM` and talks to the trackpad driver control devices.
+application and uses an `asInvoker` manifest so standard users can launch it
+without a UAC prompt for Live View, settings inspection, Windows Touchpad
+Settings, and `HKCU` preferences. Clicking **Apply** while unelevated requests
+on-demand UAC elevation (`runas`) via a short-lived internal CLI helper to
+write `HKLM` driver settings and reload both drivers.
 
 > If your machine already has the matching Windows App SDK runtime installed and
 > you prefer framework-dependent deployment, set
@@ -68,12 +71,15 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 | `App.xaml` / `App.xaml.cs` | WinUI 3 application entry point |
 | `MainWindow.xaml` / `MainWindow.xaml.cs` | Main settings window and UI logic |
 | `SettingsService.cs` | Reads/writes the UMDF + HID filter registry parameters |
-| `DeviceInterop.cs` | Named-pipe (USB) and `DeviceIoControl` (Bluetooth) calls |
+| `../AmtPtpControlPanel.Shared/DeviceIpcClient.cs` | Shared async named-pipe (USB) and `DeviceIoControl` (Bluetooth) IPC client |
+| `ElevationHelper.cs` | Detects admin status and runs on-demand elevated Apply via CLI payload |
 | `LocalizationManager.cs` | Loads embedded translations and persists the UI language in the registry |
-| `app.manifest` | Admin elevation and DPI settings |
+| `app.manifest` | `asInvoker` execution level and DPI settings |
 
 ## Notes
 
-- The original WinForms project is left untouched in `../AmtPtpControlPanel`.
+- The legacy WinForms project in `../AmtPtpControlPanel` also uses an
+  `asInvoker` manifest and on-demand UAC elevation on Apply (see `Program.cs`,
+  `app.manifest`, and `Main.cs`).
 - Translations are embedded; to change them, edit
   `AmtPtpControlPanel.Localization.xml` and rebuild.
