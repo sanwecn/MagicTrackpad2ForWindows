@@ -183,6 +183,15 @@ AmtPtpCreateDevice(
 
 		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
 		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->ModeTransitionLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (ModeTransition) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
 		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->WellspringModeLock);
 		if (!NT_SUCCESS(status)) {
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,

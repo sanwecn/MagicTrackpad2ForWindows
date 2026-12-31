@@ -843,6 +843,12 @@ AmtPtpSetFeatures(
 						"%!FUNC! Report REPORTID_REPORTMODE requested Mouse Input"
 					);
 
+					// Serialize parallel host REPORTID_REPORTMODE requests across snapshot,
+					// cancellation/flush, hardware read/write, and rollback without holding
+					// WellspringModeLock (which the emergency-reset worker acquires) across
+					// WdfWorkItemFlush.
+					WdfWaitLockAcquire(deviceContext->ModeTransitionLock, NULL);
+
 					// Gate new interrupt/timer submissions and any in-flight worker's
 					// re-enable write before draining so no new reset can be queued
 					// after WdfWorkItemFlush returns. Snapshot prior retry count so a
@@ -874,6 +880,7 @@ AmtPtpSetFeatures(
 							previousRetryCount
 						);
 						WdfWaitLockRelease(deviceContext->WellspringModeLock);
+						WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 						TraceEvents(
 							TRACE_LEVEL_ERROR,
 							TRACE_DRIVER,
@@ -897,6 +904,7 @@ AmtPtpSetFeatures(
 								previousRetryCount
 							);
 							WdfWaitLockRelease(deviceContext->WellspringModeLock);
+							WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 							TraceEvents(
 								TRACE_LEVEL_ERROR,
 								TRACE_DRIVER,
@@ -910,6 +918,7 @@ AmtPtpSetFeatures(
 
 					AmtPtpResetThreeFingerDrag(deviceContext);
 					WdfWaitLockRelease(deviceContext->WellspringModeLock);
+					WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 
 					break;
 
@@ -923,6 +932,7 @@ AmtPtpSetFeatures(
 						"%!FUNC! Report REPORTID_REPORTMODE requested Windows PTP Input"
 					);
 
+					WdfWaitLockAcquire(deviceContext->ModeTransitionLock, NULL);
 					WdfWaitLockAcquire(deviceContext->WellspringModeLock, NULL);
 
 					status = AmtPtpGetWellspringMode(
@@ -932,6 +942,7 @@ AmtPtpSetFeatures(
 
 					if (!NT_SUCCESS(status)) {
 						WdfWaitLockRelease(deviceContext->WellspringModeLock);
+						WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 						TraceEvents(
 							TRACE_LEVEL_ERROR,
 							TRACE_DRIVER,
@@ -950,6 +961,7 @@ AmtPtpSetFeatures(
 
 						if (!NT_SUCCESS(status)) {
 							WdfWaitLockRelease(deviceContext->WellspringModeLock);
+							WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 							TraceEvents(
 								TRACE_LEVEL_ERROR,
 								TRACE_DRIVER,
@@ -964,6 +976,7 @@ AmtPtpSetFeatures(
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
 					AmtPtpCancelEmergResetRecovery(deviceContext, FALSE);
 					WdfWaitLockRelease(deviceContext->WellspringModeLock);
+					WdfWaitLockRelease(deviceContext->ModeTransitionLock);
 
 					break;
 

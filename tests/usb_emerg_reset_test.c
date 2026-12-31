@@ -387,6 +387,10 @@ static NTSTATUS AmtPtpDeviceQueueInitialize(WDFDEVICE dev) { UNREFERENCED_PARAME
 
 typedef struct _MOCK_WAITLOCK {
 	pthread_mutex_t Mutex;
+	pthread_mutex_t StateLock;
+	pthread_cond_t  StateCond;
+	int             Held;
+	int             Waiting;
 } MOCK_WAITLOCK;
 
 typedef struct _MOCK_TIMER {
@@ -444,7 +448,11 @@ typedef struct _MOCK_STATE {
 	int             hapticWriteCalls;
 	int             ioTargetStarted;
 
-	/* Deterministic pause hook on Wellspring mode writes */
+	/* Deterministic pause hook on Wellspring mode reads and writes */
+	int             pauseInRead;
+	int             pausedInRead;
+	int             releaseInRead;
+
 	int             pauseAfterWriteFalse;
 	int             pausedAfterWriteFalse;
 	int             releaseAfterWriteFalse;
@@ -520,7 +528,10 @@ static NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES a, WDFWAITLOCK *l)
 	UNREFERENCED_PARAMETER(a);
 	assert(g_mock.waitLockCount < (int)ARRAYSIZE(g_mock.waitLocks));
 	MOCK_WAITLOCK *wl = &g_mock.waitLocks[g_mock.waitLockCount++];
+	memset(wl, 0, sizeof(*wl));
 	pthread_mutex_init(&wl->Mutex, NULL);
+	pthread_mutex_init(&wl->StateLock, NULL);
+	pthread_cond_init(&wl->StateCond, NULL);
 	*l = wl;
 	return STATUS_SUCCESS;
 }
@@ -528,12 +539,28 @@ static NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK l, LONGLONG *timeout)
 {
 	UNREFERENCED_PARAMETER(timeout);
 	assert(l != NULL);
+	pthread_mutex_lock(&l->StateLock);
+	l->Waiting++;
+	pthread_cond_broadcast(&l->StateCond);
+	pthread_mutex_unlock(&l->StateLock);
+
 	pthread_mutex_lock(&l->Mutex);
+
+	pthread_mutex_lock(&l->StateLock);
+	l->Waiting--;
+	l->Held = 1;
+	pthread_cond_broadcast(&l->StateCond);
+	pthread_mutex_unlock(&l->StateLock);
 	return STATUS_SUCCESS;
 }
 static void WdfWaitLockRelease(WDFWAITLOCK l)
 {
 	assert(l != NULL);
+	pthread_mutex_lock(&l->StateLock);
+	l->Held = 0;
+	pthread_cond_broadcast(&l->StateCond);
+	pthread_mutex_unlock(&l->StateLock);
+
 	pthread_mutex_unlock(&l->Mutex);
 }
 
@@ -852,6 +879,15 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	unsigned char *buf = (unsigned char *)MemoryDescriptor->Buffer;
 
 	if (SetupPacket->Packet.bm.Request.Direction == BmRequestDeviceToHost) {
+		if (g_mock.pauseInRead) {
+			g_mock.pauseInRead = 0;
+			g_mock.pausedInRead = 1;
+			pthread_cond_broadcast(&g_mock.hwCond);
+			while (!g_mock.releaseInRead) {
+				pthread_cond_wait(&g_mock.hwCond, &g_mock.hwLock);
+			}
+			g_mock.pausedInRead = 0;
+		}
 		g_mock.modeReadCalls++;
 		if (!NT_SUCCESS(g_mock.nextReadStatus)) {
 			NTSTATUS st = g_mock.nextReadStatus;
@@ -958,6 +994,7 @@ static void FixtureInit(void)
 	CHECK(NT_SUCCESS(AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL)));
 	CHECK(NT_SUCCESS(AmtPtpEvtDeviceD0Entry(dev, WdfPowerDeviceD3)));
 	CHECK(g_mock.ctx.DeviceInfo != NULL);
+	CHECK(g_mock.ctx.ModeTransitionLock != NULL);
 	CHECK(g_mock.ctx.WellspringModeLock != NULL);
 	CHECK(g_mock.ctx.EmergResetRetryTimer != NULL);
 	CHECK(g_mock.ctx.EmergResetWorkItem != NULL);
@@ -976,6 +1013,8 @@ static void FixtureDestroy(void)
 		pthread_mutex_destroy(&g_mock.timers[i].Lock);
 	}
 	for (int i = 0; i < g_mock.waitLockCount; i++) {
+		pthread_cond_destroy(&g_mock.waitLocks[i].StateCond);
+		pthread_mutex_destroy(&g_mock.waitLocks[i].StateLock);
 		pthread_mutex_destroy(&g_mock.waitLocks[i].Mutex);
 	}
 	pthread_rwlock_destroy(&g_mock.ctx.SettingsLock.Lock);
@@ -1553,6 +1592,112 @@ static void TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery(void)
 	printf("PASS: TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery\n");
 }
 
+typedef struct _SET_MODE_THREAD_ARGS {
+	UCHAR    Mode;
+	NTSTATUS Status;
+} SET_MODE_THREAD_ARGS;
+
+static void *SetModeThreadProc(void *Arg)
+{
+	SET_MODE_THREAD_ARGS *args = (SET_MODE_THREAD_ARGS *)Arg;
+	args->Status = SendSetReportMode(args->Mode);
+	return NULL;
+}
+
+/* TEST 10 (PR #70 follow-up): Concurrent parallel REPORTID_REPORTMODE Mouse
+ * requests in Windows mode with retry #1 armed are serialized across snapshot,
+ * cancellation/flush, hardware query/write, and rollback under ModeTransitionLock.
+ * When both fail with STATUS_IO_TIMEOUT, request B must NOT snapshot request A's
+ * provisional PTP_COLLECTION_MOUSE value; the final state stays WindowsRequested=1,
+ * MouseRequested=0, pending=1, retryCount=1, timer=1, and recovers once USB responds. */
+static void TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery(void)
+{
+	pthread_t threadA;
+	pthread_t threadB;
+	SET_MODE_THREAD_ARGS argsA = { PTP_COLLECTION_MOUSE, STATUS_SUCCESS };
+	SET_MODE_THREAD_ARGS argsB = { PTP_COLLECTION_MOUSE, STATUS_SUCCESS };
+
+	FixtureInit();
+	CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+	CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Fail an emergency reset so Wellspring is OFF and retry #1 is armed */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	SendMalformedInterrupt();
+	WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+	CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Pause Mouse request A inside AmtPtpGetWellspringMode (holding ModeTransitionLock
+	 * and WellspringModeLock) and fail both mode queries with STATUS_IO_TIMEOUT. */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+	g_mock.pauseInRead = 1;
+	g_mock.pausedInRead = 0;
+	g_mock.releaseInRead = 0;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	CHECK(pthread_create(&threadA, NULL, SetModeThreadProc, &argsA) == 0);
+
+	/* Wait until request A has acquired both locks and entered AmtPtpGetWellspringMode */
+	pthread_mutex_lock(&g_mock.hwLock);
+	while (!g_mock.pausedInRead) {
+		pthread_cond_wait(&g_mock.hwCond, &g_mock.hwLock);
+	}
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	/* Launch concurrent Mouse request B and wait until it blocks on ModeTransitionLock
+	 * before snapshotting previousCollection or cancelling recovery. */
+	CHECK(pthread_create(&threadB, NULL, SetModeThreadProc, &argsB) == 0);
+
+	MOCK_WAITLOCK *modeLock = g_mock.ctx.ModeTransitionLock;
+	pthread_mutex_lock(&modeLock->StateLock);
+	while (modeLock->Waiting == 0) {
+		pthread_cond_wait(&modeLock->StateCond, &modeLock->StateLock);
+	}
+	pthread_mutex_unlock(&modeLock->StateLock);
+
+	/* Release request A so both A and B fail with STATUS_IO_TIMEOUT */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.releaseInRead = 1;
+	pthread_cond_broadcast(&g_mock.hwCond);
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	pthread_join(threadA, NULL);
+	pthread_join(threadB, NULL);
+
+	CHECK(argsA.Status == STATUS_IO_TIMEOUT);
+	CHECK(argsB.Status == STATUS_IO_TIMEOUT);
+	CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 1);
+
+	/* Once USB responds, the preserved retry timer recovers Wellspring mode */
+	pthread_mutex_lock(&g_mock.hwLock);
+	g_mock.nextReadStatus = STATUS_SUCCESS;
+	g_mock.nextWriteTrueStatus = STATUS_SUCCESS;
+	pthread_mutex_unlock(&g_mock.hwLock);
+
+	FireRetryTimerIfArmed();
+	CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+	CHECK(g_mock.hwWellspringOn == TRUE);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+	CHECK(IsRetryTimerArmed() == 0);
+
+	FixtureDestroy();
+	printf("PASS: TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery\n");
+}
+
 int main(void)
 {
 	TestMouseModeSwitchCancelsPendingEmergReset();
@@ -1564,6 +1709,7 @@ int main(void)
 	TestFailedWindowsSwitchHandlesBothOriginModes();
 	TestNormalEmergResetInWindowsModeUnchanged();
 	TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery();
+	TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery();
 
 	printf("PASSED: %d checks across real-driver USB emergency-reset and mode-switch concurrency tests.\n", g_Checks);
 	return 0;

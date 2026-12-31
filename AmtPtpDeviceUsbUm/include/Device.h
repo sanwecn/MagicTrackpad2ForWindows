@@ -53,8 +53,13 @@ typedef struct _DEVICE_CONTEXT
 	BOOLEAN                     SettingsInitialized;
 	// Serializes USB haptic reads/writes (0x0322 + 0x0323). Lock order: HapticFeedbackLock -> SettingsLock.
 	WDFWAITLOCK                 HapticFeedbackLock;
+	// Serializes host REPORTID_REPORTMODE transitions (snapshot, recovery cancel/flush,
+	// hardware read/write, and rollback). Never acquired by the emergency-reset worker,
+	// retry timer, or interrupt callback so WdfWorkItemFlush can run safely while held.
+	// Lock order: ModeTransitionLock -> WellspringModeLock -> HapticFeedbackLock -> SettingsLock,
+	// and ModeTransitionLock -> WellspringModeLock -> ThreeFingerDragLock.
+	WDFWAITLOCK                 ModeTransitionLock;
 	// Serializes Wellspring mode switches with emergency-reset recovery.
-	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock, and WellspringModeLock -> ThreeFingerDragLock.
 	WDFWAITLOCK                 WellspringModeLock;
 	volatile LONG               RequestedCollection;
 
