@@ -10,9 +10,11 @@
     the WinUI 3 Control Panel for win-x64 and win-arm64, and stages all artifacts in
     the output directory (default: <repo-root>\result).
 
-    Optional switches:
-      -Sign                 Sign Control Panel executables, driver binaries, and CAT files.
-      -CreateCabs           Generate drivers_x64.cab and drivers_arm64.cab for CI upload.
+    Optional switches and parameters:
+      -Component            Component scope to build: All (default), Drivers, or ControlPanel.
+      -Platform             Target architecture scope: All (default), x64, or ARM64.
+      -Sign                 Sign Control Panel executables, driver binaries, and CAT files using SHA-256 digests and RFC 3161 SHA-256 timestamps.
+      -CreateCabs           Generate driver CAB archive(s) (drivers_x64.cab and/or drivers_arm64.cab) for CI upload.
       -DisableApiValidator  Optional override passing /p:ApiValidator_Enable=false to MSBuild (not used in CI; keep enabled for standard builds).
       -SkipRestore          Skip NuGet package restore before building drivers.
       -Win10                Repackage a Windows 10 AMD64 release from explicit source folders.
@@ -26,6 +28,14 @@
     Runs the CI-parity unsigned build (with WDK ApiValidator enabled) and generates CAB archives in .\result.
 
 .EXAMPLE
+    .\build\build.ps1 -Component Drivers -Platform x64 -CreateCabs
+    Builds only the x64 drivers and generates result\drivers_x64.cab (as used by the parallel CI matrix).
+
+.EXAMPLE
+    .\build\build.ps1 -Component ControlPanel -Platform ARM64
+    Publishes and stages only result\AmtPtpControlPanel.WinUI3-arm64.exe (as used by the parallel CI matrix).
+
+.EXAMPLE
     .\build\build.ps1 -Sign -ControlPanelCertThumbprint <THUMBPRINT> -DriverCertThumbprint <THUMBPRINT>
     Builds and signs a full Windows 11 release into .\result.
 
@@ -35,6 +45,14 @@
 #>
 [CmdletBinding(DefaultParameterSetName = 'Build')]
 param(
+    [Parameter(ParameterSetName = 'Build')]
+    [ValidateSet('All', 'Drivers', 'ControlPanel')]
+    [string]$Component = 'All',
+
+    [Parameter(ParameterSetName = 'Build')]
+    [ValidateSet('All', 'x64', 'ARM64')]
+    [string]$Platform = 'All',
+
     [Parameter(ParameterSetName = 'Build')]
     [switch]$Sign,
 
@@ -241,7 +259,8 @@ function Invoke-SignFile {
         '/v',
         '/fd', 'sha256',
         '/sha1', $Thumbprint,
-        '/t', $TimestampServer,
+        '/tr', $TimestampServer,
+        '/td', 'sha256',
         $FilePath
     ) -Description "signtool sign $FilePath"
 }
@@ -541,6 +560,15 @@ try {
         exit 0
     }
 
+    $buildDrivers = ($Component -eq 'All' -or $Component -eq 'Drivers')
+    $buildControlPanel = ($Component -eq 'All' -or $Component -eq 'ControlPanel')
+    $buildX64 = ($Platform -eq 'All' -or $Platform -eq 'x64')
+    $buildArm64 = ($Platform -eq 'All' -or $Platform -eq 'ARM64')
+
+    if ($CreateCabs -and -not $buildDrivers) {
+        throw '-CreateCabs cannot be used when -Component is ControlPanel.'
+    }
+
     # Resolve signing inputs up front so missing tools/thumbprints fail fast before a long build.
     $resolvedInf2Cat = $null
     $resolvedSignTool = $null
@@ -549,19 +577,23 @@ try {
 
     if ($Sign) {
         Write-Step 'Resolving signing tools and certificate thumbprints'
-        $resolvedInf2Cat = Resolve-Inf2CatPath -ProvidedPath $Inf2CatPath
         $resolvedSignTool = Resolve-ToolPath -ToolName 'signtool.exe' -FallbackPatterns @(
             'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe',
             'C:\Program Files (x86)\Windows Kits\10\bin\*\x86\signtool.exe'
         )
-        $resolvedCpThumbprint = Resolve-Thumbprint `
-            -ProvidedThumbprint $ControlPanelCertThumbprint `
-            -PromptMessage 'Please enter the SHA1 Thumbprint for signing the Control Panel executables' `
-            -ParameterName 'ControlPanelCertThumbprint'
-        $resolvedDriverThumbprint = Resolve-Thumbprint `
-            -ProvidedThumbprint $DriverCertThumbprint `
-            -PromptMessage 'Please enter the SHA1 Thumbprint for signing the drivers' `
-            -ParameterName 'DriverCertThumbprint'
+        if ($buildControlPanel) {
+            $resolvedCpThumbprint = Resolve-Thumbprint `
+                -ProvidedThumbprint $ControlPanelCertThumbprint `
+                -PromptMessage 'Please enter the SHA1 Thumbprint for signing the Control Panel executables' `
+                -ParameterName 'ControlPanelCertThumbprint'
+        }
+        if ($buildDrivers) {
+            $resolvedInf2Cat = Resolve-Inf2CatPath -ProvidedPath $Inf2CatPath
+            $resolvedDriverThumbprint = Resolve-Thumbprint `
+                -ProvidedThumbprint $DriverCertThumbprint `
+                -PromptMessage 'Please enter the SHA1 Thumbprint for signing the drivers' `
+                -ParameterName 'DriverCertThumbprint'
+        }
     }
 
     $usbUmProject = Join-Path (Join-Path $repoRoot 'AmtPtpDeviceUsbUm') 'MagicTrackpad2PtpDevice.vcxproj'
@@ -569,49 +601,63 @@ try {
     $controlPanelProject = Join-Path (Join-Path $repoRoot 'AmtPtpControlPanel.WinUI3') 'AmtPtpControlPanel.WinUI3.csproj'
     $packagesDir = Join-Path $repoRoot 'packages'
 
-    if (-not $SkipRestore) {
-        Write-Step 'Restoring NuGet packages for driver projects'
-        $nugetCmd = Get-Command -Name 'nuget.exe' -ErrorAction SilentlyContinue
-        if ($null -eq $nugetCmd) {
-            $nugetCmd = Get-Command -Name 'nuget' -ErrorAction SilentlyContinue
+    if ($buildDrivers) {
+        if (-not $SkipRestore) {
+            Write-Step 'Restoring NuGet packages for driver projects'
+            $nugetCmd = Get-Command -Name 'nuget.exe' -ErrorAction SilentlyContinue
+            if ($null -eq $nugetCmd) {
+                $nugetCmd = Get-Command -Name 'nuget' -ErrorAction SilentlyContinue
+            }
+
+            if ($null -ne $nugetCmd) {
+                Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $usbUmProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpDeviceUsbUm'
+                Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $hidFilterProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpHidFilter'
+            } elseif (Test-Path -LiteralPath $packagesDir -PathType Container) {
+                Write-Warning "nuget.exe was not found on PATH; continuing with existing packages directory at $packagesDir."
+            } else {
+                throw "nuget.exe was not found on PATH and '$packagesDir' does not exist. Install nuget.exe or restore packages before building."
+            }
         }
 
-        if ($null -ne $nugetCmd) {
-            Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $usbUmProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpDeviceUsbUm'
-            Invoke-NativeTool -FilePath $nugetCmd.Source -Arguments @('restore', $hidFilterProject, '-PackagesDirectory', $packagesDir) -Description 'nuget restore AmtPtpHidFilter'
-        } elseif (Test-Path -LiteralPath $packagesDir -PathType Container) {
-            Write-Warning "nuget.exe was not found on PATH; continuing with existing packages directory at $packagesDir."
-        } else {
-            throw "nuget.exe was not found on PATH and '$packagesDir' does not exist. Install nuget.exe or restore packages before building."
+        $msbuildPath = Resolve-ToolPath -ToolName 'msbuild.exe'
+
+        $driverBuilds = New-Object System.Collections.Generic.List[hashtable]
+        if ($buildX64) {
+            $driverBuilds.Add(@{ Project = $usbUmProject;     Platform = 'x64';   Label = 'AmtPtpDeviceUsbUm (x64)' })
+            $driverBuilds.Add(@{ Project = $hidFilterProject; Platform = 'x64';   Label = 'AmtPtpHidFilter (x64)' })
+        }
+        if ($buildArm64) {
+            $driverBuilds.Add(@{ Project = $usbUmProject;     Platform = 'ARM64'; Label = 'AmtPtpDeviceUsbUm (ARM64)' })
+            $driverBuilds.Add(@{ Project = $hidFilterProject; Platform = 'ARM64'; Label = 'AmtPtpHidFilter (ARM64)' })
+        }
+
+        $driverPlatformLabel = if ($Platform -eq 'All') { 'x64 and ARM64' } else { $Platform }
+        Write-Step "Building drivers (Release | $driverPlatformLabel)"
+        foreach ($driverBuild in $driverBuilds) {
+            $msbuildArgs = @(
+                $driverBuild.Project,
+                '/p:Configuration=Release',
+                "/p:Platform=$($driverBuild.Platform)"
+            )
+            if ($DisableApiValidator) {
+                $msbuildArgs += '/p:ApiValidator_Enable=false'
+            }
+            Invoke-NativeTool -FilePath $msbuildPath -Arguments $msbuildArgs -Description "msbuild $($driverBuild.Label)"
         }
     }
 
-    $msbuildPath = Resolve-ToolPath -ToolName 'msbuild.exe'
-    $dotnetPath = Resolve-ToolPath -ToolName 'dotnet.exe'
+    if ($buildControlPanel) {
+        $dotnetPath = Resolve-ToolPath -ToolName 'dotnet.exe'
 
-    Write-Step 'Building drivers (Release | x64 and ARM64)'
-    $driverBuilds = @(
-        @{ Project = $usbUmProject;     Platform = 'x64';   Label = 'AmtPtpDeviceUsbUm (x64)' }
-        @{ Project = $hidFilterProject; Platform = 'x64';   Label = 'AmtPtpHidFilter (x64)' }
-        @{ Project = $usbUmProject;     Platform = 'ARM64'; Label = 'AmtPtpDeviceUsbUm (ARM64)' }
-        @{ Project = $hidFilterProject; Platform = 'ARM64'; Label = 'AmtPtpHidFilter (ARM64)' }
-    )
-
-    foreach ($driverBuild in $driverBuilds) {
-        $msbuildArgs = @(
-            $driverBuild.Project,
-            '/p:Configuration=Release',
-            "/p:Platform=$($driverBuild.Platform)"
-        )
-        if ($DisableApiValidator) {
-            $msbuildArgs += '/p:ApiValidator_Enable=false'
+        $cpPlatformLabel = if ($Platform -eq 'All') { 'win-x64 and win-arm64' } elseif ($buildX64) { 'win-x64' } else { 'win-arm64' }
+        Write-Step "Publishing WinUI 3 Control Panel ($cpPlatformLabel)"
+        if ($buildX64) {
+            Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-x64') -Description 'dotnet publish win-x64'
         }
-        Invoke-NativeTool -FilePath $msbuildPath -Arguments $msbuildArgs -Description "msbuild $($driverBuild.Label)"
+        if ($buildArm64) {
+            Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-arm64') -Description 'dotnet publish win-arm64'
+        }
     }
-
-    Write-Step 'Publishing WinUI 3 Control Panel (win-x64 and win-arm64)'
-    Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-x64') -Description 'dotnet publish win-x64'
-    Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-arm64') -Description 'dotnet publish win-arm64'
 
     $stagingDir = New-OwnedStagingDirectory
     try {
@@ -621,18 +667,6 @@ try {
         $outArm64Dir = Join-Path $stagingDir 'ARM64'
         $outPdbAmd64Dir = Join-Path (Join-Path $stagingDir 'pdb') 'AMD64'
         $outPdbArm64Dir = Join-Path (Join-Path $stagingDir 'pdb') 'ARM64'
-
-        Initialize-Directory -Path $outAmd64Dir
-        Initialize-Directory -Path $outArm64Dir
-        Initialize-Directory -Path $outPdbAmd64Dir
-        Initialize-Directory -Path $outPdbArm64Dir
-
-        $usbUmX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'x64', 'Release'))
-        $usbUmArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'ARM64', 'Release'))
-        $hidFilterX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'x64', 'Release'))
-        $hidFilterArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'ARM64', 'Release'))
-        $cpX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-x64', 'AmtPtpControlPanel.WinUI3.exe'))
-        $cpArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-arm64', 'AmtPtpControlPanel.WinUI3.exe'))
 
         $stagedAmd64Inf = Join-Path $outAmd64Dir 'AmtPtpDevice.inf'
         $stagedArm64Inf = Join-Path $outArm64Dir 'AmtPtpDevice.inf'
@@ -647,73 +681,117 @@ try {
         $stagedCpAmd64 = Join-Path $stagingDir 'AmtPtpControlPanel.WinUI3-amd64.exe'
         $stagedCpArm64 = Join-Path $stagingDir 'AmtPtpControlPanel.WinUI3-arm64.exe'
 
-        Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_AMD64.inf') -Destination $stagedAmd64Inf
-        Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_ARM64.inf') -Destination $stagedArm64Inf
-        Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedAmd64Dll
-        Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedArm64Dll
-        Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.sys') -Destination $stagedAmd64Sys
-        Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.sys') -Destination $stagedArm64Sys
-        Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedAmd64DllPdb
-        Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedArm64DllPdb
-        Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.pdb') -Destination $stagedAmd64SysPdb
-        Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.pdb') -Destination $stagedArm64SysPdb
-        Copy-RequiredFile -Source $cpX64Out -Destination $stagedCpAmd64
-        Copy-RequiredFile -Source $cpArm64Out -Destination $stagedCpArm64
+        if ($buildDrivers -and $buildX64) {
+            Initialize-Directory -Path $outAmd64Dir
+            Initialize-Directory -Path $outPdbAmd64Dir
+            $usbUmX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'x64', 'Release'))
+            $hidFilterX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'x64', 'Release'))
+            Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_AMD64.inf') -Destination $stagedAmd64Inf
+            Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedAmd64Dll
+            Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.sys') -Destination $stagedAmd64Sys
+            Copy-RequiredFile -Source (Join-Path $usbUmX64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedAmd64DllPdb
+            Copy-RequiredFile -Source (Join-Path $hidFilterX64Out 'AmtPtpHidFilter.pdb') -Destination $stagedAmd64SysPdb
+        }
+
+        if ($buildDrivers -and $buildArm64) {
+            Initialize-Directory -Path $outArm64Dir
+            Initialize-Directory -Path $outPdbArm64Dir
+            $usbUmArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpDeviceUsbUm', 'build', 'AmtPtpDeviceUsbUm', 'ARM64', 'Release'))
+            $hidFilterArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpHidFilter', 'build', 'AmtPtpHidFilter', 'ARM64', 'Release'))
+            Copy-RequiredFile -Source (Join-Path $buildDir 'AmtPtpDevice_ARM64.inf') -Destination $stagedArm64Inf
+            Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.dll') -Destination $stagedArm64Dll
+            Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.sys') -Destination $stagedArm64Sys
+            Copy-RequiredFile -Source (Join-Path $usbUmArm64Out 'AmtPtpDeviceUsbUm.pdb') -Destination $stagedArm64DllPdb
+            Copy-RequiredFile -Source (Join-Path $hidFilterArm64Out 'AmtPtpHidFilter.pdb') -Destination $stagedArm64SysPdb
+        }
+
+        if ($buildControlPanel -and $buildX64) {
+            $cpX64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-x64', 'AmtPtpControlPanel.WinUI3.exe'))
+            Copy-RequiredFile -Source $cpX64Out -Destination $stagedCpAmd64
+        }
+
+        if ($buildControlPanel -and $buildArm64) {
+            $cpArm64Out = [System.IO.Path]::Combine([string[]]@($repoRoot, 'AmtPtpControlPanel.WinUI3', 'bin', 'publish', 'win-arm64', 'AmtPtpControlPanel.WinUI3.exe'))
+            Copy-RequiredFile -Source $cpArm64Out -Destination $stagedCpArm64
+        }
 
         if ($Sign) {
-            Write-Step 'Signing WinUI 3 Control Panel executables'
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpAmd64
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpArm64
-
-            Write-Step 'Signing driver binaries'
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Dll
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Dll
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Sys
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Sys
-
-            Write-Step 'Generating driver catalogs'
-            Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
-            Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outArm64Dir", '/os:10_RS3_ARM64') -Description 'inf2cat ARM64'
-
-            $amd64CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
-            $arm64CatPath = Join-Path $outArm64Dir 'AmtPtpDevice.cat'
-            if (-not (Test-Path -LiteralPath $amd64CatPath -PathType Leaf)) {
-                throw "Expected catalog file was not created by inf2cat: $amd64CatPath"
-            }
-            if (-not (Test-Path -LiteralPath $arm64CatPath -PathType Leaf)) {
-                throw "Expected catalog file was not created by inf2cat: $arm64CatPath"
+            if ($buildControlPanel) {
+                Write-Step 'Signing WinUI 3 Control Panel executables'
+                if ($buildX64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpAmd64
+                }
+                if ($buildArm64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedCpThumbprint -TimestampServer $TimestampUrl -FilePath $stagedCpArm64
+                }
             }
 
-            Write-Step 'Signing driver catalogs'
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $amd64CatPath
-            Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $arm64CatPath
+            if ($buildDrivers) {
+                Write-Step 'Signing driver binaries'
+                if ($buildX64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Dll
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedAmd64Sys
+                }
+                if ($buildArm64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Dll
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $stagedArm64Sys
+                }
+
+                Write-Step 'Generating driver catalogs'
+                $amd64CatPath = Join-Path $outAmd64Dir 'AmtPtpDevice.cat'
+                $arm64CatPath = Join-Path $outArm64Dir 'AmtPtpDevice.cat'
+                if ($buildX64) {
+                    Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outAmd64Dir", '/os:10_X64') -Description 'inf2cat AMD64'
+                    if (-not (Test-Path -LiteralPath $amd64CatPath -PathType Leaf)) {
+                        throw "Expected catalog file was not created by inf2cat: $amd64CatPath"
+                    }
+                }
+                if ($buildArm64) {
+                    Invoke-NativeTool -FilePath $resolvedInf2Cat -Arguments @("/driver:$outArm64Dir", '/os:10_RS3_ARM64') -Description 'inf2cat ARM64'
+                    if (-not (Test-Path -LiteralPath $arm64CatPath -PathType Leaf)) {
+                        throw "Expected catalog file was not created by inf2cat: $arm64CatPath"
+                    }
+                }
+
+                Write-Step 'Signing driver catalogs'
+                if ($buildX64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $amd64CatPath
+                }
+                if ($buildArm64) {
+                    Invoke-SignFile -SignToolPath $resolvedSignTool -Thumbprint $resolvedDriverThumbprint -TimestampServer $TimestampUrl -FilePath $arm64CatPath
+                }
+            }
         }
 
         if ($CreateCabs) {
             Write-Step 'Creating driver CAB archives'
             $makeCabPath = Resolve-ToolPath -ToolName 'makecab.exe'
 
-            Invoke-CreateDriverCab `
-                -MakeCabPath $makeCabPath `
-                -CabFileName 'drivers_x64.cab' `
-                -DestinationSubDir 'AMD64' `
-                -InfPath $stagedAmd64Inf `
-                -DllPath $stagedAmd64Dll `
-                -SysPath $stagedAmd64Sys `
-                -DllPdbPath $stagedAmd64DllPdb `
-                -SysPdbPath $stagedAmd64SysPdb `
-                -OutputDirectory $stagingDir
+            if ($buildX64) {
+                Invoke-CreateDriverCab `
+                    -MakeCabPath $makeCabPath `
+                    -CabFileName 'drivers_x64.cab' `
+                    -DestinationSubDir 'AMD64' `
+                    -InfPath $stagedAmd64Inf `
+                    -DllPath $stagedAmd64Dll `
+                    -SysPath $stagedAmd64Sys `
+                    -DllPdbPath $stagedAmd64DllPdb `
+                    -SysPdbPath $stagedAmd64SysPdb `
+                    -OutputDirectory $stagingDir
+            }
 
-            Invoke-CreateDriverCab `
-                -MakeCabPath $makeCabPath `
-                -CabFileName 'drivers_arm64.cab' `
-                -DestinationSubDir 'ARM64' `
-                -InfPath $stagedArm64Inf `
-                -DllPath $stagedArm64Dll `
-                -SysPath $stagedArm64Sys `
-                -DllPdbPath $stagedArm64DllPdb `
-                -SysPdbPath $stagedArm64SysPdb `
-                -OutputDirectory $stagingDir
+            if ($buildArm64) {
+                Invoke-CreateDriverCab `
+                    -MakeCabPath $makeCabPath `
+                    -CabFileName 'drivers_arm64.cab' `
+                    -DestinationSubDir 'ARM64' `
+                    -InfPath $stagedArm64Inf `
+                    -DllPath $stagedArm64Dll `
+                    -SysPath $stagedArm64Sys `
+                    -DllPdbPath $stagedArm64DllPdb `
+                    -SysPdbPath $stagedArm64SysPdb `
+                    -OutputDirectory $stagingDir
+            }
         }
 
         Write-Step "Publishing build outputs to $resolvedOutputDir"

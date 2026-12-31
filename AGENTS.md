@@ -31,7 +31,7 @@ All commands below are run from the repository root and stage artifacts into `re
 
 ### 1. Local Unsigned Build
 
-Restores NuGet packages, builds `Release` drivers for `x64` and `ARM64`, publishes `AmtPtpControlPanel.WinUI3` for `win-x64` and `win-arm64`, and stages binaries, INFs, and PDBs in `result/`:
+Restores NuGet packages (pinned in `AmtPtpDeviceUsbUm/packages.config` and `AmtPtpHidFilter/packages.config` into `packages/`), builds `Release` drivers for `x64` and `ARM64`, publishes `AmtPtpControlPanel.WinUI3` for `win-x64` and `win-arm64`, and stages binaries, INFs, and PDBs in `result/`:
 
 ```powershell
 .\build\build.ps1
@@ -47,11 +47,18 @@ Matches `.github/workflows/build.yml`: builds all four driver targets (`AmtPtpDe
 .\build\build.ps1 -CreateCabs
 ```
 
+To build a single component or architecture (as used by the parallel CI matrix jobs), pass `-Component <All|Drivers|ControlPanel>` and `-Platform <All|x64|ARM64>`:
+
+```powershell
+.\build\build.ps1 -Component Drivers -Platform x64 -CreateCabs
+.\build\build.ps1 -Component ControlPanel -Platform ARM64
+```
+
 `ApiValidator_Enable` **must remain enabled** (its default state in both `.vcxproj` files) during both local and CI driver builds. Do not disable `ApiValidator_Enable` via MSBuild properties, `-DisableApiValidator`, or `.vcxproj` edits; if ApiValidator reports a Universal DDI violation, replace the non-Universal API call or library dependency with a Universal-compliant equivalent so local and CI builds remain consistent.
 
 ### 3. Local Signed Windows 11 Release
 
-Builds all binaries, signs `result/AmtPtpControlPanel.WinUI3-amd64.exe` and `result/AmtPtpControlPanel.WinUI3-arm64.exe`, signs all four driver binaries, generates AMD64 and ARM64 `.cat` files via `inf2cat.exe`, and signs both catalogs:
+Builds all binaries, signs `result/AmtPtpControlPanel.WinUI3-amd64.exe` and `result/AmtPtpControlPanel.WinUI3-arm64.exe` using SHA-256 digests and RFC 3161 SHA-256 timestamps (`/tr http://timestamp.digicert.com /td sha256`), signs all four driver binaries, generates AMD64 and ARM64 `.cat` files via `inf2cat.exe`, and signs both catalogs:
 
 ```powershell
 .\build\build.ps1 -Sign `
@@ -91,6 +98,10 @@ The compatibility wrapper forwards all arguments to `-Win10`:
 build\make_win10.bat -Win10SourceDir "C:\path\to\win10-inputs" -SignedSourceDir "C:\path\to\signed-release"
 ```
 
+Published executables are written to:
+- `AmtPtpControlPanel.WinUI3/bin/publish/win-x64/AmtPtpControlPanel.WinUI3.exe`
+- `AmtPtpControlPanel.WinUI3/bin/publish/win-arm64/AmtPtpControlPanel.WinUI3.exe`
+
 ## Lint and Formatting Checks
 
 This repository enforces lightweight formatting and lint checks locally via `pre-commit` and in CI via `.github/workflows/lint.yml`.
@@ -125,8 +136,8 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 
 - **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
 - **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
-- **Compilation**: Configures 64-bit MSBuild (`msbuild-architecture: x64`) and runs `.\build\build.ps1` on every trigger to restore NuGet packages, build x64/ARM64 drivers with WDK `ApiValidator` enabled across all four driver targets, and publish `win-x64`/`win-arm64` WinUI 3 executables.
-- **Packaging & Artifact Uploads**: Source tarball creation/upload (`source-code-<sha>`), driver CAB packaging (`-CreateCabs`), and build artifact upload (`result`) run only on `push` to `master` and `workflow_dispatch`.
+- **Parallel Compilation & Caching**: Runs `build-drivers` (`x64`, `ARM64` via `.\build\build.ps1 -Component Drivers -Platform <platform>` with 64-bit MSBuild `msbuild-architecture: x64` and WDK `ApiValidator` enabled) and `build-control-panel` (`win-x64`, `win-arm64` via `.\build\build.ps1 -Component ControlPanel -Platform <platform>`) in parallel on `windows-2022` with `fail-fast: false` on every trigger, compiling all four targets on PRs as well as `master`/manual builds. Caches native NuGet packages (`packages/`, passing `-SkipRestore` on cache hit) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full 40-character commit SHAs.
+- **Packaging, Aggregation & Artifact Uploads**: Source tarball creation/upload (`source-tarball` -> `source-code-<sha>`), driver CAB packaging (`-CreateCabs`) and upload (`drivers-x64`, `drivers-arm64`), Control Panel upload (`control-panel-amd64`, `control-panel-arm64`), and the `ubuntu-latest` `package-result` aggregation job (`result` containing `drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`) run only on `push` to `master` and `workflow_dispatch` — PR builds compile all four targets without publishing artifacts.
 
 `.github/workflows/lint.yml` (`Lint`):
 
