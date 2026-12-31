@@ -279,6 +279,9 @@ typedef struct _DEVICE_CONTEXT {
 	volatile LONG                IsDeviceActive;
 	volatile LONG                EmergResetRecoveryPending;
 	volatile LONG                EmergResetRetryCount;
+	volatile LONG                EmergResetGeneration;
+	volatile LONG                EmergResetQueuedGeneration;
+	volatile LONG                EmergResetQueuedFromRetry;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 /* Forward declarations of functions from InputInterrupt.c */
@@ -373,6 +376,11 @@ static LONG InterlockedCompareExchange(volatile LONG* dest, LONG exch, LONG comp
 	LONG expected = comp;
 	__atomic_compare_exchange_n(dest, &expected, exch, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 	return expected;
+}
+
+static LONG InterlockedExchange(volatile LONG* target, LONG value)
+{
+	return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
 }
 
 static WDFDEVICE WdfObjectContextGetObject(PVOID ctx) { return ctx; }

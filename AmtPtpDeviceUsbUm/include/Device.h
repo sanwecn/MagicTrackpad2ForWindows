@@ -73,6 +73,9 @@ typedef struct _DEVICE_CONTEXT
 	volatile LONG               IsDeviceActive;
 	volatile LONG               EmergResetRecoveryPending;
 	volatile LONG               EmergResetRetryCount;
+	volatile LONG               EmergResetGeneration;
+	volatile LONG               EmergResetQueuedGeneration;
+	volatile LONG               EmergResetQueuedFromRetry;
 
 	//
 	// Control panel and read-only battery named-pipe servers

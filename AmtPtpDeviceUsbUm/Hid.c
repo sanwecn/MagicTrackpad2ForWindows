@@ -879,6 +879,12 @@ AmtPtpSetFeatures(
 					}
 
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
+					InterlockedIncrement(&deviceContext->EmergResetGeneration);
+					InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+					InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+					if (deviceContext->EmergResetRetryTimer != NULL) {
+						WdfTimerStop(deviceContext->EmergResetRetryTimer, FALSE);
+					}
 					resetThreeFingerDrag = TRUE;
 
 					break;
@@ -910,6 +916,12 @@ AmtPtpSetFeatures(
 					}
 
 					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
+					InterlockedIncrement(&deviceContext->EmergResetGeneration);
+					InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+					InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+					if (deviceContext->EmergResetRetryTimer != NULL) {
+						WdfTimerStop(deviceContext->EmergResetRetryTimer, FALSE);
+					}
 
 					break;
 				}

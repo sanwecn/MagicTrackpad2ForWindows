@@ -127,11 +127,15 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 			NumBytesTransferred
 		);
 
+		LONG generation = InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0);
+
 		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0 &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetRetryCount, 0, 0) <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
 			pDeviceContext->EmergResetWorkItem != NULL &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+			InterlockedExchange(&pDeviceContext->EmergResetQueuedGeneration, generation);
+			InterlockedExchange(&pDeviceContext->EmergResetQueuedFromRetry, 0);
 			WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
 		}
 

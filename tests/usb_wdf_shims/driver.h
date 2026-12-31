@@ -147,6 +147,7 @@ typedef struct _HID_XFER_PACKET {
 NTSTATUS WdfUsbTargetPipeConfigContinuousReader(WDFUSBPIPE Pipe, PWDF_USB_CONTINUOUS_READER_CONFIG Config);
 WDFDEVICE WdfObjectContextGetObject(WDFCONTEXT Context);
 LONG InterlockedCompareExchange(volatile LONG* Destination, LONG Exchange, LONG Comparand);
+LONG InterlockedExchange(volatile LONG* Target, LONG Value);
 VOID WdfWorkItemEnqueue(WDFWORKITEM WorkItem);
 PVOID WdfMemoryGetBuffer(WDFMEMORY Memory, size_t* BufferSize);
 NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE Queue, WDFREQUEST* OutRequest);

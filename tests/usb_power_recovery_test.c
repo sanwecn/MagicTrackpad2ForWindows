@@ -396,6 +396,7 @@ typedef struct _MOCK_STATE {
 	int resetThreeFingerDragCalls;
 	NTSTATUS usbControlStatus;
 	int failNextWellspringCalls;   /* number of upcoming Wellspring mode writes/reads to fail */
+	int failNextWellspringWriteCalls; /* number of upcoming Wellspring mode writes to fail */
 	NTSTATUS failWellspringStatus;
 	BOOLEAN hardwareWellspringOn;
 	BOOLEAN ioTargetStarted;
@@ -816,6 +817,17 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	/* Wellspring mode read/write */
 	if (g_mock.failNextWellspringCalls > 0) {
 		g_mock.failNextWellspringCalls--;
+		NTSTATUS failSt = g_mock.failWellspringStatus;
+		pthread_mutex_unlock(&g_mock.stateLock);
+		if (BytesTransferred != NULL) {
+			*BytesTransferred = 0;
+		}
+		return failSt;
+	}
+
+	if (SetupPacket->Packet.bm.Request.Direction == BmRequestHostToDevice &&
+		g_mock.failNextWellspringWriteCalls > 0) {
+		g_mock.failNextWellspringWriteCalls--;
 		NTSTATUS failSt = g_mock.failWellspringStatus;
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
@@ -1519,6 +1531,172 @@ static void Test14_D0ExitFlushesPausedWorkerWithoutDeadlock(void)
 	printf("PASS: Test14_D0ExitFlushesPausedWorkerWithoutDeadlock\n");
 }
 
+static void Test15_SuccessfulWindowsSwitchRetiresPendingD0RetryTimer(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry Windows restore times out -> arms retry timer */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Before firing the timer, host successfully sends REPORTMODE WINDOWS */
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.ctx.EmergResetRetryCount == 0);
+	assert(g_mock.timerActive == FALSE);
+
+	/* Firing the old retry timer must not enqueue a reset, write modes, or reset drag */
+	int writesBefore = g_mock.usbModeWriteCalls;
+	int dragResetsBefore = g_mock.resetThreeFingerDragCalls;
+	int enqueuesBefore = g_mock.workItemEnqueueCount;
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == FALSE);
+	assert(g_mock.workItemEnqueueCount == enqueuesBefore);
+	assert(g_mock.usbModeWriteCalls == writesBefore);
+	assert(g_mock.resetThreeFingerDragCalls == dragResetsBefore);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	printf("PASS: Test15_SuccessfulWindowsSwitchRetiresPendingD0RetryTimer\n");
+}
+
+static void Test16_QueuedStaleRetryWorkerSkippedAfterSuccessfulWindowsSwitch(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry Windows restore times out -> arms retry timer */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Retry timer fires and queues the worker BEFORE the host request arrives */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 1);
+	assert(g_mock.ctx.EmergResetQueuedFromRetry == 1);
+
+	/* Host successfully sends REPORTMODE WINDOWS before the queued worker executes */
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+
+	/* Dispatching the already-queued stale worker must do zero mode writes and zero drag resets */
+	int writesBefore = g_mock.usbModeWriteCalls;
+	int dragResetsBefore = g_mock.resetThreeFingerDragCalls;
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+
+	assert(g_mock.usbModeWriteCalls == writesBefore);
+	assert(g_mock.resetThreeFingerDragCalls == dragResetsBefore);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 0);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test16_QueuedStaleRetryWorkerSkippedAfterSuccessfulWindowsSwitch\n");
+}
+
+static void Test17_NewInterruptTriggeredResetRunsAfterRetiredStaleRetry(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry timeout -> timer queues stale worker -> host recovers with WINDOWS -> stale worker skipped */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+	assert(g_mock.ctx.EmergResetInProgress == 0);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Now a new malformed interrupt arrives in the healthy Windows session (mirrors InputInterrupt.c) */
+	int writesBefore = g_mock.usbModeWriteCalls;
+	int dragResetsBefore = g_mock.resetThreeFingerDragCalls;
+	LONG generation = InterlockedCompareExchange(&g_mock.ctx.EmergResetGeneration, 0, 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.IsDeviceActive, 0, 0) != 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	assert(InterlockedCompareExchange(&g_mock.ctx.EmergResetInProgress, 1, 0) == 0);
+	InterlockedExchange(&g_mock.ctx.EmergResetQueuedGeneration, generation);
+	InterlockedExchange(&g_mock.ctx.EmergResetQueuedFromRetry, 0);
+	WdfWorkItemEnqueue(g_mock.ctx.EmergResetWorkItem);
+
+	/* Dispatching the new interrupt-triggered worker must perform full reset (OFF then ON + drag reset) */
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+
+	assert(g_mock.usbModeWriteCalls == writesBefore + 2);
+	assert(g_mock.resetThreeFingerDragCalls == dragResetsBefore + 1);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 0);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test17_NewInterruptTriggeredResetRunsAfterRetiredStaleRetry\n");
+}
+
+static void Test18_FailedHostModeWritePreservesPendingD0Retry(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* D0Entry Windows restore times out -> arms retry timer */
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	int stopsBefore = g_mock.timerStopCount;
+
+	/* Host sends REPORTMODE WINDOWS: query succeeds, but Wellspring mode WRITE fails */
+	g_mock.failNextWellspringWriteCalls = 1;
+	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_WINDOWS);
+	assert(st == STATUS_IO_TIMEOUT);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	assert(g_mock.timerStopCount == stopsBefore);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+
+	/* The preserved retry still recovers Wellspring mode once USB responds */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test18_FailedHostModeWritePreservesPendingD0Retry\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1535,7 +1713,11 @@ int main(void)
 	Test12_PausedWorkerAfterFinalCheckSerializedWithMouseSwitch();
 	Test13_PausedWorkerBetweenOffAndFinalCheckCancelsAfterMouseSwitch();
 	Test14_D0ExitFlushesPausedWorkerWithoutDeadlock();
+	Test15_SuccessfulWindowsSwitchRetiresPendingD0RetryTimer();
+	Test16_QueuedStaleRetryWorkerSkippedAfterSuccessfulWindowsSwitch();
+	Test17_NewInterruptTriggeredResetRunsAfterRetiredStaleRetry();
+	Test18_FailedHostModeWritePreservesPendingD0Retry();
 	CleanupMockDevice();
-	printf("PASSED: All 14 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
+	printf("PASSED: All 18 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
 	return 0;
 }
