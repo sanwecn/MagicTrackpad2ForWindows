@@ -1,3 +1,4 @@
+// HidCommon.h: Shared HID report IDs, descriptor opcodes, and virtual vendor ID
 #pragma once
 
 #define REPORTID_STANDARDMOUSE 0x02
@@ -38,3 +39,5 @@
 
 #define BEGIN_COLLECTION 0xa1
 #define END_COLLECTION   0xc0
+
+#define DEVICE_VID 0x8910
