@@ -123,14 +123,17 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize context before HapticTrackpadAdded so cleanup always sees an initialized
+    // HapticReloadDone event even if creation fails below.
+    deviceContext = PtpFilterGetContext(device);
+    KeInitializeEvent(&deviceContext->HapticReloadDone, NotificationEvent, TRUE);
+
     // Paired with PtpFilterHapticTrackpadRemoved in the cleanup callback, which runs even if
     // the rest of this function fails.
     PtpFilterHapticTrackpadAdded(Driver);
 
     // Initialize context and interface
-    deviceContext = PtpFilterGetContext(device);
     deviceContext->Device = device;
-    KeInitializeEvent(&deviceContext->HapticReloadDone, NotificationEvent, TRUE);
     deviceContext->WdmDeviceObject = WdfDeviceWdmGetDeviceObject(device);
     if (deviceContext->WdmDeviceObject == NULL) {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfDeviceWdmGetDeviceObject failed");
@@ -313,6 +316,63 @@ PtpFilterDeviceD0Exit(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS
+PtpFilterHapticTargetInitialize(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDFIOTARGET target = NULL;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (deviceContext->HapticIoTarget != NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetCreate failed: %!STATUS!", status);
+        return status;
+    }
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&openParams,
+        WdfIoTargetWdmGetTargetDeviceObject(deviceContext->HidIoTarget));
+    status = WdfIoTargetOpen(target, &openParams);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetOpen failed: %!STATUS!", status);
+        WdfObjectDelete(target);
+        return status;
+    }
+
+    deviceContext->HapticIoTarget = target;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+PtpFilterHapticTargetRestart(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (deviceContext->HapticIoTarget == NULL) {
+        return PtpFilterHapticTargetInitialize(Device);
+    }
+
+    status = WdfIoTargetStart(deviceContext->HapticIoTarget);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart failed: %!STATUS!", status);
+    }
+
+    return status;
+}
+
 NTSTATUS
 PtpFilterSelfManagedIoInit(
     _In_ WDFDEVICE Device
@@ -399,29 +459,6 @@ PtpFilterSelfManagedIoInit(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", deviceContext->VendorID,
         deviceContext->ProductID, deviceContext->VersionNumber);
 
-    // Create a dedicated purgeable I/O target for off-lock settings reload so
-    // teardown can cancel in-flight feature transfers without holding HapticLock.
-    {
-        WDF_IO_TARGET_OPEN_PARAMS hapticTargetOpenParams;
-        NTSTATUS hapticTargetStatus = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &deviceContext->HapticIoTarget);
-        if (NT_SUCCESS(hapticTargetStatus)) {
-            WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&hapticTargetOpenParams,
-                WdfIoTargetWdmGetTargetDeviceObject(deviceContext->HidIoTarget));
-            hapticTargetStatus = WdfIoTargetOpen(deviceContext->HapticIoTarget, &hapticTargetOpenParams);
-            if (!NT_SUCCESS(hapticTargetStatus)) {
-                WdfObjectDelete(deviceContext->HapticIoTarget);
-                deviceContext->HapticIoTarget = NULL;
-            }
-        }
-        if (!NT_SUCCESS(hapticTargetStatus)) {
-            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! HapticIoTarget initialization failed: %!STATUS!", hapticTargetStatus);
-        }
-    }
-
-    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE and
-    // IOCTL_PTPFILTER_RELOAD_SETTINGS may send to it.
-    PtpFilterHapticTrackpadStarted(Device);
-
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
     deviceContext->X.min = -3678;
@@ -441,8 +478,16 @@ PtpFilterSelfManagedIoInit(
     // under RecoveryLock so stale completions cannot race with timer/state ownership.
     PtpFilterStartTransportRecovery(deviceContext);
 
+    // Only publish the trackpad for haptics after the active power epoch is open and
+    // its dedicated purgeable target initialized; ordinary input and battery reads stay
+    // independent if haptic target initialization fails.
+    if (NT_SUCCESS(PtpFilterHapticTargetInitialize(Device))) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
+
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -460,10 +505,12 @@ PtpFilterSelfManagedIoSuspend(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
+    // Unpublish and quiesce haptics (reload and actuation) before closing the power
+    // epoch so no feature write can span a power transition.
+    PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    // Quiesce any off-lock settings reload before leaving D0 so it cannot span a power transition.
-    PtpFilterHapticReloadSuspend(Device);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -480,11 +527,12 @@ PtpFilterSelfManagedIoCleanup(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
+    // Unpublish and quiesce haptics before the device and its I/O target are deleted.
+    PtpFilterHapticTrackpadStopped(Device);
     // Synchronously drain recovery timer and work item before device teardown.
     PtpFilterStopTransportRecovery(deviceContext, TRUE);
+    PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    // Before the device and its I/O target are deleted.
-    PtpFilterHapticTrackpadStopped(Device);
 }
 
 NTSTATUS
@@ -510,8 +558,14 @@ PtpFilterSelfManagedIoRestart(
     // atomically activate the new power epoch, allow reads, and arm the 1-second
     // recovery timer under RecoveryLock.
     PtpFilterStartTransportRecovery(deviceContext);
-    PtpFilterHapticReloadResume(Device);
+    // Only publish the trackpad for haptics after the dedicated target restarts;
+    // a failed restart leaves HapticTrackpad unpublished (admitting no new haptic I/O)
+    // without failing resume or affecting ordinary input and battery reads.
+    if (NT_SUCCESS(PtpFilterHapticTargetRestart(Device))) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
     PtpBatteryStart(Device);
+    PtpFilterBatteryTrackpadStarted(Device);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);

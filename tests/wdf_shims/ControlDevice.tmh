@@ -1,0 +1,2 @@
+// ControlDevice.tmh: Empty WPP trace header shim for host-side testing.
+#pragma once

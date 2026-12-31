@@ -721,6 +721,47 @@ NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attr
     return STATUS_SUCCESS;
 }
 
+VOID WdfWaitLockAcquire(WDFWAITLOCK lock, LONGLONG *timeout)
+{
+    UNREFERENCED_PARAMETER(timeout);
+    if (lock) {
+        CHECK(pthread_mutex_lock(&lock->SpinLock) == 0);
+    }
+}
+
+VOID WdfWaitLockRelease(WDFWAITLOCK lock)
+{
+    if (lock) {
+        CHECK(pthread_mutex_unlock(&lock->SpinLock) == 0);
+    }
+}
+
+NTSTATUS WdfIoTargetCreate(WDFDEVICE dev, PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET *target)
+{
+    UNREFERENCED_PARAMETER(attrs);
+    *target = AllocObj(OBJ_TARGET, dev, 0);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetOpen(WDFIOTARGET target, PWDF_IO_TARGET_OPEN_PARAMS params)
+{
+    UNREFERENCED_PARAMETER(target);
+    UNREFERENCED_PARAMETER(params);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfIoTargetStart(WDFIOTARGET target)
+{
+    UNREFERENCED_PARAMETER(target);
+    return STATUS_SUCCESS;
+}
+
+PDEVICE_OBJECT WdfIoTargetWdmGetTargetDeviceObject(WDFIOTARGET target)
+{
+    UNREFERENCED_PARAMETER(target);
+    return NULL;
+}
+
 /* Stubs for other AmtPtpHidFilter translation units referenced by Device.c */
 NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE Device)
 {
@@ -734,6 +775,8 @@ VOID PtpFilterHapticTrackpadAdded(WDFDRIVER d) { UNREFERENCED_PARAMETER(d); }
 VOID PtpFilterHapticTrackpadRemoved(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 VOID PtpFilterHapticTrackpadStarted(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 VOID PtpFilterHapticTrackpadStopped(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
+VOID PtpFilterBatteryTrackpadStarted(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
+VOID PtpFilterBatteryTrackpadStopped(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 NTSTATUS PtpFilterCreateControlDevice(WDFDRIVER d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
 VOID PtpFilterDeleteControlDevice(WDFOBJECT o) { UNREFERENCED_PARAMETER(o); }
 NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
@@ -779,6 +822,7 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         }
     }
     free(ctx->HidIoTarget);
+    free(ctx->HapticIoTarget);
     free(ctx->HidReadQueue);
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);

@@ -23,6 +23,13 @@ Host-side C comparison tests validating `common/include/` against both driver tr
   - Cancellation during `PtpFilterDeviceD0Exit` / removal (pooled + overflow fallback + unwind race + recovery work-item no-op)
   - Partial (`2/4`, `3/4`) and zero (`0/4`) pool allocation fallback
   - Multi-threaded concurrent issue/completion stress (compatible with ASan/UBSan and TSan)
+- **Haptic settings reload & power-transition coordination (`haptic_reload_test`)**: Compiles `AmtPtpHidFilter/Device.c` and `AmtPtpHidFilter/ControlDevice.c` directly against `tests/wdf_shims/` and verifies:
+  - Slow settings reload does not block `IOCTL_PTPFILTER_GET_BATTERY`
+  - Two concurrent reloads serialize via `ReloadLock` with zero interleaved click/release writes or torn pairs
+  - Simultaneous reload + suspend (`PtpFilterSelfManagedIoSuspend`) cancels in-flight reload promptly, unpublishes `HapticTrackpad` (gating actuation as well as reload), and guarantees zero feature writes cross `PowerEpoch` boundaries
+  - Simultaneous reload + suspend/disconnect (`PtpFilterSelfManagedIoCleanup` + `PtpFilterEvtDeviceContextCleanup`) with zero UAF
+  - Failed init / failed restart (`WdfIoTargetStart` failure) cannot admit reload or actuation I/O while battery reads remain independent, and subsequent successful restart recovers
+  - Multi-threaded stress across reloads, actuation, battery, suspend/resume, failed restart, and disconnect/reconnect (compatible with ASan/UBSan and TSan)
 
 ## Running
 

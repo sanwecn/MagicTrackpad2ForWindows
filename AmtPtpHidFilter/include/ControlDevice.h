@@ -15,8 +15,9 @@ PtpFilterDeleteControlDevice(
 );
 
 // \\.\AmtPtpHapticDeviceUm lifetime, driven by the trackpad devices:
-// Added after WdfDeviceCreate, Started once the HID transport is usable,
-// Stopped in self-managed I/O cleanup, Removed in the device's cleanup callback.
+// Added after WdfDeviceCreate, Started once the HID transport and haptic target are usable
+// (in self-managed I/O init/restart), Stopped in self-managed I/O suspend/cleanup,
+// Removed in the device's cleanup callback.
 VOID
 PtpFilterHapticTrackpadAdded(
     _In_ WDFDRIVER Driver
@@ -28,22 +29,25 @@ PtpFilterHapticTrackpadStarted(
 );
 
 VOID
-PtpFilterHapticReloadSuspend(
-    _In_ WDFDEVICE Device
-);
-
-VOID
-PtpFilterHapticReloadResume(
-    _In_ WDFDEVICE Device
-);
-
-VOID
 PtpFilterHapticTrackpadStopped(
     _In_ WDFDEVICE Device
 );
 
 VOID
 PtpFilterHapticTrackpadRemoved(
+    _In_ WDFDEVICE Device
+);
+
+// Trackpad battery source lifetime for IOCTL_PTPFILTER_GET_BATTERY, independent of haptic
+// target readiness: Started after PtpBatteryStart in self-managed I/O init/restart,
+// Stopped in self-managed I/O suspend/cleanup (and defensively cleared on device cleanup).
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+);
+
+VOID
+PtpFilterBatteryTrackpadStopped(
     _In_ WDFDEVICE Device
 );
 

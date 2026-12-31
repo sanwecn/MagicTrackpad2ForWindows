@@ -83,7 +83,7 @@ typedef struct _DEVICE_CONTEXT
     // Dedicated I/O target and teardown/power coordination for off-lock settings reload.
     WDFIOTARGET HapticIoTarget;
     BOOLEAN     HapticStopping;
-    BOOLEAN     HapticSuspended;
+    BOOLEAN     HapticActive;
     LONG        HapticReloadInFlight;
     KEVENT      HapticReloadDone;
     WDFTIMER    HidTransportRecoveryTimer;

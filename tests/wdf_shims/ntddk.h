@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <pthread.h>
 
 #define EXTERN_C_START
 #define EXTERN_C_END
@@ -41,7 +42,8 @@
 typedef void VOID, *PVOID;
 typedef char CHAR, *PCHAR;
 typedef uint8_t UCHAR, *PUCHAR, BYTE, *PBYTE, UINT8, *PUINT8;
-typedef uint16_t USHORT, *PUSHORT, UINT16, *PUINT16, WCHAR, *PWCHAR;
+typedef uint16_t USHORT, *PUSHORT, UINT16, *PUINT16;
+typedef wchar_t WCHAR, *PWCHAR;
 typedef int16_t SHORT, *PSHORT;
 typedef int32_t LONG, *PLONG, INT, *PINT, NTSTATUS;
 typedef uint32_t ULONG, *PULONG, UINT, *PUINT, UINT32, *PUINT32;
@@ -59,7 +61,13 @@ typedef struct _UNICODE_STRING {
     USHORT Length;
     USHORT MaximumLength;
     PWCHAR Buffer;
-} UNICODE_STRING;
+} UNICODE_STRING, *PUNICODE_STRING;
+typedef const UNICODE_STRING *PCUNICODE_STRING;
+
+#define DECLARE_CONST_UNICODE_STRING(name, str) \
+    static const UNICODE_STRING name = { 0, 0, (PWCHAR)(const void *)(str) }
+
+static const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, NULL };
 
 typedef struct _LIST_ENTRY {
     struct _LIST_ENTRY *Flink;
@@ -92,9 +100,19 @@ typedef struct _HID_DESCRIPTOR {
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
 #define STATUS_CANCELLED ((NTSTATUS)0xC0000120)
 #define STATUS_DEVICE_NOT_CONNECTED ((NTSTATUS)0xC000009D)
+#define STATUS_DEVICE_NOT_READY ((NTSTATUS)0xC00000A3)
+#define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010)
+#define STATUS_DELETE_PENDING ((NTSTATUS)0xC0000056)
 #define STATUS_INVALID_STATE_TRANSITION ((NTSTATUS)0xC000A003)
 #define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+
+#define FILE_DEVICE_UNKNOWN 0x00000022UL
+#define METHOD_BUFFERED 0UL
+#define FILE_ANY_ACCESS 0UL
+#define FILE_WRITE_ACCESS 0x0002UL
+#define CTL_CODE(DeviceType, Function, Method, Access) \
+    (((ULONG)(DeviceType) << 16) | ((ULONG)(Access) << 14) | ((ULONG)(Function) << 2) | (ULONG)(Method))
 
 #define RtlZeroMemory(dst, len) memset((dst), 0, (len))
 #define RtlCopyMemory(dst, src, len) memcpy((dst), (src), (len))
@@ -131,6 +149,81 @@ typedef struct _IRP {
 } IRP, *PIRP;
 
 typedef struct _IO_WORKITEM *PIO_WORKITEM;
+typedef VOID IO_WORKITEM_ROUTINE(PDEVICE_OBJECT DeviceObject, PVOID Context);
+typedef enum _WORK_QUEUE_TYPE {
+    DelayedWorkQueue = 1
+} WORK_QUEUE_TYPE;
+
+typedef enum _EVENT_TYPE {
+    NotificationEvent = 0,
+    SynchronizationEvent = 1
+} EVENT_TYPE;
+
+typedef enum _KWAIT_REASON {
+    Executive = 0
+} KWAIT_REASON;
+
+typedef enum _MODE {
+    KernelMode = 0
+} KPROCESSOR_MODE;
+
+#define IO_NO_INCREMENT 0
+
+typedef struct _KEVENT {
+    pthread_mutex_t Lock;
+    pthread_cond_t Cond;
+    BOOLEAN Signaled;
+    BOOLEAN Initialized;
+} KEVENT, *PKEVENT;
+
+static inline VOID KeInitializeEvent(PKEVENT evt, EVENT_TYPE type, BOOLEAN state)
+{
+    UNREFERENCED_PARAMETER(type);
+    pthread_mutex_init(&evt->Lock, NULL);
+    pthread_cond_init(&evt->Cond, NULL);
+    evt->Signaled = state ? TRUE : FALSE;
+    evt->Initialized = TRUE;
+}
+
+static inline VOID KeClearEvent(PKEVENT evt)
+{
+    pthread_mutex_lock(&evt->Lock);
+    evt->Signaled = FALSE;
+    pthread_mutex_unlock(&evt->Lock);
+}
+
+static inline LONG KeSetEvent(PKEVENT evt, LONG increment, BOOLEAN wait)
+{
+    LONG prev;
+    UNREFERENCED_PARAMETER(increment);
+    UNREFERENCED_PARAMETER(wait);
+    pthread_mutex_lock(&evt->Lock);
+    prev = evt->Signaled ? 1 : 0;
+    evt->Signaled = TRUE;
+    pthread_cond_broadcast(&evt->Cond);
+    pthread_mutex_unlock(&evt->Lock);
+    return prev;
+}
+
+static inline NTSTATUS KeWaitForSingleObject(
+    PVOID object,
+    KWAIT_REASON waitReason,
+    KPROCESSOR_MODE waitMode,
+    BOOLEAN alertable,
+    LARGE_INTEGER *timeout)
+{
+    PKEVENT evt = (PKEVENT)object;
+    UNREFERENCED_PARAMETER(waitReason);
+    UNREFERENCED_PARAMETER(waitMode);
+    UNREFERENCED_PARAMETER(alertable);
+    UNREFERENCED_PARAMETER(timeout);
+    pthread_mutex_lock(&evt->Lock);
+    while (!evt->Signaled) {
+        pthread_cond_wait(&evt->Cond, &evt->Lock);
+    }
+    pthread_mutex_unlock(&evt->Lock);
+    return STATUS_SUCCESS;
+}
 
 typedef struct _MOCK_OBJECT *WDFOBJECT;
 typedef struct _MOCK_OBJECT *WDFDEVICE;
@@ -144,6 +237,7 @@ typedef struct _MOCK_OBJECT *WDFWORKITEM;
 typedef struct _MOCK_OBJECT *WDFLOOKASIDE;
 typedef struct _MOCK_OBJECT *WDFSPINLOCK;
 typedef struct _MOCK_OBJECT *WDFWAITLOCK;
+typedef struct _MOCK_OBJECT *WDFFILEOBJECT;
 typedef struct _MOCK_OBJECT *PWDFDEVICE_INIT;
 typedef struct _MOCK_OBJECT *WDFCMRESLIST;
 typedef PVOID WDFCONTEXT;
@@ -279,9 +373,73 @@ typedef NTSTATUS EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART(WDFDEVICE);
 typedef NTSTATUS EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND(WDFDEVICE);
 typedef VOID EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP(WDFDEVICE);
 typedef VOID EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL(WDFQUEUE, WDFREQUEST, size_t, size_t, ULONG);
+typedef VOID (*PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL)(WDFQUEUE, WDFREQUEST, size_t, size_t, ULONG);
 typedef VOID EVT_WDF_IO_QUEUE_IO_STOP(WDFQUEUE, WDFREQUEST, ULONG);
+typedef VOID EVT_WDF_DEVICE_FILE_CREATE(WDFDEVICE, WDFREQUEST, WDFFILEOBJECT);
+typedef VOID EVT_WDF_FILE_CLOSE(WDFFILEOBJECT);
 typedef VOID EVT_WDF_TIMER(WDFTIMER);
 typedef VOID EVT_WDF_WORKITEM(WDFWORKITEM);
+
+#define WDF_NO_EVENT_CALLBACK NULL
+
+typedef enum _WDF_IO_QUEUE_DISPATCH_TYPE {
+    WdfIoQueueDispatchSequential = 1,
+    WdfIoQueueDispatchParallel = 2
+} WDF_IO_QUEUE_DISPATCH_TYPE;
+
+typedef struct _WDF_IO_QUEUE_CONFIG {
+    ULONG Size;
+    WDF_IO_QUEUE_DISPATCH_TYPE DispatchType;
+    PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl;
+} WDF_IO_QUEUE_CONFIG, *PWDF_IO_QUEUE_CONFIG;
+
+static inline VOID WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(
+    PWDF_IO_QUEUE_CONFIG cfg,
+    WDF_IO_QUEUE_DISPATCH_TYPE dispatchType)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->Size = sizeof(*cfg);
+    cfg->DispatchType = dispatchType;
+}
+
+typedef struct _WDF_FILEOBJECT_CONFIG {
+    ULONG Size;
+    EVT_WDF_DEVICE_FILE_CREATE *EvtDeviceFileCreate;
+    EVT_WDF_FILE_CLOSE *EvtFileClose;
+    PVOID EvtFileCleanup;
+} WDF_FILEOBJECT_CONFIG, *PWDF_FILEOBJECT_CONFIG;
+
+static inline VOID WDF_FILEOBJECT_CONFIG_INIT(
+    PWDF_FILEOBJECT_CONFIG cfg,
+    EVT_WDF_DEVICE_FILE_CREATE *onCreate,
+    EVT_WDF_FILE_CLOSE *onClose,
+    PVOID onCleanup)
+{
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->Size = sizeof(*cfg);
+    cfg->EvtDeviceFileCreate = onCreate;
+    cfg->EvtFileClose = onClose;
+    cfg->EvtFileCleanup = onCleanup;
+}
+
+typedef struct _WDF_IO_TARGET_OPEN_PARAMS {
+    ULONG Size;
+    PDEVICE_OBJECT TargetDeviceObject;
+} WDF_IO_TARGET_OPEN_PARAMS, *PWDF_IO_TARGET_OPEN_PARAMS;
+
+static inline VOID WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(
+    PWDF_IO_TARGET_OPEN_PARAMS p,
+    PDEVICE_OBJECT devObj)
+{
+    memset(p, 0, sizeof(*p));
+    p->Size = sizeof(*p);
+    p->TargetDeviceObject = devObj;
+}
+
+typedef enum _WDF_IO_TARGET_PURGE_IO_ACTION {
+    WdfIoTargetPurgeIoAndWait = 1,
+    WdfIoTargetPurgeIo = 2
+} WDF_IO_TARGET_PURGE_IO_ACTION;
 
 typedef struct _WDF_PNPPOWER_EVENT_CALLBACKS {
     ULONG Size;
@@ -345,6 +503,13 @@ static inline LONG InterlockedCompareExchange(volatile LONG *p, LONG exch, LONG 
     return expected;
 }
 
+static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 exch, LONG64 comp)
+{
+    LONG64 expected = comp;
+    __atomic_compare_exchange_n(p, &expected, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+}
+
 NTSTATUS WdfRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFREQUEST *req);
 NTSTATUS WdfRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params);
 NTSTATUS WdfMemoryCreate(PWDF_OBJECT_ATTRIBUTES attrs, ULONG poolType, ULONG poolTag, SIZE_T size, WDFMEMORY *mem, PVOID *buf);
@@ -386,5 +551,32 @@ NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE dev, const int *guid, PVOID re
 NTSTATUS WdfLookasideListCreate(PWDF_OBJECT_ATTRIBUTES attrs, SIZE_T bufSize, ULONG poolType, PWDF_OBJECT_ATTRIBUTES memAttrs, ULONG poolTag, WDFLOOKASIDE *list);
 NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer);
 NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFWORKITEM *wi);
+NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock);
+VOID WdfWaitLockAcquire(WDFWAITLOCK lock, LONGLONG *timeout);
+VOID WdfWaitLockRelease(WDFWAITLOCK lock);
+NTSTATUS WdfIoTargetCreate(WDFDEVICE dev, PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET *target);
+NTSTATUS WdfIoTargetOpen(WDFIOTARGET target, PWDF_IO_TARGET_OPEN_PARAMS params);
+NTSTATUS WdfIoTargetStart(WDFIOTARGET target);
+VOID WdfIoTargetPurge(WDFIOTARGET target, WDF_IO_TARGET_PURGE_IO_ACTION action);
+PDEVICE_OBJECT WdfIoTargetWdmGetTargetDeviceObject(WDFIOTARGET target);
+VOID WdfObjectReference(WDFOBJECT obj);
+VOID WdfObjectDereference(WDFOBJECT obj);
+NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST req, size_t minLen, PVOID *buf, size_t *len);
+NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST req, size_t minLen, PVOID *buf, size_t *len);
+VOID WdfRequestCompleteWithInformation(WDFREQUEST req, NTSTATUS status, SIZE_T info);
+WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE queue);
+NTSTATUS WdfIoQueueCreate(WDFDEVICE dev, PWDF_IO_QUEUE_CONFIG cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFQUEUE *queue);
+PWDFDEVICE_INIT WdfControlDeviceInitAllocate(WDFDRIVER drv, PCUNICODE_STRING sddl);
+NTSTATUS WdfDeviceInitAssignName(PWDFDEVICE_INIT init, PCUNICODE_STRING name);
+VOID WdfDeviceInitFree(PWDFDEVICE_INIT init);
+VOID WdfDeviceInitSetFileObjectConfig(PWDFDEVICE_INIT init, PWDF_FILEOBJECT_CONFIG cfg, PWDF_OBJECT_ATTRIBUTES attrs);
+NTSTATUS WdfDeviceCreateSymbolicLink(WDFDEVICE dev, PCUNICODE_STRING symLink);
+VOID WdfControlFinishInitializing(WDFDEVICE dev);
+WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT fileObj);
+ULONGLONG KeQueryInterruptTime(VOID);
+NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE waitMode, BOOLEAN alertable, LARGE_INTEGER *interval);
+PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT devObj);
+VOID IoQueueWorkItem(PIO_WORKITEM wi, IO_WORKITEM_ROUTINE *routine, WORK_QUEUE_TYPE queueType, PVOID ctx);
+VOID IoFreeWorkItem(PIO_WORKITEM wi);
 
 #define C_ASSERT(e) _Static_assert((e), #e)
