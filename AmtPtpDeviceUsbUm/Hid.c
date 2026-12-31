@@ -770,6 +770,7 @@ AmtPtpSetFeatures(
 	NTSTATUS        status;
 	HID_XFER_PACKET packet;
 	PDEVICE_CONTEXT deviceContext;
+	size_t          reportSize;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION, 
@@ -804,6 +805,27 @@ AmtPtpSetFeatures(
 				TRACE_DRIVER, 
 				"%!FUNC! Report REPORTID_REPORTMODE is requested"
 			);
+
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is NULL"
+				);
+				goto exit;
+			}
+
+			reportSize = sizeof(PTP_DEVICE_INPUT_MODE_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is too small"
+				);
+				goto exit;
+			}
 
 			PPTP_DEVICE_INPUT_MODE_REPORT devInputMode = (PPTP_DEVICE_INPUT_MODE_REPORT) packet.reportBuffer;
 
@@ -896,7 +918,7 @@ AmtPtpSetFeatures(
 
 			WdfRequestSetInformation(
 				Request, 
-				sizeof(PTP_DEVICE_INPUT_MODE_REPORT)
+				reportSize
 			);
 
 			TraceEvents(
@@ -913,6 +935,28 @@ AmtPtpSetFeatures(
 				TRACE_DRIVER, 
 				"%!FUNC! Report REPORTID_FUNCSWITCH is requested"
 			);
+
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is NULL"
+				);
+				goto exit;
+			}
+
+			reportSize = sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is too small"
+				);
+				goto exit;
+			}
+
 			PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT secInput = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT) packet.reportBuffer;
 
 			deviceContext->IsButtonReportOn = secInput->ButtonReport;
@@ -932,7 +976,7 @@ AmtPtpSetFeatures(
 
 			WdfRequestSetInformation(
 				Request,
-				sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT)
+				reportSize
 			);
 
 			TraceEvents(
@@ -949,6 +993,28 @@ AmtPtpSetFeatures(
 				TRACE_DRIVER,
 				"%!FUNC! Report REPORTID_UMAPP_CONF is requested"
 			);
+
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is NULL"
+				);
+				goto exit;
+			}
+
+			reportSize = sizeof(PTP_USERMODEAPP_CONF_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Report buffer is too small"
+				);
+				goto exit;
+			}
+
 			PPTP_USERMODEAPP_CONF_REPORT umConfInput = (PPTP_USERMODEAPP_CONF_REPORT) packet.reportBuffer;
 
 			// Set value
@@ -968,7 +1034,7 @@ AmtPtpSetFeatures(
 			// Report back
 			WdfRequestSetInformation(
 				Request,
-				sizeof(PTP_USERMODEAPP_CONF_REPORT)
+				reportSize
 			);
 
 			TraceEvents(
