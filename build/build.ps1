@@ -11,12 +11,14 @@
     the output directory (default: <repo-root>\result).
 
     Optional switches and parameters:
-      -Component            Component scope to build: All (default), Drivers, or ControlPanel.
-      -Platform             Target architecture scope: All (default), x64, or ARM64.
-      -Sign                 Sign Control Panel executables, driver binaries, and CAT files using SHA-256 digests and RFC 3161 SHA-256 timestamps.
-      -CreateCabs           Generate driver CAB archive(s) (drivers_x64.cab and/or drivers_arm64.cab) for CI upload.
-      -SkipRestore          Skip NuGet package restore before building drivers.
-      -Win10                Repackage a Windows 10 AMD64 release from explicit source folders.
+      -Component               Component scope to build: All (default), Drivers, or ControlPanel.
+      -Platform                Target architecture scope: All (default), x64, or ARM64.
+      -Version                 Control Panel SemVer version (e.g. 2.3.0). Defaults to git tag or 0.0.0-dev.
+      -UpdateChannelRepository GitHub owner/repo for Control Panel update checks (default: sanwecn/MagicTrackpad2ForWindows).
+      -Sign                    Sign Control Panel executables, driver binaries, and CAT files using SHA-256 digests and RFC 3161 SHA-256 timestamps.
+      -CreateCabs              Generate driver CAB archive(s) (drivers_x64.cab and/or drivers_arm64.cab) for CI upload.
+      -SkipRestore             Skip NuGet package restore before building drivers.
+      -Win10                   Repackage a Windows 10 AMD64 release from explicit source folders.
 
 .EXAMPLE
     .\build\build.ps1
@@ -60,6 +62,12 @@ param(
 
     [Parameter(ParameterSetName = 'Build')]
     [switch]$SkipRestore,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [string]$Version,
+
+    [Parameter(ParameterSetName = 'Build')]
+    [string]$UpdateChannelRepository,
 
     [Parameter(ParameterSetName = 'Build')]
     [string]$ControlPanelCertThumbprint,
@@ -483,6 +491,86 @@ function New-OwnedStagingDirectory {
     return (Resolve-Path -LiteralPath $stagingRoot).Path
 }
 
+function Resolve-ControlPanelVersion {
+    param(
+        [string]$ProvidedVersion,
+        [Parameter(Mandatory = $true)][string]$RepoRoot
+    )
+
+    $rawVersion = $ProvidedVersion
+    if ([string]::IsNullOrWhiteSpace($rawVersion) -and
+        -not [string]::IsNullOrWhiteSpace($env:GITHUB_REF) -and
+        $env:GITHUB_REF.StartsWith('refs/tags/', [System.StringComparison]::Ordinal)) {
+        $rawVersion = $env:GITHUB_REF.Substring('refs/tags/'.Length)
+    }
+
+    if ([string]::IsNullOrWhiteSpace($rawVersion)) {
+        $gitCmd = Get-Command -Name 'git' -ErrorAction SilentlyContinue
+        if ($null -ne $gitCmd) {
+            $prevErrorAction = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                $global:LASTEXITCODE = 0
+                $gitTag = & $gitCmd.Source -C $RepoRoot describe --tags --exact-match 2>$null
+                if ($LASTEXITCODE -eq 0 -and $null -ne $gitTag) {
+                    $firstTag = [string]($gitTag | Select-Object -First 1)
+                    if (-not [string]::IsNullOrWhiteSpace($firstTag)) {
+                        $rawVersion = $firstTag.Trim()
+                    }
+                }
+            } finally {
+                $ErrorActionPreference = $prevErrorAction
+            }
+        }
+    }
+
+    if ($null -eq $rawVersion) {
+        $rawVersion = ''
+    }
+    $appVersion = $rawVersion.Trim()
+    if ($appVersion.StartsWith('v', [System.StringComparison]::Ordinal) -or
+        $appVersion.StartsWith('V', [System.StringComparison]::Ordinal)) {
+        $appVersion = $appVersion.Substring(1)
+    }
+    if ([string]::IsNullOrWhiteSpace($appVersion)) {
+        $appVersion = '0.0.0-dev'
+    }
+
+    $semVerPattern = '^[0-9]+(\.[0-9]+){1,3}(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+    if ($appVersion -cnotmatch $semVerPattern) {
+        throw "Invalid version '$appVersion'. Expected SemVer format such as 2.3.0 or 2.3.0-beta.1."
+    }
+
+    $coreVersion = ($appVersion -split '[-+]', 2)[0]
+    $parts = $coreVersion.Split('.')
+    $vMaj = $parts[0]
+    $vMin = if ($parts.Length -ge 2) { $parts[1] } else { '0' }
+    $vPat = if ($parts.Length -ge 3) { $parts[2] } else { '0' }
+    $vRev = if ($parts.Length -ge 4) { $parts[3] } else { '0' }
+    $numericVersion = "$vMaj.$vMin.$vPat.$vRev"
+
+    return @{
+        AppVersion     = $appVersion
+        NumericVersion = $numericVersion
+    }
+}
+
+function Resolve-UpdateChannelRepository {
+    param([string]$ProvidedRepository)
+
+    $channel = if ([string]::IsNullOrWhiteSpace($ProvidedRepository)) {
+        'sanwecn/MagicTrackpad2ForWindows'
+    } else {
+        $ProvidedRepository.Trim()
+    }
+
+    if ($channel -cnotmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
+        throw "Invalid release repository '$channel'. Expected 'owner/repo'."
+    }
+
+    return $channel
+}
+
 function Publish-StagedDirectory {
     param(
         [Parameter(Mandatory = $true)][string]$StagingDir,
@@ -604,6 +692,14 @@ try {
         throw '-CreateCabs cannot be used when -Component is ControlPanel.'
     }
 
+    # Resolve Control Panel metadata up front so invalid version/channel values fail fast.
+    $controlPanelVersionInfo = $null
+    $resolvedUpdateChannel = $null
+    if ($buildControlPanel) {
+        $controlPanelVersionInfo = Resolve-ControlPanelVersion -ProvidedVersion $Version -RepoRoot $repoRoot
+        $resolvedUpdateChannel = Resolve-UpdateChannelRepository -ProvidedRepository $UpdateChannelRepository
+    }
+
     # Resolve signing inputs up front so missing tools/thumbprints fail fast before a long build.
     $resolvedInf2Cat = $null
     $resolvedSignTool = $null
@@ -690,12 +786,22 @@ try {
             $dotnetPath = Resolve-ToolPath -ToolName 'dotnet.exe'
 
             $cpPlatformLabel = if ($Platform -eq 'All') { 'win-x64 and win-arm64' } elseif ($buildX64) { 'win-x64' } else { 'win-arm64' }
-            Write-Step "Publishing WinUI 3 Control Panel ($cpPlatformLabel)"
+            Write-Step "Publishing WinUI 3 Control Panel ($cpPlatformLabel, version $($controlPanelVersionInfo.AppVersion), channel $resolvedUpdateChannel)"
+            $publishBaseArgs = @(
+                'publish',
+                $controlPanelProject,
+                '-c', 'Release',
+                "-p:Version=$($controlPanelVersionInfo.AppVersion)",
+                "-p:InformationalVersion=$($controlPanelVersionInfo.AppVersion)",
+                "-p:AssemblyVersion=$($controlPanelVersionInfo.NumericVersion)",
+                "-p:FileVersion=$($controlPanelVersionInfo.NumericVersion)",
+                "-p:UpdateChannelRepository=$resolvedUpdateChannel"
+            )
             if ($buildX64) {
-                Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-x64') -Description 'dotnet publish win-x64'
+                Invoke-NativeTool -FilePath $dotnetPath -Arguments ($publishBaseArgs + @('-p:PublishProfile=win-x64')) -Description 'dotnet publish win-x64'
             }
             if ($buildArm64) {
-                Invoke-NativeTool -FilePath $dotnetPath -Arguments @('publish', $controlPanelProject, '-c', 'Release', '-p:PublishProfile=win-arm64') -Description 'dotnet publish win-arm64'
+                Invoke-NativeTool -FilePath $dotnetPath -Arguments ($publishBaseArgs + @('-p:PublishProfile=win-arm64')) -Description 'dotnet publish win-arm64'
             }
         }
 

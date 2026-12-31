@@ -6,6 +6,11 @@ on:
     branches:
       - master
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 2.3.0). Defaults to git tag if building a tag, or 0.0.0-dev.'
+        required: false
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -154,8 +159,20 @@ jobs:
         shell: pwsh
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          .\build\build.ps1 -Component ControlPanel -Platform $env:TARGET_PLATFORM
+          $buildArgs = @{
+            Component = 'ControlPanel'
+            Platform  = $env:TARGET_PLATFORM
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $buildArgs.Version = $env:INPUT_VERSION
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:RELEASE_REPOSITORY)) {
+            $buildArgs.UpdateChannelRepository = $env:RELEASE_REPOSITORY
+          }
+          .\build\build.ps1 @buildArgs
 
       - name: Upload Control Panel Artifact
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')

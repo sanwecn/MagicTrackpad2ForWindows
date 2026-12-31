@@ -37,7 +37,7 @@ Restores NuGet packages (pinned in `AmtPtpDeviceUsbUm/packages.config` and `AmtP
 .\build\build.ps1
 ```
 
-Pass `-SkipRestore` if NuGet packages are already restored in `packages\`.
+Pass `-SkipRestore` if NuGet packages are already restored in `packages\`. Pass `-Version <semver>` (defaults to exact git tag or `0.0.0-dev`) and `-UpdateChannelRepository <owner/repo>` (defaults to `sanwecn/MagicTrackpad2ForWindows`) to stamp Control Panel version and GitHub Releases update-channel metadata.
 
 ### 2. Generate and Validate Driver INF Files (Standalone / Diagnostics)
 
