@@ -42,7 +42,10 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Combined GetBattery: stalled Bluetooth falls back to USB within deadline", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
                 ("Combined GetBattery: distinguishes Bluetooth timeout from disconnect", TestCombinedBatteryTimeoutVsDisconnectAsync),
                 ("Combined GetBattery: distinguishes USB timeout from disconnect", TestCombinedBatteryUsbTimeoutVsDisconnectAsync),
-                ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync)
+                ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync),
+                ("Actuate: sends BT IOCTL_PTPFILTER_ACTUATE with 4-byte strength and USB 4-byte CmdActuate frame", TestActuateWirePayloadsAsync),
+                ("Actuate: busy #11 Bluetooth target returns bounded Busy without USB fallback", TestActuateBluetoothBusyBoundedAsync),
+                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync)
             };
 
             int passed = 0;
@@ -79,21 +82,39 @@ namespace AmtPtpControlPanel.Shared.Tests
 
         private sealed class FakeBluetoothExecutor : IBluetoothIoctlExecutor
         {
-            private readonly Func<string, uint, bool, CancellationToken, Task<IoctlResult>> _handler;
+            private readonly Func<string, uint, uint, bool, bool, CancellationToken, Task<IoctlResult>> _handler;
             public int CallCount { get; private set; }
             public bool LastTokenWasCancelled { get; private set; }
+            public string LastDevicePath { get; private set; } = string.Empty;
+            public uint LastControlCode { get; private set; }
+            public uint LastInput { get; private set; }
+            public bool LastHasInput { get; private set; }
 
             public FakeBluetoothExecutor(Func<string, uint, bool, CancellationToken, Task<IoctlResult>> handler)
+                : this((path, code, input, hasInput, expectData, ct) => handler(path, code, expectData, ct))
+            {
+            }
+
+            public FakeBluetoothExecutor(Func<string, uint, uint, bool, bool, CancellationToken, Task<IoctlResult>> handler)
             {
                 _handler = handler;
             }
 
-            public async Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
+            public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
+            {
+                return ExecuteAsync(devicePath, controlCode, 0u, false, expectData, cancellationToken);
+            }
+
+            public async Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, uint input, bool hasInput, bool expectData, CancellationToken cancellationToken)
             {
                 CallCount++;
+                LastDevicePath = devicePath;
+                LastControlCode = controlCode;
+                LastInput = input;
+                LastHasInput = hasInput;
                 try
                 {
-                    return await _handler(devicePath, controlCode, expectData, cancellationToken).ConfigureAwait(false);
+                    return await _handler(devicePath, controlCode, input, hasInput, expectData, cancellationToken).ConfigureAwait(false);
                 }
                 finally
                 {
@@ -129,6 +150,7 @@ namespace AmtPtpControlPanel.Shared.Tests
 
             public bool WasDisposed { get; private set; }
             public byte? LastCommand { get; private set; }
+            public byte[]? LastWrittenBytes { get; private set; }
 
             public FakeDelayedPipeStream(
                 TimeSpan readDelay,
@@ -161,7 +183,11 @@ namespace AmtPtpControlPanel.Shared.Tests
                 if (_honorCancellation)
                     cancellationToken.ThrowIfCancellationRequested();
                 if (count > 0)
+                {
                     LastCommand = buffer[offset];
+                    LastWrittenBytes = new byte[count];
+                    Array.Copy(buffer, offset, LastWrittenBytes, 0, count);
+                }
                 return Task.CompletedTask;
             }
 
@@ -553,6 +579,40 @@ namespace AmtPtpControlPanel.Shared.Tests
                 $"Expected reload never to open the read-only battery device, got {absentControlReloadApi.OpenCalls.Count} calls");
             Assert(absentControlReloadApi.IoctlCalls.Count == 0,
                 $"Expected no IOCTL dispatched when control device is absent, got {absentControlReloadApi.IoctlCalls.Count}");
+
+            // 5) ActuateAsync targets the admin control device directly with GENERIC_READ | GENERIC_WRITE and never reaches the read-only battery device.
+            var actuateApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 0u, payloadValue: 0u);
+            var actuateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(actuateApi));
+            IoctlResult actuateRes = await actuateClient.ActuateAsync(0x060617u);
+            Assert(actuateRes.Success, "Expected ActuateAsync to succeed");
+            Assert(actuateApi.OpenCalls.Count == 1, $"Expected 1 CreateFile call for actuate, got {actuateApi.OpenCalls.Count}");
+            Assert(string.Equals(actuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected actuate to target control device, got '{actuateApi.OpenCalls[0].FileName}'");
+            Assert(actuateApi.OpenCalls[0].DesiredAccess == GenericReadWrite,
+                $"Expected GENERIC_READ|GENERIC_WRITE for actuate, got 0x{actuateApi.OpenCalls[0].DesiredAccess:X8}");
+            Assert(actuateApi.IoctlCalls.Count == 1 &&
+                   string.Equals(actuateApi.IoctlCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   actuateApi.IoctlCalls[0].ControlCode == BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE,
+                "Expected IOCTL_PTPFILTER_ACTUATE to be dispatched only to the admin control device");
+
+            // 6) Even when the admin control device is absent, ActuateAsync never falls back to the read-only battery device.
+            var absentControlActuateApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : 0);
+            var absentControlActuateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(absentControlActuateApi));
+            IoctlResult absentControlActuateRes = await absentControlActuateClient.ActuateAsync(0x060617u);
+            Assert(!absentControlActuateRes.Success && absentControlActuateRes.IsDisconnected,
+                $"Expected Disconnected when control device is absent for actuate, got Success={absentControlActuateRes.Success}, Kind={absentControlActuateRes.FailureKind}");
+            Assert(absentControlActuateApi.OpenCalls.Count == 1 &&
+                   string.Equals(absentControlActuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected actuate never to open the read-only battery device, got {absentControlActuateApi.OpenCalls.Count} calls");
+            Assert(absentControlActuateApi.IoctlCalls.Count == 0,
+                $"Expected no IOCTL dispatched when control device is absent for actuate, got {absentControlActuateApi.IoctlCalls.Count}");
         }
 
         private static async Task TestUsbReadOnlyBatteryPipePreferenceAndFallbackAsync()
@@ -630,6 +690,38 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(absentControlReloadPipes.Count == 1 &&
                    string.Equals(absentControlReloadPipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
                 $"Expected USB reload never to connect to read-only battery pipe, got [{string.Join(", ", absentControlReloadPipes)}]");
+
+            // 5) ActuateAsync targets the control pipe directly and never reaches the read-only battery pipe.
+            var actuatePipes = new List<string>();
+            FakeDelayedPipeStream? actuateStream = null;
+            var actuateUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                actuatePipes.Add(pipeName);
+                actuateStream = new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 });
+                return Task.FromResult<Stream>(actuateStream);
+            }));
+            UsbPipeResult actuateRes = await actuateUsb.ActuateAsync(0x060617u);
+            Assert(actuateRes.Success, "Expected USB ActuateAsync to succeed");
+            Assert(actuatePipes.Count == 1 && string.Equals(actuatePipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected USB actuate to target '{DeviceIpcOptions.DefaultPipeName}', got [{string.Join(", ", actuatePipes)}]");
+            Assert(actuateStream != null && actuateStream.LastCommand == UsbPipeClient.CmdActuate,
+                $"Expected CmdActuate on control pipe, got {actuateStream?.LastCommand}");
+
+            // 6) Even when the control pipe is absent, ActuateAsync never falls back to the read-only battery pipe.
+            var absentControlActuatePipes = new List<string>();
+            var absentControlActuateUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                absentControlActuatePipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new FileNotFoundException("Control pipe absent"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 }));
+            }));
+            UsbPipeResult absentControlActuateRes = await absentControlActuateUsb.ActuateAsync(0x060617u);
+            Assert(!absentControlActuateRes.Success && absentControlActuateRes.IsDisconnected,
+                $"Expected Disconnected when control pipe is absent for actuate, got Success={absentControlActuateRes.Success}, Kind={absentControlActuateRes.FailureKind}");
+            Assert(absentControlActuatePipes.Count == 1 &&
+                   string.Equals(absentControlActuatePipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected USB actuate never to connect to read-only battery pipe, got [{string.Join(", ", absentControlActuatePipes)}]");
         }
 
         private static async Task TestUsbDelayedStreamTimeoutAsync()
@@ -1121,6 +1213,105 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(result.Success && result.Source == DeviceBatterySource.Bluetooth && result.Level == 91u,
                 $"Expected BT 91%, got Success={result.Success}, Source={result.Source}, Level={result.Level}");
             Assert(usbConnector.CallCount == 0, "Expected USB transport not to be called when Bluetooth succeeds");
+        }
+
+        private static async Task TestActuateWirePayloadsAsync()
+        {
+            Assert(BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE == 0x0022A008u,
+                $"Expected IOCTL_PTPFILTER_ACTUATE=0x0022A008, got 0x{BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE:X8}");
+
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var btExecutor = new FakeBluetoothExecutor((path, code, input, hasInput, expectData, ct) =>
+                Task.FromResult(new IoctlResult(true, 0u, 0, false)));
+            var btClient = new BluetoothDeviceClient(options, btExecutor);
+
+            IoctlResult btRes = await btClient.ActuateAsync(0xFF060617u);
+            Assert(btRes.Success, "Expected BT ActuateAsync to succeed");
+            Assert(string.Equals(btExecutor.LastDevicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected BT ActuateAsync to target control device, got '{btExecutor.LastDevicePath}'");
+            Assert(btExecutor.LastControlCode == BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, "Expected IOCTL_PTPFILTER_ACTUATE");
+            Assert(btExecutor.LastHasInput, "Expected BT ActuateAsync to send input buffer");
+            Assert(btExecutor.LastInput == 0x060617u, $"Expected 24-bit masked strength 0x060617, got 0x{btExecutor.LastInput:X8}");
+
+            string usbActuatePipe = string.Empty;
+            var usbStream = new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 0 });
+            var usbClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+            {
+                usbActuatePipe = n;
+                return Task.FromResult<Stream>(usbStream);
+            }));
+            UsbPipeResult usbRes = await usbClient.ActuateAsync(0x040415u);
+            Assert(usbRes.Success, "Expected USB ActuateAsync to succeed");
+            Assert(string.Equals(usbActuatePipe, DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected USB ActuateAsync to target control pipe, got '{usbActuatePipe}'");
+            Assert(usbStream.LastWrittenBytes != null && usbStream.LastWrittenBytes.Length == 4,
+                "Expected USB ActuateAsync to send a single 4-byte message");
+            Assert(usbStream.LastWrittenBytes![0] == UsbPipeClient.CmdActuate &&
+                   usbStream.LastWrittenBytes[1] == 0x15 &&
+                   usbStream.LastWrittenBytes[2] == 0x04 &&
+                   usbStream.LastWrittenBytes[3] == 0x04,
+                "Expected little-endian 4-byte USB ACTUATE frame [0x02, 0x15, 0x04, 0x04]");
+        }
+
+        private static async Task TestActuateBluetoothBusyBoundedAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(250),
+                ReadTimeout = TimeSpan.FromMilliseconds(250),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(250)
+            };
+
+            var usbConnector = new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 0 })));
+            var usb = new UsbPipeClient(options, usbConnector);
+
+            var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false))));
+
+            var combined = new DeviceIpcClient(usb, bt);
+            var sw = Stopwatch.StartNew();
+            HapticActuationStatus status = await combined.ActuateAsync(0x060617u);
+            sw.Stop();
+
+            Assert(status == HapticActuationStatus.Busy, $"Expected Busy for ERROR_BUSY, got {status}");
+            Assert(usbConnector.CallCount == 0, "Expected busy BT target to return immediately without USB fallback");
+            Assert(sw.ElapsedMilliseconds < 200, $"Expected fast bounded Busy outcome, took {sw.ElapsedMilliseconds}ms");
+        }
+
+        private static async Task TestActuateBluetoothMissingFallbackAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var missingBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false))));
+
+            var workingUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 0 }))));
+
+            HapticActuationStatus usbFallback = await new DeviceIpcClient(workingUsb, missingBt).ActuateAsync(0x08081Eu);
+            Assert(usbFallback == HapticActuationStatus.Succeeded, $"Expected USB fallback to succeed, got {usbFallback}");
+
+            var missingUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
+
+            var sw = Stopwatch.StartNew();
+            HapticActuationStatus bothMissing = await new DeviceIpcClient(missingUsb, missingBt).ActuateAsync(0x08081Eu);
+            sw.Stop();
+
+            Assert(bothMissing == HapticActuationStatus.NoDevice, $"Expected NoDevice when both targets missing, got {bothMissing}");
+            Assert(sw.ElapsedMilliseconds < 300, $"Expected bounded NoDevice outcome, took {sw.ElapsedMilliseconds}ms");
         }
     }
 }

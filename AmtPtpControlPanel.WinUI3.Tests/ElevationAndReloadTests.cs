@@ -541,6 +541,7 @@ static class ElevationAndReloadTests
         public FakeUsbTransport(UsbPipeResult result) => _result = result;
         public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_result);
         public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_result);
+        public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) => Task.FromResult(_result);
     }
 
     private sealed class FakeBluetoothTransport : IBluetoothDeviceTransport
@@ -549,6 +550,7 @@ static class ElevationAndReloadTests
         public FakeBluetoothTransport(IoctlResult result) => _result = result;
         public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_result);
         public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_result);
+        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) => Task.FromResult(_result);
     }
 
     private sealed class FakeConnector : IUsbPipeConnector
@@ -567,6 +569,9 @@ static class ElevationAndReloadTests
             cancellationToken.Register(() => tcs.TrySetCanceled(cancellationToken));
             return tcs.Task;
         }
+
+        public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, uint input, bool hasInput, bool expectData, CancellationToken cancellationToken)
+            => ExecuteAsync(devicePath, controlCode, expectData, cancellationToken);
     }
 
     private sealed class HungReadStream : Stream

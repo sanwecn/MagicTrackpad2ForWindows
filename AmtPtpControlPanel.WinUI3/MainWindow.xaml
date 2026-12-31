@@ -303,6 +303,52 @@
                                 VerticalAlignment="Center"
                                 Click="ClickOptionsControl_Changed" />
                         </Grid>
+
+                        <StackPanel Margin="28,0,0,0" Spacing="6">
+                            <Grid ColumnSpacing="12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Button
+                                    x:Name="TestClickButton"
+                                    Grid.Column="0"
+                                    VerticalAlignment="Center"
+                                    Click="TestClickButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <FontIcon
+                                            FontFamily="Segoe MDL2 Assets"
+                                            FontSize="16"
+                                            Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"
+                                            Glyph="&#xE815;" />
+                                        <TextBlock x:Name="TestClickLabel" Text="Test click" />
+                                    </StackPanel>
+                                </Button>
+                                <TextBlock
+                                    x:Name="PreviewHintText"
+                                    Grid.Column="1"
+                                    VerticalAlignment="Center"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    Text="Changes preview on your trackpad immediately. Click Apply to save."
+                                    TextWrapping="Wrap" />
+                            </Grid>
+
+                            <TextBlock
+                                x:Name="MaximumPreviewCapNote"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                Text="Preview strength is capped for hardware safety."
+                                TextWrapping="Wrap"
+                                Visibility="Collapsed" />
+
+                            <TextBlock
+                                x:Name="PreviewStatusText"
+                                Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                Style="{StaticResource CaptionTextBlockStyle}"
+                                TextWrapping="Wrap"
+                                Visibility="Collapsed" />
+                        </StackPanel>
                     </StackPanel>
                 </Expander>
 

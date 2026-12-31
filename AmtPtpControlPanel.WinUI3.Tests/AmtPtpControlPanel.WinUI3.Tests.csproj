@@ -26,6 +26,7 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
     <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ElevationHelper.cs" Link="ElevationHelper.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/HapticPreviewController.cs" Link="HapticPreviewController.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
