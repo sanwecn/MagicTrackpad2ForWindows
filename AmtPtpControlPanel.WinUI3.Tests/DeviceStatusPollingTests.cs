@@ -629,6 +629,15 @@ static class DeviceStatusPollingTests
 
         public Task WaitForCancellationAsync(TimeSpan timeout) => _cancelledTcs.Task.WaitAsync(timeout);
 
+        public Task<IoctlResult> ExecuteAsync(
+            string devicePath,
+            uint controlCode,
+            uint inputValue,
+            bool hasInput,
+            bool expectData,
+            CancellationToken cancellationToken) =>
+            ExecuteAsync(devicePath, controlCode, expectData, cancellationToken);
+
         public async Task<IoctlResult> ExecuteAsync(
             string devicePath,
             uint controlCode,
