@@ -309,8 +309,10 @@ namespace AmtPtpControlPanel.Shared.Tests
             private readonly uint _payloadValue;
             private readonly Func<string, uint, int>? _openErrorResolver;
             private ManualResetEvent? _waitEvent;
+            private string _lastOpenedFileName = string.Empty;
 
             public List<(string FileName, uint DesiredAccess)> OpenCalls { get; } = new List<(string FileName, uint DesiredAccess)>();
+            public List<(string FileName, uint ControlCode)> IoctlCalls { get; } = new List<(string FileName, uint ControlCode)>();
 
             public FakeNativeOverlappedIoctlApi(
                 bool completePending,
@@ -345,6 +347,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                     }
                 }
                 win32Error = 0;
+                _lastOpenedFileName = lpFileName;
                 return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
             }
 
@@ -365,6 +368,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 IntPtr lpOverlapped,
                 out int win32Error)
             {
+                IoctlCalls.Add((_lastOpenedFileName, dwIoControlCode));
                 if (_completePending)
                 {
                     lpBytesReturned = 0;
@@ -516,7 +520,7 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(fallbackApi.OpenCalls[1].DesiredAccess == GenericReadWrite,
                 $"Expected GENERIC_READ|GENERIC_WRITE (0x{GenericReadWrite:X8}) for control device, got 0x{fallbackApi.OpenCalls[1].DesiredAccess:X8}");
 
-            // 3) ReloadSettingsAsync targets the admin control device directly.
+            // 3) ReloadSettingsAsync targets the admin control device directly and never reaches the read-only battery device.
             var reloadApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 0u, payloadValue: 0u);
             var reloadClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(reloadApi));
             IoctlResult reloadRes = await reloadClient.ReloadSettingsAsync();
@@ -526,6 +530,29 @@ namespace AmtPtpControlPanel.Shared.Tests
                 $"Expected reload to target control device, got '{reloadApi.OpenCalls[0].FileName}'");
             Assert(reloadApi.OpenCalls[0].DesiredAccess == GenericReadWrite,
                 $"Expected GENERIC_READ|GENERIC_WRITE for reload, got 0x{reloadApi.OpenCalls[0].DesiredAccess:X8}");
+            Assert(reloadApi.IoctlCalls.Count == 1 &&
+                   string.Equals(reloadApi.IoctlCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   reloadApi.IoctlCalls[0].ControlCode == BluetoothDeviceClient.IOCTL_RELOAD_SETTINGS,
+                "Expected IOCTL_RELOAD_SETTINGS to be dispatched only to the admin control device");
+
+            // 4) Even when the admin control device is absent, ReloadSettingsAsync never falls back to the read-only battery device.
+            var absentControlReloadApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : 0);
+            var absentControlReloadClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(absentControlReloadApi));
+            IoctlResult absentControlReloadRes = await absentControlReloadClient.ReloadSettingsAsync();
+            Assert(!absentControlReloadRes.Success && absentControlReloadRes.IsDisconnected,
+                $"Expected Disconnected when control device is absent for reload, got Success={absentControlReloadRes.Success}, Kind={absentControlReloadRes.FailureKind}");
+            Assert(absentControlReloadApi.OpenCalls.Count == 1 &&
+                   string.Equals(absentControlReloadApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected reload never to open the read-only battery device, got {absentControlReloadApi.OpenCalls.Count} calls");
+            Assert(absentControlReloadApi.IoctlCalls.Count == 0,
+                $"Expected no IOCTL dispatched when control device is absent, got {absentControlReloadApi.IoctlCalls.Count}");
         }
 
         private static async Task TestUsbReadOnlyBatteryPipePreferenceAndFallbackAsync()
@@ -538,24 +565,30 @@ namespace AmtPtpControlPanel.Shared.Tests
 
             // 1) GetBatteryAsync prefers the read-only battery pipe when available.
             var primaryPipes = new List<string>();
+            FakeDelayedPipeStream? primaryStream = null;
             var primaryUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
             {
                 primaryPipes.Add(pipeName);
-                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 84 }));
+                primaryStream = new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 84 });
+                return Task.FromResult<Stream>(primaryStream);
             }));
             UsbPipeResult primaryRes = await primaryUsb.GetBatteryAsync();
             Assert(primaryRes.Success && primaryRes.Payload == 84u, $"Expected USB battery 84, got Success={primaryRes.Success}, Payload={primaryRes.Payload}");
             Assert(primaryPipes.Count == 1 && string.Equals(primaryPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase),
                 $"Expected primary USB battery call to target '{DeviceIpcOptions.DefaultBatteryPipeName}', got [{string.Join(", ", primaryPipes)}]");
+            Assert(primaryStream != null && primaryStream.LastCommand == UsbPipeClient.CmdGetBattery,
+                $"Expected CmdGetBattery on read-only battery pipe, got {primaryStream?.LastCommand}");
 
             // 2) GetBatteryAsync falls back to the control pipe when the battery pipe is absent.
             var fallbackPipes = new List<string>();
+            FakeDelayedPipeStream? fallbackStream = null;
             var fallbackUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
             {
                 fallbackPipes.Add(pipeName);
                 if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
                     return Task.FromException<Stream>(new FileNotFoundException("Battery pipe absent"));
-                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 61 }));
+                fallbackStream = new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 61 });
+                return Task.FromResult<Stream>(fallbackStream);
             }));
             UsbPipeResult fallbackRes = await fallbackUsb.GetBatteryAsync();
             Assert(fallbackRes.Success && fallbackRes.Payload == 61u, $"Expected fallback USB battery 61, got Success={fallbackRes.Success}, Payload={fallbackRes.Payload}");
@@ -563,18 +596,40 @@ namespace AmtPtpControlPanel.Shared.Tests
                    string.Equals(fallbackPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase) &&
                    string.Equals(fallbackPipes[1], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
                 $"Expected fallback sequence [battery, control], got [{string.Join(", ", fallbackPipes)}]");
+            Assert(fallbackStream != null && fallbackStream.LastCommand == UsbPipeClient.CmdGetBattery,
+                $"Expected CmdGetBattery on fallback control pipe, got {fallbackStream?.LastCommand}");
 
-            // 3) ReloadSettingsAsync targets the control pipe directly.
+            // 3) ReloadSettingsAsync targets the control pipe directly and never reaches the read-only battery pipe.
             var reloadPipes = new List<string>();
+            FakeDelayedPipeStream? reloadStream = null;
             var reloadUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
             {
                 reloadPipes.Add(pipeName);
-                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 }));
+                reloadStream = new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 });
+                return Task.FromResult<Stream>(reloadStream);
             }));
             UsbPipeResult reloadRes = await reloadUsb.ReloadSettingsAsync();
             Assert(reloadRes.Success, "Expected USB ReloadSettingsAsync to succeed");
             Assert(reloadPipes.Count == 1 && string.Equals(reloadPipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
                 $"Expected USB reload to target '{DeviceIpcOptions.DefaultPipeName}', got [{string.Join(", ", reloadPipes)}]");
+            Assert(reloadStream != null && reloadStream.LastCommand == UsbPipeClient.CmdReloadSettings,
+                $"Expected CmdReloadSettings on control pipe, got {reloadStream?.LastCommand}");
+
+            // 4) Even when the control pipe is absent, ReloadSettingsAsync never falls back to the read-only battery pipe.
+            var absentControlReloadPipes = new List<string>();
+            var absentControlReloadUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                absentControlReloadPipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new FileNotFoundException("Control pipe absent"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 }));
+            }));
+            UsbPipeResult absentControlReloadRes = await absentControlReloadUsb.ReloadSettingsAsync();
+            Assert(!absentControlReloadRes.Success && absentControlReloadRes.IsDisconnected,
+                $"Expected Disconnected when control pipe is absent for reload, got Success={absentControlReloadRes.Success}, Kind={absentControlReloadRes.FailureKind}");
+            Assert(absentControlReloadPipes.Count == 1 &&
+                   string.Equals(absentControlReloadPipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected USB reload never to connect to read-only battery pipe, got [{string.Join(", ", absentControlReloadPipes)}]");
         }
 
         private static async Task TestUsbDelayedStreamTimeoutAsync()
@@ -815,6 +870,52 @@ namespace AmtPtpControlPanel.Shared.Tests
                 Assert(res.ErrorMessage.IndexOf("Untrusted", StringComparison.OrdinalIgnoreCase) >= 0,
                     $"Expected untrusted-pipe error message, got '{res.ErrorMessage}'");
                 Assert(!serverReceivedCommand, "Client must reject untrusted pipe owner before sending any command bytes");
+            }
+
+            // 1b. Verify the same trust check also rejects an untrusted read-only battery pipe owner
+            //     when distinct BatteryPipeName and PipeName are configured.
+            string untrustedBatteryPipe = "AmtPtpTestUntrustedBat_" + Guid.NewGuid().ToString("N");
+            string absentControlPipe = "AmtPtpTestAbsentCtrl_" + Guid.NewGuid().ToString("N");
+            using (var server = new NamedPipeServerStream(untrustedBatteryPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            {
+                bool batteryServerReceivedCommand = false;
+                Task connected = server.WaitForConnectionAsync();
+                Task serverTask = Task.Run(async () =>
+                {
+                    await connected;
+                    try
+                    {
+                        byte[] cmd = new byte[1];
+                        int n = await server.ReadAsync(cmd, 0, 1);
+                        if (n > 0)
+                        {
+                            batteryServerReceivedCommand = true;
+                            await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                            await server.FlushAsync();
+                        }
+                    }
+                    catch (IOException)
+                    {
+                    }
+                });
+
+                var untrustedConnector = new UsbPipeClient.NamedPipeConnector(_ => false, enforceTrustPolicy: true);
+                var client = new UsbPipeClient(new DeviceIpcOptions
+                {
+                    PipeName = absentControlPipe,
+                    BatteryPipeName = untrustedBatteryPipe,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                    ReadTimeout = TimeSpan.FromMilliseconds(500)
+                }, untrustedConnector);
+
+                UsbPipeResult res = await client.GetBatteryAsync();
+                await serverTask;
+
+                Assert(!res.Success && !res.TimedOut && !res.IsDisconnected && res.FailureKind == DeviceIpcFailureKind.DeviceError,
+                    $"Expected DeviceError for untrusted battery pipe owner, got Success={res.Success}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+                Assert(res.ErrorMessage.IndexOf("Untrusted", StringComparison.OrdinalIgnoreCase) >= 0,
+                    $"Expected untrusted-pipe error message for battery pipe, got '{res.ErrorMessage}'");
+                Assert(!batteryServerReceivedCommand, "Client must reject untrusted battery pipe owner before sending any command bytes");
             }
 
             // 2. On Windows, also verify the real default #9 trust policy (GetSecurityInfo /
