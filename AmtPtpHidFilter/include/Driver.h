@@ -24,6 +24,7 @@ typedef struct _DRIVER_CONTEXT {
 	// name stays free for the next trackpad. HapticLock guards the fields below.
 	WDFWAITLOCK HapticLock;
 	WDFWAITLOCK ReloadLock;       // serializes IOCTL_PTPFILTER_RELOAD_SETTINGS (acquired before HapticLock)
+	WDFSPINLOCK SettingsLock;     // DISPATCH_LEVEL-safe leaf lock guarding settings snapshot reads/writes
 	WDFDEVICE HapticDevice;
 	LONG HapticHandles;           // open file objects on HapticDevice
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
@@ -66,6 +67,7 @@ typedef struct _PTP_SETTINGS_SNAPSHOT {
 	ULONG FeedbackRelease;
 	BOOLEAN ThreeFingerDrag;
 	ULONG ThreeFingerDragReleaseDelayMs;
+	LONG SettingsGeneration;
 } PTP_SETTINGS_SNAPSHOT, *PPTP_SETTINGS_SNAPSHOT;
 
 #define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
@@ -106,6 +108,7 @@ PtpFilterPublishSettingsSnapshot(
 
 	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
 	if ((LONG)((ULONG)ReadSequence - (ULONG)DriverContext->SettingsPublishedSequence) > 0) {
+		WdfSpinLockAcquire(DriverContext->SettingsLock);
 		DriverContext->ButtonDisabled = Snapshot->ButtonDisabled;
 		DriverContext->StopPressure = Snapshot->StopPressure;
 		DriverContext->StopSize = Snapshot->StopSize;
@@ -113,10 +116,11 @@ PtpFilterPublishSettingsSnapshot(
 		DriverContext->IgnoreNearFingers = Snapshot->IgnoreNearFingers;
 		DriverContext->PalmRejection = Snapshot->PalmRejection;
 		DriverContext->InvertMovement = Snapshot->InvertMovement;
-		PtpFilterPublishHapticSettings(DriverContext, Snapshot->FeedbackClick, Snapshot->FeedbackRelease);
 		DriverContext->ThreeFingerDrag = Snapshot->ThreeFingerDrag;
 		DriverContext->ThreeFingerDragReleaseDelayMs = Snapshot->ThreeFingerDragReleaseDelayMs;
 		InterlockedExchange(&DriverContext->SettingsPublishedSequence, ReadSequence);
+		WdfSpinLockRelease(DriverContext->SettingsLock);
+		PtpFilterPublishHapticSettings(DriverContext, Snapshot->FeedbackClick, Snapshot->FeedbackRelease);
 		published = TRUE;
 	}
 	WdfWaitLockRelease(DriverContext->HapticLock);
@@ -139,6 +143,33 @@ PtpFilterReadHapticSettings(
 	if (FeedbackRelease != NULL) {
 		*FeedbackRelease = (ULONG)(packed >> 32);
 	}
+}
+
+FORCEINLINE
+VOID
+PtpFilterReadSettingsSnapshot(
+	_In_ PDRIVER_CONTEXT DriverContext,
+	_Out_ PPTP_SETTINGS_SNAPSHOT Snapshot
+)
+{
+	WdfSpinLockAcquire(DriverContext->SettingsLock);
+	Snapshot->ButtonDisabled = DriverContext->ButtonDisabled;
+	Snapshot->StopPressure = DriverContext->StopPressure;
+	Snapshot->StopSize = DriverContext->StopSize;
+	Snapshot->IgnoreButtonFinger = DriverContext->IgnoreButtonFinger;
+	Snapshot->IgnoreNearFingers = DriverContext->IgnoreNearFingers;
+	Snapshot->PalmRejection = DriverContext->PalmRejection;
+	Snapshot->InvertMovement = DriverContext->InvertMovement;
+	Snapshot->ThreeFingerDrag = DriverContext->ThreeFingerDrag;
+	Snapshot->ThreeFingerDragReleaseDelayMs = DriverContext->ThreeFingerDragReleaseDelayMs;
+	Snapshot->SettingsGeneration = DriverContext->SettingsPublishedSequence;
+	WdfSpinLockRelease(DriverContext->SettingsLock);
+
+	PtpFilterReadHapticSettings(
+		DriverContext,
+		&Snapshot->FeedbackClick,
+		&Snapshot->FeedbackRelease
+	);
 }
 
 VOID
