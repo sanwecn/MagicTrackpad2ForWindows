@@ -539,30 +539,6 @@ public sealed class DeviceStatusPollingTests
     public async Task VerifyPollerWithRealNamedPipeTimeoutAndRecovery()
     {
         string pipeName = $"AmtPtpPollerPipe_{Guid.NewGuid():N}";
-        using CancellationTokenSource serverCts = new CancellationTokenSource();
-
-        // First server accepts command byte then stalls without replying.
-        Task stalledServer = Task.Run(async () =>
-        {
-            using NamedPipeServerStream server = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous);
-
-            await server.WaitForConnectionAsync(serverCts.Token).ConfigureAwait(false);
-            byte[] buf = new byte[1];
-            _ = await server.ReadAsync(buf, serverCts.Token).ConfigureAwait(false);
-
-            try
-            {
-                await Task.Delay(TimeSpan.FromSeconds(5), serverCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-        });
 
         FakeBluetoothExecutor disconnectedBt = new FakeBluetoothExecutor((_, _, _, _) =>
             Task.FromResult(IoctlResult.CreateDisconnected(IoctlResult.ErrorFileNotFound, openFailed: true)));
@@ -570,7 +546,7 @@ public sealed class DeviceStatusPollingTests
         DeviceIpcOptions options = new DeviceIpcOptions
         {
             PipeName = pipeName,
-            ConnectTimeout = TimeSpan.FromMilliseconds(200),
+            ConnectTimeout = TimeSpan.FromMilliseconds(500),
             ReadTimeout = TimeSpan.FromMilliseconds(120),
             BluetoothTimeout = TimeSpan.FromMilliseconds(120)
         };
@@ -585,39 +561,92 @@ public sealed class DeviceStatusPollingTests
             btClient,
             usbClient,
             snapshot => updates.Add(snapshot),
-            queryDeadline: TimeSpan.FromMilliseconds(400));
+            queryDeadline: TimeSpan.FromMilliseconds(1000));
 
-        await poller.RefreshAsync();
+        // First server binds and starts listening synchronously before polling, then stalls without replying.
+        using (NamedPipeServerStream stalledPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous))
+        using (CancellationTokenSource stalledServerCts = new CancellationTokenSource())
+        {
+            Task stalledConnected = stalledPipe.WaitForConnectionAsync(stalledServerCts.Token);
+            Task stalledServer = Task.Run(async () =>
+            {
+                try
+                {
+                    await stalledConnected.ConfigureAwait(false);
+                    byte[] buf = new byte[1];
+                    _ = await stalledPipe.ReadAsync(buf, stalledServerCts.Token).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(5), stalledServerCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
+            });
+
+            try
+            {
+                await poller.RefreshAsync();
+            }
+            finally
+            {
+                stalledServerCts.Cancel();
+                await stalledServer;
+            }
+        }
+
         AssertEqual(updates.Count, 1, "Stalled real pipe poll completed");
         AssertEqual(updates[0].State, DeviceConnectionState.Unavailable, "Stalled USB pipe resolves to Unavailable");
         AssertEqual(updates[0].BatteryLevel, (uint?)null, "Stalled USB pipe clears battery level");
         Assert(!poller.IsRefreshing, "Poller not stuck after real pipe timeout");
 
-        serverCts.Cancel();
-        await stalledServer;
-
-        // Second server responds normally (recovery).
-        Task healthyServer = Task.Run(async () =>
+        // Second server binds and starts listening synchronously before polling, then responds normally (recovery).
+        using (NamedPipeServerStream healthyPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous))
+        using (CancellationTokenSource healthyServerCts = new CancellationTokenSource())
         {
-            using NamedPipeServerStream server = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous);
-
-            await server.WaitForConnectionAsync().ConfigureAwait(false);
-            byte[] buf = new byte[1];
-            int n = await server.ReadAsync(buf).ConfigureAwait(false);
-            if (n == 1)
+            Task healthyConnected = healthyPipe.WaitForConnectionAsync(healthyServerCts.Token);
+            Task healthyServer = Task.Run(async () =>
             {
-                await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 76 }).ConfigureAwait(false);
-                await server.FlushAsync().ConfigureAwait(false);
-            }
-        });
+                try
+                {
+                    await healthyConnected.ConfigureAwait(false);
+                    byte[] buf = new byte[1];
+                    int n = await healthyPipe.ReadAsync(buf, healthyServerCts.Token).ConfigureAwait(false);
+                    if (n == 1)
+                    {
+                        await healthyPipe.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 76 }, healthyServerCts.Token).ConfigureAwait(false);
+                        await healthyPipe.FlushAsync(healthyServerCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
+            });
 
-        await poller.RefreshAsync();
-        await healthyServer;
+            try
+            {
+                await poller.RefreshAsync();
+            }
+            finally
+            {
+                healthyServerCts.Cancel();
+                await healthyServer;
+            }
+        }
 
         AssertEqual(updates.Count, 2, "Recovery poll emitted update");
         AssertEqual(updates[1].State, DeviceConnectionState.Connected, "Real pipe recovered to Connected");

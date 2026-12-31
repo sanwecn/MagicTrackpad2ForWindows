@@ -581,6 +581,7 @@ public sealed class HapticPreviewTests
         sw.Stop();
 
         Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Dispose drain must be bounded even for a stalled IOCTL, took {sw.ElapsedMilliseconds} ms");
+        await fakeApi.FirstCancelCalled.Task.WaitAsync(TimeSpan.FromSeconds(2));
         AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be called when disposal cancels the IOCTL");
         AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "GetOverlappedResult(..., bWait: true) must never be called");
         AssertEqual(fakeApi.IoctlStrengths.Count, 1, "Pending preview must not be sent during disposal");
@@ -1304,6 +1305,8 @@ public sealed class HapticPreviewTests
         public List<uint> IoctlStrengths { get; } = new();
         public TaskCompletionSource<bool> FirstIoctlEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource<bool> FirstCancelCalled { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public int CancelCalls { get; private set; }
         public int BlockingGetOverlappedCalls { get; private set; }
@@ -1383,6 +1386,8 @@ public sealed class HapticPreviewTests
             {
                 CancelCalls++;
             }
+
+            FirstCancelCalled.TrySetResult(true);
 
             // Simulate a cancel request that does NOT immediately complete the IRP.
             return true;

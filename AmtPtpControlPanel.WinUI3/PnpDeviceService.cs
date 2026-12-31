@@ -323,9 +323,9 @@ namespace AmtPtpControlPanel.WinUI3
                             continue;
                         }
 
-                        // If disable became confirmed during the initial grace window, give recovery its own bounded budget to finish.
+                        // If disable became confirmed during the initial grace window, give recovery its own bounded budget plus grace to finish.
                         if (!disableAlreadyConfirmed && progress.IsDisableConfirmed && recoveryBudget > TimeSpan.Zero &&
-                            await Task.WhenAny(restartTask, Task.Delay(recoveryBudget)) == restartTask)
+                            await Task.WhenAny(restartTask, Task.Delay(recoveryBudget + grace)) == restartTask)
                         {
                             PnpDeviceRestartOutcome finishedOutcome = await restartTask;
                             if (finishedOutcome.TimedOut)

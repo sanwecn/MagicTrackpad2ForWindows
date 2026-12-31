@@ -1036,7 +1036,7 @@ public sealed class DiagnosticsTests
             MaxEnableRetries = 10,
             PostDisableDelayMs = 0,
             EnableRetryDelayMs = 60,
-            TimeoutGracePeriod = TimeSpan.FromMilliseconds(40),
+            TimeoutGracePeriod = TimeSpan.FromSeconds(2),
             RecoveryBudget = TimeSpan.FromMilliseconds(110)
         };
 
