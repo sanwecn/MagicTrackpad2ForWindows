@@ -61,6 +61,7 @@
     <String id="Message.SizeInvalid">Touch area size must be between 0 and 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Release delay must be between 0 and 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
+    <String id="Message.BtReloadFailed">Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry.</String>
     <String id="Message.AllowNonAdminReconnect">Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.</String>
     <String id="Message.ResetDefaultsTitle">Reset to defaults</String>
     <String id="Message.ResetDefaultsMessage">Restore all trackpad settings to their default values? Click Apply afterwards to save the changes.</String>
@@ -206,6 +207,7 @@
     <String id="Message.SizeInvalid">La dimensione dell'area di contatto deve essere compresa tra 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Il ritardo di rilascio deve essere compreso tra 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
+    <String id="Message.BtReloadFailed">Le impostazioni sono state salvate, ma l'applicazione al trackpad Bluetooth non è riuscita (errore {0}). Fai clic su Applica per riprovare.</String>
     <String id="Message.AllowNonAdminReconnect">Le modifiche all'accesso driver non amministratore hanno effetto dopo aver riconnesso il trackpad o riavviato il driver.</String>
     <String id="Message.ResetDefaultsTitle">Ripristina predefiniti</String>
     <String id="Message.ResetDefaultsMessage">Ripristinare tutte le impostazioni del trackpad ai valori predefiniti? Fai clic su Applica per salvare le modifiche.</String>
@@ -351,6 +353,7 @@
     <String id="Message.SizeInvalid">El tamaño del área táctil debe estar entre 0 y 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">El retardo de liberación debe estar entre 0 y 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
+    <String id="Message.BtReloadFailed">Se guardó la configuración, pero no se pudo aplicar al trackpad Bluetooth (error {0}). Haz clic en Aplicar para reintentar.</String>
     <String id="Message.AllowNonAdminReconnect">Los cambios en el acceso no administrador al controlador surten efecto después de volver a conectar el trackpad o reiniciar el controlador.</String>
     <String id="Message.ResetDefaultsTitle">Restablecer valores predeterminados</String>
     <String id="Message.ResetDefaultsMessage">¿Restaurar todos los ajustes del trackpad a sus valores predeterminados? Haz clic en Aplicar después para guardar los cambios.</String>
@@ -496,6 +499,7 @@
     <String id="Message.SizeInvalid">La taille de la zone tactile doit être comprise entre 0 et 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Le délai de relâchement doit être compris entre 0 et 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
+    <String id="Message.BtReloadFailed">Les paramètres ont été enregistrés, mais leur application au trackpad Bluetooth a échoué (erreur {0}). Cliquez sur Appliquer pour réessayer.</String>
     <String id="Message.AllowNonAdminReconnect">Les modifications d'accès pilote non administrateur prennent effet après reconnexion du trackpad ou redémarrage du pilote.</String>
     <String id="Message.ResetDefaultsTitle">Rétablir les valeurs par défaut</String>
     <String id="Message.ResetDefaultsMessage">Rétablir tous les paramètres du trackpad par défaut ? Cliquez ensuite sur Appliquer pour enregistrer les modifications.</String>
@@ -641,6 +645,7 @@
     <String id="Message.SizeInvalid">Die Größe der Berührungsfläche muss zwischen 0 und 255 liegen.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Die Freigabeverzögerung muss zwischen 0 und 5000 ms liegen.</String>
     <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
+    <String id="Message.BtReloadFailed">Die Einstellungen wurden gespeichert, konnten aber nicht auf das Bluetooth-Trackpad angewendet werden (Fehler {0}). Klicken Sie auf Übernehmen, um es erneut zu versuchen.</String>
     <String id="Message.AllowNonAdminReconnect">Änderungen am Nicht-Admin-Treiberzugriff werden wirksam, nachdem Sie das Trackpad neu verbunden oder den Treiber neu gestartet haben.</String>
     <String id="Message.ResetDefaultsTitle">Standardwerte wiederherstellen</String>
     <String id="Message.ResetDefaultsMessage">Alle Trackpad-Einstellungen auf die Standardwerte zurücksetzen? Klicken Sie anschließend auf Übernehmen, um die Änderungen zu speichern.</String>
@@ -786,6 +791,7 @@
     <String id="Message.SizeInvalid">O tamanho da área de toque deve estar entre 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">O atraso de liberação deve estar entre 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
+    <String id="Message.BtReloadFailed">As configurações foram salvas, mas não foi possível aplicá-las ao trackpad Bluetooth (erro {0}). Clique em Aplicar para tentar novamente.</String>
     <String id="Message.AllowNonAdminReconnect">As alterações no acesso não administrador ao driver entram em vigor após reconectar o trackpad ou reiniciar o driver.</String>
     <String id="Message.ResetDefaultsTitle">Restaurar padrões</String>
     <String id="Message.ResetDefaultsMessage">Restaurar todas as configurações do trackpad para os valores padrão? Clique em Aplicar depois para salvar as alterações.</String>
@@ -931,6 +937,7 @@
     <String id="Message.SizeInvalid">Размер области касания должен быть от 0 до 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Задержка отпускания должна быть от 0 до 5000 мс.</String>
     <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
+    <String id="Message.BtReloadFailed">Настройки сохранены, но применить их к Bluetooth-трекпаду не удалось (ошибка {0}). Нажмите «Применить», чтобы повторить попытку.</String>
     <String id="Message.AllowNonAdminReconnect">Изменения доступа к драйверу без прав администратора вступят в силу после переподключения трекпада или перезапуска драйвера.</String>
     <String id="Message.ResetDefaultsTitle">Сбросить по умолчанию</String>
     <String id="Message.ResetDefaultsMessage">Восстановить все настройки трекпада по умолчанию? Затем нажмите «Применить», чтобы сохранить изменения.</String>
@@ -1076,6 +1083,7 @@
     <String id="Message.SizeInvalid">触摸区域大小必须在 0 到 255 之间。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">释放延迟必须在 0 到 5000 毫秒之间。</String>
     <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
+    <String id="Message.BtReloadFailed">设置已保存，但应用到蓝牙触控板失败（错误 {0}）。请点击“应用”重试。</String>
     <String id="Message.AllowNonAdminReconnect">非管理员驱动程序访问更改将在重新连接触控板或重启驱动程序后生效。</String>
     <String id="Message.ResetDefaultsTitle">恢复默认设置</String>
     <String id="Message.ResetDefaultsMessage">要将所有触控板设置恢复为默认值吗？恢复后请点击“应用”以保存更改。</String>
@@ -1221,6 +1229,7 @@
     <String id="Message.SizeInvalid">タッチ領域のサイズは 0 から 255 の間である必要があります。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">解除遅延は 0 ～ 5000 ミリ秒の間である必要があります。</String>
     <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
+    <String id="Message.BtReloadFailed">設定は保存されましたが、Bluetooth トラックパッドへの適用に失敗しました（エラー {0}）。「適用」をクリックして再試行してください。</String>
     <String id="Message.AllowNonAdminReconnect">管理者以外のドライバーアクセス設定の変更は、トラックパッドを再接続するかドライバーを再起動すると有効になります。</String>
     <String id="Message.ResetDefaultsTitle">デフォルトに戻す</String>
     <String id="Message.ResetDefaultsMessage">すべてのトラックパッド設定をデフォルト値に戻しますか？変更を保存するには後で「適用」をクリックしてください。</String>
@@ -1366,6 +1375,7 @@
     <String id="Message.SizeInvalid">터치 영역 크기는 0에서 255 사이여야 합니다.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">해제 지연 시간은 0에서 5000 ms 사이여야 합니다.</String>
     <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
+    <String id="Message.BtReloadFailed">설정이 저장되었지만 Bluetooth 트랙패드에 적용하지 못했습니다(오류 {0}). 다시 시도하려면 적용을 클릭하세요.</String>
     <String id="Message.AllowNonAdminReconnect">비관리자 드라이버 액세스 변경 사항은 트랙패드를 다시 연결하거나 드라이버를 재시작한 후 적용됩니다.</String>
     <String id="Message.ResetDefaultsTitle">기본값으로 재설정</String>
     <String id="Message.ResetDefaultsMessage">모든 트랙패드 설정을 기본값으로 복원하시겠습니까? 변경 사항을 저장하려면 나중에 적용을 클릭하세요.</String>

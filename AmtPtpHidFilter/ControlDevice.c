@@ -21,7 +21,7 @@ PtpFilterControlActuate(
 	PDEVICE_CONTEXT deviceContext = NULL;
 
 	// The input is optional: without it the actuator fires with the current FeedbackClick setting.
-	feedback = DriverContext->FeedbackClick;
+	PtpFilterReadHapticSettings(DriverContext, &feedback, NULL);
 	if (InputBufferLength != 0) {
 		status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID*)&pInputBuffer, NULL);
 		if (!NT_SUCCESS(status)) {
@@ -50,7 +50,9 @@ PtpFilterControlActuate(
 
 	trackpad = DriverContext->HapticTrackpad;
 	deviceContext = PtpFilterGetContext(trackpad);
-	if (!ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+	if (deviceContext->HapticStopping ||
+		deviceContext->HapticIoTarget == NULL ||
+		!ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Trackpad stopping");
 		WdfWaitLockRelease(DriverContext->HapticLock);
 		return STATUS_DEVICE_NOT_CONNECTED;
@@ -73,6 +75,70 @@ PtpFilterControlActuate(
 	WdfObjectDereference(trackpad);
 
 	return status;
+}
+
+static NTSTATUS
+PtpFilterControlReloadSettings(
+    _In_ PDRIVER_CONTEXT DriverContext
+)
+{
+    NTSTATUS status;
+    WDFDEVICE device = NULL;
+    WDFDEVICE resetDevice = NULL;
+    PDEVICE_CONTEXT deviceContext = NULL;
+    WDFIOTARGET target = NULL;
+    BOOLEAN threeFingerDrag;
+
+    // Serialize the entire reload transaction separately from HapticLock so two
+    // concurrent reloads on the parallel control queue cannot interleave their
+    // registry reads or click/release writes, while battery queries and stop
+    // paths remain unblocked. Lock order: ReloadLock -> HapticLock -> HapticFeedbackLock.
+    WdfWaitLockAcquire(DriverContext->ReloadLock, NULL);
+
+    PtpFilterReadSettings(DriverContext);
+
+    status = STATUS_DEVICE_NOT_CONNECTED;
+    WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
+    threeFingerDrag = DriverContext->ThreeFingerDrag;
+    if (DriverContext->HapticTrackpad != NULL) {
+        device = DriverContext->HapticTrackpad;
+        deviceContext = PtpFilterGetContext(device);
+        if (!deviceContext->HapticStopping &&
+            deviceContext->HapticIoTarget != NULL &&
+            ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+            WdfObjectReference(device);
+            target = deviceContext->HapticIoTarget;
+        } else {
+            device = NULL;
+            deviceContext = NULL;
+        }
+    }
+    if (!threeFingerDrag) {
+        resetDevice = (device != NULL) ? device : DriverContext->BatteryTrackpad;
+        if (resetDevice != NULL) {
+            WdfObjectReference(resetDevice);
+        }
+    }
+    WdfWaitLockRelease(DriverContext->HapticLock);
+
+    if (resetDevice != NULL) {
+        PtpFilterResetThreeFingerDrag(resetDevice);
+        WdfObjectDereference(resetDevice);
+    }
+
+    if (device == NULL) {
+        WdfWaitLockRelease(DriverContext->ReloadLock);
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Trackpad not ready for settings reload: %!STATUS!", status);
+        return status;
+    }
+
+    status = PtpFilterApplyHapticFeedbackOnTarget(device, target);
+
+    ExReleaseRundownProtection(&deviceContext->HapticRundown);
+    WdfWaitLockRelease(DriverContext->ReloadLock);
+
+    WdfObjectDereference(device);
+    return status;
 }
 
 static NTSTATUS
@@ -133,16 +199,7 @@ PtpFilterEvtIoDeviceControl(
     switch (IoControlCode)
     {
     case IOCTL_PTPFILTER_RELOAD_SETTINGS:
-		if (driverContext->CDFirstDevice == NULL) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! CDFirstDevice == NULL");
-			status = STATUS_INVALID_DEVICE_STATE;
-		} else {
-			PtpFilterReadSettings(driverContext);
-			if (!driverContext->ThreeFingerDrag) {
-				PtpFilterResetThreeFingerDrag(driverContext->CDFirstDevice);
-			}
-			PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
-		}
+        status = PtpFilterControlReloadSettings(driverContext);
         break;
 		
     case IOCTL_PTPFILTER_GET_BATTERY:
@@ -224,14 +281,15 @@ PtpFilterEvtIoHapticDeviceControl(
 NTSTATUS
 PtpFilterControlDeviceQueueInitialize(
     _In_ WDFDEVICE Device,
-    _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl
+    _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl,
+    _In_ WDF_IO_QUEUE_DISPATCH_TYPE DispatchType
 )
 {
     WDF_IO_QUEUE_CONFIG queueConfig;
     NTSTATUS status;
     WDFQUEUE queue;
 
-    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchSequential);
+    WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, DispatchType);
     queueConfig.EvtIoDeviceControl = EvtIoDeviceControl;
 
     status = WdfIoQueueCreate(Device,
@@ -254,6 +312,7 @@ PtpFilterCreateNamedControlDevice(
     _In_ PCUNICODE_STRING SymLink,
     _In_ PCUNICODE_STRING Sddl,
     _In_ PFN_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtIoDeviceControl,
+    _In_ WDF_IO_QUEUE_DISPATCH_TYPE DispatchType,
     _In_opt_ PWDF_FILEOBJECT_CONFIG FileObjectConfig,
     _Out_ WDFDEVICE* Device
 )
@@ -303,7 +362,7 @@ PtpFilterCreateNamedControlDevice(
         return status;
     }
 
-    status = PtpFilterControlDeviceQueueInitialize(controlDevice, EvtIoDeviceControl);
+    status = PtpFilterControlDeviceQueueInitialize(controlDevice, EvtIoDeviceControl, DispatchType);
     if (!NT_SUCCESS(status)) {
         WdfObjectDelete(controlDevice);
         return status;
@@ -334,7 +393,7 @@ PtpFilterCreateControlDevice(
     DECLARE_CONST_UNICODE_STRING(batteryDeviceSddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)");
 
     status = PtpFilterCreateNamedControlDevice(Driver, &controlDeviceName, &controlDeviceSymLink,
-        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, PtpFilterEvtIoDeviceControl, NULL, &controlDevice);
+        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, PtpFilterEvtIoDeviceControl, WdfIoQueueDispatchParallel, NULL, &controlDevice);
     if (!NT_SUCCESS(status)) {
         return status;
     }
@@ -348,7 +407,7 @@ PtpFilterCreateControlDevice(
     // The read-only battery device is optional: if creation fails, keep the admin control device.
     if (driverContext->BatteryDevice == NULL) {
         NTSTATUS batteryStatus = PtpFilterCreateNamedControlDevice(Driver, &batteryDeviceName, &batteryDeviceSymLink,
-            &batteryDeviceSddl, PtpFilterEvtIoBatteryDeviceControl, NULL, &batteryDevice);
+            &batteryDeviceSddl, PtpFilterEvtIoBatteryDeviceControl, WdfIoQueueDispatchParallel, NULL, &batteryDevice);
         if (NT_SUCCESS(batteryStatus)) {
             driverContext->BatteryDevice = batteryDevice;
             TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER,
@@ -368,17 +427,24 @@ PtpFilterDeleteControlDevice(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext((WDFDRIVER)Context);
+    WDFDEVICE controlDevice = NULL;
+    WDFDEVICE batteryDevice = NULL;
 
-    if (driverContext->BatteryDevice != NULL) {
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    batteryDevice = driverContext->BatteryDevice;
+    driverContext->BatteryDevice = NULL;
+    controlDevice = driverContext->ControlDevice;
+    driverContext->ControlDevice = NULL;
+    WdfWaitLockRelease(driverContext->HapticLock);
+
+    if (batteryDevice != NULL) {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Battery Device");
-        WdfObjectDelete(driverContext->BatteryDevice);
-        driverContext->BatteryDevice = NULL;
+        WdfObjectDelete(batteryDevice);
     }
 
-    if (driverContext->ControlDevice != NULL) {
+    if (controlDevice != NULL) {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Control Device");
-        WdfObjectDelete(driverContext->ControlDevice);
-        driverContext->ControlDevice = NULL;
+        WdfObjectDelete(controlDevice);
     }
 }
 
@@ -507,7 +573,7 @@ PtpFilterHapticTrackpadAdded(
     if (driverContext->HapticDevice == NULL) {
         WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, PtpFilterEvtHapticFileCreate, PtpFilterEvtHapticFileClose, WDF_NO_EVENT_CALLBACK);
         status = PtpFilterCreateNamedControlDevice(Driver, &hapticDeviceName, &hapticDeviceSymLink,
-            hapticDeviceSddl, PtpFilterEvtIoHapticDeviceControl, &fileConfig, &hapticDevice);
+            hapticDeviceSddl, PtpFilterEvtIoHapticDeviceControl, WdfIoQueueDispatchSequential, &fileConfig, &hapticDevice);
         if (NT_SUCCESS(status)) {
             driverContext->HapticDevice = hapticDevice;
             driverContext->HapticHandles = 0;
@@ -530,11 +596,13 @@ PtpFilterHapticTrackpadStarted(
     PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
-    if (InterlockedExchange(&deviceContext->HapticStopped, 0) != 0) {
-        ExReInitializeRundownProtection(&deviceContext->HapticRundown);
-    }
-    if (driverContext->HapticTrackpad == NULL) {
-        driverContext->HapticTrackpad = Device;
+    if (!deviceContext->HapticStopping && deviceContext->HapticIoTarget != NULL) {
+        if (InterlockedExchange(&deviceContext->HapticStopped, 0) != 0) {
+            ExReInitializeRundownProtection(&deviceContext->HapticRundown);
+        }
+        if (driverContext->HapticTrackpad == NULL) {
+            driverContext->HapticTrackpad = Device;
+        }
     }
     WdfWaitLockRelease(driverContext->HapticLock);
 }
@@ -582,8 +650,10 @@ PtpFilterHapticTrackpadRemoved(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    deviceContext->HapticStopping = TRUE;
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
     }

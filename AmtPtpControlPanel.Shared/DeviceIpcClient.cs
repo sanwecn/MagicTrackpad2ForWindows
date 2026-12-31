@@ -104,11 +104,30 @@ namespace AmtPtpControlPanel.Shared
             bool bluetoothSucceeded,
             DeviceIpcFailureKind usbFailureKind,
             DeviceIpcFailureKind bluetoothFailureKind)
+            : this(
+                usbSucceeded,
+                bluetoothSucceeded,
+                usbFailureKind,
+                bluetoothFailureKind,
+                0,
+                !bluetoothSucceeded && bluetoothFailureKind == DeviceIpcFailureKind.Disconnected)
+        {
+        }
+
+        public DeviceReloadResult(
+            bool usbSucceeded,
+            bool bluetoothSucceeded,
+            DeviceIpcFailureKind usbFailureKind,
+            DeviceIpcFailureKind bluetoothFailureKind,
+            int bluetoothErrorCode,
+            bool bluetoothDeviceNotPresent)
         {
             UsbSucceeded = usbSucceeded;
             BluetoothSucceeded = bluetoothSucceeded;
             UsbFailureKind = usbSucceeded ? DeviceIpcFailureKind.None : usbFailureKind;
             BluetoothFailureKind = bluetoothSucceeded ? DeviceIpcFailureKind.None : bluetoothFailureKind;
+            BluetoothErrorCode = bluetoothSucceeded ? 0 : bluetoothErrorCode;
+            BluetoothDeviceNotPresent = !bluetoothSucceeded && bluetoothDeviceNotPresent;
         }
 
         public bool UsbSucceeded { get; }
@@ -116,6 +135,9 @@ namespace AmtPtpControlPanel.Shared
         public bool AnySucceeded { get { return UsbSucceeded || BluetoothSucceeded; } }
         public DeviceIpcFailureKind UsbFailureKind { get; }
         public DeviceIpcFailureKind BluetoothFailureKind { get; }
+        public int BluetoothErrorCode { get; }
+        public bool BluetoothDeviceNotPresent { get; }
+        public bool BluetoothFailed { get { return !BluetoothSucceeded && !BluetoothDeviceNotPresent; } }
         public bool AnyTimedOut
         {
             get
@@ -1471,11 +1493,18 @@ namespace AmtPtpControlPanel.Shared
             UsbPipeResult usbResult = usbTask.Result;
             IoctlResult btResult = btTask.Result;
 
+            bool btNotPresent = !btResult.Success &&
+                btResult.OpenFailed &&
+                (btResult.Win32Error == IoctlResult.ErrorFileNotFound ||
+                 btResult.Win32Error == IoctlResult.ErrorPathNotFound);
+
             return new DeviceReloadResult(
                 usbResult.Success,
                 btResult.Success,
                 usbResult.FailureKind,
-                btResult.FailureKind);
+                btResult.FailureKind,
+                btResult.Win32Error,
+                btNotPresent);
         }
 
         /// <summary>
