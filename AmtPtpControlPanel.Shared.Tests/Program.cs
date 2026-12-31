@@ -659,9 +659,9 @@ namespace AmtPtpControlPanel.Shared.Tests
                 bool serverReceivedCommand = false;
                 Task serverTask = Task.Run(async () =>
                 {
-                    await server.WaitForConnectionAsync();
                     try
                     {
+                        await server.WaitForConnectionAsync();
                         byte[] cmd = new byte[1];
                         int n = await server.ReadAsync(cmd, 0, 1);
                         if (n > 0)
@@ -707,9 +707,9 @@ namespace AmtPtpControlPanel.Shared.Tests
 
                     Task serverTask = Task.Run(async () =>
                     {
-                        await server.WaitForConnectionAsync();
                         try
                         {
+                            await server.WaitForConnectionAsync();
                             byte[] cmd = new byte[1];
                             int n = await server.ReadAsync(cmd, 0, 1);
                             if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
