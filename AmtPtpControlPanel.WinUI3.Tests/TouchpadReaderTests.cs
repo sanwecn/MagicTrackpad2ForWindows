@@ -576,6 +576,9 @@ static class TouchpadReaderTests
             VerifyFrameReuseAndZeroAllocations();
             VerifyOutOfBoundsDataIndexIgnored();
             AmtPtpControlPanel.WinUI3.Tests.SubclassLifecycleTests.RunAll(Pass);
+            AmtPtpControlPanel.WinUI3.Tests.WindowMinSizeSubclassTests.RunAll(Pass);
+
+            _passed += SettingsUiLogicTests.RunAll();
 
             Console.WriteLine($"ALL {_passed} TESTS PASSED.");
             return 0;

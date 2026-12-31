@@ -51,19 +51,19 @@ copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbU
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\x64\Release\AmtPtpHidFilter.pdb result\pdb\AMD64
 copy ..\AmtPtpHidFilter\build\AmtPtpHidFilter\ARM64\Release\AmtPtpHidFilter.pdb result\pdb\ARM64
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /t http://timestamp.digicert.com result\AmtPtpControlPanel.exe
+signtool sign /v /fd sha256 /sha1 "%sha1TpCp%" /tr http://timestamp.digicert.com /td sha256 result\AmtPtpControlPanel.exe
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDeviceUsbUm.dll
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\AMD64\AmtPtpDeviceUsbUm.dll
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\ARM64\AmtPtpDeviceUsbUm.dll
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\ARM64\AmtPtpDeviceUsbUm.dll
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpHidFilter.sys
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\AMD64\AmtPtpHidFilter.sys
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\ARM64\AmtPtpHidFilter.sys
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\ARM64\AmtPtpHidFilter.sys
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 "%inf2catPath%" /driver:result\AMD64 /os:10_X64
@@ -72,10 +72,10 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 "%inf2catPath%" /driver:result\ARM64 /os:10_RS3_ARM64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDevice.cat
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\AMD64\AmtPtpDevice.cat
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\ARM64\AmtPtpDevice.cat
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\ARM64\AmtPtpDevice.cat
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo ---------

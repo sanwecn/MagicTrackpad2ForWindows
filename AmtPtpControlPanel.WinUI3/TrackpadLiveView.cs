@@ -88,7 +88,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         public TrackpadLiveView()
         {
-            RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -168,7 +168,6 @@ namespace AmtPtpControlPanel.WinUI3
             _details.FontFamily = new FontFamily("Consolas");
             _details.FontSize = 12;
             _details.MinHeight = 5 * 16;
-            _details.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
 
             SetRow(_stage, 0);
             SetRow(_legend, 1);
@@ -187,6 +186,8 @@ namespace AmtPtpControlPanel.WinUI3
             _reader.ConnectionChanged += OnConnectionChanged;
             _reader.ErrorOccurred += OnReaderError;
             SizeChanged += (s, e) => UpdatePadSize();
+            _legend.SizeChanged += (s, e) => UpdatePadSize();
+            _details.SizeChanged += (s, e) => UpdatePadSize();
             ActualThemeChanged += (s, e) => ApplyPadStyle();
 
             ApplyPadStyle();
@@ -201,7 +202,6 @@ namespace AmtPtpControlPanel.WinUI3
 
             label.FontSize = 12;
             label.VerticalAlignment = VerticalAlignment.Center;
-            label.Foreground = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
 
             StackPanel item = new StackPanel
             {
@@ -247,6 +247,7 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     _details.Text = "";
                 }
+                UpdatePadSize();
             }
         }
 
@@ -649,12 +650,27 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void UpdatePadSize()
         {
-            double available = ActualWidth - 2 * ShadowSpread;
-            if (available <= 0)
+            double availableWidth = ActualWidth - 2 * ShadowSpread;
+            if (availableWidth <= 0)
                 return;
 
-            double width = Math.Min(available, MaxPadWidth);
+            double width = Math.Min(availableWidth, MaxPadWidth);
             double height = width * _surfaceHeightMm / _surfaceWidthMm;
+
+            double legendHeight = _legend.ActualHeight > 0
+                ? _legend.ActualHeight + _legend.Margin.Top + _legend.Margin.Bottom
+                : 0;
+            double detailsHeight = _showDetails ? Math.Max(_details.ActualHeight, _details.MinHeight) : 0;
+            double availableHeight = ActualHeight - legendHeight - detailsHeight - 2 * ShadowSpread;
+            if (availableHeight > 0 && height > availableHeight)
+            {
+                height = availableHeight;
+                width = height * _surfaceWidthMm / _surfaceHeightMm;
+            }
+
+            if (width <= 0 || height <= 0)
+                return;
+
             if (Math.Abs(width - _padWidth) < 0.5 && Math.Abs(height - _padHeight) < 0.5)
                 return;
 
@@ -716,6 +732,19 @@ namespace AmtPtpControlPanel.WinUI3
 
             _hint.Foreground = new SolidColorBrush(dark ? Color.FromArgb(0x80, 255, 255, 255) : Color.FromArgb(0x66, 0, 0, 0));
             _errorDetail.Foreground = new SolidColorBrush(dark ? Color.FromArgb(0x99, 255, 255, 255) : Color.FromArgb(0x80, 0, 0, 0));
+
+            Brush secondaryBrush = Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out object? detailsBrushObj) &&
+                detailsBrushObj is Brush detailsBrush
+                ? detailsBrush
+                : new SolidColorBrush(
+                    ActualTheme == ElementTheme.Dark
+                        ? Color.FromArgb(0xC5, 0xFF, 0xFF, 0xFF)
+                        : Color.FromArgb(0x9E, 0x00, 0x00, 0x00));
+            _details.Foreground = secondaryBrush;
+            _fingerLegendText.Foreground = secondaryBrush;
+            _palmLegendText.Foreground = secondaryBrush;
+            _hoverLegendText.Foreground = secondaryBrush;
+            _clickLegendText.Foreground = secondaryBrush;
 
             byte shadowAlpha = ActualTheme == ElementTheme.Dark ? (byte)14 : (byte)5;
             foreach (Border layer in _shadowLayers)
