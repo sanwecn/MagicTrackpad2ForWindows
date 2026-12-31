@@ -586,9 +586,10 @@ namespace AmtPtpControlPanel.WinUI3
                 0x00000005 => "CR_INVALID_DEVNODE",
                 0x0000000D => "CR_NO_SUCH_DEVNODE",
                 0x0000001A => "CR_BUFFER_SMALL",
+                0x00000022 => "CR_NEED_RESTART",
                 0x00000025 => "CR_NO_SUCH_VALUE",
                 0x00000028 => "CR_NOT_DISABLEABLE",
-                0x0000002E => "CR_NEED_RESTART",
+                0x0000002E => "CR_NO_SUCH_REGISTRY_KEY",
                 0x00000033 => "CR_ACCESS_DENIED",
                 _ => $"0x{cr:X8}"
             };
@@ -601,8 +602,9 @@ namespace AmtPtpControlPanel.WinUI3
         public const uint CR_INVALID_DEVNODE = 0x00000005;
         public const uint CR_NO_SUCH_DEVNODE = 0x0000000D;
         private const uint CR_BUFFER_SMALL = 0x0000001A;
+        public const uint CR_NEED_RESTART = 0x00000022;
         public const uint CR_NOT_DISABLEABLE = 0x00000028;
-        public const uint CR_NEED_RESTART = 0x0000002E;
+        public const uint CR_NO_SUCH_REGISTRY_KEY = 0x0000002E;
         public const uint CR_ACCESS_DENIED = 0x00000033;
         public const uint CM_PROB_NEED_RESTART = 14;
 

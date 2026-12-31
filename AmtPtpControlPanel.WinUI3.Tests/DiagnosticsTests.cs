@@ -31,9 +31,11 @@ internal static class DiagnosticsTests
         await RunAsync("Fake PnP backend: transient CM_Enable_DevNode failure re-locates exact instance and recovers", TestFakePnpTransientEnableFailureRecovers);
         await RunAsync("Fake PnP backend: transient locate + enable failure recovers within bounded retries", TestFakePnpTransientLocateAndEnableRecovers);
         await RunAsync("Fake PnP backend: persistent CM_Enable_DevNode failure stops at retry bound and returns actionable recovery", TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance);
-        await RunAsync("Fake PnP backend: CM_Enable_DevNode returning CR_NEED_RESTART succeeds on attempt 1 as reboot-required", TestFakePnpEnableNeedRestartSucceedsWithoutRetries);
+        Run("CONFIGRET constants and formatter match Windows SDK cfgmgr32.h for 0x22 and 0x2E", TestConfigRetConstantsAndFormatterMatchWindowsSdk);
+        await RunAsync("Fake PnP backend: CM_Enable_DevNode returning SDK 0x22 (CR_NEED_RESTART) succeeds on attempt 1 as reboot-required", TestFakePnpEnableNeedRestartSucceedsWithoutRetries);
+        await RunAsync("Fake PnP backend: SDK 0x2E (CR_NO_SUCH_REGISTRY_KEY) is treated as a real failure and never as CR_NEED_RESTART", TestFakePnpNoSuchRegistryKeyIsNotTreatedAsNeedRestart);
         await RunAsync("Fake PnP backend: post-retry GetDevNodeStatus returning Code 14 reports reboot-required instead of disabled", TestFakePnpPostRetryCode14ReportsRebootRequired);
-        await RunAsync("Fake PnP backend: CM_Disable_DevNode CR_NEED_RESTART followed by CR_ACCESS_DENIED and Code 22 still reports ConfirmedDisabled", TestFakePnpDisableNeedRestartThenEnableAccessDeniedRemainsDisabled);
+        await RunAsync("Fake PnP backend: CM_Disable_DevNode SDK 0x22 (CR_NEED_RESTART) followed by CR_ACCESS_DENIED and Code 22 still reports ConfirmedDisabled", TestFakePnpDisableNeedRestartThenEnableAccessDeniedRemainsDisabled);
         await RunAsync("Fake PnP backend: CM_Disable_DevNode failure does not retry enable or mark device disabled", TestFakePnpDisableFailureDoesNotRetryEnable);
         await RunAsync("Fake PnP backend: delayed disable reports Unknown (not ConfirmedDisabled), holds guard, and recovers when disable finishes", TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit);
         await RunAsync("Fake PnP backend: cancellation after confirmed disable does not stop bounded enable retry", TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery);
@@ -591,8 +593,27 @@ internal static class DiagnosticsTests
         AssertTrue(outcome.RecoveryGuidance.Contains("USB", StringComparison.OrdinalIgnoreCase), "Recovery guidance should include USB reconnect advice.");
     }
 
+    private static void TestConfigRetConstantsAndFormatterMatchWindowsSdk()
+    {
+        // Independent literals from Windows SDK cfgmgr32.h / cfg.h.
+        const uint sdkCrNeedRestart = 0x00000022u;
+        const uint sdkCrNoSuchRegistryKey = 0x0000002Eu;
+        const uint sdkCmProbNeedRestart = 14u;
+
+        AssertEqual(sdkCrNeedRestart, PnpDeviceService.CR_NEED_RESTART, "CR_NEED_RESTART must match Windows SDK cfgmgr32.h (0x00000022).");
+        AssertEqual(sdkCrNoSuchRegistryKey, PnpDeviceService.CR_NO_SUCH_REGISTRY_KEY, "CR_NO_SUCH_REGISTRY_KEY must match Windows SDK cfgmgr32.h (0x0000002E).");
+        AssertEqual(sdkCmProbNeedRestart, PnpDeviceService.CM_PROB_NEED_RESTART, "CM_PROB_NEED_RESTART must match Windows SDK cfg.h (14).");
+
+        AssertEqual("CR_NEED_RESTART", PnpStatusFormatter.FormatConfigRet(sdkCrNeedRestart), "FormatConfigRet(0x22) must return CR_NEED_RESTART.");
+        AssertEqual("CR_NO_SUCH_REGISTRY_KEY", PnpStatusFormatter.FormatConfigRet(sdkCrNoSuchRegistryKey), "FormatConfigRet(0x2E) must return CR_NO_SUCH_REGISTRY_KEY.");
+        AssertTrue(PnpStatusFormatter.FormatProblemCode(sdkCmProbNeedRestart).Contains("Code 14", StringComparison.Ordinal), "FormatProblemCode(14) must describe Code 14.");
+    }
+
     private static async Task TestFakePnpEnableNeedRestartSucceedsWithoutRetries()
     {
+        // Independent Windows SDK cfgmgr32.h literal for CR_NEED_RESTART.
+        const uint sdkCrNeedRestart = 0x00000022u;
+
         var target = new PnpDeviceInfo
         {
             InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
@@ -615,10 +636,10 @@ internal static class DiagnosticsTests
             disableResults: new[] { PnpDeviceService.CR_SUCCESS },
             enableResults: new[]
             {
-                PnpDeviceService.CR_NEED_RESTART,
-                PnpDeviceService.CR_NEED_RESTART,
-                PnpDeviceService.CR_NEED_RESTART,
-                PnpDeviceService.CR_NEED_RESTART
+                sdkCrNeedRestart,
+                sdkCrNeedRestart,
+                sdkCrNeedRestart,
+                sdkCrNeedRestart
             },
             statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 14u));
 
@@ -635,23 +656,109 @@ internal static class DiagnosticsTests
             fake,
             options);
 
-        AssertTrue(result.AllSucceeded, "CR_NEED_RESTART result must report AllSucceeded = true.");
-        AssertTrue(result.AnyRequiresReboot, "CR_NEED_RESTART result must set AnyRequiresReboot = true.");
-        AssertFalse(result.AnyRemainsDisabled, "CR_NEED_RESTART result must not set AnyRemainsDisabled.");
+        AssertTrue(result.AllSucceeded, "CR_NEED_RESTART (0x22) result must report AllSucceeded = true.");
+        AssertTrue(result.AnyRequiresReboot, "CR_NEED_RESTART (0x22) result must set AnyRequiresReboot = true.");
+        AssertFalse(result.AnyRemainsDisabled, "CR_NEED_RESTART (0x22) result must not set AnyRemainsDisabled.");
         AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
         PnpDeviceRestartOutcome outcome = result.Outcomes[0];
-        AssertEqual(1, outcome.EnableAttempts, "CR_NEED_RESTART must stop immediately on attempt 1 without extra retries.");
-        AssertEqual(1, fake.EnabledDevInsts.Count, "EnableDevNode must be called only once on CR_NEED_RESTART.");
-        AssertTrue(outcome.Succeeded, "CR_NEED_RESTART outcome must report Succeeded = true.");
-        AssertTrue(outcome.RequiresReboot, "CR_NEED_RESTART outcome must report RequiresReboot = true.");
-        AssertFalse(outcome.RemainsDisabled, "CR_NEED_RESTART outcome must not report RemainsDisabled.");
-        AssertEqual(PnpDeviceDisabledState.NotDisabled, outcome.DisabledState, "CR_NEED_RESTART outcome must report DisabledState.NotDisabled.");
+        AssertEqual(1, outcome.EnableAttempts, "CR_NEED_RESTART (0x22) must stop immediately on attempt 1 without extra retries.");
+        AssertEqual(1, fake.EnabledDevInsts.Count, "EnableDevNode must be called only once on CR_NEED_RESTART (0x22).");
+        AssertTrue(outcome.Succeeded, "CR_NEED_RESTART (0x22) outcome must report Succeeded = true.");
+        AssertTrue(outcome.RequiresReboot, "CR_NEED_RESTART (0x22) outcome must report RequiresReboot = true.");
+        AssertFalse(outcome.RemainsDisabled, "CR_NEED_RESTART (0x22) outcome must not report RemainsDisabled.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, outcome.DisabledState, "CR_NEED_RESTART (0x22) outcome must report DisabledState.NotDisabled.");
+        AssertTrue(outcome.Message.Contains("CR_NEED_RESTART", StringComparison.Ordinal), "Outcome message must format 0x22 as CR_NEED_RESTART.");
         AssertFalse(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "Reboot-required guidance must not suggest pnputil /enable-device.");
         AssertTrue(outcome.RecoveryGuidance.Contains("restart", StringComparison.OrdinalIgnoreCase), "Reboot-required guidance must instruct restarting Windows.");
     }
 
+    private static async Task TestFakePnpNoSuchRegistryKeyIsNotTreatedAsNeedRestart()
+    {
+        // Independent Windows SDK cfgmgr32.h literal for CR_NO_SUCH_REGISTRY_KEY.
+        const uint sdkCrNoSuchRegistryKey = 0x0000002Eu;
+
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        // 1) CM_Enable_DevNode returning 0x2E must retry and fail as ConfirmedDisabled, never Succeeded/RequiresReboot.
+        var enableFailFake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 315u),
+                (PnpDeviceService.CR_SUCCESS, 316u),
+                (PnpDeviceService.CR_SUCCESS, 317u),
+                (PnpDeviceService.CR_SUCCESS, 318u),
+                (PnpDeviceService.CR_SUCCESS, 318u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                sdkCrNoSuchRegistryKey,
+                sdkCrNoSuchRegistryKey,
+                sdkCrNoSuchRegistryKey,
+                sdkCrNoSuchRegistryKey
+            },
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 22u));
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult enableFailResult = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            enableFailFake,
+            options);
+
+        AssertFalse(enableFailResult.AllSucceeded, "CR_NO_SUCH_REGISTRY_KEY (0x2E) on enable must not succeed.");
+        AssertFalse(enableFailResult.AnyRequiresReboot, "CR_NO_SUCH_REGISTRY_KEY (0x2E) on enable must not report AnyRequiresReboot.");
+        AssertTrue(enableFailResult.AnyRemainsDisabled, "CR_NO_SUCH_REGISTRY_KEY (0x2E) on enable with Code 22 must report AnyRemainsDisabled.");
+        PnpDeviceRestartOutcome enableFailOutcome = enableFailResult.Outcomes[0];
+        AssertFalse(enableFailOutcome.Succeeded, "CR_NO_SUCH_REGISTRY_KEY (0x2E) outcome must report Succeeded = false.");
+        AssertFalse(enableFailOutcome.RequiresReboot, "CR_NO_SUCH_REGISTRY_KEY (0x2E) outcome must report RequiresReboot = false.");
+        AssertTrue(enableFailOutcome.RemainsDisabled, "CR_NO_SUCH_REGISTRY_KEY (0x2E) outcome must report RemainsDisabled = true.");
+        AssertEqual(PnpDeviceDisabledState.ConfirmedDisabled, enableFailOutcome.DisabledState, "CR_NO_SUCH_REGISTRY_KEY (0x2E) outcome must report ConfirmedDisabled.");
+        AssertEqual(4, enableFailOutcome.EnableAttempts, "CR_NO_SUCH_REGISTRY_KEY (0x2E) must exhaust all 4 enable attempts.");
+        AssertEqual(4, enableFailFake.EnabledDevInsts.Count, "EnableDevNode must be called 4 times on CR_NO_SUCH_REGISTRY_KEY (0x2E).");
+        AssertTrue(enableFailOutcome.Message.Contains("CR_NO_SUCH_REGISTRY_KEY", StringComparison.Ordinal), "Outcome message must format 0x2E as CR_NO_SUCH_REGISTRY_KEY.");
+        AssertTrue(enableFailOutcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "ConfirmedDisabled guidance must include pnputil /enable-device.");
+
+        // 2) CM_Disable_DevNode returning 0x2E must fail disable immediately without attempting enable.
+        var disableFailFake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 319u) },
+            disableResults: new[] { sdkCrNoSuchRegistryKey },
+            enableResults: Array.Empty<uint>());
+
+        PnpRestartResult disableFailResult = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            disableFailFake,
+            options);
+
+        AssertFalse(disableFailResult.AllSucceeded, "CR_NO_SUCH_REGISTRY_KEY (0x2E) on disable must not succeed.");
+        AssertFalse(disableFailResult.AnyRequiresReboot, "CR_NO_SUCH_REGISTRY_KEY (0x2E) on disable must not report AnyRequiresReboot.");
+        AssertFalse(disableFailResult.AnyRemainsDisabled, "Failed disable with 0x2E must not report AnyRemainsDisabled.");
+        PnpDeviceRestartOutcome disableFailOutcome = disableFailResult.Outcomes[0];
+        AssertEqual(0, disableFailOutcome.EnableAttempts, "EnableDevNode must not run when CM_Disable_DevNode fails with 0x2E.");
+        AssertEqual(0, disableFailFake.EnabledDevInsts.Count, "Fake backend must record 0 enable calls when disable returns 0x2E.");
+        AssertTrue(disableFailOutcome.Message.Contains("CR_NO_SUCH_REGISTRY_KEY", StringComparison.Ordinal), "Disable failure message must format 0x2E as CR_NO_SUCH_REGISTRY_KEY.");
+    }
+
     private static async Task TestFakePnpPostRetryCode14ReportsRebootRequired()
     {
+        // Independent Windows SDK cfg.h literal for CM_PROB_NEED_RESTART.
+        const uint sdkCmProbNeedRestart = 14u;
+
         var target = new PnpDeviceInfo
         {
             InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01\8&33333333&0&0000",
@@ -679,7 +786,7 @@ internal static class DiagnosticsTests
                 PnpDeviceService.CR_INVALID_DEVNODE,
                 PnpDeviceService.CR_INVALID_DEVNODE
             },
-            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, PnpDeviceService.CM_PROB_NEED_RESTART));
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, sdkCmProbNeedRestart));
 
         var options = new PnpRestartOptions
         {
@@ -709,6 +816,9 @@ internal static class DiagnosticsTests
 
     private static async Task TestFakePnpDisableNeedRestartThenEnableAccessDeniedRemainsDisabled()
     {
+        // Independent Windows SDK cfgmgr32.h literal for CR_NEED_RESTART.
+        const uint sdkCrNeedRestart = 0x00000022u;
+
         var target = new PnpDeviceInfo
         {
             InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
@@ -728,7 +838,7 @@ internal static class DiagnosticsTests
                 (PnpDeviceService.CR_SUCCESS, 333u),
                 (PnpDeviceService.CR_SUCCESS, 333u)
             },
-            disableResults: new[] { PnpDeviceService.CR_NEED_RESTART },
+            disableResults: new[] { sdkCrNeedRestart },
             enableResults: new[]
             {
                 PnpDeviceService.CR_ACCESS_DENIED,
@@ -751,7 +861,7 @@ internal static class DiagnosticsTests
             fake,
             options);
 
-        AssertFalse(result.AllSucceeded, "Real enable failure after CR_NEED_RESTART disable must not succeed.");
+        AssertFalse(result.AllSucceeded, "Real enable failure after CR_NEED_RESTART (0x22) disable must not succeed.");
         AssertTrue(result.AnyRemainsDisabled, "Real enable failure with Code 22 must set AnyRemainsDisabled.");
         AssertFalse(result.AnyRequiresReboot, "ConfirmedDisabled outcome must not set AnyRequiresReboot.");
         PnpDeviceRestartOutcome outcome = result.Outcomes[0];
