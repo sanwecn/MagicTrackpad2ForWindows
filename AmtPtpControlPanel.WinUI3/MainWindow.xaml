@@ -69,24 +69,12 @@
                 </NavigationViewItem>
                 <NavigationViewItem x:Name="NavLiveViewItem" Content="Live view" Tag="liveview">
                     <NavigationViewItem.Icon>
-                        <PathIcon
-                            x:Name="LiveViewNavIcon"
-                            Width="16"
-                            Height="16"
-                            Foreground="Transparent"
-                            Loaded="OutlinedPathIcon_Loaded"
-                            Data="M 2.667,2.667 H 13.333 A 2,2 0 0 1 15.333,4.667 V 11.333 A 2,2 0 0 1 13.333,13.333 H 2.667 A 2,2 0 0 1 0.667,11.333 V 4.667 A 2,2 0 0 1 2.667,2.667 Z M 6.667,7.333 A 1.333,1.333 0 1 1 9.333,7.333 A 1.333,1.333 0 1 1 6.667,7.333 Z" />
+                        <FontIcon Glyph="&#xED5F;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem x:Name="NavGitHubItem" Content="Project on GitHub" SelectsOnInvoked="False" Tag="github">
                     <NavigationViewItem.Icon>
-                        <PathIcon
-                            x:Name="GitHubNavIcon"
-                            Width="16"
-                            Height="16"
-                            Foreground="Transparent"
-                            Loaded="OutlinedPathIcon_Loaded"
-                            Data="M 9.5 14.4 v -2 a 2.4 2.4 0 0 0 -0.5 -1.75 c 1.5 0 3 -1 3 -2.75 0.04 -0.625 -0.135 -1.24 -0.5 -1.75 0.14 -0.575 0.14 -1.175 0 -1.75 0 0 -0.5 0 -1.5 0.75 -1.32 -0.25 -2.68 -0.25 -4 0 C 5 4.4 4.5 4.4 4.5 4.4 c -0.15 0.575 -0.15 1.175 0 1.75 A 2.702 2.702 0 0 0 4 7.9 c 0 1.75 1.5 2.75 3 2.75 -0.195 0.245 -0.34 0.525 -0.425 0.825 -0.085 0.3 -0.11 0.615 -0.075 0.925 v 2 M 6.5 12.4 c -2.255 1 -2.5 -1 -3.5 -1 M 8 0.6 A 7.4 7.4 0 1 1 8 15.4 A 7.4 7.4 0 1 1 8 0.6 Z" />
+                        <FontIcon Glyph="&#xE943;" />
                     </NavigationViewItem.Icon>
                 </NavigationViewItem>
             </NavigationView.MenuItems>
@@ -127,7 +115,6 @@
                                 <FontIcon
                                     x:Name="BatteryIcon"
                                     Glyph="&#xF608;"
-                                    FontFamily="Segoe MDL2 Assets"
                                     FontSize="28"
                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                     HorizontalAlignment="Center"
@@ -189,7 +176,6 @@
                             <Border Style="{StaticResource SettingsIconTileStyle}">
                                 <FontIcon
                                     Glyph="&#xE815;"
-                                    FontFamily="Segoe MDL2 Assets"
                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center" />
@@ -223,9 +209,18 @@
                                 Content="Disable haptic feedback and force touch button completely" />
                         </RadioButtons>
 
-                        <StackPanel x:Name="MacOSOptionsPanel" Padding="28,0,0,0" Orientation="Horizontal" Spacing="48">
-                            <StackPanel Spacing="8">
-                                <Grid Width="360" HorizontalAlignment="Left">
+                        <Grid x:Name="MacOSOptionsPanel" Padding="28,0,0,0" ColumnSpacing="48" RowSpacing="12">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" MaxWidth="360" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+
+                            <StackPanel Grid.Row="0" Grid.Column="0" Spacing="8">
+                                <Grid HorizontalAlignment="Stretch">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
@@ -245,8 +240,7 @@
 
                                 <Slider
                                     x:Name="FeedbackSlider"
-                                    Width="360"
-                                    HorizontalAlignment="Left"
+                                    HorizontalAlignment="Stretch"
                                     Maximum="2"
                                     Minimum="0"
                                     SnapsTo="Ticks"
@@ -255,7 +249,7 @@
                                     Value="2"
                                     ValueChanged="FeedbackSlider_ValueChanged" />
 
-                                <Grid Width="360" HorizontalAlignment="Left">
+                                <Grid HorizontalAlignment="Stretch">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="*" />
@@ -285,10 +279,12 @@
 
                             <CheckBox
                                 x:Name="SilentClicking"
+                                Grid.Row="0"
+                                Grid.Column="1"
                                 Content="Silent clicking"
                                 VerticalAlignment="Center"
                                 Click="ClickOptionsControl_Changed" />
-                        </StackPanel>
+                        </Grid>
                     </StackPanel>
                 </Expander>
 
@@ -303,7 +299,6 @@
                             <Border Style="{StaticResource SettingsIconTileStyle}">
                                 <FontIcon
                                     Glyph="&#xED5F;"
-                                    FontFamily="Segoe MDL2 Assets"
                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center" />
@@ -329,17 +324,31 @@
                             Content="Do nothing"
                             Checked="StopOptions_Checked" />
 
-                        <RadioButton x:Name="StopPressure" GroupName="LiftFingerOptions" Checked="StopOptions_Checked">
-                            <Grid ColumnSpacing="8">
+                        <RadioButton
+                            x:Name="StopPressure"
+                            GroupName="LiftFingerOptions"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Checked="StopOptions_Checked">
+                            <Grid x:Name="StopPressureGrid" ColumnSpacing="12" RowSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <TextBlock
                                     x:Name="StopPressureText"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
                                     VerticalAlignment="Top"
+                                    TextWrapping="Wrap"
                                     Text="Stop the pointer if the pressure is less than or equal to" />
                                 <Grid
+                                    x:Name="StopPressureInputGrid"
+                                    Grid.Row="0"
                                     Grid.Column="1"
                                     ColumnSpacing="8"
                                     VerticalAlignment="Top">
@@ -371,17 +380,31 @@
                             </Grid>
                         </RadioButton>
 
-                        <RadioButton x:Name="StopSize" GroupName="LiftFingerOptions" Checked="StopOptions_Checked">
-                            <Grid ColumnSpacing="8">
+                        <RadioButton
+                            x:Name="StopSize"
+                            GroupName="LiftFingerOptions"
+                            HorizontalAlignment="Stretch"
+                            HorizontalContentAlignment="Stretch"
+                            Checked="StopOptions_Checked">
+                            <Grid x:Name="StopSizeGrid" ColumnSpacing="12" RowSpacing="8">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
                                 <TextBlock
                                     x:Name="StopSizeText"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
                                     VerticalAlignment="Top"
+                                    TextWrapping="Wrap"
                                     Text="Stop the pointer if the size of the touch area is less than or equal to" />
                                 <Grid
+                                    x:Name="StopSizeInputGrid"
+                                    Grid.Row="0"
                                     Grid.Column="1"
                                     ColumnSpacing="8"
                                     VerticalAlignment="Top">
@@ -432,7 +455,6 @@
                             <Border Style="{StaticResource SettingsIconTileStyle}">
                                 <FontIcon
                                     Glyph="&#xE9E9;"
-                                    FontFamily="Segoe MDL2 Assets"
                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                     HorizontalAlignment="Center"
                                     VerticalAlignment="Center" />
@@ -567,51 +589,60 @@
                     </Grid>
 
                     <!-- Live view pane -->
-                    <Grid x:Name="LiveViewPane" Visibility="Collapsed">
-                        <ScrollViewer Padding="32,8,32,16">
-                            <StackPanel Spacing="12">
-                                <local:TrackpadLiveView x:Name="LiveView" />
+                    <Grid
+                        x:Name="LiveViewPane"
+                        Padding="32,8,32,16"
+                        RowSpacing="12"
+                        Visibility="Collapsed">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="*" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
 
+                        <local:TrackpadLiveView x:Name="LiveView" Grid.Row="0" />
+
+                        <TextBlock
+                            x:Name="LiveViewStopWarning"
+                            Grid.Row="1"
+                            HorizontalAlignment="Center"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            Style="{StaticResource CaptionTextBlockStyle}"
+                            TextAlignment="Center"
+                            TextWrapping="Wrap"
+                            Visibility="Collapsed" />
+
+                        <StackPanel
+                            x:Name="LiveViewToolbarPanel"
+                            Grid.Row="2"
+                            HorizontalAlignment="Center"
+                            Orientation="Horizontal"
+                            Spacing="24">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
                                 <TextBlock
-                                    x:Name="LiveViewStopWarning"
-                                    HorizontalAlignment="Center"
-                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                    Style="{StaticResource CaptionTextBlockStyle}"
-                                    TextAlignment="Center"
-                                    TextWrapping="Wrap"
-                                    Visibility="Collapsed" />
-
-                                <StackPanel
-                                    HorizontalAlignment="Center"
-                                    Orientation="Horizontal"
-                                    Spacing="24">
-                                    <StackPanel Orientation="Horizontal" Spacing="8">
-                                        <TextBlock
-                                            x:Name="PadColorLabel"
-                                            VerticalAlignment="Center"
-                                            Text="Trackpad color" />
-                                        <ComboBox
-                                            x:Name="PadColorComboBox"
-                                            MinWidth="110"
-                                            VerticalAlignment="Center"
-                                            SelectionChanged="PadColorComboBox_SelectionChanged">
-                                            <ComboBoxItem x:Name="PadColorWhite" Content="White" />
-                                            <ComboBoxItem x:Name="PadColorBlack" Content="Black" />
-                                        </ComboBox>
-                                    </StackPanel>
-                                    <CheckBox
-                                        x:Name="ShowHoverCheckBox"
-                                        VerticalAlignment="Center"
-                                        Click="LiveViewOption_Click"
-                                        Content="Show fingers hovering over the surface" />
-                                    <CheckBox
-                                        x:Name="ShowDetailsCheckBox"
-                                        VerticalAlignment="Center"
-                                        Click="LiveViewOption_Click"
-                                        Content="Show touch details" />
-                                </StackPanel>
+                                    x:Name="PadColorLabel"
+                                    VerticalAlignment="Center"
+                                    Text="Trackpad color" />
+                                <ComboBox
+                                    x:Name="PadColorComboBox"
+                                    MinWidth="110"
+                                    VerticalAlignment="Center"
+                                    SelectionChanged="PadColorComboBox_SelectionChanged">
+                                    <ComboBoxItem x:Name="PadColorWhite" Content="White" />
+                                    <ComboBoxItem x:Name="PadColorBlack" Content="Black" />
+                                </ComboBox>
                             </StackPanel>
-                        </ScrollViewer>
+                            <CheckBox
+                                x:Name="ShowHoverCheckBox"
+                                VerticalAlignment="Center"
+                                Click="LiveViewOption_Click"
+                                Content="Show fingers hovering over the surface" />
+                            <CheckBox
+                                x:Name="ShowDetailsCheckBox"
+                                VerticalAlignment="Center"
+                                Click="LiveViewOption_Click"
+                                Content="Show touch details" />
+                        </StackPanel>
                     </Grid>
                     <!-- App settings pane -->
                     <Grid x:Name="SettingsPane" Visibility="Collapsed">
@@ -623,7 +654,6 @@
                                             <Border Style="{StaticResource SettingsIconTileStyle}">
                                                 <FontIcon
                                                     Glyph="&#xE774;"
-                                                    FontFamily="Segoe MDL2 Assets"
                                                     Foreground="{ThemeResource TextFillColorPrimaryBrush}"
                                                     HorizontalAlignment="Center"
                                                     VerticalAlignment="Center" />
