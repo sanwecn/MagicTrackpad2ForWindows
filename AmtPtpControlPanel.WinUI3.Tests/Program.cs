@@ -13,6 +13,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
     {
         public string Path { get; }
         public Dictionary<string, int> Values { get; } = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, object> RawValues { get; } = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, InMemoryRegistryNode> Children { get; } = new Dictionary<string, InMemoryRegistryNode>(StringComparer.OrdinalIgnoreCase);
 
         public InMemoryRegistryNode(string path)
@@ -84,7 +85,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 _node = node;
             }
 
-            public int ValueCount => _node.Values.Count;
+            public int ValueCount => _node.Values.Count + _node.RawValues.Count;
 
             public int SubKeyCount => _node.Children.Count;
 
@@ -93,6 +94,9 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 Exception? ex = _registry.OnGetValue?.Invoke(_node.Path, name);
                 if (ex != null)
                     throw ex;
+
+                if (_node.RawValues.TryGetValue(name, out object? rawValue))
+                    return rawValue;
 
                 return _node.Values.TryGetValue(name, out int value) ? value : null;
             }
@@ -103,11 +107,13 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 if (ex != null)
                     throw ex;
 
+                _node.RawValues.Remove(name);
                 _node.Values[name] = value;
             }
 
             public void DeleteValue(string name)
             {
+                _node.RawValues.Remove(name);
                 _node.Values.Remove(name);
             }
 
@@ -171,6 +177,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Run("SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting", SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting);
             Run("SyncMissingValues_SkipsWhenOnlyOneDriverInstalled", SyncMissingValues_SkipsWhenOnlyOneDriverInstalled);
             Run("SyncMissingValues_ReportsErrors", SyncMissingValues_ReportsErrors);
+            Run("SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection", SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection);
+            Run("SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection", SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection);
             Run("Save_UsbOnlyDoesNotCreateBluetoothServiceKey", Save_UsbOnlyDoesNotCreateBluetoothServiceKey);
             Run("Save_BluetoothOnlyDoesNotCreateUsbServiceKey", Save_BluetoothOnlyDoesNotCreateUsbServiceKey);
             Run("Save_NeitherDriverInstalledThrowsWithoutCreatingKeys", Save_NeitherDriverInstalledThrowsWithoutCreatingKeys);
@@ -341,6 +349,101 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(!result.Changed, "Expected Changed=false when write fails.");
             Assert(result.HasErrors, "Expected sync error.");
             Assert(result.Errors.Any(e => e.Contains("Write denied")), "Expected write denied error.");
+        }
+
+        private static void SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection()
+        {
+            // Direction 1: USB read throws IOException while BT has a different value;
+            // USB must NOT be overwritten, while genuinely missing keys still sync both ways.
+            InMemoryRegistry usbFailReg = new InMemoryRegistry();
+            InMemoryRegistryNode usb1 = usbFailReg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt1 = usbFailReg.EnsurePath(SettingsService.FilterParametersPath);
+            usb1.Values["PalmRejection"] = 0;
+            bt1.Values["PalmRejection"] = 1;
+            bt1.Values["AllowNonAdminAccess"] = 1; // genuinely missing on USB
+            usb1.Values["InvertMovement"] = 1;     // genuinely missing on BT
+
+            usbFailReg.OnGetValue = (path, name) =>
+                string.Equals(path, SettingsService.UmdfParametersPath, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(name, "PalmRejection", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Simulated USB read failure")
+                    : null;
+
+            SettingsSyncResult usbFailResult = SettingsService.SyncMissingValues(usbFailReg);
+            Assert(usbFailResult.HasErrors, "Expected HasErrors=true when USB read throws.");
+            Assert(usbFailResult.Errors.Any(e => e.Contains("Simulated USB read failure")), "Expected USB read failure message.");
+            Assert(usbFailResult.Changed, "Expected genuinely missing keys to still sync.");
+            AssertEqual(0, usb1.Values["PalmRejection"], "Expected USB PalmRejection NOT to be overwritten on read error.");
+            AssertEqual(1, bt1.Values["PalmRejection"], "Expected BT PalmRejection untouched.");
+            AssertEqual(1, usb1.Values["AllowNonAdminAccess"], "Expected missing USB key AllowNonAdminAccess synced from BT.");
+            AssertEqual(1, bt1.Values["InvertMovement"], "Expected missing BT key InvertMovement synced from USB.");
+
+            // Verify Changed=false when ONLY the failing key differs and no keys are genuinely missing.
+            InMemoryRegistry usbFailOnlyReg = new InMemoryRegistry();
+            InMemoryRegistryNode usb1Only = usbFailOnlyReg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt1Only = usbFailOnlyReg.EnsurePath(SettingsService.FilterParametersPath);
+            usb1Only.Values["PalmRejection"] = 0;
+            bt1Only.Values["PalmRejection"] = 1;
+            usbFailOnlyReg.OnGetValue = usbFailReg.OnGetValue;
+
+            SettingsSyncResult usbFailOnlyResult = SettingsService.SyncMissingValues(usbFailOnlyReg);
+            Assert(usbFailOnlyResult.HasErrors, "Expected HasErrors=true when USB read throws.");
+            Assert(!usbFailOnlyResult.Changed, "Expected Changed=false when USB read fails and no other keys are missing.");
+            AssertEqual(0, usb1Only.Values["PalmRejection"], "Expected USB PalmRejection NOT to be overwritten.");
+
+            // Direction 2: BT read throws IOException while USB has a different value;
+            // BT must NOT be overwritten, while genuinely missing keys still sync both ways.
+            InMemoryRegistry btFailReg = new InMemoryRegistry();
+            InMemoryRegistryNode usb2 = btFailReg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt2 = btFailReg.EnsurePath(SettingsService.FilterParametersPath);
+            usb2.Values["PalmRejection"] = 0;
+            bt2.Values["PalmRejection"] = 1;
+            usb2.Values["InvertMovement"] = 1;     // genuinely missing on BT
+            bt2.Values["AllowNonAdminAccess"] = 1; // genuinely missing on USB
+
+            btFailReg.OnGetValue = (path, name) =>
+                string.Equals(path, SettingsService.FilterParametersPath, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(name, "PalmRejection", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Simulated BT read failure")
+                    : null;
+
+            SettingsSyncResult btFailResult = SettingsService.SyncMissingValues(btFailReg);
+            Assert(btFailResult.HasErrors, "Expected HasErrors=true when BT read throws.");
+            Assert(btFailResult.Errors.Any(e => e.Contains("Simulated BT read failure")), "Expected BT read failure message.");
+            Assert(btFailResult.Changed, "Expected genuinely missing keys to still sync.");
+            AssertEqual(1, bt2.Values["PalmRejection"], "Expected BT PalmRejection NOT to be overwritten on read error.");
+            AssertEqual(0, usb2.Values["PalmRejection"], "Expected USB PalmRejection untouched.");
+            AssertEqual(1, bt2.Values["InvertMovement"], "Expected missing BT key InvertMovement synced from USB.");
+            AssertEqual(1, usb2.Values["AllowNonAdminAccess"], "Expected missing USB key AllowNonAdminAccess synced from BT.");
+        }
+
+        private static void SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection()
+        {
+            // Unexpected non-int type on USB (string) and on BT (byte[]) must not be overwritten,
+            // must record errors, and genuinely missing keys must still sync both ways.
+            InMemoryRegistry reg = new InMemoryRegistry();
+            InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
+
+            usb.RawValues["PalmRejection"] = "unexpected-string";
+            bt.Values["PalmRejection"] = 1;
+
+            usb.Values["StopPressure"] = 10;
+            bt.RawValues["StopPressure"] = new byte[] { 1, 2, 3, 4 };
+
+            usb.Values["InvertMovement"] = 1;      // genuinely missing on BT
+            bt.Values["AllowNonAdminAccess"] = 1;  // genuinely missing on USB
+
+            SettingsSyncResult result = SettingsService.SyncMissingValues(reg);
+            Assert(result.HasErrors, "Expected HasErrors=true for unexpected registry value types.");
+            AssertEqual(2, result.Errors.Count, "Expected 2 errors for unexpected types on USB and BT.");
+            Assert(result.Changed, "Expected genuinely missing keys to still sync.");
+            Assert(!usb.Values.ContainsKey("PalmRejection"), "Expected USB PalmRejection not overwritten with int.");
+            AssertEqual("unexpected-string", (string)usb.RawValues["PalmRejection"], "Expected USB unexpected-type value preserved.");
+            Assert(!bt.Values.ContainsKey("StopPressure"), "Expected BT StopPressure not overwritten with int.");
+            Assert(bt.RawValues.ContainsKey("StopPressure"), "Expected BT unexpected-type value preserved.");
+            AssertEqual(1, bt.Values["InvertMovement"], "Expected missing BT key InvertMovement synced.");
+            AssertEqual(1, usb.Values["AllowNonAdminAccess"], "Expected missing USB key AllowNonAdminAccess synced.");
         }
 
         private static void Save_UsbOnlyDoesNotCreateBluetoothServiceKey()
@@ -726,6 +829,9 @@ namespace AmtPtpControlPanel.WinUI3.Tests
 
             public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
                 Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
+
+            public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) =>
+                Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
         }
 
         private sealed class StubBluetoothTransport : IBluetoothDeviceTransport
@@ -741,6 +847,9 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 Task.FromResult(_reloadResult);
 
             public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
+                Task.FromResult(IoctlResult.CreateDisconnected());
+
+            public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) =>
                 Task.FromResult(IoctlResult.CreateDisconnected());
         }
 

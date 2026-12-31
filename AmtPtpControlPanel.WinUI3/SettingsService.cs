@@ -27,6 +27,77 @@ namespace AmtPtpControlPanel.WinUI3
         public int AllowNonAdminAccess = 0;
         public int ThreeFingerDrag = 0;
         public int ThreeFingerDragReleaseDelayMs = 300;
+
+        public TrackpadSettings Clone()
+        {
+            return new TrackpadSettings
+            {
+                ButtonDisabled = ButtonDisabled,
+                FeedbackClick = FeedbackClick,
+                FeedbackRelease = FeedbackRelease,
+                StopPressure = StopPressure,
+                StopSize = StopSize,
+                IgnoreButtonFinger = IgnoreButtonFinger,
+                IgnoreNearFingers = IgnoreNearFingers,
+                PalmRejection = PalmRejection,
+                InvertMovement = InvertMovement,
+                AllowNonAdminAccess = AllowNonAdminAccess,
+                ThreeFingerDrag = ThreeFingerDrag,
+                ThreeFingerDragReleaseDelayMs = ThreeFingerDragReleaseDelayMs,
+            };
+        }
+
+        public bool ValueEquals(TrackpadSettings? other)
+        {
+            if (other is null)
+                return false;
+
+            return ButtonDisabled == other.ButtonDisabled
+                && FeedbackClick == other.FeedbackClick
+                && FeedbackRelease == other.FeedbackRelease
+                && StopPressure == other.StopPressure
+                && StopSize == other.StopSize
+                && IgnoreButtonFinger == other.IgnoreButtonFinger
+                && IgnoreNearFingers == other.IgnoreNearFingers
+                && PalmRejection == other.PalmRejection
+                && InvertMovement == other.InvertMovement
+                && AllowNonAdminAccess == other.AllowNonAdminAccess
+                && ThreeFingerDrag == other.ThreeFingerDrag
+                && ThreeFingerDragReleaseDelayMs == other.ThreeFingerDragReleaseDelayMs;
+        }
+
+        public TrackpadSettings CreateNormalizedSnapshot()
+        {
+            TrackpadSettings normalized = Clone();
+            normalized.ButtonDisabled = normalized.ButtonDisabled != 0 ? 1 : 0;
+
+            if (normalized.StopPressure == -1 && normalized.StopSize == -1)
+            {
+                normalized.StopPressure = -1;
+                normalized.StopSize = -1;
+            }
+            else if (normalized.StopPressure != -1)
+            {
+                normalized.StopPressure = SettingsUiLogic.ClampThreshold(normalized.StopPressure);
+                normalized.StopSize = -1;
+            }
+            else
+            {
+                normalized.StopPressure = -1;
+                normalized.StopSize = SettingsUiLogic.ClampThreshold(normalized.StopSize);
+            }
+
+            normalized.IgnoreButtonFinger = normalized.IgnoreButtonFinger != 0 ? 1 : 0;
+            normalized.IgnoreNearFingers = normalized.IgnoreNearFingers != 0 ? 1 : 0;
+            normalized.PalmRejection = normalized.PalmRejection != 0 ? 1 : 0;
+            normalized.InvertMovement = normalized.InvertMovement != 0 ? 1 : 0;
+            normalized.AllowNonAdminAccess = normalized.AllowNonAdminAccess != 0 ? 1 : 0;
+            normalized.ThreeFingerDrag = normalized.ThreeFingerDrag != 0 ? 1 : 0;
+            normalized.ThreeFingerDragReleaseDelayMs =
+                SettingsUiLogic.ClampThreeFingerDragDelay(normalized.ThreeFingerDragReleaseDelayMs);
+
+            return normalized;
+        }
     }
 
     public sealed class SettingsLoadResult
@@ -128,6 +199,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         public ISettingsRegistryKey? OpenSubKey(string name, bool writable)
         {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
             RegistryKey? key = Registry.LocalMachine.OpenSubKey(name, writable);
             return key != null ? new WindowsSettingsRegistryKey(key) : null;
         }
@@ -180,7 +254,13 @@ namespace AmtPtpControlPanel.WinUI3
             }, cancellationToken);
         }
 
-        public static void Save(TrackpadSettings s) => Save(s, WindowsSettingsRegistry.LocalMachine);
+        public static void Save(TrackpadSettings s)
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows Registry is only supported on Windows.");
+
+            Save(s, WindowsSettingsRegistry.LocalMachine);
+        }
 
         public static Task SaveAsync(TrackpadSettings s, CancellationToken cancellationToken = default)
         {
@@ -219,15 +299,23 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 int Get(string name, int fallback)
                 {
-                    int? usbValue = TryGetInt32(usb, name, "USB", errors);
-                    int? btValue = TryGetInt32(bt, name, "Bluetooth", errors);
+                    RegistryIntReadResult usbRead = TryGetInt32(usb, name, "USB", errors);
+                    RegistryIntReadResult btRead = TryGetInt32(bt, name, "Bluetooth", errors);
 
-                    if (usbValue.HasValue && btValue.HasValue && usbValue.Value != btValue.Value)
+                    if (usbRead.Status == RegistryReadStatus.Success &&
+                        btRead.Status == RegistryReadStatus.Success &&
+                        usbRead.Value != btRead.Value)
+                    {
                         conflictingKeys.Add(name);
+                    }
 
                     // The USB driver's key is preferred when both exist, while any value
                     // missing from it is taken from the Bluetooth key.
-                    return usbValue ?? btValue ?? fallback;
+                    if (usbRead.Status == RegistryReadStatus.Success)
+                        return usbRead.Value;
+                    if (btRead.Status == RegistryReadStatus.Success)
+                        return btRead.Value;
+                    return fallback;
                 }
 
                 s.ButtonDisabled = Get("ButtonDisabled", s.ButtonDisabled);
@@ -328,20 +416,26 @@ namespace AmtPtpControlPanel.WinUI3
 
                 foreach (string name in ValueNames)
                 {
-                    int? usbValue = TryGetInt32(usb, name, "USB", errors);
-                    int? btValue = TryGetInt32(bt, name, "Bluetooth", errors);
+                    RegistryIntReadResult usbRead = TryGetInt32(usb, name, "USB", errors);
+                    RegistryIntReadResult btRead = TryGetInt32(bt, name, "Bluetooth", errors);
 
-                    if (usbValue == null && btValue != null)
+                    // Never overwrite either store when a read failed or returned an unexpected type.
+                    if (usbRead.Status == RegistryReadStatus.Error || btRead.Status == RegistryReadStatus.Error)
+                        continue;
+
+                    if (usbRead.Status == RegistryReadStatus.Missing && btRead.Status == RegistryReadStatus.Success)
                     {
-                        if (TrySetInt32(usb, name, btValue.Value, "USB", errors))
+                        if (TrySetInt32(usb, name, btRead.Value, "USB", errors))
                             changed = true;
                     }
-                    else if (btValue == null && usbValue != null)
+                    else if (btRead.Status == RegistryReadStatus.Missing && usbRead.Status == RegistryReadStatus.Success)
                     {
-                        if (TrySetInt32(bt, name, usbValue.Value, "Bluetooth", errors))
+                        if (TrySetInt32(bt, name, usbRead.Value, "Bluetooth", errors))
                             changed = true;
                     }
-                    else if (usbValue != null && btValue != null && usbValue.Value != btValue.Value)
+                    else if (usbRead.Status == RegistryReadStatus.Success &&
+                             btRead.Status == RegistryReadStatus.Success &&
+                             usbRead.Value != btRead.Value)
                     {
                         conflictingKeys.Add(name);
                     }
@@ -349,6 +443,29 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             return new SettingsSyncResult(changed, conflictingKeys, errors);
+        }
+
+        private enum RegistryReadStatus
+        {
+            Missing,
+            Success,
+            Error
+        }
+
+        private readonly struct RegistryIntReadResult
+        {
+            public RegistryReadStatus Status { get; }
+            public int Value { get; }
+
+            private RegistryIntReadResult(RegistryReadStatus status, int value)
+            {
+                Status = status;
+                Value = value;
+            }
+
+            public static RegistryIntReadResult Missing => new RegistryIntReadResult(RegistryReadStatus.Missing, 0);
+            public static RegistryIntReadResult Success(int value) => new RegistryIntReadResult(RegistryReadStatus.Success, value);
+            public static RegistryIntReadResult Error => new RegistryIntReadResult(RegistryReadStatus.Error, 0);
         }
 
         private static ISettingsRegistryKey? TryOpenSubKey(
@@ -387,26 +504,32 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private static int? TryGetInt32(
+        private static RegistryIntReadResult TryGetInt32(
             ISettingsRegistryKey? key,
             string name,
             string driverLabel,
             List<string> errors)
         {
             if (key == null)
-                return null;
+                return RegistryIntReadResult.Missing;
 
             try
             {
-                if (key.GetValue(name) is int i)
-                    return i;
+                object? raw = key.GetValue(name);
+                if (raw == null)
+                    return RegistryIntReadResult.Missing;
+
+                if (raw is int i)
+                    return RegistryIntReadResult.Success(i);
+
+                errors.Add($"{driverLabel}\\{name}: Unexpected registry value type ({raw.GetType().Name}).");
+                return RegistryIntReadResult.Error;
             }
             catch (Exception ex)
             {
                 errors.Add($"{driverLabel}\\{name}: {ex.Message}");
+                return RegistryIntReadResult.Error;
             }
-
-            return null;
         }
 
         private static bool TrySetInt32(
