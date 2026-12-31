@@ -7,14 +7,24 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
-    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
   </ItemGroup>
 
 </Project>
