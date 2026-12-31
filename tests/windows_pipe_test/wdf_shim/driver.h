@@ -88,9 +88,22 @@ static __inline void WDF_USB_CONTROL_SETUP_PACKET_INIT(
     ZeroMemory(Packet, sizeof(*Packet));
 }
 
+typedef struct _PTP_SETTINGS {
+    BOOL      ButtonDisabled;
+    ULONG     StopPressure;
+    ULONG     StopSize;
+    BOOL      IgnoreButtonFinger;
+    BOOL      IgnoreNearFingers;
+    BOOL      PalmRejection;
+    BOOL      InvertMovement;
+    ULONG     FeedbackClick;
+    ULONG     FeedbackRelease;
+    ULONGLONG Generation;
+} PTP_SETTINGS, *PPTP_SETTINGS;
+
 typedef struct _DEVICE_CONTEXT {
     WDFUSBDEVICE  UsbDevice;
-    BOOL          PrevPtpReportAuxAndSettingsInited;
+    PTP_SETTINGS  Settings;
     HANDLE        ControlPanelPipeThread;
     HANDLE        ControlPanelPipeHandle;
     HANDLE        BatteryPipeThread;
@@ -111,6 +124,8 @@ NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 );
 
 ULONG ReadSettingValue(_In_ PCWSTR SettingName, _In_ ULONG DefaultValue);
+NTSTATUS AmtPtpLoadSettings(_Inout_ PDEVICE_CONTEXT DeviceContext, _In_ BOOLEAN UseDefaultsOnOpenFailure);
+VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS Settings);
 NTSTATUS AmtPtpSetHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG FeedbackClick, _In_ ULONG FeedbackRelease);
 NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback);
 
