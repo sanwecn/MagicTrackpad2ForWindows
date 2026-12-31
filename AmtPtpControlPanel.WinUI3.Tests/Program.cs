@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
 
 namespace AmtPtpControlPanel.WinUI3.Tests
@@ -595,44 +598,189 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(99, usbParams.Values["UnrelatedSetting"], "Expected unrelated setting preserved.");
         }
 
+        private sealed class StubUsbTransport : IUsbDeviceTransport
+        {
+            private readonly UsbPipeResult _reloadResult;
+
+            public StubUsbTransport(UsbPipeResult reloadResult)
+            {
+                _reloadResult = reloadResult;
+            }
+
+            public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) =>
+                Task.FromResult(_reloadResult);
+
+            public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
+                Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
+        }
+
+        private sealed class StubBluetoothTransport : IBluetoothDeviceTransport
+        {
+            private readonly IoctlResult _reloadResult;
+
+            public StubBluetoothTransport(IoctlResult reloadResult)
+            {
+                _reloadResult = reloadResult;
+            }
+
+            public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) =>
+                Task.FromResult(_reloadResult);
+
+            public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
+                Task.FromResult(IoctlResult.CreateDisconnected());
+        }
+
+        private sealed class SingleResponseConnector : IUsbPipeConnector
+        {
+            private readonly Func<CancellationToken, Task<Stream>> _factory;
+
+            public SingleResponseConnector(Func<CancellationToken, Task<Stream>> factory)
+            {
+                _factory = factory;
+            }
+
+            public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken) =>
+                _factory(cancellationToken);
+        }
+
+        private sealed class FixedResponseStream : Stream
+        {
+            private readonly byte[] _response;
+            private int _offset;
+
+            public FixedResponseStream(byte[] response)
+            {
+                _response = response;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+            public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Task.CompletedTask;
+            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                int remaining = _response.Length - _offset;
+                if (remaining <= 0)
+                    return Task.FromResult(0);
+                int toCopy = Math.Min(count, remaining);
+                Array.Copy(_response, _offset, buffer, offset, toCopy);
+                _offset += toCopy;
+                return Task.FromResult(toCopy);
+            }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        }
+
         private static void UsbDevice_ClassifiesAbsentVsFailureCorrectly()
         {
-            Assert(UsbDevice.ClassifyConnectException(new TimeoutException()).IsAbsent,
-                "Timeout connecting to USB pipe should be NotConnected.");
-            Assert(UsbDevice.ClassifyConnectException(new FileNotFoundException()).IsAbsent,
-                "Missing USB pipe should be NotConnected.");
-            Assert(UsbDevice.ClassifyConnectException(new UnauthorizedAccessException("Denied")).IsFailure,
-                "Access denied on USB pipe should be Failed.");
+            DeviceIpcOptions options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150)
+            };
 
-            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusOk).Succeeded,
-                "StatusOk should be Succeeded.");
-            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusFail).IsFailure,
-                "StatusFail should be Failed.");
-            Assert(UsbDevice.ClassifyResponseStatus(UsbDevice.StatusUnknown).IsFailure,
-                "StatusUnknown should be Failed.");
-            Assert(UsbDevice.ClassifyResponseStatus(0x7F).IsFailure,
-                "Unexpected status byte should be Failed.");
+            UsbPipeResult connectTimeout = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromException<Stream>(new TimeoutException())))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(connectTimeout.IsDisconnected,
+                "Timeout connecting to USB pipe should be Disconnected.");
+
+            UsbPipeResult missingPipe = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromException<Stream>(new FileNotFoundException())))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(missingPipe.IsDisconnected,
+                "Missing USB pipe should be Disconnected.");
+
+            UsbPipeResult accessDenied = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromException<Stream>(new UnauthorizedAccessException("Denied"))))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(!accessDenied.IsDisconnected && accessDenied.FailureKind == DeviceIpcFailureKind.DeviceError,
+                "Access denied on USB pipe should be DeviceError.");
+
+            UsbPipeResult statusOk = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusOk, 0 }))))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(statusOk.Success, "StatusOk should succeed.");
+
+            UsbPipeResult statusFail = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusFail, 0 }))))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(!statusFail.Success && statusFail.FailureKind == DeviceIpcFailureKind.DeviceError,
+                "StatusFail should be DeviceError.");
+
+            UsbPipeResult statusUnknown = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusUnknown, 0 }))))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(!statusUnknown.Success && statusUnknown.FailureKind == DeviceIpcFailureKind.DeviceError,
+                "StatusUnknown should be DeviceError.");
+
+            UsbPipeResult statusUnexpected = new UsbPipeClient(
+                options,
+                new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { 0x7F, 0 }))))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(!statusUnexpected.Success && statusUnexpected.FailureKind == DeviceIpcFailureKind.DeviceError,
+                "Unexpected status byte should be DeviceError.");
+
+            DeviceReloadResult combined = new DeviceIpcClient(
+                new StubUsbTransport(statusFail),
+                new StubBluetoothTransport(IoctlResult.CreateDisconnected()))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(combined.UsbFailed && !combined.BluetoothFailed && combined.AnyFailed,
+                "Expected USB failure and absent Bluetooth in combined reload diagnostics.");
+            Assert(combined.UsbErrorMessage.Contains("Driver reported failure"),
+                $"Expected USB error detail to be preserved, got '{combined.UsbErrorMessage}'.");
         }
 
         private static void BtDevice_ClassifiesAbsentVsFailureCorrectly()
         {
-            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_FILE_NOT_FOUND).IsAbsent,
-                "ERROR_FILE_NOT_FOUND should be NotConnected.");
-            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_PATH_NOT_FOUND).IsAbsent,
-                "ERROR_PATH_NOT_FOUND should be NotConnected.");
-            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_DEV_NOT_EXIST).IsAbsent,
-                "ERROR_DEV_NOT_EXIST should be NotConnected.");
-            Assert(BtDevice.ClassifyOpenError(BtDevice.ERROR_DEVICE_NOT_CONNECTED).IsAbsent,
-                "ERROR_DEVICE_NOT_CONNECTED on open should be NotConnected.");
-            Assert(BtDevice.ClassifyOpenError(5 /* ERROR_ACCESS_DENIED */).IsFailure,
-                "ERROR_ACCESS_DENIED on open should be Failed.");
+            AssertEqual(DeviceIpcFailureKind.Disconnected,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorFileNotFound, openFailed: true),
+                "ERROR_FILE_NOT_FOUND should be Disconnected.");
+            AssertEqual(DeviceIpcFailureKind.Disconnected,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorPathNotFound, openFailed: true),
+                "ERROR_PATH_NOT_FOUND should be Disconnected.");
+            AssertEqual(DeviceIpcFailureKind.Disconnected,
+                IoctlResult.ClassifyWin32Failure(false, 55 /* ERROR_DEV_NOT_EXIST */, openFailed: true),
+                "ERROR_DEV_NOT_EXIST should be Disconnected.");
+            AssertEqual(DeviceIpcFailureKind.Disconnected,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorDeviceNotConnected, openFailed: true),
+                "ERROR_DEVICE_NOT_CONNECTED on open should be Disconnected.");
+            AssertEqual(DeviceIpcFailureKind.DeviceError,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorAccessDenied, openFailed: true),
+                "ERROR_ACCESS_DENIED on open should be DeviceError.");
 
-            Assert(BtDevice.ClassifyIoctlError(BtDevice.ERROR_DEVICE_NOT_CONNECTED).IsAbsent,
-                "ERROR_DEVICE_NOT_CONNECTED on IOCTL should be NotConnected.");
-            Assert(BtDevice.ClassifyIoctlError(31 /* ERROR_GEN_FAILURE */).IsFailure,
-                "ERROR_GEN_FAILURE on IOCTL should be Failed.");
-            Assert(BtDevice.ClassifyIoctlError(121 /* ERROR_SEM_TIMEOUT */).IsFailure,
-                "ERROR_SEM_TIMEOUT on IOCTL should be Failed.");
+            AssertEqual(DeviceIpcFailureKind.Disconnected,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorDeviceNotConnected, openFailed: false),
+                "ERROR_DEVICE_NOT_CONNECTED on IOCTL should be Disconnected.");
+            AssertEqual(DeviceIpcFailureKind.DeviceError,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorGenFailure, openFailed: false),
+                "ERROR_GEN_FAILURE on IOCTL should be DeviceError.");
+            AssertEqual(DeviceIpcFailureKind.TimedOut,
+                IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorSemTimeout, openFailed: false),
+                "ERROR_SEM_TIMEOUT on IOCTL should be TimedOut.");
+
+            DeviceReloadResult combined = new DeviceIpcClient(
+                new StubUsbTransport(new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected)),
+                new StubBluetoothTransport(new IoctlResult(false, 0u, IoctlResult.ErrorGenFailure, false)))
+                .ReloadSettingsAsync().GetAwaiter().GetResult();
+            Assert(!combined.UsbFailed && combined.BluetoothFailed && combined.AnyFailed,
+                "Expected Bluetooth DeviceError and absent USB in combined reload diagnostics.");
+            AssertEqual(IoctlResult.ErrorGenFailure, combined.BluetoothWin32Error,
+                "Expected BluetoothWin32Error to be preserved.");
+            Assert(!string.IsNullOrWhiteSpace(combined.BluetoothErrorMessage),
+                "Expected non-empty BluetoothErrorMessage on failure.");
         }
     }
 }

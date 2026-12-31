@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 #if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
 using Microsoft.Win32;
 #endif
@@ -164,9 +166,39 @@ namespace AmtPtpControlPanel.WinUI3
 #if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
         public static SettingsLoadResult Load() => Load(WindowsSettingsRegistry.LocalMachine);
 
+        public static Task<SettingsLoadResult> LoadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Load();
+            }, cancellationToken);
+        }
+
         public static void Save(TrackpadSettings s) => Save(s, WindowsSettingsRegistry.LocalMachine);
 
+        public static Task SaveAsync(TrackpadSettings s, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                Save(s);
+            }, cancellationToken);
+        }
+
         public static SettingsSyncResult SyncMissingValues() => SyncMissingValues(WindowsSettingsRegistry.LocalMachine);
+
+        public static Task<SettingsSyncResult> SyncMissingValuesAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return SyncMissingValues();
+            }, cancellationToken);
+        }
 #endif
 
         public static SettingsLoadResult Load(ISettingsRegistry registry)
