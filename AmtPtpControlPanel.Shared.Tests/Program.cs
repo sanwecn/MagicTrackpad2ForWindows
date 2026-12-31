@@ -578,9 +578,10 @@ namespace AmtPtpControlPanel.Shared.Tests
             string okPipe = "AmtPtpTestOk_" + Guid.NewGuid().ToString("N");
             using (var server = new NamedPipeServerStream(okPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
             {
+                Task connected = server.WaitForConnectionAsync();
                 Task serverTask = Task.Run(async () =>
                 {
-                    await server.WaitForConnectionAsync();
+                    await connected;
                     byte[] cmd = new byte[1];
                     int n = await server.ReadAsync(cmd, 0, 1);
                     if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
@@ -606,11 +607,12 @@ namespace AmtPtpControlPanel.Shared.Tests
             using (var server = new NamedPipeServerStream(stallPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
             using (var stopServer = new CancellationTokenSource())
             {
+                Task connected = server.WaitForConnectionAsync(stopServer.Token);
                 Task serverTask = Task.Run(async () =>
                 {
                     try
                     {
-                        await server.WaitForConnectionAsync(stopServer.Token);
+                        await connected;
                         await Task.Delay(TimeSpan.FromSeconds(5), stopServer.Token);
                     }
                     catch (OperationCanceledException)
@@ -657,11 +659,12 @@ namespace AmtPtpControlPanel.Shared.Tests
             using (var server = new NamedPipeServerStream(untrustedPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
             {
                 bool serverReceivedCommand = false;
+                Task connected = server.WaitForConnectionAsync();
                 Task serverTask = Task.Run(async () =>
                 {
+                    await connected;
                     try
                     {
-                        await server.WaitForConnectionAsync();
                         byte[] cmd = new byte[1];
                         int n = await server.ReadAsync(cmd, 0, 1);
                         if (n > 0)
@@ -705,11 +708,12 @@ namespace AmtPtpControlPanel.Shared.Tests
                     bool serverOwnerIsTrusted = UsbPipeClient.NamedPipeConnector.IsTrustedPipeServer(server.SafePipeHandle);
                     bool serverReceivedCommand = false;
 
+                    Task connected = server.WaitForConnectionAsync();
                     Task serverTask = Task.Run(async () =>
                     {
+                        await connected;
                         try
                         {
-                            await server.WaitForConnectionAsync();
                             byte[] cmd = new byte[1];
                             int n = await server.ReadAsync(cmd, 0, 1);
                             if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
