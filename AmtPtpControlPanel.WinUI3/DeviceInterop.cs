@@ -244,7 +244,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
-    public static class BtDevice
+    public static partial class BtDevice
     {
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
@@ -256,9 +256,14 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ERROR_NOT_READY = 21;
         internal const int ERROR_BAD_COMMAND = 22;
         internal const int ERROR_OPERATION_ABORTED = 995;
+        internal const int ERROR_IO_PENDING = 997;
         internal const int ERROR_DEVICE_NOT_CONNECTED = 1167;
 
         public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(1000);
+        internal static readonly TimeSpan DefaultCancelDrainTimeout = TimeSpan.FromMilliseconds(50);
+
+        private static readonly BtIoctlCoordinator DefaultCoordinator =
+            new BtIoctlCoordinator(new Win32BtNativeIoctlFactory(), DefaultCancelDrainTimeout);
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -276,9 +281,10 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern SafeFileHandle CreateFile(
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial SafeFileHandle CreateFile(
             string lpFileName,
             uint dwDesiredAccess,
             uint dwShareMode,
@@ -287,8 +293,9 @@ namespace AmtPtpControlPanel.WinUI3
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
             SafeFileHandle hDevice,
             uint dwIoControlCode,
             IntPtr lpInBuffer,
@@ -298,8 +305,17 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CancelIoEx(
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool CancelIoEx(
             SafeFileHandle hFile,
             IntPtr lpOverlapped);
 
@@ -351,158 +367,24 @@ namespace AmtPtpControlPanel.WinUI3
                 cancellationToken);
         }
 
-        public static async Task<DeviceQueryResult> SendIoctlWithStatusAsync(
+        public static Task<DeviceQueryResult> SendIoctlWithStatusAsync(
             uint code,
             bool expectData = false,
             TimeSpan? timeout = null,
             CancellationToken cancellationToken = default)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            TimeSpan effectiveTimeout = timeout ?? DefaultTimeout;
-            using CancellationTokenSource deadlineCts =
-                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadlineCts.CancelAfter(effectiveTimeout);
-
-            Task<DeviceQueryResult> ioctlTask = Task.Run(
-                () => SendIoctlWithStatusCore(code, expectData, deadlineCts.Token),
-                CancellationToken.None);
-
-            try
-            {
-                return await ioctlTask.WaitAsync(deadlineCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                ObserveFaults(ioctlTask);
-                throw;
-            }
-            catch (OperationCanceledException)
-            {
-                ObserveFaults(ioctlTask);
-                return new DeviceQueryResult(
-                    DeviceQueryStatus.TimedOut,
-                    ErrorMessage: "Timed out waiting for Bluetooth driver response.");
-            }
+            return DefaultCoordinator.SendIoctlAsync(
+                code,
+                expectData,
+                timeout ?? DefaultTimeout,
+                cancellationToken);
         }
 
         public static DeviceQueryResult SendIoctlWithStatus(uint code, bool expectData = false)
         {
-            return SendIoctlWithStatusCore(code, expectData, CancellationToken.None);
-        }
-
-        private static DeviceQueryResult SendIoctlWithStatusCore(
-            uint code,
-            bool expectData,
-            CancellationToken cancellationToken)
-        {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return new DeviceQueryResult(
-                    DeviceQueryStatus.TimedOut,
-                    ErrorMessage: "Bluetooth driver query was cancelled.");
-            }
-
-            SafeFileHandle? hDevice = null;
-            IntPtr pOutBuffer = IntPtr.Zero;
-            object handleGate = new object();
-            bool handleDisposed = false;
-            CancellationTokenRegistration cancelRegistration = default;
-
-            try
-            {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero);
-
-                if (hDevice.IsInvalid)
-                {
-                    int openError = Marshal.GetLastWin32Error();
-                    return new DeviceQueryResult(
-                        MapWin32Error(openError, fromCreateFile: true),
-                        Win32Error: openError);
-                }
-
-                if (cancellationToken.CanBeCanceled)
-                {
-                    cancelRegistration = cancellationToken.Register(() =>
-                    {
-                        lock (handleGate)
-                        {
-                            if (!handleDisposed && hDevice != null && !hDevice.IsInvalid && !hDevice.IsClosed)
-                            {
-                                try
-                                {
-                                    CancelIoEx(hDevice, IntPtr.Zero);
-                                }
-                                catch
-                                {
-                                    // Best-effort cancellation of pending IOCTL.
-                                }
-                            }
-                        }
-                    });
-                }
-
-                uint outBufferSize = 0;
-                if (expectData)
-                {
-                    outBufferSize = sizeof(uint);
-                    pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
-                }
-
-                bool success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    pOutBuffer,
-                    outBufferSize,
-                    out _,
-                    IntPtr.Zero);
-
-                if (!success)
-                {
-                    int ioctlError = Marshal.GetLastWin32Error();
-                    return new DeviceQueryResult(
-                        MapWin32Error(ioctlError, fromCreateFile: false),
-                        Win32Error: ioctlError);
-                }
-
-                uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0;
-                return new DeviceQueryResult(DeviceQueryStatus.Ok, Value: value);
-            }
-            catch (Exception ex)
-            {
-                return new DeviceQueryResult(DeviceQueryStatus.Error, ErrorMessage: ex.Message);
-            }
-            finally
-            {
-                cancelRegistration.Dispose();
-
-                lock (handleGate)
-                {
-                    handleDisposed = true;
-                    hDevice?.Dispose();
-                }
-
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
-            }
-        }
-
-        private static void ObserveFaults(Task task)
-        {
-            _ = task.ContinueWith(
-                t => _ = t.Exception,
-                CancellationToken.None,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+            return SendIoctlWithStatusAsync(code, expectData, DefaultTimeout, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
         }
 
         public static DeviceQueryStatus MapWin32Error(int win32Error, bool fromCreateFile)
@@ -526,6 +408,487 @@ namespace AmtPtpControlPanel.WinUI3
                 default:
                     return DeviceQueryStatus.Error;
             }
+        }
+
+        internal enum NativeIoctlStartStatus
+        {
+            Completed = 0,
+            Pending = 1,
+            Failed = 2
+        }
+
+        internal readonly record struct NativeIoctlStartResult(
+            NativeIoctlStartStatus Status,
+            uint Value = 0,
+            int Win32Error = 0,
+            bool FromCreateFile = false,
+            string? ErrorMessage = null);
+
+        internal interface IBtNativeIoctlOperation : IDisposable
+        {
+            NativeIoctlStartResult Start(uint code, bool expectData);
+            void Cancel();
+            Task<NativeIoctlStartResult> WaitForCompletionAsync();
+        }
+
+        internal interface IBtNativeIoctlFactory
+        {
+            IBtNativeIoctlOperation CreateOperation();
+        }
+
+        /// <summary>
+        /// Coordinates overlapped Bluetooth IOCTL execution with a single-flight native request
+        /// gate so timed-out or stalled kernel calls cannot pile up across polls, while keeping
+        /// native buffers alive until the kernel actually completes the I/O.
+        /// </summary>
+        internal sealed class BtIoctlCoordinator
+        {
+            private readonly IBtNativeIoctlFactory _factory;
+            private readonly TimeSpan _cancelDrainTimeout;
+            private readonly object _sync = new object();
+            private bool _hasOutstandingRequest;
+
+            public BtIoctlCoordinator(IBtNativeIoctlFactory factory, TimeSpan? cancelDrainTimeout = null)
+            {
+                _factory = factory ?? throw new ArgumentNullException(nameof(factory));
+                _cancelDrainTimeout = cancelDrainTimeout ?? DefaultCancelDrainTimeout;
+            }
+
+            public bool HasOutstandingRequest
+            {
+                get
+                {
+                    lock (_sync)
+                        return _hasOutstandingRequest;
+                }
+            }
+
+            public async Task<DeviceQueryResult> SendIoctlAsync(
+                uint code,
+                bool expectData,
+                TimeSpan timeout,
+                CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                lock (_sync)
+                {
+                    if (_hasOutstandingRequest)
+                    {
+                        return new DeviceQueryResult(
+                            DeviceQueryStatus.TimedOut,
+                            ErrorMessage: "Previous Bluetooth driver request is still pending.");
+                    }
+
+                    _hasOutstandingRequest = true;
+                }
+
+                IBtNativeIoctlOperation? operation = null;
+                try
+                {
+                    operation = _factory.CreateOperation();
+                }
+                catch (Exception ex)
+                {
+                    ReleaseSlot();
+                    return new DeviceQueryResult(DeviceQueryStatus.Error, ErrorMessage: ex.Message);
+                }
+
+                Task<DeviceQueryResult> lifecycleTask = RunOperationLifecycleAsync(operation, code, expectData);
+
+                using CancellationTokenSource deadlineCts =
+                    CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                deadlineCts.CancelAfter(timeout);
+
+                using CancellationTokenRegistration cancelReg = deadlineCts.Token.Register(() =>
+                {
+                    try
+                    {
+                        operation.Cancel();
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation of pending IOCTL.
+                    }
+                });
+
+                try
+                {
+                    return await lifecycleTask.WaitAsync(deadlineCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    try
+                    {
+                        operation.Cancel();
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation on shutdown.
+                    }
+
+                    ObserveFaults(lifecycleTask);
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    try
+                    {
+                        operation.Cancel();
+                    }
+                    catch
+                    {
+                        // Best-effort cancellation on timeout.
+                    }
+
+                    // Give a cancelable driver a brief bounded window to finish aborting
+                    // so the single-flight slot is released before returning when possible.
+                    if (_cancelDrainTimeout > TimeSpan.Zero && !lifecycleTask.IsCompleted)
+                    {
+                        try
+                        {
+                            using CancellationTokenSource drainCts =
+                                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                            drainCts.CancelAfter(_cancelDrainTimeout);
+                            await lifecycleTask.WaitAsync(drainCts.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                        {
+                            ObserveFaults(lifecycleTask);
+                            throw;
+                        }
+                        catch
+                        {
+                            // Still pending in the driver; keep slot occupied until it finishes.
+                        }
+                    }
+
+                    ObserveFaults(lifecycleTask);
+                    return new DeviceQueryResult(
+                        DeviceQueryStatus.TimedOut,
+                        ErrorMessage: "Timed out waiting for Bluetooth driver response.");
+                }
+            }
+
+            private async Task<DeviceQueryResult> RunOperationLifecycleAsync(
+                IBtNativeIoctlOperation operation,
+                uint code,
+                bool expectData)
+            {
+                try
+                {
+                    NativeIoctlStartResult startResult = await Task.Run(
+                        () => operation.Start(code, expectData),
+                        CancellationToken.None).ConfigureAwait(false);
+
+                    NativeIoctlStartResult finalResult = startResult.Status == NativeIoctlStartStatus.Pending
+                        ? await operation.WaitForCompletionAsync().ConfigureAwait(false)
+                        : startResult;
+
+                    return MapNativeResult(finalResult);
+                }
+                catch (Exception ex)
+                {
+                    return new DeviceQueryResult(DeviceQueryStatus.Error, ErrorMessage: ex.Message);
+                }
+                finally
+                {
+                    try
+                    {
+                        operation.Dispose();
+                    }
+                    catch
+                    {
+                        // Never leave the single-flight slot stuck if cleanup fails.
+                    }
+
+                    ReleaseSlot();
+                }
+            }
+
+            private void ReleaseSlot()
+            {
+                lock (_sync)
+                    _hasOutstandingRequest = false;
+            }
+
+            private static DeviceQueryResult MapNativeResult(NativeIoctlStartResult result)
+            {
+                if (result.Status == NativeIoctlStartStatus.Completed)
+                    return new DeviceQueryResult(DeviceQueryStatus.Ok, Value: result.Value);
+
+                if (result.Win32Error != 0)
+                {
+                    return new DeviceQueryResult(
+                        MapWin32Error(result.Win32Error, result.FromCreateFile),
+                        Win32Error: result.Win32Error,
+                        ErrorMessage: result.ErrorMessage);
+                }
+
+                return new DeviceQueryResult(
+                    DeviceQueryStatus.Error,
+                    ErrorMessage: result.ErrorMessage ?? "Bluetooth driver query failed.");
+            }
+        }
+
+        private sealed class Win32BtNativeIoctlFactory : IBtNativeIoctlFactory
+        {
+            public IBtNativeIoctlOperation CreateOperation() => new Win32BtNativeIoctlOperation();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct OVERLAPPED
+        {
+            public UIntPtr Internal;
+            public UIntPtr InternalHigh;
+            public uint Offset;
+            public uint OffsetHigh;
+            public IntPtr hEvent;
+        }
+
+        private sealed class Win32BtNativeIoctlOperation : IBtNativeIoctlOperation
+        {
+            private readonly object _lock = new object();
+            private readonly TaskCompletionSource<NativeIoctlStartResult> _completionTcs =
+                new TaskCompletionSource<NativeIoctlStartResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            private SafeFileHandle? _hDevice;
+            private ManualResetEvent? _waitEvent;
+            private RegisteredWaitHandle? _registeredWait;
+            private IntPtr _pOverlapped;
+            private IntPtr _pOutBuffer;
+            private bool _expectData;
+            private bool _ioctlIssued;
+            private bool _cancelRequested;
+            private bool _disposed;
+
+            public NativeIoctlStartResult Start(uint code, bool expectData)
+            {
+                lock (_lock)
+                {
+                    if (_cancelRequested || _disposed)
+                    {
+                        return new NativeIoctlStartResult(
+                            NativeIoctlStartStatus.Failed,
+                            Win32Error: ERROR_OPERATION_ABORTED);
+                    }
+                }
+
+                SafeFileHandle hDevice = CreateFile(
+                    @"\\.\AmtPtpControlDeviceUm",
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    IntPtr.Zero);
+
+                if (hDevice.IsInvalid)
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    hDevice.Dispose();
+                    return new NativeIoctlStartResult(
+                        NativeIoctlStartStatus.Failed,
+                        Win32Error: openError,
+                        FromCreateFile: true);
+                }
+
+                ManualResetEvent waitEvent = new ManualResetEvent(false);
+                int overlappedSize = Marshal.SizeOf<OVERLAPPED>();
+                IntPtr pOverlapped = Marshal.AllocHGlobal(overlappedSize);
+                IntPtr pOutBuffer = IntPtr.Zero;
+
+                try
+                {
+                    OVERLAPPED overlapped = new OVERLAPPED
+                    {
+                        hEvent = waitEvent.SafeWaitHandle.DangerousGetHandle()
+                    };
+                    Marshal.StructureToPtr(overlapped, pOverlapped, fDeleteOld: false);
+
+                    uint outBufferSize = 0;
+                    if (expectData)
+                    {
+                        outBufferSize = sizeof(uint);
+                        pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
+                        Marshal.WriteInt32(pOutBuffer, 0);
+                    }
+
+                    lock (_lock)
+                    {
+                        _hDevice = hDevice;
+                        _waitEvent = waitEvent;
+                        _pOverlapped = pOverlapped;
+                        _pOutBuffer = pOutBuffer;
+                        _expectData = expectData;
+
+                        if (_cancelRequested || _disposed)
+                        {
+                            return new NativeIoctlStartResult(
+                                NativeIoctlStartStatus.Failed,
+                                Win32Error: ERROR_OPERATION_ABORTED);
+                        }
+
+                        _ioctlIssued = true;
+                    }
+
+                    bool success = DeviceIoControl(
+                        hDevice,
+                        code,
+                        IntPtr.Zero,
+                        0,
+                        pOutBuffer,
+                        outBufferSize,
+                        out _,
+                        pOverlapped);
+
+                    if (success)
+                    {
+                        uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0;
+                        return new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: value);
+                    }
+
+                    int ioctlError = Marshal.GetLastWin32Error();
+                    if (ioctlError != ERROR_IO_PENDING)
+                    {
+                        return new NativeIoctlStartResult(
+                            NativeIoctlStartStatus.Failed,
+                            Win32Error: ioctlError);
+                    }
+
+                    bool cancelAfterPending;
+                    lock (_lock)
+                    {
+                        _registeredWait = ThreadPool.RegisterWaitForSingleObject(
+                            waitEvent,
+                            OnOverlappedSignaled,
+                            state: null,
+                            millisecondsTimeOutInterval: Timeout.Infinite,
+                            executeOnlyOnce: true);
+
+                        cancelAfterPending = _cancelRequested;
+                    }
+
+                    // If cancellation raced with DeviceIoControl entering the kernel, issue
+                    // CancelIoEx now that the IRP is guaranteed to be pending.
+                    if (cancelAfterPending)
+                        Cancel();
+
+                    return new NativeIoctlStartResult(NativeIoctlStartStatus.Pending);
+                }
+                catch (Exception ex)
+                {
+                    // Ensure resources created before storing into fields are not leaked.
+                    lock (_lock)
+                    {
+                        if (_hDevice == null)
+                            hDevice.Dispose();
+                        if (_waitEvent == null)
+                            waitEvent.Dispose();
+                        if (_pOverlapped == IntPtr.Zero && pOverlapped != IntPtr.Zero)
+                            Marshal.FreeHGlobal(pOverlapped);
+                        if (_pOutBuffer == IntPtr.Zero && pOutBuffer != IntPtr.Zero)
+                            Marshal.FreeHGlobal(pOutBuffer);
+                    }
+
+                    return new NativeIoctlStartResult(
+                        NativeIoctlStartStatus.Failed,
+                        ErrorMessage: ex.Message);
+                }
+            }
+
+            public void Cancel()
+            {
+                lock (_lock)
+                {
+                    _cancelRequested = true;
+                    if (_ioctlIssued && !_disposed &&
+                        _hDevice != null && !_hDevice.IsInvalid && !_hDevice.IsClosed &&
+                        _pOverlapped != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            CancelIoEx(_hDevice, _pOverlapped);
+                        }
+                        catch
+                        {
+                            // Best-effort cancellation of pending IOCTL.
+                        }
+                    }
+                }
+            }
+
+            public Task<NativeIoctlStartResult> WaitForCompletionAsync() => _completionTcs.Task;
+
+            private void OnOverlappedSignaled(object? state, bool timedOut)
+            {
+                NativeIoctlStartResult result;
+                lock (_lock)
+                {
+                    if (_disposed || _hDevice == null || _hDevice.IsInvalid || _hDevice.IsClosed || _pOverlapped == IntPtr.Zero)
+                    {
+                        result = new NativeIoctlStartResult(
+                            NativeIoctlStartStatus.Failed,
+                            Win32Error: ERROR_OPERATION_ABORTED);
+                    }
+                    else if (GetOverlappedResult(_hDevice, _pOverlapped, out _, bWait: false))
+                    {
+                        uint value = _expectData && _pOutBuffer != IntPtr.Zero
+                            ? (uint)Marshal.ReadInt32(_pOutBuffer)
+                            : 0;
+                        result = new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: value);
+                    }
+                    else
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        result = new NativeIoctlStartResult(
+                            NativeIoctlStartStatus.Failed,
+                            Win32Error: err);
+                    }
+                }
+
+                _completionTcs.TrySetResult(result);
+            }
+
+            public void Dispose()
+            {
+                lock (_lock)
+                {
+                    if (_disposed)
+                        return;
+
+                    _disposed = true;
+                    _registeredWait?.Unregister(null);
+                    _registeredWait = null;
+
+                    _hDevice?.Dispose();
+                    _hDevice = null;
+
+                    _waitEvent?.Dispose();
+                    _waitEvent = null;
+
+                    if (_pOutBuffer != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(_pOutBuffer);
+                        _pOutBuffer = IntPtr.Zero;
+                    }
+
+                    if (_pOverlapped != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(_pOverlapped);
+                        _pOverlapped = IntPtr.Zero;
+                    }
+                }
+            }
+        }
+
+        private static void ObserveFaults(Task task)
+        {
+            _ = task.ContinueWith(
+                t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 }

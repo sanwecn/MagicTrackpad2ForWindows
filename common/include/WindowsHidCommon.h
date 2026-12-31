@@ -1,7 +1,11 @@
-// WindowsHID.h: Windows specific HID Top Level Collections
+// WindowsHidCommon.h: Shared Windows Precision Touchpad HID TLCs, constants, and HQA blob
 #pragma once
 
+#include "HidCommon.h"
+
+#ifndef MAX_FINGERS
 #define MAX_FINGERS 16
+#endif
 
 #define PTP_MAX_CONTACT_POINTS 5
 #define PTP_BUTTON_TYPE_CLICK_PAD 0
