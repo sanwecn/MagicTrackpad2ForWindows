@@ -36,7 +36,8 @@ typedef enum _MOCK_OBJ_TYPE {
     OBJ_TARGET,
     OBJ_TIMER,
     OBJ_WORKITEM,
-    OBJ_LOOKASIDE
+    OBJ_LOOKASIDE,
+    OBJ_SPINLOCK
 } MOCK_OBJ_TYPE;
 
 typedef struct _MOCK_OBJECT {
@@ -57,6 +58,7 @@ typedef struct _MOCK_OBJECT {
     PFN_WDF_REQUEST_COMPLETION_ROUTINE CompletionCb;
     WDFCONTEXT CompletionCtx;
     IRP Irp;
+    pthread_mutex_t SpinLock;
 } MOCK_OBJECT;
 
 #define MAX_INFLIGHT 65536
@@ -527,10 +529,42 @@ BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
     return TRUE;
 }
 
+BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
+{
+    UNREFERENCED_PARAMETER(timer);
+    UNREFERENCED_PARAMETER(wait);
+    return TRUE;
+}
+
 VOID WdfWorkItemEnqueue(WDFWORKITEM workItem)
 {
     UNREFERENCED_PARAMETER(workItem);
     InterlockedIncrement(&gMock.WorkItemEnqueueCalls);
+}
+
+VOID WdfWorkItemFlush(WDFWORKITEM workItem)
+{
+    UNREFERENCED_PARAMETER(workItem);
+}
+
+NTSTATUS WdfSpinLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFSPINLOCK *lock)
+{
+    MOCK_OBJECT *o = AllocObj(OBJ_SPINLOCK, attrs ? attrs->ParentObject : NULL, 0);
+    CHECK(pthread_mutex_init(&o->SpinLock, NULL) == 0);
+    *lock = o;
+    return STATUS_SUCCESS;
+}
+
+VOID WdfSpinLockAcquire(WDFSPINLOCK lock)
+{
+    CHECK(lock != NULL);
+    CHECK(pthread_mutex_lock(&lock->SpinLock) == 0);
+}
+
+VOID WdfSpinLockRelease(WDFSPINLOCK lock)
+{
+    CHECK(lock != NULL);
+    CHECK(pthread_mutex_unlock(&lock->SpinLock) == 0);
 }
 
 WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM workItem)
@@ -719,6 +753,7 @@ static WDFDEVICE CreateTestDevice(VOID)
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
     gMock.InFlightHead = 0;
@@ -748,6 +783,10 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);
     free(ctx->HidTransportRecoveryWorkItem);
+    if (ctx->RecoveryLock) {
+        pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
+        free(ctx->RecoveryLock);
+    }
     free(dev->Context);
     free(dev);
     free(gMock.ActiveDriver->Context);
@@ -1019,6 +1058,7 @@ static VOID TestSendFormatAndReuseFailures(VOID)
 
     /* Format failure on fallback path deletes both request and memory */
     ResetMockCounters();
+    ctx->DeviceConfigured = TRUE;
     gMock.FailRequestReuse = TRUE;
     gMock.FailFormatIoctl = TRUE;
     CHECK(!PtpFilterInputIssueTransportRequest(dev));
@@ -1060,7 +1100,7 @@ static VOID TestCancellationDuringRemoval(VOID)
         CompleteTransportRequest(req, STATUS_CANCELLED, NULL, 0);
     }
     CHECK(gMock.ObjectDeleteCalls == 4);
-    CHECK(gMock.WorkItemEnqueueCalls == 6);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
     CheckPoolIdle(ctx);
 
     LONG sendsBefore = gMock.RequestSendCalls;
