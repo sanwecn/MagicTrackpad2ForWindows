@@ -241,7 +241,7 @@ PtpFilterDeviceD0Exit(
     return STATUS_SUCCESS;
 }
 
-static VOID
+static NTSTATUS
 PtpFilterHapticTargetInitialize(
     _In_ WDFDEVICE Device
 )
@@ -253,10 +253,14 @@ PtpFilterHapticTargetInitialize(
 
     PAGED_CODE();
 
+    if (deviceContext->HapticIoTarget != NULL) {
+        return STATUS_SUCCESS;
+    }
+
     status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetCreate failed: %!STATUS!", status);
-        return;
+        return status;
     }
 
     WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&openParams,
@@ -265,13 +269,14 @@ PtpFilterHapticTargetInitialize(
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetOpen failed: %!STATUS!", status);
         WdfObjectDelete(target);
-        return;
+        return status;
     }
 
     deviceContext->HapticIoTarget = target;
+    return STATUS_SUCCESS;
 }
 
-static VOID
+static NTSTATUS
 PtpFilterHapticTargetRestart(
     _In_ WDFDEVICE Device
 )
@@ -282,13 +287,15 @@ PtpFilterHapticTargetRestart(
     PAGED_CODE();
 
     if (deviceContext->HapticIoTarget == NULL) {
-        return;
+        return PtpFilterHapticTargetInitialize(Device);
     }
 
     status = WdfIoTargetStart(deviceContext->HapticIoTarget);
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart failed: %!STATUS!", status);
     }
+
+    return status;
 }
 
 NTSTATUS
@@ -337,8 +344,10 @@ PtpFilterSelfManagedIoInit(
 
     // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to its
     // dedicated target, which self-managed I/O suspend and cleanup can purge independently of touch reads.
-    PtpFilterHapticTargetInitialize(Device);
-    PtpFilterHapticTrackpadStarted(Device);
+    // Only publish the trackpad for haptics if its dedicated target initialized; ordinary input still works without it.
+    if (NT_SUCCESS(PtpFilterHapticTargetInitialize(Device))) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
@@ -429,8 +438,11 @@ PtpFilterSelfManagedIoRestart(
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;
-    PtpFilterHapticTargetRestart(Device);
-    PtpFilterHapticTrackpadStarted(Device);
+    // Only publish the trackpad for haptics after the dedicated target restarts;
+    // a haptic target restart failure must not fail resume or break ordinary input.
+    if (NT_SUCCESS(PtpFilterHapticTargetRestart(Device))) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
     PtpBatteryStart(Device);
 
 exit:
