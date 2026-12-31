@@ -37,6 +37,15 @@ static class HapticPreviewTests
         VerifyStalledBtIoctlRecoversWorkerForNextPreview().GetAwaiter().GetResult();
         Pass("HapticPreview.StalledBtIoctlRecoversWorkerForNextPreview", ref passed);
 
+        VerifyBtIoctlRejectsShortOutputOnSyncPath();
+        Pass("HapticPreview.BtIoctlRejectsShortOutputOnSyncPath", ref passed);
+
+        VerifyBtIoctlRejectsShortOutputOnOverlappedPath();
+        Pass("HapticPreview.BtIoctlRejectsShortOutputOnOverlappedPath", ref passed);
+
+        VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath();
+        Pass("HapticPreview.BtIoctlRejectsShortOutputOnCancellationDrainPath", ref passed);
+
         VerifyProtocolPayloadsAndErrorClassification();
         Pass("HapticPreview.ProtocolPayloadsAndErrorClassification", ref passed);
 
@@ -512,6 +521,254 @@ static class HapticPreviewTests
         Assert(transferred!.IsDisposed, "Late completion should free stalled IOCTL resources");
         Assert(fakeApi.Handles[0].IsDisposed, "First device handle should be disposed on late completion");
         Assert(fakeApi.Handles[1].IsDisposed, "Second synchronous device handle should already be disposed");
+    }
+
+    private static void VerifyBtIoctlRejectsShortOutputOnSyncPath()
+    {
+        foreach (uint shortLen in new uint[] { 0u, 1u, 2u, 3u })
+        {
+            OutputLengthBtIoctlApi api = new(
+                OutputLengthMode.SyncComplete,
+                bytesReturned: shortLen,
+                outputValue: 0x55AA1234u);
+
+            bool ok = BtDevice.ExecuteIoctl(
+                BtDevice.IOCTL_GET_BATTERY,
+                input: 0u,
+                hasInput: false,
+                out uint result,
+                expectData: true,
+                out int win32Error,
+                api: api);
+
+            Assert(!ok, $"Sync completion with {shortLen} bytes must fail when expectData is true");
+            AssertEqual(result, 0u, $"Sync short output ({shortLen} bytes) must leave result at 0");
+            AssertEqual(win32Error, 13, $"Sync short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            Assert(api.Handle.IsDisposed, "Device handle must be disposed after sync short output");
+        }
+
+        OutputLengthBtIoctlApi fullApi = new(
+            OutputLengthMode.SyncComplete,
+            bytesReturned: sizeof(uint),
+            outputValue: 0x55AA1234u);
+
+        bool fullOk = BtDevice.ExecuteIoctl(
+            BtDevice.IOCTL_GET_BATTERY,
+            input: 0u,
+            hasInput: false,
+            out uint fullResult,
+            expectData: true,
+            out int fullError,
+            api: fullApi);
+
+        Assert(fullOk, "Sync completion with 4 bytes must succeed");
+        AssertEqual(fullResult, 0x55AA1234u, "Sync full output value");
+        AssertEqual(fullError, 0, "Sync full output win32Error");
+        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after sync success");
+    }
+
+    private static void VerifyBtIoctlRejectsShortOutputOnOverlappedPath()
+    {
+        foreach (uint shortLen in new uint[] { 0u, 2u, 3u })
+        {
+            OutputLengthBtIoctlApi api = new(
+                OutputLengthMode.OverlappedComplete,
+                bytesReturned: shortLen,
+                outputValue: 0x0000005Au);
+
+            bool ok = BtDevice.ExecuteIoctl(
+                BtDevice.IOCTL_GET_BATTERY,
+                input: 0u,
+                hasInput: false,
+                out uint result,
+                expectData: true,
+                out int win32Error,
+                ioTimeout: TimeSpan.FromMilliseconds(200),
+                api: api);
+
+            Assert(!ok, $"Overlapped completion with {shortLen} bytes must fail when expectData is true");
+            AssertEqual(result, 0u, $"Overlapped short output ({shortLen} bytes) must leave result at 0");
+            AssertEqual(win32Error, 13, $"Overlapped short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            Assert(api.Handle.IsDisposed, "Device handle must be disposed after overlapped short output");
+        }
+
+        OutputLengthBtIoctlApi fullApi = new(
+            OutputLengthMode.OverlappedComplete,
+            bytesReturned: sizeof(uint),
+            outputValue: 0x0000005Au);
+
+        bool fullOk = BtDevice.ExecuteIoctl(
+            BtDevice.IOCTL_GET_BATTERY,
+            input: 0u,
+            hasInput: false,
+            out uint fullResult,
+            expectData: true,
+            out int fullError,
+            ioTimeout: TimeSpan.FromMilliseconds(200),
+            api: fullApi);
+
+        Assert(fullOk, "Overlapped completion with 4 bytes must succeed");
+        AssertEqual(fullResult, 0x0000005Au, "Overlapped full output value");
+        AssertEqual(fullError, 0, "Overlapped full output win32Error");
+        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after overlapped success");
+    }
+
+    private static void VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath()
+    {
+        foreach (uint shortLen in new uint[] { 0u, 3u })
+        {
+            OutputLengthBtIoctlApi api = new(
+                OutputLengthMode.CancelDrainComplete,
+                bytesReturned: shortLen,
+                outputValue: 0x00000042u);
+
+            bool ok = BtDevice.ExecuteIoctl(
+                BtDevice.IOCTL_GET_BATTERY,
+                input: 0u,
+                hasInput: false,
+                out uint result,
+                expectData: true,
+                out int win32Error,
+                ioTimeout: TimeSpan.FromMilliseconds(10),
+                cancelDrainTimeout: TimeSpan.FromMilliseconds(100),
+                api: api);
+
+            AssertEqual(api.CancelCalls, 1, "CancelIoEx must be invoked on timeout before drain");
+            Assert(!ok, $"Cancellation drain with {shortLen} bytes must fail when expectData is true");
+            AssertEqual(result, 0u, $"Cancellation drain short output ({shortLen} bytes) must leave result at 0");
+            AssertEqual(win32Error, 13, $"Cancellation drain short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            Assert(api.Handle.IsDisposed, "Device handle must be disposed after cancel-drain short output");
+        }
+
+        OutputLengthBtIoctlApi fullApi = new(
+            OutputLengthMode.CancelDrainComplete,
+            bytesReturned: sizeof(uint),
+            outputValue: 0x00000042u);
+
+        bool fullOk = BtDevice.ExecuteIoctl(
+            BtDevice.IOCTL_GET_BATTERY,
+            input: 0u,
+            hasInput: false,
+            out uint fullResult,
+            expectData: true,
+            out int fullError,
+            ioTimeout: TimeSpan.FromMilliseconds(10),
+            cancelDrainTimeout: TimeSpan.FromMilliseconds(100),
+            api: fullApi);
+
+        AssertEqual(fullApi.CancelCalls, 1, "CancelIoEx must be invoked on timeout before full drain");
+        Assert(fullOk, "Cancellation drain with 4 bytes must succeed");
+        AssertEqual(fullResult, 0x00000042u, "Cancellation drain full output value");
+        AssertEqual(fullError, 0, "Cancellation drain full output win32Error");
+        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after cancel-drain success");
+    }
+
+    private enum OutputLengthMode
+    {
+        SyncComplete,
+        OverlappedComplete,
+        CancelDrainComplete
+    }
+
+    private sealed class OutputLengthBtIoctlApi : IBtIoctlApi
+    {
+        private readonly OutputLengthMode _mode;
+        private readonly uint _bytesReturned;
+        private readonly uint _outputValue;
+        private ManualResetEvent? _waitEvent;
+        private IntPtr _outBuffer;
+        private bool _completed;
+
+        public OutputLengthBtIoctlApi(OutputLengthMode mode, uint bytesReturned, uint outputValue)
+        {
+            _mode = mode;
+            _bytesReturned = bytesReturned;
+            _outputValue = outputValue;
+        }
+
+        public FakeDeviceHandle Handle { get; } = new();
+        public int CancelCalls { get; private set; }
+
+        public IDisposable? OpenControlDevice(out int win32Error)
+        {
+            win32Error = 0;
+            return Handle;
+        }
+
+        public bool DeviceIoControl(
+            IDisposable deviceHandle,
+            uint ioControlCode,
+            IntPtr inBuffer,
+            uint inBufferSize,
+            IntPtr outBuffer,
+            uint outBufferSize,
+            out uint bytesReturned,
+            IntPtr overlappedPtr,
+            ManualResetEvent waitEvent,
+            out int win32Error)
+        {
+            _waitEvent = waitEvent;
+            _outBuffer = outBuffer;
+
+            if (outBuffer != IntPtr.Zero && outBufferSize >= sizeof(uint))
+                Marshal.WriteInt32(outBuffer, unchecked((int)_outputValue));
+
+            if (_mode == OutputLengthMode.SyncComplete)
+            {
+                bytesReturned = _bytesReturned;
+                win32Error = 0;
+                return true;
+            }
+
+            bytesReturned = 0;
+            win32Error = 997; // ERROR_IO_PENDING
+
+            if (_mode == OutputLengthMode.OverlappedComplete)
+            {
+                _completed = true;
+                waitEvent.Set();
+            }
+
+            return false;
+        }
+
+        public bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error)
+        {
+            CancelCalls++;
+            win32Error = 0;
+
+            if (_mode == OutputLengthMode.CancelDrainComplete)
+            {
+                if (_outBuffer != IntPtr.Zero)
+                    Marshal.WriteInt32(_outBuffer, unchecked((int)_outputValue));
+                _completed = true;
+                _waitEvent?.Set();
+            }
+
+            return true;
+        }
+
+        public bool GetOverlappedResult(
+            IDisposable deviceHandle,
+            IntPtr overlappedPtr,
+            out uint bytesTransferred,
+            bool bWait,
+            out int win32Error)
+        {
+            if (bWait)
+                throw new InvalidOperationException("GetOverlappedResult must never be called with bWait: true.");
+
+            if (_completed)
+            {
+                bytesTransferred = _bytesReturned;
+                win32Error = 0;
+                return true;
+            }
+
+            bytesTransferred = 0;
+            win32Error = 996; // ERROR_IO_INCOMPLETE
+            return false;
+        }
     }
 
     private sealed class FakeDeviceHandle : IDisposable

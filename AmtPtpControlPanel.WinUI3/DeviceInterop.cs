@@ -331,6 +331,7 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorFileNotFound = 2;
         private const int ErrorPathNotFound = 3;
         private const int ErrorAccessDenied = 5;
+        private const int ErrorInvalidData = 13;
         private const int ErrorNotReady = 21;
         private const int ErrorOperationAborted = 995;
         private const int ErrorIoIncomplete = 996;
@@ -550,7 +551,7 @@ namespace AmtPtpControlPanel.WinUI3
             };
         }
 
-        private static bool ExecuteIoctl(
+        internal static bool ExecuteIoctl(
             uint code,
             uint input,
             bool hasInput,
@@ -630,16 +631,19 @@ namespace AmtPtpControlPanel.WinUI3
                     hasInput ? (uint)sizeof(uint) : 0u,
                     resources.OutBuffer,
                     expectData ? (uint)sizeof(uint) : 0u,
-                    out _,
+                    out uint bytesReturned,
                     resources.OverlappedPtr,
                     resources.WaitEvent,
                     out int ioError);
 
                 if (success)
                 {
-                    if (expectData)
-                        result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
-                    return true;
+                    return TryReadOutputResult(
+                        expectData,
+                        bytesReturned,
+                        resources.OutBuffer,
+                        out result,
+                        out win32Error);
                 }
 
                 if (ioError != ErrorIoPending)
@@ -658,13 +662,16 @@ namespace AmtPtpControlPanel.WinUI3
                     if (ioctlApi.GetOverlappedResult(
                         resources.DeviceHandle,
                         resources.OverlappedPtr,
-                        out _,
+                        out uint bytesTransferred,
                         bWait: false,
                         out int overlappedError))
                     {
-                        if (expectData)
-                            result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
-                        return true;
+                        return TryReadOutputResult(
+                            expectData,
+                            bytesTransferred,
+                            resources.OutBuffer,
+                            out result,
+                            out win32Error);
                     }
 
                     if (overlappedError != ErrorIoIncomplete)
@@ -684,13 +691,14 @@ namespace AmtPtpControlPanel.WinUI3
                     : resources.WaitEvent.WaitOne(0);
 
                 bool completedAfterCancel = false;
+                uint cancelBytesTransferred = 0;
                 int finalError = ErrorIoIncomplete;
                 if (eventSignaledAfterCancel)
                 {
                     completedAfterCancel = ioctlApi.GetOverlappedResult(
                         resources.DeviceHandle,
                         resources.OverlappedPtr,
-                        out _,
+                        out cancelBytesTransferred,
                         bWait: false,
                         out finalError);
                 }
@@ -702,9 +710,12 @@ namespace AmtPtpControlPanel.WinUI3
 
                     if (completedAfterCancel)
                     {
-                        if (expectData)
-                            result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
-                        return true;
+                        return TryReadOutputResult(
+                            expectData,
+                            cancelBytesTransferred,
+                            resources.OutBuffer,
+                            out result,
+                            out win32Error);
                     }
 
                     win32Error = finalError == ErrorOperationAborted ? ErrorTimeout : finalError;
@@ -748,6 +759,33 @@ namespace AmtPtpControlPanel.WinUI3
                     deviceHandle?.Dispose();
                 }
             }
+        }
+
+        private static bool TryReadOutputResult(
+            bool expectData,
+            uint bytesReturned,
+            IntPtr outBuffer,
+            out uint result,
+            out int win32Error)
+        {
+            if (expectData)
+            {
+                if (bytesReturned < sizeof(uint))
+                {
+                    result = 0;
+                    win32Error = ErrorInvalidData;
+                    return false;
+                }
+
+                result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+            }
+            else
+            {
+                result = 0;
+            }
+
+            win32Error = 0;
+            return true;
         }
 
         private static void TransferToLateCompletion(
