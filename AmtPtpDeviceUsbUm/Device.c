@@ -10,9 +10,10 @@ AmtPtpGetDeviceConfig(
 )
 {
 	USHORT id = deviceInfo.idProduct;
-	const struct BCM5974_CONFIG *cfg;
+	size_t i;
 
-	for (cfg = Bcm5974ConfigTable; cfg->ansi; ++cfg) {
+	for (i = 0; i < ARRAYSIZE(Bcm5974ConfigTable); ++i) {
+		const struct BCM5974_CONFIG *cfg = &Bcm5974ConfigTable[i];
 		if (cfg->ansi == id || cfg->iso == id || cfg->jis == id) {
 			return cfg;
 		}
