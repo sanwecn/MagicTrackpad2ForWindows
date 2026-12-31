@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -53,10 +54,17 @@ namespace AmtPtpControlPanel.WinUI3
     /// parser, so it follows the report descriptor and needs no access to the drivers.
     /// Raw Input is delivered to the given window, which is subclassed while reading.
     /// </summary>
-    public sealed class TouchpadReader : IDisposable
+    public sealed partial class TouchpadReader : IDisposable
     {
+        /// <summary>
+        /// Raised when a complete touchpad frame has been decoded.
+        /// The <see cref="TouchFrame"/> instance and its <see cref="TouchFrame.Contacts"/> list
+        /// are reused across frames for each device, so subscribers must consume the frame
+        /// synchronously without retaining references to it.
+        /// </summary>
         public event Action<TouchFrame>? FrameReceived;
 
+        private const uint WM_NCDESTROY = 0x0082;
         private const uint WM_INPUT = 0x00FF;
         private const uint RID_INPUT = 0x10000003;
         private const uint RIM_TYPEHID = 2;
@@ -88,80 +96,132 @@ namespace AmtPtpControlPanel.WinUI3
         private const ushort VendorFingerType = 0x06;
 
         private static readonly UIntPtr SubclassId = (UIntPtr)0x4D543250; // "MT2P"
+        private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
+        private static readonly int RawInputHeaderTypeOffset = (int)Marshal.OffsetOf<RAWINPUTHEADER>(nameof(RAWINPUTHEADER.dwType));
+        private static readonly int RawInputHeaderDeviceOffset = (int)Marshal.OffsetOf<RAWINPUTHEADER>(nameof(RAWINPUTHEADER.hDevice));
 
         private readonly Dictionary<IntPtr, DeviceInfo?> _devices = new Dictionary<IntPtr, DeviceInfo?>();
-        private readonly ushort[] _usages = new ushort[64];
-        private SubclassProc? _subclassProc;
+        private readonly object _subclassLock = new object();
+        private readonly Dictionary<IntPtr, GCHandle> _subclassHandles = new Dictionary<IntPtr, GCHandle>();
+        private readonly IWindowSubclassApi? _interop;
         private IntPtr _hwnd;
+        private bool _disposed;
         private IntPtr _buffer;
         private int _bufferSize;
-        private TouchFrame? _pendingFrame;
-        private int _pendingContacts;
+
+        public TouchpadReader()
+        {
+        }
+
+        internal TouchpadReader(IWindowSubclassApi interop)
+        {
+            _interop = interop ?? throw new ArgumentNullException(nameof(interop));
+        }
 
         public bool IsRunning => _hwnd != IntPtr.Zero;
 
+        internal int ActiveSubclassHandleCount
+        {
+            get
+            {
+                lock (_subclassLock)
+                    return _subclassHandles.Count;
+            }
+        }
+
+        internal bool HasActiveSubclassHandle(IntPtr hwnd)
+        {
+            lock (_subclassLock)
+                return _subclassHandles.TryGetValue(hwnd, out GCHandle handle) && handle.IsAllocated;
+        }
+
         public bool Start(IntPtr hwnd)
         {
+            if (_disposed)
+                return false;
+
             if (IsRunning)
                 return true;
 
-            _subclassProc = WndProc;
-            if (!SetWindowSubclass(hwnd, _subclassProc, SubclassId, UIntPtr.Zero))
+            GCHandle handle;
+            bool reused;
+            lock (_subclassLock)
             {
-                _subclassProc = null;
-                return false;
-            }
-
-            RAWINPUTDEVICE[] rid =
-            {
-                new RAWINPUTDEVICE
+                if (_subclassHandles.TryGetValue(hwnd, out handle))
                 {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_INPUTSINK,
-                    hwndTarget = hwnd,
-                },
-            };
+                    reused = true;
+                }
+                else
+                {
+                    handle = GCHandle.Alloc(this);
+                    _subclassHandles[hwnd] = handle;
+                    reused = false;
+                }
+            }
 
-            if (!RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()))
+            bool subclassed;
+            unsafe
             {
-                RemoveWindowSubclass(hwnd, _subclassProc, SubclassId);
-                _subclassProc = null;
+                subclassed = InvokeSetWindowSubclass(hwnd, &SubclassWndProc, SubclassId, unchecked((nuint)GCHandle.ToIntPtr(handle)));
+            }
+
+            if (!subclassed)
+            {
+                if (!reused)
+                    ReleaseSubclassHandle(hwnd, handle);
                 return false;
             }
 
-            _hwnd = hwnd;
+            if (!InvokeRegisterRawInputDevices(hwnd, RIDEV_INPUTSINK))
+            {
+                // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+                TryRemoveWindowSubclass(hwnd);
+                return false;
+            }
+
+            lock (_subclassLock)
+            {
+                if (!_subclassHandles.ContainsKey(hwnd))
+                    return false;
+
+                _hwnd = hwnd;
+            }
+
             return true;
         }
 
         public void Stop()
         {
-            if (!IsRunning)
+            IntPtr hwnd = _hwnd;
+            if (hwnd == IntPtr.Zero)
                 return;
 
-            RAWINPUTDEVICE[] rid =
-            {
-                new RAWINPUTDEVICE
-                {
-                    usUsagePage = PageDigitizer,
-                    usUsage = UsageTouchPad,
-                    dwFlags = RIDEV_REMOVE,
-                    hwndTarget = IntPtr.Zero,
-                },
-            };
-            RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
-
-            if (_subclassProc != null)
-                RemoveWindowSubclass(_hwnd, _subclassProc, SubclassId);
+            InvokeRegisterRawInputDevices(IntPtr.Zero, RIDEV_REMOVE);
 
             _hwnd = IntPtr.Zero;
-            _pendingFrame = null;
-            _pendingContacts = 0;
+            ResetPendingFrames();
+
+            // Keep the handle valid if RemoveWindowSubclass fails; WM_NCDESTROY or a later removal will free it.
+            TryRemoveWindowSubclass(hwnd);
         }
 
         public void Dispose()
         {
+            _disposed = true;
             Stop();
+
+            // Retry removal for any windows whose earlier RemoveWindowSubclass failed.
+            // Handles whose removal still fails remain allocated until WM_NCDESTROY.
+            IntPtr[] remainingHwnds;
+            lock (_subclassLock)
+            {
+                remainingHwnds = _subclassHandles.Count > 0
+                    ? new List<IntPtr>(_subclassHandles.Keys).ToArray()
+                    : Array.Empty<IntPtr>();
+            }
+
+            foreach (IntPtr hwnd in remainingHwnds)
+                TryRemoveWindowSubclass(hwnd);
 
             foreach (DeviceInfo? device in _devices.Values)
             {
@@ -176,166 +236,340 @@ namespace AmtPtpControlPanel.WinUI3
                 _buffer = IntPtr.Zero;
                 _bufferSize = 0;
             }
-
-            _subclassProc = null;
         }
 
-        private IntPtr WndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        private bool IsActiveWindow(IntPtr hwnd) => !_disposed && _hwnd == hwnd && hwnd != IntPtr.Zero;
+
+        private unsafe bool InvokeSetWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
-            if (uMsg == WM_INPUT)
+            return _interop != null
+                ? _interop.SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData)
+                : SetWindowSubclass(hwnd, pfnSubclass, uIdSubclass, dwRefData);
+        }
+
+        private unsafe bool InvokeRemoveWindowSubclass(IntPtr hwnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass)
+        {
+            return _interop != null
+                ? _interop.RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass)
+                : RemoveWindowSubclass(hwnd, pfnSubclass, uIdSubclass);
+        }
+
+        private bool InvokeRegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags)
+        {
+            if (_interop != null)
+                return _interop.RegisterRawInputDevices(hwndTarget, dwFlags);
+
+            RAWINPUTDEVICE[] rid =
+            {
+                new RAWINPUTDEVICE
+                {
+                    usUsagePage = PageDigitizer,
+                    usUsage = UsageTouchPad,
+                    dwFlags = dwFlags,
+                    hwndTarget = hwndTarget,
+                },
+            };
+
+            return RegisterRawInputDevices(rid, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>());
+        }
+
+        private bool TryRemoveWindowSubclass(IntPtr hwnd)
+        {
+            bool removed;
+            unsafe
+            {
+                removed = InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, SubclassId);
+            }
+
+            if (removed)
+                ReleaseSubclassHandle(hwnd);
+
+            return removed;
+        }
+
+        private void ReleaseSubclassHandle(IntPtr hwnd, GCHandle? expectedHandle = null)
+        {
+            GCHandle handleToFree = default;
+            lock (_subclassLock)
+            {
+                if (_subclassHandles.TryGetValue(hwnd, out GCHandle existing) &&
+                    (expectedHandle == null || GCHandle.ToIntPtr(existing) == GCHandle.ToIntPtr(expectedHandle.Value)))
+                {
+                    _subclassHandles.Remove(hwnd);
+                    handleToFree = existing;
+                }
+            }
+
+            if (handleToFree.IsAllocated)
+                handleToFree.Free();
+        }
+
+        private void ResetPendingFrames()
+        {
+            foreach (DeviceInfo? device in _devices.Values)
+            {
+                if (device != null)
+                {
+                    device.ReusableFrame.Contacts.Clear();
+                    device.HasPendingFrame = false;
+                    device.PendingContacts = 0;
+                }
+            }
+        }
+
+        private void HandleWindowDestroyed(IntPtr hwnd, UIntPtr uIdSubclass, GCHandle handle)
+        {
+            if (_hwnd == hwnd)
+            {
+                _hwnd = IntPtr.Zero;
+                ResetPendingFrames();
+            }
+
+            unsafe
+            {
+                InvokeRemoveWindowSubclass(hwnd, &SubclassWndProc, uIdSubclass);
+            }
+
+            ReleaseSubclassHandle(hwnd, handle);
+        }
+
+        [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
+        private static IntPtr SubclassWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
+        {
+            IWindowSubclassApi? interop = null;
+
+            if (dwRefData != UIntPtr.Zero && (uMsg == WM_INPUT || uMsg == WM_NCDESTROY))
             {
                 try
                 {
-                    HandleRawInput(lParam);
+                    GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
+                    if (handle.Target is TouchpadReader reader)
+                    {
+                        interop = reader._interop;
+
+                        if (uMsg == WM_INPUT)
+                        {
+                            if (reader.IsActiveWindow(hWnd))
+                                reader.HandleRawInput(lParam);
+                        }
+                        else if (uMsg == WM_NCDESTROY)
+                        {
+                            reader.HandleWindowDestroyed(hWnd, uIdSubclass, handle);
+                        }
+                    }
                 }
                 catch
                 {
-                    // Never let a malformed report take down the window procedure.
+                    // Never let a malformed report or teardown error take down the window procedure.
                 }
             }
 
             // WM_INPUT must still reach DefWindowProc so the system can clean up.
-            return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+            return interop != null
+                ? interop.DefSubclassProc(hWnd, uMsg, wParam, lParam)
+                : DefSubclassProc(hWnd, uMsg, wParam, lParam);
+        }
+
+        internal unsafe interface IWindowSubclassApi
+        {
+            bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+            bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
+            IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+            bool RegisterRawInputDevices(IntPtr hwndTarget, uint dwFlags);
         }
 
         private void HandleRawInput(IntPtr hRawInput)
         {
-            uint headerSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
-            uint size = 0;
-            if (GetRawInputData(hRawInput, RID_INPUT, IntPtr.Zero, ref size, headerSize) != 0 || size == 0)
-                return;
-
-            if (size > _bufferSize)
+            if (_buffer == IntPtr.Zero)
             {
-                if (_buffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(_buffer);
-                _bufferSize = (int)Math.Max(size, 1024);
+                _bufferSize = 1024;
                 _buffer = Marshal.AllocHGlobal(_bufferSize);
             }
 
-            if (GetRawInputData(hRawInput, RID_INPUT, _buffer, ref size, headerSize) != size)
+            uint size = (uint)_bufferSize;
+            uint copied = GetRawInputData(hRawInput, RID_INPUT, _buffer, ref size, RawInputHeaderSize);
+            if (copied == uint.MaxValue)
+            {
+                size = 0;
+                if (GetRawInputData(hRawInput, RID_INPUT, IntPtr.Zero, ref size, RawInputHeaderSize) != 0 || size == 0 || size > int.MaxValue)
+                    return;
+
+                if (size > _bufferSize)
+                {
+                    Marshal.FreeHGlobal(_buffer);
+                    _bufferSize = (int)size;
+                    _buffer = Marshal.AllocHGlobal(_bufferSize);
+                }
+
+                copied = GetRawInputData(hRawInput, RID_INPUT, _buffer, ref size, RawInputHeaderSize);
+                if (copied == uint.MaxValue || copied < RawInputHeaderSize)
+                    return;
+            }
+            else if (copied < RawInputHeaderSize)
+            {
+                return;
+            }
+
+            if ((uint)Marshal.ReadInt32(_buffer, RawInputHeaderTypeOffset) != RIM_TYPEHID)
                 return;
 
-            RAWINPUTHEADER header = Marshal.PtrToStructure<RAWINPUTHEADER>(_buffer);
-            if (header.dwType != RIM_TYPEHID)
+            if (!TryGetRawHidPayload(_buffer, copied, out IntPtr reports, out uint sizeHid, out uint count))
                 return;
 
-            DeviceInfo? device = GetDevice(header.hDevice);
+            IntPtr hDevice = Marshal.ReadIntPtr(_buffer, RawInputHeaderDeviceOffset);
+            DeviceInfo? device = GetDevice(hDevice);
             if (device == null)
                 return;
 
-            // RAWHID follows the header: dwSizeHid, dwCount, then dwCount reports.
-            int sizeHid = Marshal.ReadInt32(_buffer, (int)headerSize);
-            int count = Marshal.ReadInt32(_buffer, (int)headerSize + 4);
-            IntPtr reports = _buffer + (int)headerSize + 8;
+            for (uint i = 0; i < count; i++)
+                ParseReport(device, reports + (int)(i * sizeHid), sizeHid);
+        }
 
-            for (int i = 0; i < count; i++)
-                ParseReport(device, reports + i * sizeHid, (uint)sizeHid);
+        private static bool TryGetRawHidPayload(IntPtr buffer, uint copied, out IntPtr reports, out uint sizeHid, out uint count)
+        {
+            reports = IntPtr.Zero;
+            sizeHid = 0;
+            count = 0;
+
+            uint payloadOffset = RawInputHeaderSize + 8;
+            if (copied < payloadOffset)
+                return false;
+
+            // RAWHID follows the header: dwSizeHid, dwCount, then dwCount reports.
+            uint rawSizeHid = (uint)Marshal.ReadInt32(buffer, (int)RawInputHeaderSize);
+            uint rawCount = (uint)Marshal.ReadInt32(buffer, (int)RawInputHeaderSize + 4);
+            ulong remaining = copied - payloadOffset;
+            if (rawSizeHid == 0 || rawCount == 0 || (ulong)rawCount * rawSizeHid > remaining)
+                return false;
+
+            reports = buffer + (int)payloadOffset;
+            sizeHid = rawSizeHid;
+            count = rawCount;
+            return true;
         }
 
         private void ParseReport(DeviceInfo device, IntPtr report, uint length)
         {
-            // In hybrid reporting the first report of a frame carries the total contact
-            // count and the following ones carry 0, with the rest of the contacts.
-            uint contactCount = GetValue(device, PageDigitizer, 0, UsageContactCount, report, length) ?? 0;
-            if (contactCount > 0 || _pendingFrame == null)
+            HIDP_DATA[] dataBuffer = device.DataBuffer;
+            uint dataLength = (uint)dataBuffer.Length;
+            if (HidP_GetData(HidP_Input, dataBuffer, ref dataLength, device.PreparsedData, report, length) != HIDP_STATUS_SUCCESS)
+                return;
+
+            ProcessReportData(device, dataBuffer, dataLength);
+        }
+
+        private void ProcessReportData(DeviceInfo device, HIDP_DATA[] dataList, uint dataLength)
+        {
+            ContactSlot[] slots = device.Slots;
+            for (int i = 0; i < slots.Length; i++)
             {
-                _pendingFrame = new TouchFrame
-                {
-                    SurfaceWidthMm = device.SurfaceWidthMm,
-                    SurfaceHeightMm = device.SurfaceHeightMm,
-                    ButtonDown = HasUsage(device, PageButton, 0, 1, report, length),
-                };
-                _pendingContacts = (int)contactCount;
+                slots[i] = new ContactSlot { VendorOrientation = 4 };
             }
 
-            TouchFrame frame = _pendingFrame;
+            uint contactCount = 0;
+            bool buttonDown = false;
+            DataMapping[] dataMap = device.DataMap;
+            int count = (int)Math.Min(dataLength, (uint)dataList.Length);
 
-            foreach (ushort link in device.FingerCollections)
+            for (int i = 0; i < count; i++)
             {
-                if (_pendingContacts <= 0)
+                HIDP_DATA entry = dataList[i];
+                uint dataIndex = entry.DataIndex;
+                if (dataIndex >= (uint)dataMap.Length)
+                    continue;
+
+                DataMapping map = dataMap[dataIndex];
+                switch (map.Field)
+                {
+                    case DataField.ContactCount:
+                        contactCount = entry.RawValue;
+                        break;
+                    case DataField.ButtonDown:
+                        buttonDown = entry.On;
+                        break;
+                    case DataField.X:
+                        slots[map.Slot].X = entry.RawValue;
+                        break;
+                    case DataField.Y:
+                        slots[map.Slot].Y = entry.RawValue;
+                        break;
+                    case DataField.ContactId:
+                        slots[map.Slot].ContactId = entry.RawValue;
+                        break;
+                    case DataField.Tip:
+                        slots[map.Slot].Tip = entry.On;
+                        break;
+                    case DataField.Confidence:
+                        slots[map.Slot].Confidence = entry.On;
+                        break;
+                    case DataField.Pressure:
+                        slots[map.Slot].Pressure = entry.RawValue;
+                        break;
+                    case DataField.VendorTouchMajor:
+                        slots[map.Slot].VendorTouchMajor = entry.RawValue;
+                        break;
+                    case DataField.VendorTouchMinor:
+                        slots[map.Slot].VendorTouchMinor = entry.RawValue;
+                        break;
+                    case DataField.VendorOrientation:
+                        slots[map.Slot].VendorOrientation = entry.RawValue;
+                        break;
+                    case DataField.VendorFingerType:
+                        slots[map.Slot].VendorFingerType = entry.RawValue;
+                        break;
+                }
+            }
+
+            // In hybrid reporting the first report of a frame carries the total contact
+            // count and the following ones carry 0, with the rest of the contacts.
+            if (contactCount > 0 || !device.HasPendingFrame)
+            {
+                device.ReusableFrame.SurfaceWidthMm = device.SurfaceWidthMm;
+                device.ReusableFrame.SurfaceHeightMm = device.SurfaceHeightMm;
+                device.ReusableFrame.ButtonDown = buttonDown;
+                device.ReusableFrame.Contacts.Clear();
+                device.HasPendingFrame = true;
+                device.PendingContacts = (int)contactCount;
+            }
+
+            TouchFrame frame = device.ReusableFrame;
+
+            for (int i = 0; i < slots.Length; i++)
+            {
+                if (device.PendingContacts <= 0)
                     break;
-                _pendingContacts--;
+                device.PendingContacts--;
 
-                uint x = GetValue(device, PageGenericDesktop, link, UsageX, report, length) ?? 0;
-                uint y = GetValue(device, PageGenericDesktop, link, UsageY, report, length) ?? 0;
-
+                ref readonly ContactSlot slot = ref slots[i];
                 TouchContact c = new TouchContact
                 {
-                    Id = (int)(GetValue(device, PageDigitizer, link, UsageContactId, report, length) ?? 0),
-                    X = device.X.Normalize(x),
-                    Y = device.Y.Normalize(y),
-                    Pressure = -1,
+                    Id = (int)slot.ContactId,
+                    Tip = slot.Tip,
+                    Confidence = slot.Confidence,
+                    X = device.X.Normalize(slot.X),
+                    Y = device.Y.Normalize(slot.Y),
+                    Pressure = device.HasPressure ? (int)slot.Pressure : -1,
                     FingerType = -1,
                 };
-
-                GetUsages(device, PageDigitizer, link, report, length, out c.Tip, out c.Confidence);
-
-                if (device.HasPressure)
-                    c.Pressure = (int)(GetValue(device, PageDigitizer, link, UsagePressure, report, length) ?? 0);
 
                 if (device.HasVendorExtras)
                 {
                     // Raw TouchMajor/TouchMinor, scaled like the Width/Height usages (<< 2).
-                    uint major = GetValue(device, PageVendor, link, VendorTouchMajor, report, length) ?? 0;
-                    uint minor = GetValue(device, PageVendor, link, VendorTouchMinor, report, length) ?? 0;
-                    uint orientation = GetValue(device, PageVendor, link, VendorOrientation, report, length) ?? 4;
-
-                    c.MajorMm = (major << 2) * device.ContactMmPerUnit;
-                    c.MinorMm = (minor << 2) * device.ContactMmPerUnit;
-                    c.FingerType = (int)(GetValue(device, PageVendor, link, VendorFingerType, report, length) ?? 0);
+                    c.MajorMm = (slot.VendorTouchMajor << 2) * device.ContactMmPerUnit;
+                    c.MinorMm = (slot.VendorTouchMinor << 2) * device.ContactMmPerUnit;
+                    c.FingerType = (int)slot.VendorFingerType;
 
                     // 4 = major axis along Y, 22.5 degrees per step, lower = turned clockwise.
-                    c.AngleDeg = (4 - (int)(orientation & 7)) * 22.5;
+                    c.AngleDeg = (4 - (int)(slot.VendorOrientation & 7)) * 22.5;
                 }
 
                 frame.Contacts.Add(c);
             }
 
-            if (_pendingContacts <= 0)
+            if (device.PendingContacts <= 0)
             {
-                _pendingFrame = null;
+                device.HasPendingFrame = false;
                 FrameReceived?.Invoke(frame);
-            }
-        }
-
-        private uint? GetValue(DeviceInfo device, ushort page, ushort link, ushort usage, IntPtr report, uint length)
-        {
-            return HidP_GetUsageValue(HidP_Input, page, link, usage, out uint value, device.PreparsedData, report, length) == HIDP_STATUS_SUCCESS
-                ? value
-                : null;
-        }
-
-        private bool HasUsage(DeviceInfo device, ushort page, ushort link, ushort usage, IntPtr report, uint length)
-        {
-            uint n = (uint)_usages.Length;
-            if (HidP_GetUsages(HidP_Input, page, link, _usages, ref n, device.PreparsedData, report, length) != HIDP_STATUS_SUCCESS)
-                return false;
-
-            for (int i = 0; i < n; i++)
-            {
-                if (_usages[i] == usage)
-                    return true;
-            }
-
-            return false;
-        }
-
-        private void GetUsages(DeviceInfo device, ushort page, ushort link, IntPtr report, uint length, out bool tip, out bool confidence)
-        {
-            tip = false;
-            confidence = false;
-
-            uint n = (uint)_usages.Length;
-            if (HidP_GetUsages(HidP_Input, page, link, _usages, ref n, device.PreparsedData, report, length) != HIDP_STATUS_SUCCESS)
-                return;
-
-            for (int i = 0; i < n; i++)
-            {
-                if (_usages[i] == UsageTipSwitch)
-                    tip = true;
-                else if (_usages[i] == UsageConfidence)
-                    confidence = true;
             }
         }
 
@@ -370,9 +604,24 @@ namespace AmtPtpControlPanel.WinUI3
                 if (caps.UsagePage != PageDigitizer || caps.Usage != UsageTouchPad)
                     return null;
 
+                if (caps.NumberInputDataIndices == 0)
+                    return null;
+
                 ushort capCount = caps.NumberInputValueCaps;
+                if (capCount == 0)
+                    return null;
+
                 HIDP_VALUE_CAPS[] valueCaps = new HIDP_VALUE_CAPS[capCount];
                 if (HidP_GetValueCaps(HidP_Input, valueCaps, ref capCount, preparsed) != HIDP_STATUS_SUCCESS)
+                    return null;
+
+                ushort buttonCapCount = caps.NumberInputButtonCaps;
+                HIDP_BUTTON_CAPS[] buttonCaps = buttonCapCount > 0 ? new HIDP_BUTTON_CAPS[buttonCapCount] : Array.Empty<HIDP_BUTTON_CAPS>();
+                if (buttonCapCount > 0 && HidP_GetButtonCaps(HidP_Input, buttonCaps, ref buttonCapCount, preparsed) != HIDP_STATUS_SUCCESS)
+                    return null;
+
+                uint maxDataLength = HidP_MaxDataListLength(HidP_Input, preparsed);
+                if (maxDataLength == 0)
                     return null;
 
                 DeviceInfo device = new DeviceInfo { PreparsedData = preparsed };
@@ -388,7 +637,7 @@ namespace AmtPtpControlPanel.WinUI3
                             device.FingerCollections.Add(cap.LinkCollection);
                         device.X = new Axis(cap);
                     }
-                    else if (cap.UsagePage == PageGenericDesktop && cap.Covers(UsageY))
+                    if (cap.UsagePage == PageGenericDesktop && cap.Covers(UsageY))
                     {
                         device.Y = new Axis(cap);
                     }
@@ -410,6 +659,9 @@ namespace AmtPtpControlPanel.WinUI3
                     return null;
 
                 device.FingerCollections.Sort();
+                device.DataMap = BuildDataMap(caps.NumberInputDataIndices, valueCaps, capCount, buttonCaps, buttonCapCount, device.FingerCollections);
+                device.DataBuffer = new HIDP_DATA[maxDataLength];
+                device.Slots = new ContactSlot[device.FingerCollections.Count];
 
                 // Size of the surface; when the descriptor has no physical size, keep
                 // the aspect ratio of the logical ranges.
@@ -430,10 +682,151 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        private static DataMapping[] BuildDataMap(
+            int dataIndexCount,
+            HIDP_VALUE_CAPS[] valueCaps,
+            int valueCapCount,
+            HIDP_BUTTON_CAPS[] buttonCaps,
+            int buttonCapCount,
+            List<ushort> fingerCollections)
+        {
+            DataMapping[] dataMap = new DataMapping[dataIndexCount];
+            Dictionary<ushort, ushort> linkToSlot = new Dictionary<ushort, ushort>(fingerCollections.Count);
+            for (int i = 0; i < fingerCollections.Count; i++)
+                linkToSlot[fingerCollections[i]] = (ushort)i;
+
+            for (int i = 0; i < valueCapCount; i++)
+            {
+                HIDP_VALUE_CAPS cap = valueCaps[i];
+                ushort usageMin = cap.UsageMin;
+                ushort usageMax = cap.IsRange != 0 ? cap.UsageMax : cap.UsageMin;
+                bool isFinger = linkToSlot.TryGetValue(cap.LinkCollection, out ushort slot);
+
+                for (int u = usageMin; u <= usageMax; u++)
+                {
+                    int dataIndex = cap.DataIndexMin + (u - usageMin);
+                    if ((uint)dataIndex >= (uint)dataMap.Length)
+                        break;
+
+                    if (!isFinger)
+                    {
+                        if (cap.UsagePage == PageDigitizer && u == UsageContactCount)
+                            dataMap[dataIndex] = new DataMapping { Field = DataField.ContactCount };
+                        continue;
+                    }
+
+                    DataField field = DataField.None;
+                    if (cap.UsagePage == PageGenericDesktop)
+                    {
+                        if (u == UsageX)
+                            field = DataField.X;
+                        else if (u == UsageY)
+                            field = DataField.Y;
+                    }
+                    else if (cap.UsagePage == PageDigitizer)
+                    {
+                        if (u == UsageContactId)
+                            field = DataField.ContactId;
+                        else if (u == UsagePressure)
+                            field = DataField.Pressure;
+                    }
+                    else if (cap.UsagePage == PageVendor)
+                    {
+                        field = (ushort)u switch
+                        {
+                            VendorTouchMajor => DataField.VendorTouchMajor,
+                            VendorTouchMinor => DataField.VendorTouchMinor,
+                            VendorOrientation => DataField.VendorOrientation,
+                            VendorFingerType => DataField.VendorFingerType,
+                            _ => DataField.None,
+                        };
+                    }
+
+                    if (field != DataField.None)
+                        dataMap[dataIndex] = new DataMapping { Field = field, Slot = slot };
+                }
+            }
+
+            for (int i = 0; i < buttonCapCount; i++)
+            {
+                HIDP_BUTTON_CAPS cap = buttonCaps[i];
+                ushort usageMin = cap.UsageMin;
+                ushort usageMax = cap.IsRange != 0 ? cap.UsageMax : cap.UsageMin;
+                bool isFinger = linkToSlot.TryGetValue(cap.LinkCollection, out ushort slot);
+
+                for (int u = usageMin; u <= usageMax; u++)
+                {
+                    int dataIndex = cap.DataIndexMin + (u - usageMin);
+                    if ((uint)dataIndex >= (uint)dataMap.Length)
+                        break;
+
+                    if (!isFinger)
+                    {
+                        if (cap.UsagePage == PageButton && u == 1)
+                            dataMap[dataIndex] = new DataMapping { Field = DataField.ButtonDown };
+                        continue;
+                    }
+
+                    if (cap.UsagePage == PageDigitizer)
+                    {
+                        if (u == UsageTipSwitch)
+                            dataMap[dataIndex] = new DataMapping { Field = DataField.Tip, Slot = slot };
+                        else if (u == UsageConfidence)
+                            dataMap[dataIndex] = new DataMapping { Field = DataField.Confidence, Slot = slot };
+                    }
+                }
+            }
+
+            return dataMap;
+        }
+
+        private enum DataField : byte
+        {
+            None = 0,
+            ContactCount,
+            ButtonDown,
+            X,
+            Y,
+            ContactId,
+            Tip,
+            Confidence,
+            Pressure,
+            VendorTouchMajor,
+            VendorTouchMinor,
+            VendorOrientation,
+            VendorFingerType,
+        }
+
+        private struct DataMapping
+        {
+            public DataField Field;
+            public ushort Slot;
+        }
+
+        private struct ContactSlot
+        {
+            public uint X;
+            public uint Y;
+            public uint ContactId;
+            public uint Pressure;
+            public uint VendorTouchMajor;
+            public uint VendorTouchMinor;
+            public uint VendorOrientation;
+            public uint VendorFingerType;
+            public bool Tip;
+            public bool Confidence;
+        }
+
         private sealed class DeviceInfo
         {
             public IntPtr PreparsedData;
             public List<ushort> FingerCollections = new List<ushort>();
+            public DataMapping[] DataMap = Array.Empty<DataMapping>();
+            public HIDP_DATA[] DataBuffer = Array.Empty<HIDP_DATA>();
+            public ContactSlot[] Slots = Array.Empty<ContactSlot>();
+            public TouchFrame ReusableFrame = new TouchFrame { Contacts = new List<TouchContact>(16) };
+            public bool HasPendingFrame;
+            public int PendingContacts;
             public Axis X;
             public Axis Y;
             public bool HasPressure;
@@ -481,8 +874,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         // ---- Win32 ----
 
-        private delegate IntPtr SubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
-
         [StructLayout(LayoutKind.Sequential)]
         private struct RAWINPUTDEVICE
         {
@@ -502,15 +893,14 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct HIDP_CAPS
+        private unsafe struct HIDP_CAPS
         {
             public ushort Usage;
             public ushort UsagePage;
             public ushort InputReportByteLength;
             public ushort OutputReportByteLength;
             public ushort FeatureReportByteLength;
-            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)]
-            public ushort[] Reserved;
+            public fixed ushort Reserved[17];
             public ushort NumberLinkCollectionNodes;
             public ushort NumberInputButtonCaps;
             public ushort NumberInputValueCaps;
@@ -565,34 +955,85 @@ namespace AmtPtpControlPanel.WinUI3
                 IsRange != 0 ? usage >= UsageMin && usage <= UsageMax : usage == UsageMin;
         }
 
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HIDP_BUTTON_CAPS
+        {
+            public ushort UsagePage;
+            public byte ReportID;
+            public byte IsAlias;
+            public ushort BitField;
+            public ushort LinkCollection;
+            public ushort LinkUsage;
+            public ushort LinkUsagePage;
+            public byte IsRange;
+            public byte IsStringRange;
+            public byte IsDesignatorRange;
+            public byte IsAbsolute;
+            public ushort ReportCount;
+            public ushort Reserved2;
+            public uint Reserved0;
+            public uint Reserved1;
+            public uint Reserved2a;
+            public uint Reserved3;
+            public uint Reserved4;
+            public uint Reserved5;
+            public uint Reserved6;
+            public uint Reserved7;
+            public uint Reserved8;
+            public ushort UsageMin; // NotRange.Usage when IsRange == 0
+            public ushort UsageMax;
+            public ushort StringMin;
+            public ushort StringMax;
+            public ushort DesignatorMin;
+            public ushort DesignatorMax;
+            public ushort DataIndexMin;
+            public ushort DataIndexMax;
+        }
 
-        [DllImport("user32.dll")]
-        private static extern uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct HIDP_DATA
+        {
+            public ushort DataIndex;
+            public ushort Reserved;
+            public uint RawValue;
 
-        [DllImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
-        private static extern uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
+            public bool On => (RawValue & 0xFF) != 0;
+        }
 
-        [DllImport("comctl32.dll")]
-        private static extern bool SetWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
+        [LibraryImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool RegisterRawInputDevices(RAWINPUTDEVICE[] pRawInputDevices, uint uiNumDevices, uint cbSize);
 
-        [DllImport("comctl32.dll")]
-        private static extern bool RemoveWindowSubclass(IntPtr hWnd, SubclassProc pfnSubclass, UIntPtr uIdSubclass);
+        [LibraryImport("user32.dll")]
+        private static partial uint GetRawInputData(IntPtr hRawInput, uint uiCommand, IntPtr pData, ref uint pcbSize, uint cbSizeHeader);
 
-        [DllImport("comctl32.dll")]
-        private static extern IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
+        [LibraryImport("user32.dll", EntryPoint = "GetRawInputDeviceInfoW")]
+        private static partial uint GetRawInputDeviceInfo(IntPtr hDevice, uint uiCommand, IntPtr pData, ref uint pcbSize);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
+        [LibraryImport("comctl32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool SetWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass, UIntPtr dwRefData);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
+        [LibraryImport("comctl32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static unsafe partial bool RemoveWindowSubclass(IntPtr hWnd, delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, IntPtr, UIntPtr, UIntPtr, IntPtr> pfnSubclass, UIntPtr uIdSubclass);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetUsageValue(int ReportType, ushort UsagePage, ushort LinkCollection, ushort Usage, out uint UsageValue, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
+        [LibraryImport("comctl32.dll")]
+        private static partial IntPtr DefSubclassProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam);
 
-        [DllImport("hid.dll")]
-        private static extern int HidP_GetUsages(int ReportType, ushort UsagePage, ushort LinkCollection, [Out] ushort[] UsageList, ref uint UsageLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetCaps(IntPtr PreparsedData, out HIDP_CAPS Capabilities);
+
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetValueCaps(int ReportType, [Out] HIDP_VALUE_CAPS[] ValueCaps, ref ushort ValueCapsLength, IntPtr PreparsedData);
+
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetButtonCaps(int ReportType, [Out] HIDP_BUTTON_CAPS[] ButtonCaps, ref ushort ButtonCapsLength, IntPtr PreparsedData);
+
+        [LibraryImport("hid.dll")]
+        private static partial uint HidP_MaxDataListLength(int ReportType, IntPtr PreparsedData);
+
+        [LibraryImport("hid.dll")]
+        private static partial int HidP_GetData(int ReportType, [Out] HIDP_DATA[] DataList, ref uint DataLength, IntPtr PreparsedData, IntPtr Report, uint ReportLength);
     }
 }
