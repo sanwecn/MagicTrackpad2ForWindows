@@ -30,6 +30,9 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_UNSUCCESSFUL
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001L)
 #endif
+#ifndef STATUS_INVALID_PARAMETER
+#define STATUS_INVALID_PARAMETER ((NTSTATUS)0xC000000DL)
+#endif
 
 #define PAGED_CODE() ((void)0)
 
@@ -45,6 +48,16 @@ typedef PVOID WDFUSBDEVICE;
 #define BmRequestDeviceToHost 1
 #define BmRequestToInterface  1
 #define BmRequestClass        1
+
+#define WDF_REQUEST_SEND_OPTION_TIMEOUT 0x00000001UL
+#define WDF_REL_TIMEOUT_IN_SEC(Time)    ((LONGLONG)(Time) * -10000000LL)
+#define AMT_PTP_USB_CONTROL_TIMEOUT     WDF_REL_TIMEOUT_IN_SEC(3)
+
+typedef struct _WDF_REQUEST_SEND_OPTIONS {
+    ULONG    Size;
+    ULONG    Flags;
+    LONGLONG Timeout;
+} WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
 
 typedef struct _WDF_MEMORY_DESCRIPTOR {
     PVOID Buffer;
@@ -88,6 +101,25 @@ static __inline void WDF_USB_CONTROL_SETUP_PACKET_INIT(
     ZeroMemory(Packet, sizeof(*Packet));
 }
 
+static __inline void WDF_REQUEST_SEND_OPTIONS_INIT(
+    _Out_ PWDF_REQUEST_SEND_OPTIONS Options,
+    _In_  ULONG Flags
+)
+{
+    ZeroMemory(Options, sizeof(*Options));
+    Options->Size = sizeof(*Options);
+    Options->Flags = Flags;
+}
+
+static __inline void WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(
+    _Inout_ PWDF_REQUEST_SEND_OPTIONS Options,
+    _In_    LONGLONG Timeout
+)
+{
+    Options->Flags |= WDF_REQUEST_SEND_OPTION_TIMEOUT;
+    Options->Timeout = Timeout;
+}
+
 typedef struct _PTP_SETTINGS {
     BOOL      ButtonDisabled;
     ULONG     StopPressure;
@@ -117,7 +149,7 @@ BOOL AmtPtpIsMagicTrackpad2(_In_ PDEVICE_CONTEXT DeviceContext);
 NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     _In_      WDFUSBDEVICE UsbDevice,
     _In_opt_  PVOID Request,
-    _In_opt_  PVOID RequestOptions,
+    _In_opt_  PWDF_REQUEST_SEND_OPTIONS RequestOptions,
     _In_      PWDF_USB_CONTROL_SETUP_PACKET SetupPacket,
     _Inout_   PWDF_MEMORY_DESCRIPTOR MemoryDescriptor,
     _Out_opt_ PULONG BytesTransferred
