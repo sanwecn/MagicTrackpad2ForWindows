@@ -674,9 +674,10 @@ namespace AmtPtpControlPanel.Shared
         {
             // Prefer the dedicated read-only interactive-user battery pipe so standard
             // users can read battery without elevation or AllowNonAdminAccess. Fall back
-            // to the control pipe for compatibility with older driver versions.
+            // to the control pipe only when the battery pipe is disconnected (for example,
+            // on older driver versions without the dedicated battery pipe).
             UsbPipeResult primary = await SendCommandAsync(_batteryPipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
-            if (primary.Success || string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
+            if (!primary.IsDisconnected || string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
                 return primary;
 
             UsbPipeResult fallback = await SendCommandAsync(_pipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
@@ -685,8 +686,6 @@ namespace AmtPtpControlPanel.Shared
 
             if (fallback.TimedOut)
                 return fallback;
-            if (primary.TimedOut)
-                return primary;
             if (fallback.FailureKind == DeviceIpcFailureKind.DeviceError)
                 return fallback;
 
