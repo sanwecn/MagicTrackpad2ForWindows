@@ -25,6 +25,8 @@ namespace AmtPtpControlPanel.WinUI3
         public int PalmRejection = 0;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
+        public int ThreeFingerDrag = 0;
+        public int ThreeFingerDragReleaseDelayMs = 300;
     }
 
     public sealed class SettingsLoadResult
@@ -161,6 +163,8 @@ namespace AmtPtpControlPanel.WinUI3
             "PalmRejection",
             "InvertMovement",
             "AllowNonAdminAccess",
+            "ThreeFingerDrag",
+            "ThreeFingerDragReleaseDelayMs",
         };
 
 #if !SETTINGS_SERVICE_NO_WIN32_REGISTRY
@@ -236,6 +240,8 @@ namespace AmtPtpControlPanel.WinUI3
                 s.PalmRejection = Get("PalmRejection", s.PalmRejection);
                 s.InvertMovement = Get("InvertMovement", s.InvertMovement);
                 s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                s.ThreeFingerDrag = Get("ThreeFingerDrag", s.ThreeFingerDrag);
+                s.ThreeFingerDragReleaseDelayMs = Get("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
             }
 
             return new SettingsLoadResult(s, conflictingKeys, errors);
@@ -452,6 +458,8 @@ namespace AmtPtpControlPanel.WinUI3
                 WriteSettingValue(parameters, "PalmRejection", s.PalmRejection, transaction);
                 WriteSettingValue(parameters, "InvertMovement", s.InvertMovement, transaction);
                 WriteSettingValue(parameters, "AllowNonAdminAccess", s.AllowNonAdminAccess, transaction);
+                WriteSettingValue(parameters, "ThreeFingerDrag", s.ThreeFingerDrag, transaction);
+                WriteSettingValue(parameters, "ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs, transaction);
             }
         }
 

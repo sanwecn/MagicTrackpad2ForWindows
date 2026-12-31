@@ -16,6 +16,9 @@ static class SettingsUiLogicTests
         VerifyThresholdValidation();
         Pass("SettingsUiLogic.ThresholdValidation", ref passed);
 
+        VerifyThreeFingerDragDelayValidation();
+        Pass("SettingsUiLogic.ThreeFingerDragDelayValidation", ref passed);
+
         VerifyReconnectNotice();
         Pass("SettingsUiLogic.ReconnectNotice", ref passed);
 
@@ -67,6 +70,20 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.IsValidThreshold(7), true, "7 is valid");
         AssertEqual(SettingsUiLogic.IsValidThreshold(255), true, "255 is valid");
         AssertEqual(SettingsUiLogic.IsValidThreshold(256), false, "256 is invalid");
+    }
+
+    private static void VerifyThreeFingerDragDelayValidation()
+    {
+        AssertEqual(SettingsUiLogic.MinThreeFingerDragDelayMs, 0, "MinThreeFingerDragDelayMs constant");
+        AssertEqual(SettingsUiLogic.MaxThreeFingerDragDelayMs, 5000, "MaxThreeFingerDragDelayMs constant");
+        AssertEqual(SettingsUiLogic.ClampThreeFingerDragDelay(-50), 0, "Clamp negative delay to 0");
+        AssertEqual(SettingsUiLogic.ClampThreeFingerDragDelay(300), 300, "Clamp default delay 300");
+        AssertEqual(SettingsUiLogic.ClampThreeFingerDragDelay(9999), 5000, "Clamp overflow delay to 5000");
+        AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(-1), false, "-1 ms is invalid");
+        AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(0), true, "0 ms is valid");
+        AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(300), true, "300 ms is valid");
+        AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(5000), true, "5000 ms is valid");
+        AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(5001), false, "5001 ms is invalid");
     }
 
     private static void VerifyReconnectNotice()
@@ -163,6 +180,16 @@ static class SettingsUiLogicTests
             SettingsUiLogic.FormatAdvancedOptionsSummary(false, true, false, true, false, Fallback),
             "Palm rejection on - Inverted",
             "Subset advanced options summary");
+
+        AssertEqual(
+            SettingsUiLogic.FormatAdvancedOptionsSummary(true, false, false, false, true, false, Fallback),
+            "Ignore hovering fingers - Palm rejection off - Three-finger drag on",
+            "Three-finger drag enabled in advanced options summary");
+
+        AssertEqual(
+            SettingsUiLogic.FormatAdvancedOptionsSummary(true, true, true, true, true, true, Fallback),
+            "Ignore hovering fingers - Palm rejection on - Ignore click finger - Inverted - Three-finger drag on - Non-admin access on",
+            "All advanced options including three-finger drag on summary");
     }
 
     private static void VerifyLocalizationDelegateUsage()

@@ -46,6 +46,7 @@ typedef int32_t NTSTATUS;
 typedef uint64_t ULONGLONG;
 typedef int64_t LONGLONG;
 typedef const wchar_t* LPCWSTR;
+typedef const wchar_t* PCWSTR;
 typedef PVOID PSID;
 
 #define TRUE  1
@@ -176,6 +177,8 @@ typedef struct _PTP_SETTINGS {
     BOOL      InvertMovement;
     ULONG     FeedbackClick;
     ULONG     FeedbackRelease;
+    BOOL      ThreeFingerDrag;
+    ULONG     ThreeFingerDragReleaseDelayMs;
     ULONGLONG Generation;
 } PTP_SETTINGS, *PPTP_SETTINGS;
 
@@ -185,6 +188,8 @@ typedef struct _DEVICE_CONTEXT {
     PTP_SETTINGS   Settings;
     HANDLE         ControlPanelPipeThread;
     HANDLE         ControlPanelPipeHandle;
+    HANDLE         BatteryPipeThread;
+    HANDLE         BatteryPipeHandle;
     HANDLE         ControlPanelStopEvent;
     volatile LONG  ControlPanelPipeRunning;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
@@ -242,6 +247,7 @@ typedef struct _MOCK_EVENT {
     BOOL            manualReset;
     BOOL            signaled;
     BOOL            closed;
+    BOOL            isIdlePipe;
 } MOCK_EVENT;
 
 typedef struct _MOCK_THREAD {
@@ -259,6 +265,7 @@ static struct {
     ULONG feedbackClickSetting;
     ULONG feedbackReleaseSetting;
     UCHAR batteryLevel;
+    BOOL  testBatteryPipe;
 
     /* Sessions queued for the pipe server */
     MOCK_SESSION sessions[MAX_MOCK_SESSIONS];
@@ -271,6 +278,8 @@ static struct {
     MOCK_CLIENT_IDENTITY impersonatedId;
     int          activeSids;
     int          activeEvents;
+    int          activeControlPipeHandles;
+    int          activeBatteryPipeHandles;
     int          activePipeHandles;
     int          activeSdAllocs;
 
@@ -349,7 +358,10 @@ static MOCK_EVENT* mock_event_create(BOOL manualReset, BOOL initialState)
  * Mock Win32 / WDF API Implementations
  * ------------------------------------------------------------------------- */
 
-static DWORD GetLastError(void) { return g_mock.lastError; }
+static __thread DWORD g_tlsLastError = 0;
+
+static DWORD GetLastError(void) { return g_tlsLastError; }
+static void SetMockLastError(DWORD err) { g_tlsLastError = err; }
 
 static BOOL QueryPerformanceCounter(LARGE_INTEGER* out)
 {
@@ -413,6 +425,13 @@ static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG 
     g_mock.lastFeedbackClick = click;
     g_mock.lastFeedbackRelease = release;
     return g_mock.setHapticFeedbackStatus;
+}
+
+static VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
+{
+    (void)ctx;
+    /* Must NEVER be called while impersonating a pipe client! */
+    assert(!g_mock.impersonating);
 }
 
 static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
@@ -542,7 +561,7 @@ static BOOL RevertToSelf(void)
     s = &g_mock.sessions[g_mock.sessionIndex];
     g_mock.revertCallCount++;
     if (s->failRevertToSelf) {
-        g_mock.lastError = ERROR_ACCESS_DENIED;
+        SetMockLastError(ERROR_ACCESS_DENIED);
         /* Deliberately leave g_mock.impersonating == TRUE to verify fail-closed! */
         return FALSE;
     }
@@ -556,14 +575,18 @@ static BOOL ConvertStringSecurityDescriptorToSecurityDescriptorW(
     (void)sddl; (void)rev; (void)outLen;
     *outSd = malloc(16);
     assert(*outSd != NULL);
+    pthread_mutex_lock(&g_mock.mu);
     g_mock.activeSdAllocs++;
+    pthread_mutex_unlock(&g_mock.mu);
     return TRUE;
 }
 
 static PVOID LocalFree(PVOID mem)
 {
     free(mem);
+    pthread_mutex_lock(&g_mock.mu);
     g_mock.activeSdAllocs--;
+    pthread_mutex_unlock(&g_mock.mu);
     return NULL;
 }
 
@@ -572,7 +595,9 @@ static HANDLE CreateEventW(PVOID sec, BOOL manualReset, BOOL initialState, LPCWS
     MOCK_EVENT* ev;
     (void)sec; (void)name;
     ev = mock_event_create(manualReset, initialState);
+    pthread_mutex_lock(&g_mock.mu);
     g_mock.activeEvents++;
+    pthread_mutex_unlock(&g_mock.mu);
     return (HANDLE)ev;
 }
 
@@ -595,26 +620,49 @@ static BOOL ResetEvent(HANDLE hEvent)
     return TRUE;
 }
 
-static int g_pipeToken = 0x50495045; /* sentinel address for mock pipe handle */
+static int g_pipeToken = 0x50495045; /* sentinel address for control pipe handle */
+static int g_batteryPipeToken = 0x42415454; /* sentinel address for battery pipe handle */
+
+static BOOL is_target_pipe(HANDLE hPipe)
+{
+    BOOL isBattery = (hPipe == (HANDLE)&g_batteryPipeToken) ? TRUE : FALSE;
+    return (isBattery == g_mock.testBatteryPipe) ? TRUE : FALSE;
+}
 
 static HANDLE CreateNamedPipeW(
     LPCWSTR name, DWORD openMode, DWORD pipeMode, DWORD maxInst,
     DWORD outBuf, DWORD inBuf, DWORD defTimeout, LPSECURITY_ATTRIBUTES sec)
 {
-    (void)name; (void)outBuf; (void)inBuf; (void)defTimeout;
-    g_mock.createNamedPipeCount++;
-    g_mock.lastOpenMode = openMode;
-    g_mock.lastPipeMode = pipeMode;
-    g_mock.lastMaxInstances = maxInst;
-    g_mock.lastPipeHadCustomSd = (sec != NULL && sec->lpSecurityDescriptor != NULL) ? TRUE : FALSE;
+    BOOL isBattery = (name != NULL && wcsstr(name, L"Battery") != NULL) ? TRUE : FALSE;
+    (void)outBuf; (void)inBuf; (void)defTimeout;
+    pthread_mutex_lock(&g_mock.mu);
+    if (isBattery == g_mock.testBatteryPipe) {
+        g_mock.createNamedPipeCount++;
+        g_mock.lastOpenMode = openMode;
+        g_mock.lastPipeMode = pipeMode;
+        g_mock.lastMaxInstances = maxInst;
+        g_mock.lastPipeHadCustomSd = (sec != NULL && sec->lpSecurityDescriptor != NULL) ? TRUE : FALSE;
+    }
+    if (isBattery) {
+        g_mock.activeBatteryPipeHandles++;
+    } else {
+        g_mock.activeControlPipeHandles++;
+    }
     g_mock.activePipeHandles++;
-    return (HANDLE)&g_pipeToken;
+    pthread_mutex_unlock(&g_mock.mu);
+    return isBattery ? (HANDLE)&g_batteryPipeToken : (HANDLE)&g_pipeToken;
 }
 
 static BOOL ConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
 {
     MOCK_SESSION* s;
-    (void)hPipe; (void)ov;
+    if (!is_target_pipe(hPipe)) {
+        if (ov != NULL && ov->hEvent != NULL) {
+            ((MOCK_EVENT*)ov->hEvent)->isIdlePipe = TRUE;
+        }
+        SetMockLastError(ERROR_IO_PENDING);
+        return FALSE;
+    }
     assert(!g_mock.impersonating);
 
     g_mock.readPhase = 0;
@@ -627,7 +675,7 @@ static BOOL ConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
     if (g_mock.blockConnectUntilStop) {
         g_mock.pendingOpIsConnect = TRUE;
         g_mock.pendingWaitMode = MOCK_IO_ASYNC_STOP_WAIT;
-        g_mock.lastError = ERROR_IO_PENDING;
+        SetMockLastError(ERROR_IO_PENDING);
         return FALSE;
     }
 
@@ -635,18 +683,18 @@ static BOOL ConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
         /* No more sessions; simulate waiting until stop */
         g_mock.pendingOpIsConnect = TRUE;
         g_mock.pendingWaitMode = MOCK_IO_ASYNC_STOP_WAIT;
-        g_mock.lastError = ERROR_IO_PENDING;
+        SetMockLastError(ERROR_IO_PENDING);
         return FALSE;
     }
 
     s = &g_mock.sessions[g_mock.sessionIndex];
     if (s->connectMode == MOCK_IO_SYNC) {
-        g_mock.lastError = ERROR_PIPE_CONNECTED;
+        SetMockLastError(ERROR_PIPE_CONNECTED);
         return FALSE;
     }
     g_mock.pendingOpIsConnect = TRUE;
     g_mock.pendingWaitMode = (DWORD)s->connectMode;
-    g_mock.lastError = ERROR_IO_PENDING;
+    SetMockLastError(ERROR_IO_PENDING);
     return FALSE;
 }
 
@@ -668,11 +716,11 @@ static BOOL ReadFile(HANDLE hPipe, LPVOID buf, DWORD len, DWORD* bytesRead, LPOV
         if (g_mock.blockReadUntilStop) {
             g_mock.pendingOpIsRead = TRUE;
             g_mock.pendingWaitMode = MOCK_IO_ASYNC_STOP_WAIT;
-            g_mock.lastError = ERROR_IO_PENDING;
+            SetMockLastError(ERROR_IO_PENDING);
             return FALSE;
         }
         if (s->readMode == MOCK_IO_FAIL_BROKEN_PIPE) {
-            g_mock.lastError = ERROR_BROKEN_PIPE;
+            SetMockLastError(ERROR_BROKEN_PIPE);
             return FALSE;
         }
         if (s->readMode == MOCK_IO_SYNC) {
@@ -687,24 +735,24 @@ static BOOL ReadFile(HANDLE hPipe, LPVOID buf, DWORD len, DWORD* bytesRead, LPOV
             g_mock.pendingBytes = n;
             g_mock.pendingOpIsRead = TRUE;
             g_mock.pendingWaitMode = MOCK_IO_ASYNC_OK;
-            g_mock.lastError = ERROR_IO_PENDING;
+            SetMockLastError(ERROR_IO_PENDING);
             return FALSE;
         }
         /* MOCK_IO_ASYNC_TIMEOUT or MOCK_IO_ASYNC_STOP_WAIT */
         g_mock.pendingOpIsRead = TRUE;
         g_mock.pendingWaitMode = (DWORD)s->readMode;
-        g_mock.lastError = ERROR_IO_PENDING;
+        SetMockLastError(ERROR_IO_PENDING);
         return FALSE;
     }
 
     /* Post-write drain read */
     if (s->drainMode == MOCK_IO_SYNC || s->drainMode == MOCK_IO_FAIL_BROKEN_PIPE) {
-        g_mock.lastError = ERROR_BROKEN_PIPE;
+        SetMockLastError(ERROR_BROKEN_PIPE);
         return FALSE;
     }
     g_mock.pendingOpIsDrain = TRUE;
     g_mock.pendingWaitMode = (DWORD)s->drainMode;
-    g_mock.lastError = ERROR_IO_PENDING;
+    SetMockLastError(ERROR_IO_PENDING);
     return FALSE;
 }
 
@@ -737,20 +785,31 @@ static BOOL WriteFile(HANDLE hPipe, LPCVOID buf, DWORD len, DWORD* bytesWritten,
         g_mock.pendingBytes = len;
         g_mock.pendingOpIsWrite = TRUE;
         g_mock.pendingWaitMode = MOCK_IO_ASYNC_OK;
-        g_mock.lastError = ERROR_IO_PENDING;
+        SetMockLastError(ERROR_IO_PENDING);
         return FALSE;
     }
     g_mock.pendingOpIsWrite = TRUE;
     g_mock.pendingWaitMode = (DWORD)s->writeMode;
-    g_mock.lastError = ERROR_IO_PENDING;
+    SetMockLastError(ERROR_IO_PENDING);
     return FALSE;
 }
 
 static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL waitAll, DWORD timeoutMs)
 {
+    MOCK_EVENT* ioEv;
     MOCK_EVENT* stopEv;
     (void)count; (void)waitAll;
+    ioEv = (MOCK_EVENT*)handles[0];
     stopEv = (MOCK_EVENT*)handles[1];
+
+    if (ioEv != NULL && ioEv->isIdlePipe) {
+        pthread_mutex_lock(&stopEv->mu);
+        while (!stopEv->signaled) {
+            pthread_cond_wait(&stopEv->cv, &stopEv->mu);
+        }
+        pthread_mutex_unlock(&stopEv->mu);
+        return WAIT_OBJECT_0 + 1;
+    }
 
     if (g_mock.pendingOpIsRead) {
         g_mock.lastReadTimeoutMs = timeoutMs;
@@ -783,7 +842,10 @@ static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wai
 
 static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
 {
-    (void)hPipe; (void)ov;
+    (void)ov;
+    if (!is_target_pipe(hPipe)) {
+        return TRUE;
+    }
     pthread_mutex_lock(&g_mock.mu);
     g_mock.cancelIoExCallCount++;
     g_mock.pendingOpCancelled = TRUE;
@@ -793,16 +855,21 @@ static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
 
 static BOOL GetOverlappedResult(HANDLE hPipe, LPOVERLAPPED ov, DWORD* transferred, BOOL wait)
 {
-    (void)hPipe; (void)ov;
+    if (!is_target_pipe(hPipe)) {
+        *transferred = 0;
+        SetMockLastError(ERROR_OPERATION_ABORTED);
+        return FALSE;
+    }
+    (void)ov;
     if (wait) {
         g_mock.reapGetOverlappedCount++;
         *transferred = 0;
-        g_mock.lastError = ERROR_OPERATION_ABORTED;
+        SetMockLastError(ERROR_OPERATION_ABORTED);
         return FALSE;
     }
     if (g_mock.pendingOpIsDrain) {
         *transferred = 0;
-        g_mock.lastError = ERROR_BROKEN_PIPE;
+        SetMockLastError(ERROR_BROKEN_PIPE);
         return FALSE;
     }
     *transferred = g_mock.pendingBytes;
@@ -811,7 +878,9 @@ static BOOL GetOverlappedResult(HANDLE hPipe, LPOVERLAPPED ov, DWORD* transferre
 
 static BOOL DisconnectNamedPipe(HANDLE hPipe)
 {
-    (void)hPipe;
+    if (!is_target_pipe(hPipe)) {
+        return TRUE;
+    }
     assert(!g_mock.impersonating);
     g_mock.disconnectCallCount++;
     if (g_mock.sessionIndex < g_mock.sessionCount) {
@@ -876,8 +945,15 @@ static BOOL MockCloseHandle(HANDLE hHandle)
     if (hHandle == NULL || hHandle == INVALID_HANDLE_VALUE) {
         return FALSE;
     }
-    if (hHandle == (HANDLE)&g_pipeToken) {
+    if (hHandle == (HANDLE)&g_pipeToken || hHandle == (HANDLE)&g_batteryPipeToken) {
+        pthread_mutex_lock(&g_mock.mu);
+        if (hHandle == (HANDLE)&g_batteryPipeToken) {
+            g_mock.activeBatteryPipeHandles--;
+        } else {
+            g_mock.activeControlPipeHandles--;
+        }
         g_mock.activePipeHandles--;
+        pthread_mutex_unlock(&g_mock.mu);
         return TRUE;
     }
     for (i = 0; i < g_activeThreadCount; i++) {
@@ -893,7 +969,9 @@ static BOOL MockCloseHandle(HANDLE hHandle)
         pthread_mutex_destroy(&ev->mu);
         pthread_cond_destroy(&ev->cv);
         free(ev);
+        pthread_mutex_lock(&g_mock.mu);
         g_mock.activeEvents--;
+        pthread_mutex_unlock(&g_mock.mu);
     }
     return TRUE;
 }
@@ -988,6 +1066,12 @@ static void test_elevated_reload(void)
     assert(!g_mock.impersonating);
     assert(g_mock.createNamedPipeCount == 1);
     assert(g_mock.activeSids == 0);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
     assert(g_mock.activeSdAllocs == 0);
@@ -1127,11 +1211,16 @@ static void test_revert_to_self_failure_fails_closed(void)
     g_mock.sessionCount = 2;
 
     assert(AmtPtpControlPanelPipeStart(&ctx) == STATUS_SUCCESS);
-    /* Worker must exit on its own without needing Stop to wake it */
+    assert(ctx.ControlPanelPipeThread != NULL);
+    assert(ctx.BatteryPipeThread != NULL);
+
+    /* Both workers must exit on their own without needing Stop to wake them */
     WaitForSingleObject(ctx.ControlPanelPipeThread, INFINITE);
+    WaitForSingleObject(ctx.BatteryPipeThread, INFINITE);
 
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(g_mock.loadSettingsCount == 0);
     assert(g_mock.setHapticFeedbackCount == 0);
     assert(ctx.Settings.Generation == 1);
@@ -1139,13 +1228,21 @@ static void test_revert_to_self_failure_fails_closed(void)
     assert(!g_mock.sessions[0].gotResponse);
     assert(!g_mock.sessions[1].gotResponse);
     assert(g_mock.sessionIndex == 0);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeSids == 0);
 
-    /* Calling Stop afterward must still clean up thread & stop event cleanly */
+    /* Calling Stop afterward must still clean up both threads & stop event cleanly */
     AmtPtpControlPanelPipeStop(&ctx);
     assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
     assert(g_mock.activeSdAllocs == 0);
     printf("PASS: test_revert_to_self_failure_fails_closed\n");
@@ -1234,9 +1331,13 @@ static void test_orderly_stop(void)
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeThread == NULL);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.cancelIoExCallCount >= 1);
     assert(g_mock.reapGetOverlappedCount >= 1);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
 
@@ -1265,8 +1366,12 @@ static void test_orderly_stop(void)
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeThread == NULL);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
     assert(ctx.ControlPanelStopEvent == NULL);
     assert(g_mock.sessions[0].disconnected);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
     assert(g_mock.activePipeHandles == 0);
     assert(g_mock.activeEvents == 0);
 
@@ -1311,6 +1416,15 @@ static void test_reload_haptic_and_load_outcomes(void)
     assert(g_mock.loadSettingsCount == 1);
     assert(g_mock.setHapticFeedbackCount == 1);
     assert(ctx.Settings.Generation == 2);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
+    assert(g_mock.activeEvents == 0);
+    assert(g_mock.activeSdAllocs == 0);
 
     /* Subcase B: MT2 USB touchpad haptic transfer failure returns FAIL,
      * while still advancing Settings.Generation so non-haptic settings reload. */
@@ -1337,6 +1451,15 @@ static void test_reload_haptic_and_load_outcomes(void)
     assert(g_mock.loadSettingsCount == 1);
     assert(g_mock.setHapticFeedbackCount == 1);
     assert(ctx.Settings.Generation == 2);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
+    assert(g_mock.activeEvents == 0);
+    assert(g_mock.activeSdAllocs == 0);
 
     /* Subcase C: AmtPtpLoadSettings failure returns FAIL, preserves previous
      * settings and generation, and skips AmtPtpSetHapticFeedback. */
@@ -1365,8 +1488,87 @@ static void test_reload_haptic_and_load_outcomes(void)
     assert(ctx.Settings.Generation == 4);
     assert(ctx.Settings.FeedbackClick == 0x030311);
     assert(ctx.Settings.FeedbackRelease == 0x010109);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
+    assert(g_mock.activeEvents == 0);
+    assert(g_mock.activeSdAllocs == 0);
 
     printf("PASS: test_reload_haptic_and_load_outcomes\n");
+}
+
+static void test_battery_pipe_unprivileged_access(void)
+{
+    DEVICE_CONTEXT ctx;
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+    g_mock.allowNonAdminAccess = 0; /* Battery pipe must allow IU even when AllowNonAdminAccess == 0 */
+    g_mock.testBatteryPipe = TRUE;
+    g_mock.batteryLevel = 64;
+
+    /* Session 0: Unprivileged interactive user reads GET_BATTERY_LEVEL -> allowed */
+    g_mock.sessions[0].identity = MOCK_ID_UNPRIVILEGED;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_GET_BATTERY_LEVEL;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+
+    /* Session 1: Admin tries RELOAD_SETTINGS on battery pipe -> CONTROLPANEL_STATUS_UNKNOWN */
+    g_mock.sessions[1].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[1].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+    g_mock.sessions[1].requestLen = 1;
+    g_mock.sessions[1].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].drainMode = MOCK_IO_SYNC;
+
+    /* Session 2: Admin tries ACTUATE on battery pipe -> CONTROLPANEL_STATUS_UNKNOWN */
+    g_mock.sessions[2].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[2].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[2].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[2].requestBytes[0] = CONTROLPANEL_CMD_ACTUATE;
+    g_mock.sessions[2].requestLen = 1;
+    g_mock.sessions[2].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[2].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 3;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+    assert(g_mock.sessions[0].responseBytes[1] == 64);
+    assert(g_mock.batteryControlTransferCount == 1);
+
+    assert(g_mock.sessions[1].gotResponse);
+    assert(g_mock.sessions[1].responseBytes[0] == CONTROLPANEL_STATUS_UNKNOWN);
+    assert(g_mock.setHapticFeedbackCount == 0);
+
+    assert(g_mock.sessions[2].gotResponse);
+    assert(g_mock.sessions[2].responseBytes[0] == CONTROLPANEL_STATUS_UNKNOWN);
+    assert(g_mock.actuateCount == 0);
+
+    assert(g_mock.impersonateCallCount == 0);
+    assert(g_mock.lastPipeHadCustomSd == TRUE);
+    assert((g_mock.lastOpenMode & FILE_FLAG_FIRST_PIPE_INSTANCE) != 0);
+    assert((g_mock.lastPipeMode & PIPE_REJECT_REMOTE_CLIENTS) != 0);
+    assert(g_mock.lastMaxInstances == 1);
+    assert(ctx.ControlPanelPipeThread == NULL);
+    assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(ctx.BatteryPipeThread == NULL);
+    assert(ctx.BatteryPipeHandle == NULL);
+    assert(g_mock.activeControlPipeHandles == 0);
+    assert(g_mock.activeBatteryPipeHandles == 0);
+    assert(g_mock.activePipeHandles == 0);
+    assert(g_mock.activeEvents == 0);
+    assert(g_mock.activeSdAllocs == 0);
+    printf("PASS: test_battery_pipe_unprivileged_access\n");
 }
 
 int main(void)
@@ -1378,6 +1580,7 @@ int main(void)
     test_revert_to_self_failure_fails_closed();
     test_stalled_clients();
     test_orderly_stop();
-    printf("ALL 7 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
+    test_battery_pipe_unprivileged_access();
+    printf("ALL 8 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
     return 0;
 }

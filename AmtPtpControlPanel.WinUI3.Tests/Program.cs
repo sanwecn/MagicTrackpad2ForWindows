@@ -180,6 +180,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Run("Save_FirstWritePartialFailureRollsBackFirstDriver", Save_FirstWritePartialFailureRollsBackFirstDriver);
             Run("Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey", Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey);
             Run("Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite", Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite);
+            Run("ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit", ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit);
             Run("UsbDevice_ClassifiesAbsentVsFailureCorrectly", UsbDevice_ClassifiesAbsentVsFailureCorrectly);
             Run("BtDevice_ClassifiesAbsentVsFailureCorrectly", BtDevice_ClassifiesAbsentVsFailureCorrectly);
 
@@ -596,6 +597,119 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(!usbParams.Values.ContainsKey("FeedbackClick"), "Expected newly written FeedbackClick removed.");
             AssertEqual(1, usbParams.Values["PalmRejection"], "Expected untouched concurrent PalmRejection write preserved.");
             AssertEqual(99, usbParams.Values["UnrelatedSetting"], "Expected unrelated setting preserved.");
+        }
+
+        private static void ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit()
+        {
+            // 1. Missing-value sync both ways for ThreeFingerDrag (USB -> BT) and
+            //    ThreeFingerDragReleaseDelayMs (BT -> USB).
+            InMemoryRegistry syncReg = new InMemoryRegistry();
+            InMemoryRegistryNode syncUsb = syncReg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode syncBt = syncReg.EnsurePath(SettingsService.FilterParametersPath);
+            syncUsb.Values["ThreeFingerDrag"] = 1;
+            syncBt.Values["ThreeFingerDragReleaseDelayMs"] = 650;
+
+            SettingsSyncResult syncResult = SettingsService.SyncMissingValues(syncReg);
+            Assert(syncResult.Changed, "Expected sync to copy missing three-finger drag keys.");
+            Assert(!syncResult.HasConflicts && !syncResult.HasErrors, "Expected clean sync for missing drag keys.");
+            AssertEqual(1, syncBt.Values["ThreeFingerDrag"], "Expected ThreeFingerDrag synced to BT.");
+            AssertEqual(650, syncUsb.Values["ThreeFingerDragReleaseDelayMs"], "Expected ThreeFingerDragReleaseDelayMs synced to USB.");
+
+            // 2. Conflict detection in both SyncMissingValues and Load for the two new keys.
+            InMemoryRegistry conflictReg = new InMemoryRegistry();
+            InMemoryRegistryNode conflictUsb = conflictReg.EnsurePath(SettingsService.UmdfParametersPath);
+            InMemoryRegistryNode conflictBt = conflictReg.EnsurePath(SettingsService.FilterParametersPath);
+            conflictUsb.Values["ThreeFingerDrag"] = 1;
+            conflictBt.Values["ThreeFingerDrag"] = 0;
+            conflictUsb.Values["ThreeFingerDragReleaseDelayMs"] = 450;
+            conflictBt.Values["ThreeFingerDragReleaseDelayMs"] = 900;
+
+            SettingsSyncResult conflictSync = SettingsService.SyncMissingValues(conflictReg);
+            Assert(!conflictSync.Changed, "Expected no overwrites when both drag keys conflict.");
+            AssertEqual(2, conflictSync.ConflictingKeys.Count, "Expected 2 conflicting drag keys in SyncMissingValues.");
+            Assert(conflictSync.ConflictingKeys.Contains("ThreeFingerDrag"), "Expected ThreeFingerDrag conflict in sync.");
+            Assert(conflictSync.ConflictingKeys.Contains("ThreeFingerDragReleaseDelayMs"), "Expected ThreeFingerDragReleaseDelayMs conflict in sync.");
+            AssertEqual(1, conflictUsb.Values["ThreeFingerDrag"], "Expected USB ThreeFingerDrag untouched.");
+            AssertEqual(0, conflictBt.Values["ThreeFingerDrag"], "Expected BT ThreeFingerDrag untouched.");
+            AssertEqual(450, conflictUsb.Values["ThreeFingerDragReleaseDelayMs"], "Expected USB delay untouched.");
+            AssertEqual(900, conflictBt.Values["ThreeFingerDragReleaseDelayMs"], "Expected BT delay untouched.");
+
+            SettingsLoadResult conflictLoad = SettingsService.Load(conflictReg);
+            Assert(!conflictLoad.HasErrors, "Expected no load errors on drag key conflict.");
+            AssertEqual(2, conflictLoad.ConflictingKeys.Count, "Expected 2 conflicting drag keys in Load.");
+            Assert(conflictLoad.ConflictingKeys.Contains("ThreeFingerDrag"), "Expected ThreeFingerDrag conflict in Load.");
+            Assert(conflictLoad.ConflictingKeys.Contains("ThreeFingerDragReleaseDelayMs"), "Expected ThreeFingerDragReleaseDelayMs conflict in Load.");
+            AssertEqual(1, conflictLoad.Settings.ThreeFingerDrag, "Expected USB ThreeFingerDrag loaded.");
+            AssertEqual(450, conflictLoad.Settings.ThreeFingerDragReleaseDelayMs, "Expected USB delay loaded.");
+
+            // 3. Edit involving ONLY ThreeFingerDrag and ThreeFingerDragReleaseDelayMs:
+            //    save updates both stores, leaves all other keys unchanged, and rolls back
+            //    cleanly if the second store fails while writing one of the two new keys.
+            InMemoryRegistry editReg = new InMemoryRegistry();
+            editReg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
+            editReg.EnsurePath(SettingsService.SystemServicesBase + @"\" + SettingsService.FilterServiceName);
+
+            TrackpadSettings baseline = new TrackpadSettings
+            {
+                ButtonDisabled = 1,
+                FeedbackClick = 0x060617,
+                FeedbackRelease = 0x010110,
+                StopPressure = 12,
+                StopSize = 24,
+                IgnoreButtonFinger = 1,
+                IgnoreNearFingers = 0,
+                PalmRejection = 1,
+                InvertMovement = 1,
+                AllowNonAdminAccess = 1,
+                ThreeFingerDrag = 0,
+                ThreeFingerDragReleaseDelayMs = 300
+            };
+            SettingsService.Save(baseline, editReg);
+
+            SettingsLoadResult loaded = SettingsService.Load(editReg);
+            Assert(!loaded.HasErrors && !loaded.HasConflicts, "Expected clean baseline load.");
+            loaded.Settings.ThreeFingerDrag = 1;
+            loaded.Settings.ThreeFingerDragReleaseDelayMs = 750;
+            SettingsService.Save(loaded.Settings, editReg);
+
+            InMemoryRegistryNode usbParams = editReg.FindPath(SettingsService.UmdfParametersPath)!;
+            InMemoryRegistryNode btParams = editReg.FindPath(SettingsService.FilterParametersPath)!;
+            AssertEqual(1, usbParams.Values["ThreeFingerDrag"], "Expected USB ThreeFingerDrag updated.");
+            AssertEqual(1, btParams.Values["ThreeFingerDrag"], "Expected BT ThreeFingerDrag updated.");
+            AssertEqual(750, usbParams.Values["ThreeFingerDragReleaseDelayMs"], "Expected USB delay updated.");
+            AssertEqual(750, btParams.Values["ThreeFingerDragReleaseDelayMs"], "Expected BT delay updated.");
+            AssertEqual(0x060617, usbParams.Values["FeedbackClick"], "Expected USB FeedbackClick unchanged.");
+            AssertEqual(0x060617, btParams.Values["FeedbackClick"], "Expected BT FeedbackClick unchanged.");
+            AssertEqual(1, usbParams.Values["PalmRejection"], "Expected USB PalmRejection unchanged.");
+            AssertEqual(1, btParams.Values["PalmRejection"], "Expected BT PalmRejection unchanged.");
+
+            // Simulate second-store failure on ThreeFingerDragReleaseDelayMs during a two-key-only edit.
+            editReg.OnSetValue = (path, name, value) =>
+                string.Equals(path, SettingsService.FilterParametersPath, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(name, "ThreeFingerDragReleaseDelayMs", StringComparison.OrdinalIgnoreCase)
+                    ? new IOException("Simulated BT drag delay write failure")
+                    : null;
+
+            loaded.Settings.ThreeFingerDrag = 0;
+            loaded.Settings.ThreeFingerDragReleaseDelayMs = 1200;
+
+            bool threw = false;
+            try
+            {
+                SettingsService.Save(loaded.Settings, editReg);
+            }
+            catch (IOException ex) when (ex.Message.Contains("Simulated BT drag delay write failure"))
+            {
+                threw = true;
+            }
+
+            Assert(threw, "Expected IOException on simulated BT drag delay write failure.");
+            AssertEqual(1, usbParams.Values["ThreeFingerDrag"], "Expected USB ThreeFingerDrag rolled back.");
+            AssertEqual(1, btParams.Values["ThreeFingerDrag"], "Expected BT ThreeFingerDrag rolled back.");
+            AssertEqual(750, usbParams.Values["ThreeFingerDragReleaseDelayMs"], "Expected USB delay rolled back.");
+            AssertEqual(750, btParams.Values["ThreeFingerDragReleaseDelayMs"], "Expected BT delay rolled back.");
+            AssertEqual(0x060617, usbParams.Values["FeedbackClick"], "Expected USB FeedbackClick preserved on rollback.");
+            AssertEqual(0x060617, btParams.Values["FeedbackClick"], "Expected BT FeedbackClick preserved on rollback.");
         }
 
         private sealed class StubUsbTransport : IUsbDeviceTransport
