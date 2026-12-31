@@ -264,10 +264,9 @@ NTSTATUS WdfRequestRequeue(WDFREQUEST Request)
 
 NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK Lock, LONGLONG* Timeout)
 {
-	UNREFERENCED_PARAMETER(Lock);
 	UNREFERENCED_PARAMETER(Timeout);
-	g_waitLockAcquireCalls++;
-	if (g_activeContext != NULL) {
+	if (g_activeContext != NULL && Lock == g_activeContext->ThreeFingerDragLock) {
+		g_waitLockAcquireCalls++;
 		if (g_setReleaseInProgressOnAcquire > 0 && g_waitLockAcquireCalls == g_setReleaseInProgressOnAcquire) {
 			g_activeContext->ThreeFingerDragState.PendingReleaseInProgress = TFD_TRUE;
 		}
@@ -344,6 +343,7 @@ static const struct BCM5974_CONFIG g_type5Config = {
 };
 
 static int g_dummyLock = 1;
+static int g_dummyInputLock = 5;
 static int g_dummyTimer = 2;
 static int g_dummyQueue = 3;
 static int g_dummyWorkItem = 4;
@@ -353,6 +353,7 @@ static void InitDeviceContext(DEVICE_CONTEXT* ctx, const struct BCM5974_CONFIG* 
 	memset(ctx, 0, sizeof(*ctx));
 	ctx->DeviceInfo = cfg;
 	ctx->InputQueue = (WDFQUEUE)&g_dummyQueue;
+	ctx->InputStateLock = (WDFWAITLOCK)&g_dummyInputLock;
 	ctx->ThreeFingerDragLock = (WDFWAITLOCK)&g_dummyLock;
 	ctx->ThreeFingerDragTimer = (WDFTIMER)&g_dummyTimer;
 	ctx->EmergResetWorkItem = (WDFWORKITEM)&g_dummyWorkItem;
