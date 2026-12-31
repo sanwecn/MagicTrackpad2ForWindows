@@ -382,7 +382,8 @@ PtpFilterTryDeliverPendingRelease(
 		scanTime = 0;
 
 		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState)) {
+		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
+			TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 			return FALSE;
 		}
@@ -409,6 +410,24 @@ PtpFilterTryDeliverPendingRelease(
 			scanTime
 		);
 		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+	}
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static VOID
+PtpFilterFinishSyntheticDown(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	BOOLEAN hasPendingRelease;
+
+	WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+	TfdFinishSyntheticDown(&DeviceContext->ThreeFingerDragState);
+	hasPendingRelease = TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState) ? TRUE : FALSE;
+	WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+
+	if (hasPendingRelease) {
+		PtpFilterTryDeliverPendingRelease(DeviceContext);
 	}
 }
 
@@ -489,6 +508,7 @@ PtpFilterInputParseMT2Report(
 	AMT_MT2_DECODER_SETTINGS settings;
 	AMT_MT2_RELEASED_SLOTS releasedSlots;
 	size_t k;
+	BOOLEAN syntheticDownInFlight = FALSE;
 	
 	driver = WdfGetDriver();
 	if (driver == NULL)
@@ -609,22 +629,27 @@ PtpFilterInputParseMT2Report(
 		tfdAction.TimerAction = TFD_TIMER_NONE;
 
 		{
-			BOOLEAN releaseInProgress = FALSE;
+			BOOLEAN deferFrame = FALSE;
 			BOOLEAN deliverPendingNow = FALSE;
 			TFD_U16 pendingScanTime = 0;
 
 			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-			if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState)) {
-				releaseInProgress = TRUE;
+			if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
+				TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
+				deferFrame = TRUE;
 			} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
 				TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
 				deliverPendingNow = TRUE;
 			} else {
 				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+				if (TfdActionIsSyntheticDown(&tfdAction)) {
+					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
+					syntheticDownInFlight = TRUE;
+				}
 			}
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 
-			if (releaseInProgress) {
+			if (deferFrame) {
 				status = WdfRequestRequeue(ptpRequest);
 				if (!NT_SUCCESS(status)) {
 					WdfRequestComplete(ptpRequest, status);
@@ -676,6 +701,9 @@ PtpFilterInputParseMT2Report(
 	{
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_INPUT, "%!FUNC! WdfRequestRetrieveOutputBuffer failed with %!STATUS!", status);
 		WdfRequestComplete(ptpRequest, status);
+		if (syntheticDownInFlight) {
+			PtpFilterFinishSyntheticDown(DeviceContext);
+		}
 		return;
 	}
 
@@ -684,12 +712,18 @@ PtpFilterInputParseMT2Report(
 	{
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_INPUT, "%!FUNC! WdfMemoryCopyFromBuffer failed with %!STATUS!", status);
 		WdfRequestComplete(ptpRequest, status);
+		if (syntheticDownInFlight) {
+			PtpFilterFinishSyntheticDown(DeviceContext);
+		}
 		WdfDeviceSetFailed(DeviceContext->Device, WdfDeviceFailedAttemptRestart);
 		return;
 	}
 
 	WdfRequestSetInformation(ptpRequest, sizeof(PTP_REPORT));
 	WdfRequestComplete(ptpRequest, status);
+	if (syntheticDownInFlight) {
+		PtpFilterFinishSyntheticDown(DeviceContext);
+	}
 }
 
 static

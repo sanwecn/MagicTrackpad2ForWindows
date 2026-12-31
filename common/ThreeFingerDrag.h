@@ -134,6 +134,7 @@ typedef struct _TFD_STATE {
     TFD_U16            LastScanTime;
     TFD_BOOL           PendingRelease;
     TFD_BOOL           PendingReleaseInProgress;
+    TFD_U32            SyntheticDownInFlight;
     TFD_U16            PendingReleaseScanTime;
     TFD_U8             PrevFingerCount;
     TFD_TRACKED_FINGER PrevFingers[TFD_MAX_CONTACTS];
@@ -203,17 +204,67 @@ TfdIsReleaseInProgress(
     return State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
 }
 
+// Returns TFD_TRUE if one or more synthetic button-down reports are currently
+// being completed outside the state lock (between TfdProcessFrame and
+// WdfRequestComplete).
+TFD_INLINE TFD_BOOL
+TfdHasInFlightSyntheticDown(
+    const TFD_STATE* State
+)
+{
+    return (State->SyntheticDownInFlight > 0) ? TFD_TRUE : TFD_FALSE;
+}
+
+// Returns TFD_TRUE if Action produces a synthetic button-down report that must
+// be tracked until WdfRequestComplete returns so a concurrent reset or timeout
+// cannot complete a button-up ahead of it.
+TFD_INLINE TFD_BOOL
+TfdActionIsSyntheticDown(
+    const TFD_ACTION* Action
+)
+{
+    return (Action != 0 &&
+            Action->ReportAction == TFD_ACTION_OVERRIDE_REPORT &&
+            Action->Report.IsButtonClicked != 0)
+           ? TFD_TRUE : TFD_FALSE;
+}
+
+// Marks a synthetic button-down report as in-flight before releasing the state
+// lock to complete its WDFREQUEST.
+TFD_INLINE void
+TfdBeginSyntheticDown(
+    TFD_STATE* State
+)
+{
+    State->SyntheticDownInFlight++;
+}
+
+// Marks an in-flight synthetic button-down report as finished after its
+// WDFREQUEST completion (or failure) returns outside the state lock.
+TFD_INLINE void
+TfdFinishSyntheticDown(
+    TFD_STATE* State
+)
+{
+    if (State->SyntheticDownInFlight > 0) {
+        State->SyntheticDownInFlight--;
+    }
+}
+
 // Begins delivery of a pending synthetic button-up release once the caller has
 // acquired a HID read request to complete. Transitions PendingRelease ->
 // PendingReleaseInProgress so concurrent new input reports cannot overtake the
-// button-up while WdfRequestComplete executes outside the state lock.
+// button-up while WdfRequestComplete executes outside the state lock. Refuses
+// to start delivery while any synthetic button-down report is still in flight.
 TFD_INLINE TFD_BOOL
 TfdBeginPendingReleaseDelivery(
     TFD_STATE* State,
     TFD_U16* OutScanTime
 )
 {
-    if (!State->PendingRelease || State->PendingReleaseInProgress) {
+    if (!State->PendingRelease ||
+        State->PendingReleaseInProgress ||
+        State->SyntheticDownInFlight > 0) {
         return TFD_FALSE;
     }
     State->PendingRelease = TFD_FALSE;
@@ -249,7 +300,9 @@ TfdConsumePendingRelease(
     TFD_U16* OutScanTime
 )
 {
-    if (!State->PendingRelease || State->PendingReleaseInProgress) {
+    if (!State->PendingRelease ||
+        State->PendingReleaseInProgress ||
+        State->SyntheticDownInFlight > 0) {
         return TFD_FALSE;
     }
     State->PendingRelease = TFD_FALSE;
@@ -276,8 +329,9 @@ TfdRequeuePendingRelease(
 // malformed input recovery). If a synthetic left button was held down (or a
 // release was already pending), marks PendingRelease = TFD_TRUE so the release
 // is kept until a HID read request is available to deliver it. Preserves
-// PendingReleaseInProgress so a concurrent reset cannot allow new input to
-// overtake an in-flight button-up completion.
+// PendingReleaseInProgress and SyntheticDownInFlight so a concurrent reset
+// cannot allow new input to overtake an in-flight button-up or allow a
+// button-up to overtake an in-flight synthetic down.
 TFD_INLINE TFD_BOOL
 TfdReset(
     TFD_STATE* State,
@@ -285,6 +339,7 @@ TfdReset(
 )
 {
     TFD_BOOL inProgress = State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
+    TFD_U32 synthDownInFlight = State->SyntheticDownInFlight;
     TFD_BOOL needButtonUp = (State->Phase == TFD_STATE_DRAGGING ||
                              State->Phase == TFD_STATE_LIFT_DELAY ||
                              State->Phase == TFD_STATE_RETOUCH_PENDING ||
@@ -298,6 +353,7 @@ TfdReset(
     State->Phase = TFD_STATE_IDLE;
     State->LastScanTime = scanTime;
     State->PendingReleaseInProgress = inProgress;
+    State->SyntheticDownInFlight = synthDownInFlight;
     if (needButtonUp) {
         State->PendingRelease = TFD_TRUE;
         State->PendingReleaseScanTime = scanTime;

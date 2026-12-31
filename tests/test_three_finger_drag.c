@@ -493,6 +493,9 @@ typedef struct _SIM_DRIVER {
     int           PauseNextComplete;
     int           Paused;
     TFD_U16       PausedScanTime;
+    int           PauseNextSyntheticDown;
+    int           PausedSyntheticDown;
+    SIM_REPORT    PausedSyntheticDownReport;
     int           ReplenishCalls;
     int           RequeuedReads;
     int           DeliveredCount;
@@ -540,7 +543,8 @@ SimTryDeliverPendingRelease(SIM_DRIVER* drv)
         TFD_U16 scanTime = 0;
         TFD_BOOL delivered;
 
-        if (TfdIsReleaseInProgress(&drv->State)) {
+        if (TfdIsReleaseInProgress(&drv->State) ||
+            TfdHasInFlightSyntheticDown(&drv->State)) {
             return TFD_FALSE;
         }
         if (!TfdHasPendingRelease(&drv->State)) {
@@ -585,6 +589,24 @@ SimResumePausedRelease(SIM_DRIVER* drv, TFD_BOOL succeed)
     // Mirror the loop continuation in TryDeliverPendingRelease: if delivery
     // failed and another read is already queued, retry immediately.
     SimTryDeliverPendingRelease(drv);
+}
+
+static void
+SimResumePausedSyntheticDown(SIM_DRIVER* drv, TFD_BOOL succeed)
+{
+    assert(drv->PausedSyntheticDown == 1);
+    assert(TfdHasInFlightSyntheticDown(&drv->State) == TFD_TRUE);
+    drv->PausedSyntheticDown = 0;
+
+    if (succeed) {
+        assert(drv->DeliveredCount < 32);
+        drv->Delivered[drv->DeliveredCount++] = drv->PausedSyntheticDownReport;
+    }
+
+    TfdFinishSyntheticDown(&drv->State);
+    if (TfdHasPendingRelease(&drv->State)) {
+        SimTryDeliverPendingRelease(drv);
+    }
 }
 
 static void
@@ -645,7 +667,8 @@ SimHardwareFrameEx(
     }
     drv->QueuedReads--;
 
-    if (TfdIsReleaseInProgress(&drv->State)) {
+    if (TfdIsReleaseInProgress(&drv->State) ||
+        TfdHasInFlightSyntheticDown(&drv->State)) {
         // Mirror WdfRequestRequeue(ptpRequest / Request)
         drv->QueuedReads++;
         drv->RequeuedReads++;
@@ -667,31 +690,67 @@ SimHardwareFrameEx(
         return delivered;
     }
 
-    TfdProcessFrame(&drv->State, cfg, frame, &act);
+    {
+        TFD_BOOL syntheticDownInFlight = TFD_FALSE;
+        SIM_REPORT report;
 
-    assert(drv->DeliveredCount < 32);
-    r = &drv->Delivered[drv->DeliveredCount++];
-    memset(r, 0, sizeof(*r));
-    r->ScanTime = frame->ScanTime;
+        TfdProcessFrame(&drv->State, cfg, frame, &act);
+        if (TfdActionIsSyntheticDown(&act)) {
+            TfdBeginSyntheticDown(&drv->State);
+            syntheticDownInFlight = TFD_TRUE;
+        }
 
-    if (act.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
-        r->IsButtonClicked = act.Report.IsButtonClicked;
-        r->ContactCount = act.Report.ContactCount;
-        if (act.Report.ContactCount > 0) {
-            r->FirstX = act.Report.Contact.X;
-            r->FirstY = act.Report.Contact.Y;
-            r->FirstTip = act.Report.Contact.TipSwitch;
+        memset(&report, 0, sizeof(report));
+        report.ScanTime = frame->ScanTime;
+
+        if (act.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+            report.IsButtonClicked = act.Report.IsButtonClicked;
+            report.ContactCount = act.Report.ContactCount;
+            if (act.Report.ContactCount > 0) {
+                report.FirstX = act.Report.Contact.X;
+                report.FirstY = act.Report.Contact.Y;
+                report.FirstTip = act.Report.Contact.TipSwitch;
+            }
+        } else {
+            report.IsButtonClicked = frame->PhysicalButton;
+            report.ContactCount = frame->ContactCount;
+            if (frame->ContactCount > 0) {
+                report.FirstX = frame->Contacts[0].X;
+                report.FirstY = frame->Contacts[0].Y;
+                report.FirstTip = frame->Contacts[0].TipSwitch;
+            }
         }
-    } else {
-        r->IsButtonClicked = frame->PhysicalButton;
-        r->ContactCount = frame->ContactCount;
-        if (frame->ContactCount > 0) {
-            r->FirstX = frame->Contacts[0].X;
-            r->FirstY = frame->Contacts[0].Y;
-            r->FirstTip = frame->Contacts[0].TipSwitch;
+
+        if (syntheticDownInFlight && drv->PauseNextSyntheticDown) {
+            drv->PauseNextSyntheticDown = 0;
+            drv->PausedSyntheticDown = 1;
+            drv->PausedSyntheticDownReport = report;
+            return TFD_FALSE;
         }
+
+        if (drv->FailNextComplete) {
+            drv->FailNextComplete = 0;
+            if (syntheticDownInFlight) {
+                TfdFinishSyntheticDown(&drv->State);
+                if (TfdHasPendingRelease(&drv->State)) {
+                    SimTryDeliverPendingRelease(drv);
+                }
+            }
+            return TFD_FALSE;
+        }
+
+        assert(drv->DeliveredCount < 32);
+        r = &drv->Delivered[drv->DeliveredCount++];
+        *r = report;
+
+        if (syntheticDownInFlight) {
+            TfdFinishSyntheticDown(&drv->State);
+            if (TfdHasPendingRelease(&drv->State)) {
+                SimTryDeliverPendingRelease(drv);
+            }
+        }
+        return TFD_TRUE;
     }
-    return TFD_TRUE;
 }
 
 static TFD_BOOL
@@ -1146,6 +1205,212 @@ RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
 
         // Next HID read arrives -> delivers button-up immediately
         SimEnqueueHidRead(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+    }
+
+    // Case 4: Reverse-order race — synthetic down is produced by TfdProcessFrame
+    // and lock is released, then a concurrent disable/reset runs while a second
+    // read is queued and before the down report completes. Reset's button-up must
+    // be deferred behind the in-flight synthetic down so HIDCLASS observes down
+    // at 1100 first, then up at 1110 second.
+    {
+        SIM_DRIVER drv;
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+        int beforeReplenish;
+
+        SimInitTransport(&drv, transport);
+
+        // Arm 3 contacts
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.State.Phase == TFD_STATE_ARMED);
+
+        // Queue two reads for the motion beyond the deadzone, and pause right
+        // after TfdProcessFrame produces synthetic down (before completion).
+        drv.QueuedReads = 2;
+        drv.PauseNextSyntheticDown = 1;
+        beforeCount = drv.DeliveredCount;
+
+        f.NowMs = 110;
+        f.ScanTime = 1100;
+        f.Contacts[0].X += 100;
+        f.Contacts[1].X += 100;
+        f.Contacts[2].X += 100;
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.PausedSyntheticDown == 1);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_TRUE);
+        assert(drv.State.Phase == TFD_STATE_DRAGGING);
+        assert(drv.QueuedReads == 1);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Concurrent disable/reset runs during the gap while 2nd read is queued!
+        SimReset(&drv);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_TRUE);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_FALSE);
+        assert(drv.QueuedReads == 1);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Concurrent new input arriving during the gap (both pre-check and
+        // mid-frame lock entry) must NOT overtake either!
+        beforeReplenish = drv.ReplenishCalls;
+        f = MakeFrame(115, 1150, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2500, 1800, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+        assert(drv.QueuedReads == 1);
+        if (transport == SIM_TRANSPORT_BLUETOOTH) {
+            assert(drv.ReplenishCalls == beforeReplenish + 1);
+        }
+        assert(SimHardwareFrameEx(&drv, &cfg, &f, TFD_TRUE) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+        assert(drv.RequeuedReads == 1);
+        assert(drv.QueuedReads == 1);
+
+        // Complete the in-flight synthetic down -> down at 1100 is delivered
+        // FIRST, then deferred reset button-up at 1110 is delivered SECOND!
+        SimResumePausedSyntheticDown(&drv, TFD_TRUE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(TfdIsReleaseInProgress(&drv.State) == TFD_FALSE);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+        assert(drv.QueuedReads == 0);
+        assert(drv.DeliveredCount == beforeCount + 2);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 1);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].ScanTime == 1100);
+        assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 0);
+        assert(drv.Delivered[beforeCount + 1].ScanTime == 1110);
+
+        // Subsequent 1-finger input works cleanly
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(120, 1200, 0, 1);
+        f.Contacts[0] = MakeContact(9, 2600, 1900, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount + 3);
+        assert(drv.Delivered[beforeCount + 2].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount + 2].ContactCount == 1);
+    }
+
+    // Case 5: Reverse-order race where the in-flight synthetic down FAILS to
+    // complete (both with a 2nd read queued and with an empty queue, and on a
+    // continuation frame where button was already down). In-flight tracking must
+    // clear cleanly so deferred reset's up is never permanently blocked.
+    {
+        SIM_DRIVER drv;
+        TFD_INPUT_FRAME f;
+        int beforeCount;
+
+        // Subcase 5a: ARMED -> DRAGGING down fails with 2nd read queued
+        SimInitTransport(&drv, transport);
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+
+        drv.QueuedReads = 2;
+        drv.PauseNextSyntheticDown = 1;
+        beforeCount = drv.DeliveredCount;
+
+        f.NowMs = 110;
+        f.ScanTime = 1100;
+        f.Contacts[0].X += 100;
+        f.Contacts[1].X += 100;
+        f.Contacts[2].X += 100;
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.PausedSyntheticDown == 1);
+
+        SimReset(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // In-flight down fails -> clears in-flight state and flushes deferred up at 1110
+        SimResumePausedSyntheticDown(&drv, TFD_FALSE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.State.Phase == TFD_STATE_IDLE);
+        assert(drv.QueuedReads == 0);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ScanTime == 1110);
+
+        // Subcase 5b: Continuation DRAGGING -> DRAGGING down fails with NO 2nd
+        // read queued -> PendingRelease remains queued and delivers on next read
+        // so the already-held button is not left stuck down.
+        SimInitTransport(&drv, transport);
+        SimStartActiveDrag(&drv, &cfg);
+        assert(drv.Delivered[drv.DeliveredCount - 1].IsButtonClicked == 1);
+
+        drv.QueuedReads = 1;
+        drv.PauseNextSyntheticDown = 1;
+        beforeCount = drv.DeliveredCount;
+
+        f = MakeFrame(120, 1200, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1200, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1400, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1600, 1000, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(drv.PausedSyntheticDown == 1);
+        assert(drv.QueuedReads == 0);
+
+        SimReset(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_TRUE);
+
+        // Continuation down fails with empty queue -> in-flight clears, PendingRelease stays TRUE
+        SimResumePausedSyntheticDown(&drv, TFD_FALSE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Next HID read delivers the deferred button-up at 1210 immediately
+        SimEnqueueHidRead(&drv);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount + 1);
+        assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ScanTime == 1210);
+
+        // Subcase 5c: Synthetic down fails with NO concurrent reset -> in-flight
+        // tracking clears cleanly and does not block subsequent frames.
+        SimInitTransport(&drv, transport);
+        SimEnqueueHidRead(&drv);
+        f = MakeFrame(100, 1000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_TRUE);
+
+        drv.QueuedReads = 1;
+        drv.FailNextComplete = 1;
+        beforeCount = drv.DeliveredCount;
+        f.NowMs = 110;
+        f.ScanTime = 1100;
+        f.Contacts[0].X += 100;
+        f.Contacts[1].X += 100;
+        f.Contacts[2].X += 100;
+        assert(SimHardwareFrame(&drv, &cfg, &f) == TFD_FALSE);
+        assert(TfdHasInFlightSyntheticDown(&drv.State) == TFD_FALSE);
+        assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
+        assert(drv.DeliveredCount == beforeCount);
+
+        // Subsequent reset succeeds cleanly
+        drv.QueuedReads = 1;
+        SimReset(&drv);
         assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
