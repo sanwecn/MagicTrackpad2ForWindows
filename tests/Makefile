@@ -5,6 +5,7 @@ POOL_WDK_FLAGS := $(WDK_HDR_FLAGS) -Wno-multichar -Wno-unused-variable
 
 COMMON_INC := -I../common/include -Iwin_shims
 USB_INC    := -I../AmtPtpDeviceUsbUm/include $(COMMON_INC)
+USB_INT_INC := -Iusb_wdf_shims -I../AmtPtpDeviceUsbUm/include $(COMMON_INC)
 BT_INC     := -I../AmtPtpHidFilter/include $(COMMON_INC)
 POOL_INC   := -Iwdf_shims -I../AmtPtpHidFilter/include -I../common/include
 
@@ -18,9 +19,13 @@ POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 RELOAD_TARGET := haptic_reload_test
 RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 
+USB_INT_TARGET := usb_input_interrupt_test
+USB_INT_OBJS   := usb_input_interrupt.o usb_input_interrupt_test.o
+USB_INT_SHIMS  := $(wildcard usb_wdf_shims/*.h) $(wildcard usb_wdf_shims/*.tmh)
+
 .PHONY: all test clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -76,10 +81,26 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+usb_input_interrupt.o: ../AmtPtpDeviceUsbUm/InputInterrupt.c \
+	../AmtPtpDeviceUsbUm/include/AppleDefinition.h ../AmtPtpDeviceUsbUm/include/Hid.h \
+	../AmtPtpDeviceUsbUm/include/Device.h ../common/include/Mt2Decoder.h \
+	../common/ThreeFingerDrag.h $(USB_INT_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-unused-but-set-variable $(USB_INT_INC) -c ../AmtPtpDeviceUsbUm/InputInterrupt.c -o $@
+
+usb_input_interrupt_test.o: usb_input_interrupt_test.c \
+	../AmtPtpDeviceUsbUm/include/AppleDefinition.h ../AmtPtpDeviceUsbUm/include/Hid.h \
+	../AmtPtpDeviceUsbUm/include/Device.h ../common/include/Mt2Decoder.h \
+	../common/ThreeFingerDrag.h $(USB_INT_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-unused-function $(USB_INT_INC) -c usb_input_interrupt_test.c -o $@
+
+$(USB_INT_TARGET): $(USB_INT_OBJS)
+	$(CC) $(CFLAGS) $(USB_INT_OBJS) -o $@
+
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
+	./$(USB_INT_TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(USB_INT_OBJS) $(USB_INT_TARGET) $(USB_INT_TARGET).exe *.obj
