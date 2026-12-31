@@ -90,6 +90,7 @@ PtpFilterControlReloadSettings(
     WDFIOTARGET target = NULL;
     ULONG feedbackClick = 0;
     ULONG feedbackRelease = 0;
+    BOOLEAN threeFingerDrag = FALSE;
 
     // Serialize the entire reload transaction separately from HapticLock so two
     // concurrent reloads on the parallel control queue cannot interleave their
@@ -111,6 +112,7 @@ PtpFilterControlReloadSettings(
             target = deviceContext->HapticIoTarget;
             feedbackClick = DriverContext->FeedbackClick;
             feedbackRelease = DriverContext->FeedbackRelease;
+            threeFingerDrag = DriverContext->ThreeFingerDrag;
         } else {
             device = NULL;
             deviceContext = NULL;
@@ -124,12 +126,48 @@ PtpFilterControlReloadSettings(
         return status;
     }
 
+    if (!threeFingerDrag) {
+        PtpFilterResetThreeFingerDrag(device);
+    }
+
     status = PtpFilterSetHapticFeedbackOnTarget(target, feedbackClick, feedbackRelease);
 
     ExReleaseRundownProtection(&deviceContext->HapticRundown);
     WdfWaitLockRelease(DriverContext->ReloadLock);
 
     WdfObjectDereference(device);
+    return status;
+}
+
+static NTSTATUS
+PtpFilterControlGetBattery(
+    _In_ PDRIVER_CONTEXT DriverContext,
+    _In_ WDFREQUEST Request,
+    _Out_ size_t* BytesReturned
+)
+{
+    NTSTATUS status;
+    PULONG pOutputBuffer = NULL;
+
+    *BytesReturned = 0;
+
+    WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
+    status = STATUS_DEVICE_NOT_CONNECTED;
+    if (DriverContext->BatteryTrackpad != NULL) {
+        BATTERY_CONTEXT* battery = &PtpFilterGetContext(DriverContext->BatteryTrackpad)->Battery;
+        LONG64 sample = InterlockedCompareExchange64(&battery->Cached, 0, 0);
+        LONG epoch = battery->Epoch;
+        status = STATUS_DEVICE_NOT_READY;
+        if ((epoch & 1) && (ULONG)(sample >> 8) == (ULONG)epoch) {
+            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID*)&pOutputBuffer, NULL);
+            if (NT_SUCCESS(status)) {
+                *pOutputBuffer = (ULONG)(sample & 0xff);
+                *BytesReturned = sizeof(ULONG);
+            }
+        }
+    }
+    WdfWaitLockRelease(DriverContext->HapticLock);
+
     return status;
 }
 
@@ -147,7 +185,6 @@ PtpFilterEvtIoDeviceControl(
 	WDFDEVICE controlDevice;
 	WDFDRIVER driver;
 	PDRIVER_CONTEXT driverContext;
-	PULONG pOutputBuffer = NULL;
 
     UNREFERENCED_PARAMETER(Queue);
     UNREFERENCED_PARAMETER(OutputBufferLength);
@@ -164,22 +201,7 @@ PtpFilterEvtIoDeviceControl(
         break;
 		
     case IOCTL_PTPFILTER_GET_BATTERY:
-        WdfWaitLockAcquire(driverContext->HapticLock, NULL);
-        status = STATUS_DEVICE_NOT_CONNECTED;
-        if (driverContext->BatteryTrackpad != NULL) {
-            BATTERY_CONTEXT* battery = &PtpFilterGetContext(driverContext->BatteryTrackpad)->Battery;
-            LONG64 sample = InterlockedCompareExchange64(&battery->Cached, 0, 0);
-            LONG epoch = battery->Epoch;
-            status = STATUS_DEVICE_NOT_READY;
-            if ((epoch & 1) && (ULONG)(sample >> 8) == (ULONG)epoch) {
-                status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID*)&pOutputBuffer, NULL);
-                if (NT_SUCCESS(status)) {
-                    *pOutputBuffer = (ULONG)(sample & 0xff);
-                    bytesReturned = sizeof(ULONG);
-                }
-            }
-        }
-        WdfWaitLockRelease(driverContext->HapticLock);
+        status = PtpFilterControlGetBattery(driverContext, Request, &bytesReturned);
         break;
 
 	case IOCTL_PTPFILTER_ACTUATE:
@@ -191,6 +213,37 @@ PtpFilterEvtIoDeviceControl(
             "Unsupported IOCTL: 0x%08lX", IoControlCode);
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
+    }
+
+    WdfRequestCompleteWithInformation(Request, status, bytesReturned);
+}
+
+// Read-only battery device: opened by interactive users without elevation, so it accepts
+// IOCTL_PTPFILTER_GET_BATTERY and rejects all other IOCTLs (settings reload, actuation, etc.).
+VOID
+PtpFilterEvtIoBatteryDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
+)
+{
+    NTSTATUS status;
+    size_t bytesReturned = 0;
+    PDRIVER_CONTEXT driverContext;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+    UNREFERENCED_PARAMETER(InputBufferLength);
+
+    driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(WdfIoQueueGetDevice(Queue)));
+
+    if (IoControlCode == IOCTL_PTPFILTER_GET_BATTERY) {
+        status = PtpFilterControlGetBattery(driverContext, Request, &bytesReturned);
+    } else {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DRIVER,
+            "Unsupported IOCTL on the battery device: 0x%08lX", IoControlCode);
+        status = STATUS_INVALID_DEVICE_REQUEST;
     }
 
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
@@ -326,10 +379,16 @@ PtpFilterCreateControlDevice(
 {
     NTSTATUS status;
     WDFDEVICE controlDevice;
+    WDFDEVICE batteryDevice;
     PDRIVER_CONTEXT driverContext;
     
     DECLARE_CONST_UNICODE_STRING(controlDeviceName, L"\\Device\\AmtPtpControlDeviceUm");
     DECLARE_CONST_UNICODE_STRING(controlDeviceSymLink, L"\\DosDevices\\AmtPtpControlDeviceUm");
+    DECLARE_CONST_UNICODE_STRING(batteryDeviceName, L"\\Device\\AmtPtpBatteryDeviceUm");
+    DECLARE_CONST_UNICODE_STRING(batteryDeviceSymLink, L"\\DosDevices\\AmtPtpBatteryDeviceUm");
+    // SYSTEM and Administrators: all access. Interactive users: read-only access to query
+    // battery status via IOCTL_PTPFILTER_GET_BATTERY without elevation.
+    DECLARE_CONST_UNICODE_STRING(batteryDeviceSddl, L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GR;;;IU)");
 
     status = PtpFilterCreateNamedControlDevice(Driver, &controlDeviceName, &controlDeviceSymLink,
         &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, PtpFilterEvtIoDeviceControl, WdfIoQueueDispatchParallel, NULL, &controlDevice);
@@ -342,6 +401,20 @@ PtpFilterCreateControlDevice(
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, 
         "Control device created successfully");
+
+    // The read-only battery device is optional: if creation fails, keep the admin control device.
+    if (driverContext->BatteryDevice == NULL) {
+        NTSTATUS batteryStatus = PtpFilterCreateNamedControlDevice(Driver, &batteryDeviceName, &batteryDeviceSymLink,
+            &batteryDeviceSddl, PtpFilterEvtIoBatteryDeviceControl, WdfIoQueueDispatchParallel, NULL, &batteryDevice);
+        if (NT_SUCCESS(batteryStatus)) {
+            driverContext->BatteryDevice = batteryDevice;
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER,
+                "Battery device created successfully");
+        } else {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DRIVER,
+                "Battery device not created: %!STATUS!, continuing without it", batteryStatus);
+        }
+    }
     
     return STATUS_SUCCESS;
 }
@@ -352,12 +425,20 @@ PtpFilterDeleteControlDevice(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext((WDFDRIVER)Context);
+    WDFDEVICE batteryDevice;
     WDFDEVICE controlDevice;
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    batteryDevice = driverContext->BatteryDevice;
+    driverContext->BatteryDevice = NULL;
     controlDevice = driverContext->ControlDevice;
     driverContext->ControlDevice = NULL;
     WdfWaitLockRelease(driverContext->HapticLock);
+
+    if (batteryDevice != NULL) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Battery Device");
+        WdfObjectDelete(batteryDevice);
+    }
 
     if (controlDevice != NULL) {
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "Deleting Control Device");

@@ -156,6 +156,8 @@ PtpFilterReadSettings(
 	BOOLEAN invertMovement;
 	ULONG feedbackClick;
 	ULONG feedbackRelease;
+	BOOLEAN threeFingerDrag;
+	ULONG threeFingerDragReleaseDelayMs;
 
 	buttonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
 	stopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
@@ -166,6 +168,10 @@ PtpFilterReadSettings(
 	invertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
 	feedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
 	feedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
+	threeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+	threeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
+	);
 
 	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
 	DriverContext->ButtonDisabled = buttonDisabled;
@@ -177,5 +183,7 @@ PtpFilterReadSettings(
 	DriverContext->InvertMovement = invertMovement;
 	DriverContext->FeedbackClick = feedbackClick;
 	DriverContext->FeedbackRelease = feedbackRelease;
+	DriverContext->ThreeFingerDrag = threeFingerDrag;
+	DriverContext->ThreeFingerDragReleaseDelayMs = threeFingerDragReleaseDelayMs;
 	WdfWaitLockRelease(DriverContext->HapticLock);
 }

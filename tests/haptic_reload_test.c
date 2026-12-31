@@ -20,10 +20,17 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#include <wchar.h>
 
 /* Driver callbacks defined in Device.c / ControlDevice.c */
 extern VOID PtpFilterEvtDeviceContextCleanup(WDFOBJECT DeviceObject);
 extern VOID PtpFilterEvtIoDeviceControl(
+    WDFQUEUE Queue,
+    WDFREQUEST Request,
+    size_t OutputBufferLength,
+    size_t InputBufferLength,
+    ULONG IoControlCode);
+extern VOID PtpFilterEvtIoBatteryDeviceControl(
     WDFQUEUE Queue,
     WDFREQUEST Request,
     size_t OutputBufferLength,
@@ -93,7 +100,12 @@ typedef struct _MOCK_OBJECT {
     BOOLEAN IsHapticTarget;
     LONG InFlightOnTarget;
     struct _MOCK_OBJECT *ChildQueue;
+    WDF_IO_QUEUE_DISPATCH_TYPE QueueDispatchType;
+    BOOLEAN IsControlEndpoint;
+    BOOLEAN IsBatteryEndpoint;
 } MOCK_OBJECT;
+
+static __thread BOOLEAN gHapticLockHeldByCurrentThread = FALSE;
 
 const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, NULL };
 
@@ -112,6 +124,18 @@ static struct {
     ULONG RegGen;
     ULONG RegClick;
     ULONG RegRelease;
+    BOOLEAN RegThreeFingerDrag;
+    ULONG RegThreeFingerDragReleaseDelayMs;
+
+    /* Three-finger drag reset telemetry */
+    LONG ResetThreeFingerDragCalls;
+    WDFDEVICE LastResetThreeFingerDragDevice;
+    LONG LastResetThreeFingerDragRefCount;
+
+    /* Control / battery endpoint delete telemetry */
+    LONG ControlDeviceDeletes;
+    LONG BatteryDeviceDeletes;
+    LONG OffLockEndpointDeleteViolations;
 
     /* Injection knobs */
     ULONG HapticDelayMs;
@@ -163,6 +187,14 @@ static VOID ResetMockState(VOID)
     gMock.RegGen = 1;
     gMock.RegClick = 0x010101;
     gMock.RegRelease = 0x010101;
+    gMock.RegThreeFingerDrag = FALSE;
+    gMock.RegThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    gMock.ResetThreeFingerDragCalls = 0;
+    gMock.LastResetThreeFingerDragDevice = NULL;
+    gMock.LastResetThreeFingerDragRefCount = 0;
+    gMock.ControlDeviceDeletes = 0;
+    gMock.BatteryDeviceDeletes = 0;
+    gMock.OffLockEndpointDeleteViolations = 0;
     gMock.HapticDelayMs = 0;
     gMock.FailTargetOpen = FALSE;
     gMock.FailTargetStart = FALSE;
@@ -253,6 +285,12 @@ static VOID FreeObj(MOCK_OBJECT *o)
         if (ctx->HidTransportRecoveryWorkItem) {
             WdfObjectDelete(ctx->HidTransportRecoveryWorkItem);
         }
+        if (ctx->ThreeFingerDragLock) {
+            WdfObjectDelete(ctx->ThreeFingerDragLock);
+        }
+        if (ctx->ThreeFingerDragTimer) {
+            WdfObjectDelete(ctx->ThreeFingerDragTimer);
+        }
     }
     if (o->Type == OBJ_REQUEST && o->InputBuf != NULL) {
         WdfObjectDelete((WDFOBJECT)o->InputBuf);
@@ -295,6 +333,19 @@ VOID WdfObjectDelete(WDFOBJECT obj)
 {
     CHECK(obj != NULL);
     CHECK(!obj->Deleted);
+    if (obj->IsControlEndpoint || obj->IsBatteryEndpoint) {
+        pthread_mutex_lock(&gMock.StateLock);
+        if (gHapticLockHeldByCurrentThread) {
+            gMock.OffLockEndpointDeleteViolations++;
+        }
+        if (obj->IsControlEndpoint) {
+            gMock.ControlDeviceDeletes++;
+        }
+        if (obj->IsBatteryEndpoint) {
+            gMock.BatteryDeviceDeletes++;
+        }
+        pthread_mutex_unlock(&gMock.StateLock);
+    }
     obj->Deleted = TRUE;
     WdfObjectDereference(obj);
 }
@@ -328,12 +379,20 @@ NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
     UNREFERENCED_PARAMETER(timeout);
     CHECK(lock != NULL);
     CHECK(pthread_mutex_lock(&lock->Lock) == 0);
+    if (gMock.ActiveDriver != NULL &&
+        PtpFilterDriverGetContext(gMock.ActiveDriver)->HapticLock == lock) {
+        gHapticLockHeldByCurrentThread = TRUE;
+    }
     return STATUS_SUCCESS;
 }
 
 VOID WdfWaitLockRelease(WDFWAITLOCK lock)
 {
     CHECK(lock != NULL);
+    if (gMock.ActiveDriver != NULL &&
+        PtpFilterDriverGetContext(gMock.ActiveDriver)->HapticLock == lock) {
+        gHapticLockHeldByCurrentThread = FALSE;
+    }
     CHECK(pthread_mutex_unlock(&lock->Lock) == 0);
 }
 
@@ -823,9 +882,11 @@ NTSTATUS WdfIoQueueCreate(
     PWDF_OBJECT_ATTRIBUTES attrs,
     WDFQUEUE *queue)
 {
-    UNREFERENCED_PARAMETER(cfg);
     UNREFERENCED_PARAMETER(attrs);
     MOCK_OBJECT *q = AllocObj(OBJ_QUEUE, dev, 0);
+    if (cfg != NULL) {
+        q->QueueDispatchType = cfg->DispatchType;
+    }
     if (dev && dev->Type == OBJ_CONTROL_DEVICE && dev->ChildQueue == NULL) {
         dev->ChildQueue = q;
     }
@@ -897,8 +958,13 @@ PWDFDEVICE_INIT WdfControlDeviceInitAllocate(WDFDRIVER drv, PCUNICODE_STRING sdd
 
 NTSTATUS WdfDeviceInitAssignName(PWDFDEVICE_INIT init, PCUNICODE_STRING name)
 {
-    UNREFERENCED_PARAMETER(init);
-    UNREFERENCED_PARAMETER(name);
+    if (init != NULL && name != NULL && name->Buffer != NULL) {
+        if (wcsstr(name->Buffer, L"AmtPtpControlDeviceUm") != NULL) {
+            init->IsControlEndpoint = TRUE;
+        } else if (wcsstr(name->Buffer, L"AmtPtpBatteryDeviceUm") != NULL) {
+            init->IsBatteryEndpoint = TRUE;
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1014,6 +1080,19 @@ NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE Device)
 NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
 VOID PtpFilterInputReplenishTransportRequests(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 VOID PtpFilterWorkItemCallback(WDFWORKITEM w) { UNREFERENCED_PARAMETER(w); }
+VOID PtpFilterThreeFingerDragTimerCallback(WDFTIMER t) { UNREFERENCED_PARAMETER(t); }
+
+VOID PtpFilterResetThreeFingerDrag(WDFDEVICE Device)
+{
+    CHECK(Device != NULL);
+    CHECK(!gHapticLockHeldByCurrentThread);
+    LONG refCount = __atomic_load_n(&Device->RefCount, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.ResetThreeFingerDragCalls++;
+    gMock.LastResetThreeFingerDragDevice = Device;
+    gMock.LastResetThreeFingerDragRefCount = refCount;
+    pthread_mutex_unlock(&gMock.StateLock);
+}
 
 ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
 {
@@ -1026,15 +1105,21 @@ VOID PtpFilterReadSettings(PDRIVER_CONTEXT DriverContext)
 {
     ULONG click;
     ULONG release;
+    BOOLEAN threeFingerDrag;
+    ULONG threeFingerDragReleaseDelayMs;
 
     pthread_mutex_lock(&gMock.StateLock);
     click = gMock.RegClick;
     release = gMock.RegRelease;
+    threeFingerDrag = gMock.RegThreeFingerDrag;
+    threeFingerDragReleaseDelayMs = gMock.RegThreeFingerDragReleaseDelayMs;
     pthread_mutex_unlock(&gMock.StateLock);
 
     WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
     DriverContext->FeedbackClick = click;
     DriverContext->FeedbackRelease = release;
+    DriverContext->ThreeFingerDrag = threeFingerDrag;
+    DriverContext->ThreeFingerDragReleaseDelayMs = threeFingerDragReleaseDelayMs;
     WdfWaitLockRelease(DriverContext->HapticLock);
 }
 
@@ -1082,6 +1167,10 @@ static VOID DestroyTestDriver(WDFDRIVER drv)
     if (dctx->HapticDevice) {
         WdfObjectDelete(dctx->HapticDevice);
         dctx->HapticDevice = NULL;
+    }
+    if (dctx->BatteryDevice) {
+        WdfObjectDelete(dctx->BatteryDevice);
+        dctx->BatteryDevice = NULL;
     }
     if (dctx->ControlDevice) {
         WdfObjectDelete(dctx->ControlDevice);
@@ -1716,6 +1805,156 @@ static VOID TestAbortedReloadOnRejectedReleaseNotOverlap(VOID)
     printf("PASS: TestAbortedReloadOnRejectedReleaseNotOverlap\n");
 }
 
+static NTSTATUS SendBatteryIoctl(
+    WDFQUEUE batteryQueue,
+    ULONG ioctl,
+    PVOID inBuf,
+    size_t inLen,
+    PVOID outBuf,
+    size_t outLen,
+    SIZE_T *bytesOut)
+{
+    MOCK_OBJECT req;
+    memset(&req, 0, sizeof(req));
+    req.Type = OBJ_REQUEST;
+    req.InputBuf = inBuf;
+    req.InputLen = inLen;
+    req.OutputBuf = outBuf;
+    req.OutputLen = outLen;
+    PtpFilterEvtIoBatteryDeviceControl(batteryQueue, &req, outLen, inLen, ioctl);
+    if (bytesOut) {
+        *bytesOut = req.Information;
+    }
+    return req.Status;
+}
+
+/*
+ * Test 8: Verify removal and reconnect with both ControlDevice and BatteryDevice present.
+ * PtpFilterEvtDeviceContextCleanup must route through PtpFilterDeleteControlDevice,
+ * detaching both owned objects under HapticLock and deleting both after releasing HapticLock,
+ * and reconnect must recreate both endpoints with the read-only battery queue intact.
+ */
+static VOID TestControlAndBatteryEndpointRemovalAndReconnect(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    PDRIVER_CONTEXT dctx = PtpFilterDriverGetContext(drv);
+
+    /* Connect #1 via real PtpFilterCreateDevice */
+    PWDFDEVICE_INIT dev1Init = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
+    CHECK(NT_SUCCESS(PtpFilterCreateDevice(dev1Init, drv)));
+    WDFDEVICE dev1 = dctx->CDFirstDevice;
+    CHECK(dev1 != NULL);
+    CHECK(dctx->ControlDevice != NULL);
+    CHECK(dctx->BatteryDevice != NULL);
+    CHECK(dctx->ControlDevice->ChildQueue != NULL);
+    CHECK(dctx->BatteryDevice->ChildQueue != NULL);
+    CHECK(dctx->ControlDevice->ChildQueue->QueueDispatchType == WdfIoQueueDispatchParallel);
+    CHECK(dctx->BatteryDevice->ChildQueue->QueueDispatchType == WdfIoQueueDispatchParallel);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev1)));
+
+    /* Read-only battery endpoint serves GET_BATTERY and rejects write/reload IOCTLs */
+    ULONG pct = 0;
+    SIZE_T bytes = 0;
+    CHECK(SendBatteryIoctl(dctx->BatteryDevice->ChildQueue, IOCTL_PTPFILTER_GET_BATTERY,
+            NULL, 0, &pct, sizeof(pct), &bytes) == STATUS_SUCCESS);
+    CHECK(bytes == sizeof(ULONG) && pct == 85);
+    CHECK(SendBatteryIoctl(dctx->BatteryDevice->ChildQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS,
+            NULL, 0, NULL, 0, &bytes) == STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(bytes == 0);
+    CHECK(SendBatteryIoctl(dctx->BatteryDevice->ChildQueue, IOCTL_PTPFILTER_ACTUATE,
+            NULL, 0, NULL, 0, &bytes) == STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(bytes == 0);
+
+    /* Remove #1: both ControlDevice and BatteryDevice must be detached and deleted off-lock */
+    PtpFilterSelfManagedIoCleanup(dev1);
+    DestroyTestTrackpad(dev1);
+    CHECK(dctx->CDFirstDevice == NULL);
+    CHECK(dctx->ControlDevice == NULL);
+    CHECK(dctx->BatteryDevice == NULL);
+    CHECK(gMock.ControlDeviceDeletes == 1);
+    CHECK(gMock.BatteryDeviceDeletes == 1);
+    CHECK(gMock.OffLockEndpointDeleteViolations == 0);
+
+    /* Reconnect #2: both ControlDevice and BatteryDevice must be recreated cleanly */
+    PWDFDEVICE_INIT dev2Init = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
+    CHECK(NT_SUCCESS(PtpFilterCreateDevice(dev2Init, drv)));
+    WDFDEVICE dev2 = dctx->CDFirstDevice;
+    CHECK(dev2 != NULL);
+    CHECK(dctx->ControlDevice != NULL);
+    CHECK(dctx->BatteryDevice != NULL);
+    CHECK(dctx->ControlDevice->ChildQueue != NULL);
+    CHECK(dctx->BatteryDevice->ChildQueue != NULL);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev2)));
+
+    pct = 0;
+    bytes = 0;
+    CHECK(SendBatteryIoctl(dctx->BatteryDevice->ChildQueue, IOCTL_PTPFILTER_GET_BATTERY,
+            NULL, 0, &pct, sizeof(pct), &bytes) == STATUS_SUCCESS);
+    CHECK(bytes == sizeof(ULONG) && pct == 85);
+    CHECK(SendBatteryIoctl(dctx->BatteryDevice->ChildQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS,
+            NULL, 0, NULL, 0, &bytes) == STATUS_INVALID_DEVICE_REQUEST);
+
+    /* Remove #2: both endpoints detached and deleted off-lock again */
+    PtpFilterSelfManagedIoCleanup(dev2);
+    DestroyTestTrackpad(dev2);
+    CHECK(dctx->CDFirstDevice == NULL);
+    CHECK(dctx->ControlDevice == NULL);
+    CHECK(dctx->BatteryDevice == NULL);
+    CHECK(gMock.ControlDeviceDeletes == 2);
+    CHECK(gMock.BatteryDeviceDeletes == 2);
+    CHECK(gMock.OffLockEndpointDeleteViolations == 0);
+
+    DestroyTestDriver(drv);
+    printf("PASS: TestControlAndBatteryEndpointRemovalAndReconnect\n");
+}
+
+/*
+ * Test 9: Verify #46 drag settings are published under HapticLock and disabling
+ * ThreeFingerDrag during IOCTL_PTPFILTER_RELOAD_SETTINGS resets three-finger drag
+ * via the referenced HapticTrackpad device (off HapticLock).
+ */
+static VOID TestReloadResetsThreeFingerDragOnDisableViaReferencedDevice(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    PDRIVER_CONTEXT dctx = PtpFilterDriverGetContext(drv);
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    /* Reload with ThreeFingerDrag enabled: settings published, no reset */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = TRUE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 450;
+    gMock.ResetThreeFingerDragCalls = 0;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(NT_SUCCESS(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL)));
+    CHECK(dctx->ThreeFingerDrag == TRUE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 450);
+    CHECK(gMock.ResetThreeFingerDragCalls == 0);
+
+    /* Reload with ThreeFingerDrag disabled: resets via referenced device off HapticLock */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = FALSE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 300;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(NT_SUCCESS(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL)));
+    CHECK(dctx->ThreeFingerDrag == FALSE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 300);
+    CHECK(gMock.ResetThreeFingerDragCalls == 1);
+    CHECK(gMock.LastResetThreeFingerDragDevice == dev);
+    CHECK(gMock.LastResetThreeFingerDragRefCount >= 2);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestReloadResetsThreeFingerDragOnDisableViaReferencedDevice\n");
+}
+
 int main(void)
 {
     TestSlowReloadDoesNotBlockBattery();
@@ -1725,6 +1964,8 @@ int main(void)
     TestFailedRestartCannotAdmitIoAndBatteryIndependent();
     TestMultithreadedPowerAndDisconnectStress();
     TestAbortedReloadOnRejectedReleaseNotOverlap();
+    TestControlAndBatteryEndpointRemovalAndReconnect();
+    TestReloadResetsThreeFingerDragOnDisableViaReferencedDevice();
     printf("PASSED: %ld checks across all haptic reload, power-transition, and disconnect scenarios.\n",
         (long)gChecksPassed);
     return 0;

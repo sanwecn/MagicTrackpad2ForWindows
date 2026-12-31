@@ -30,6 +30,8 @@ AmtPtpGetDeviceConfig(
 #define PTP_DEFAULT_INVERT_MOVEMENT       0UL
 #define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL
 #define PTP_DEFAULT_FEEDBACK_RELEASE      0x020218UL
+#define PTP_DEFAULT_THREE_FINGER_DRAG     0UL
+#define PTP_DEFAULT_THREE_FINGER_DRAG_DELAY TFD_DEFAULT_RELEASE_DELAY_MS
 
 static VOID
 AmtPtpInitDefaultSettings(
@@ -45,6 +47,8 @@ AmtPtpInitDefaultSettings(
 	Settings->InvertMovement = PTP_DEFAULT_INVERT_MOVEMENT ? TRUE : FALSE;
 	Settings->FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
 	Settings->FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+	Settings->ThreeFingerDrag = PTP_DEFAULT_THREE_FINGER_DRAG ? TRUE : FALSE;
+	Settings->ThreeFingerDragReleaseDelayMs = PTP_DEFAULT_THREE_FINGER_DRAG_DELAY;
 	Settings->Generation = 0;
 }
 
@@ -150,6 +154,33 @@ AmtPtpCreateDevice(
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
 			"%!FUNC! WdfTimerCreate failed with Status code %!STATUS!", status);
 		return status;
+	}
+
+	// Initialize three-finger drag state machine, lock, and release timer
+	TfdInit(&deviceContext->ThreeFingerDragState);
+	{
+		WDF_OBJECT_ATTRIBUTES tfdAttributes;
+		WDF_TIMER_CONFIG tfdTimerConfig;
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->ThreeFingerDragLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (ThreeFingerDrag) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_TIMER_CONFIG_INIT(&tfdTimerConfig, AmtPtpThreeFingerDragTimerCallback);
+		tfdTimerConfig.AutomaticSerialization = FALSE;
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfTimerCreate(&tfdTimerConfig, &tfdAttributes, &deviceContext->ThreeFingerDragTimer);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfTimerCreate (ThreeFingerDrag) failed with Status code %!STATUS!", status);
+			return status;
+		}
 	}
 
 	//
@@ -595,6 +626,10 @@ AmtPtpLoadSettings(
 	settings.InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", PTP_DEFAULT_INVERT_MOVEMENT) ? TRUE : FALSE;
 	settings.FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
 	settings.FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
+	settings.ThreeFingerDrag = ReadSettingValueFromKey(key, L"ThreeFingerDrag", PTP_DEFAULT_THREE_FINGER_DRAG) ? TRUE : FALSE;
+	settings.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+		ReadSettingValueFromKey(key, L"ThreeFingerDragReleaseDelayMs", PTP_DEFAULT_THREE_FINGER_DRAG_DELAY)
+	);
 
 	WdfRegistryClose(key);
 
@@ -1123,6 +1158,10 @@ AmtPtpEvtDeviceD0Exit(
 		WdfIoTargetCancelSentIo
 	);
 
+	// Release any active three-finger drag so the left button never sticks down
+	// across sleep or USB unplug.
+	AmtPtpResetThreeFingerDrag(pDeviceContext);
+
 	// Mark the device inactive to prevent any queued or in-flight emergency reset
 	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
 	// then cancel/drain the timer and flush the work item before power-down.
@@ -1296,6 +1335,8 @@ AmtPtpEmergResetDevice(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,
 		"%!FUNC! Entry");
+
+	AmtPtpResetThreeFingerDrag(DeviceContext);
 
 	status = AmtPtpSetWellspringMode(
 		DeviceContext, 

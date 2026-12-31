@@ -280,6 +280,7 @@ static inline VOID WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(PWDF_REQUEST_SEND_OPTION
 }
 
 #define WDF_REL_TIMEOUT_IN_SEC(s) ((LONGLONG)(s) * -10000000LL)
+#define WDF_REL_TIMEOUT_IN_MS(ms) ((LONGLONG)(ms) * -10000LL)
 
 typedef enum _WDF_POWER_DEVICE_STATE {
     WdfPowerDeviceD0 = 1,
@@ -479,6 +480,7 @@ SIZE_T WdfRequestGetInformation(WDFREQUEST req);
 VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info);
 VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status);
 NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue);
+NTSTATUS WdfRequestRequeue(WDFREQUEST req);
 NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem);
 NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes);
 PVOID WdfMemoryGetBuffer(WDFMEMORY mem, SIZE_T *size);
