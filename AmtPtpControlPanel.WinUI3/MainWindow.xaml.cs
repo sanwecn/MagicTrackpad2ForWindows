@@ -203,9 +203,8 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 // Installing or updating the driver empties the USB driver's settings, so it
                 // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-                // anything missing across and let the drivers pick it up when already elevated
-                // (avoiding a UAC prompt on startup; elevated Apply also syncs missing values).
-                if (ElevationHelper.IsProcessElevated() && await SettingsService.SyncMissingValuesAsync(ct))
+                // anything missing across and let the drivers pick it up.
+                if (await SettingsService.SyncMissingValuesAsync(ct))
                 {
                     await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
                 }
@@ -1039,8 +1038,9 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 bool pointerStopEnabled = StopDoNothing.IsChecked != true;
                 int newAllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
-                if (await SaveAndReloadSettingsAsync(ct))
+                if (await SaveSettingsAsync(ct))
                 {
+                    await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
                     if (!_isClosed && !ct.IsCancellationRequested)
                     {
                         UpdateLiveViewStopWarning(pointerStopEnabled);
@@ -1149,7 +1149,7 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<bool> SaveAndReloadSettingsAsync(CancellationToken cancellationToken)
+        private async Task<bool> SaveSettingsAsync(CancellationToken cancellationToken)
         {
             TrackpadSettings s = new TrackpadSettings();
 
@@ -1217,48 +1217,25 @@ namespace AmtPtpControlPanel.WinUI3
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
-            ApplyResult result;
             try
             {
-                result = ElevationHelper.IsProcessElevated()
-                    ? await ElevationHelper.ApplySettingsInProcessAsync(s, cancellationToken)
-                    : await ElevationHelper.ApplySettingsElevatedAsync(s, cancellationToken);
+                await SettingsService.SaveAsync(s, cancellationToken);
+                return true;
             }
             catch (OperationCanceledException)
             {
                 return false;
             }
-
-            if (_isClosed || cancellationToken.IsCancellationRequested)
-                return false;
-
-            if (result.Outcome == ApplyOutcome.Succeeded)
-                return true;
-
-            if (result.Outcome == ApplyOutcome.PartialSuccess)
+            catch (Exception ex)
             {
-                await ShowErrorAsync(
-                    T("Main", "Magic Trackpad 2 Control Panel"),
-                    string.Format(
-                        T("Elevation.ApplyPartialReloadFailed", "Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them."),
-                        result.GetFailedTransportsDisplay()));
-                return true;
-            }
-
-            if (result.Outcome == ApplyOutcome.Cancelled)
-            {
-                await ShowErrorAsync(
-                    T("Message.ElevationCancelledTitle", "Administrator permission required"),
-                    T("Message.ElevationCancelled", "Saving driver settings was cancelled because administrator permission was not granted. Your changes were not applied."));
+                if (!_isClosed && !cancellationToken.IsCancellationRequested)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                }
                 return false;
             }
-
-            await ShowErrorAsync(
-                T("Message.Error", "Error"),
-                string.Format(
-                    T("Message.RegistryWriteError", "Error writing to the registry: {0}"),
-                    result.ErrorMessage ?? "Unknown error"));
-            return false;
         }
 
         private static bool TryReadInt(NumberBox box, out int value)

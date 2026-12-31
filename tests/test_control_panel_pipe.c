@@ -47,7 +47,6 @@ typedef uint64_t ULONGLONG;
 typedef int64_t LONGLONG;
 typedef const wchar_t* LPCWSTR;
 typedef const wchar_t* PCWSTR;
-typedef unsigned char BOOLEAN;
 typedef PVOID PSID;
 
 #define TRUE  1

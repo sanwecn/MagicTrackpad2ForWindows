@@ -30,10 +30,12 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Bluetooth: distinguishes disconnect, timeout, device error, and success", TestBluetoothFailureClassificationAsync),
                 ("Bluetooth: immediate-success path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothImmediateSuccessBytesReturnedAsync),
                 ("Bluetooth: GetOverlappedResult path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothOverlappedResultBytesReturnedAsync),
+                ("Bluetooth: prefers read-only battery device with GENERIC_READ and falls back to control device", TestBluetoothReadOnlyBatteryEndpointPreferenceAndFallbackAsync),
                 ("USB: fake delayed stream times out on response and disposes stream", TestUsbDelayedStreamTimeoutAsync),
                 ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
                 ("USB: caller cancellation aborts delayed stream before read deadline", TestUsbCallerCancellationAsync),
                 ("USB: distinguishes disconnect, timeout, device error, and chunked success", TestUsbFailureClassificationAsync),
+                ("USB: prefers read-only battery pipe and falls back to control pipe", TestUsbReadOnlyBatteryPipePreferenceAndFallbackAsync),
                 ("USB: trusted real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
                 ("USB: rejects untrusted pipe server owner before sending commands", TestUsbUntrustedPipeOwnerRejectedAsync),
                 ("Combined ReloadSettings: stalled Bluetooth times out while USB succeeds", TestCombinedReloadWithStalledBluetoothAsync),
@@ -305,13 +307,21 @@ namespace AmtPtpControlPanel.Shared.Tests
             private readonly bool _completePending;
             private readonly uint _bytesReturned;
             private readonly uint _payloadValue;
+            private readonly Func<string, uint, int>? _openErrorResolver;
             private ManualResetEvent? _waitEvent;
 
-            public FakeNativeOverlappedIoctlApi(bool completePending, uint bytesReturned, uint payloadValue)
+            public List<(string FileName, uint DesiredAccess)> OpenCalls { get; } = new List<(string FileName, uint DesiredAccess)>();
+
+            public FakeNativeOverlappedIoctlApi(
+                bool completePending,
+                uint bytesReturned,
+                uint payloadValue,
+                Func<string, uint, int>? openErrorResolver = null)
             {
                 _completePending = completePending;
                 _bytesReturned = bytesReturned;
                 _payloadValue = payloadValue;
+                _openErrorResolver = openErrorResolver;
             }
 
             public SafeFileHandle CreateFile(
@@ -324,6 +334,16 @@ namespace AmtPtpControlPanel.Shared.Tests
                 IntPtr hTemplateFile,
                 out int win32Error)
             {
+                OpenCalls.Add((lpFileName, dwDesiredAccess));
+                if (_openErrorResolver != null)
+                {
+                    int err = _openErrorResolver(lpFileName, dwDesiredAccess);
+                    if (err != 0)
+                    {
+                        win32Error = err;
+                        return new SafeFileHandle(new IntPtr(-1), ownsHandle: false);
+                    }
+                }
                 win32Error = 0;
                 return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
             }
@@ -456,6 +476,105 @@ namespace AmtPtpControlPanel.Shared.Tests
             IoctlResult reloadRes = await reloadClient.ReloadSettingsAsync();
             Assert(reloadRes.Success && reloadRes.Value == 0u && reloadRes.FailureKind == DeviceIpcFailureKind.None,
                 $"GetOverlappedResult reload (expectData=false, 0 bytes) should succeed, got Success={reloadRes.Success}, Kind={reloadRes.FailureKind}");
+        }
+
+        private static async Task TestBluetoothReadOnlyBatteryEndpointPreferenceAndFallbackAsync()
+        {
+            const uint GenericRead = 0x80000000u;
+            const uint GenericReadWrite = 0x80000000u | 0x40000000u;
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(500) };
+
+            // 1) Primary read-only battery device succeeds and is opened with GENERIC_READ only.
+            var primaryApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 4u, payloadValue: 73u);
+            var primaryClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(primaryApi));
+            IoctlResult primaryRes = await primaryClient.GetBatteryAsync();
+            Assert(primaryRes.Success && primaryRes.Value == 73u, $"Expected battery 73, got Success={primaryRes.Success}, Value={primaryRes.Value}");
+            Assert(primaryApi.OpenCalls.Count == 1, $"Expected 1 CreateFile call, got {primaryApi.OpenCalls.Count}");
+            Assert(string.Equals(primaryApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected read-only battery device path, got '{primaryApi.OpenCalls[0].FileName}'");
+            Assert(primaryApi.OpenCalls[0].DesiredAccess == GenericRead,
+                $"Expected GENERIC_READ (0x{GenericRead:X8}) for battery device, got 0x{primaryApi.OpenCalls[0].DesiredAccess:X8}");
+
+            // 2) Missing read-only battery device falls back to admin control device with GENERIC_READ | GENERIC_WRITE.
+            var fallbackApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 4u,
+                payloadValue: 58u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : 0);
+            var fallbackClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fallbackApi));
+            IoctlResult fallbackRes = await fallbackClient.GetBatteryAsync();
+            Assert(fallbackRes.Success && fallbackRes.Value == 58u, $"Expected fallback battery 58, got Success={fallbackRes.Success}, Value={fallbackRes.Value}");
+            Assert(fallbackApi.OpenCalls.Count == 2, $"Expected 2 CreateFile calls (primary + fallback), got {fallbackApi.OpenCalls.Count}");
+            Assert(string.Equals(fallbackApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected first attempt to target battery device, got '{fallbackApi.OpenCalls[0].FileName}'");
+            Assert(string.Equals(fallbackApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected fallback attempt to target control device, got '{fallbackApi.OpenCalls[1].FileName}'");
+            Assert(fallbackApi.OpenCalls[1].DesiredAccess == GenericReadWrite,
+                $"Expected GENERIC_READ|GENERIC_WRITE (0x{GenericReadWrite:X8}) for control device, got 0x{fallbackApi.OpenCalls[1].DesiredAccess:X8}");
+
+            // 3) ReloadSettingsAsync targets the admin control device directly.
+            var reloadApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 0u, payloadValue: 0u);
+            var reloadClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(reloadApi));
+            IoctlResult reloadRes = await reloadClient.ReloadSettingsAsync();
+            Assert(reloadRes.Success, "Expected ReloadSettingsAsync to succeed");
+            Assert(reloadApi.OpenCalls.Count == 1, $"Expected 1 CreateFile call for reload, got {reloadApi.OpenCalls.Count}");
+            Assert(string.Equals(reloadApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected reload to target control device, got '{reloadApi.OpenCalls[0].FileName}'");
+            Assert(reloadApi.OpenCalls[0].DesiredAccess == GenericReadWrite,
+                $"Expected GENERIC_READ|GENERIC_WRITE for reload, got 0x{reloadApi.OpenCalls[0].DesiredAccess:X8}");
+        }
+
+        private static async Task TestUsbReadOnlyBatteryPipePreferenceAndFallbackAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(200),
+                ReadTimeout = TimeSpan.FromMilliseconds(200)
+            };
+
+            // 1) GetBatteryAsync prefers the read-only battery pipe when available.
+            var primaryPipes = new List<string>();
+            var primaryUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                primaryPipes.Add(pipeName);
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 84 }));
+            }));
+            UsbPipeResult primaryRes = await primaryUsb.GetBatteryAsync();
+            Assert(primaryRes.Success && primaryRes.Payload == 84u, $"Expected USB battery 84, got Success={primaryRes.Success}, Payload={primaryRes.Payload}");
+            Assert(primaryPipes.Count == 1 && string.Equals(primaryPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected primary USB battery call to target '{DeviceIpcOptions.DefaultBatteryPipeName}', got [{string.Join(", ", primaryPipes)}]");
+
+            // 2) GetBatteryAsync falls back to the control pipe when the battery pipe is absent.
+            var fallbackPipes = new List<string>();
+            var fallbackUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                fallbackPipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new FileNotFoundException("Battery pipe absent"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 61 }));
+            }));
+            UsbPipeResult fallbackRes = await fallbackUsb.GetBatteryAsync();
+            Assert(fallbackRes.Success && fallbackRes.Payload == 61u, $"Expected fallback USB battery 61, got Success={fallbackRes.Success}, Payload={fallbackRes.Payload}");
+            Assert(fallbackPipes.Count == 2 &&
+                   string.Equals(fallbackPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(fallbackPipes[1], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected fallback sequence [battery, control], got [{string.Join(", ", fallbackPipes)}]");
+
+            // 3) ReloadSettingsAsync targets the control pipe directly.
+            var reloadPipes = new List<string>();
+            var reloadUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, _, _) =>
+            {
+                reloadPipes.Add(pipeName);
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(5), new byte[] { UsbPipeClient.StatusOk, 0 }));
+            }));
+            UsbPipeResult reloadRes = await reloadUsb.ReloadSettingsAsync();
+            Assert(reloadRes.Success, "Expected USB ReloadSettingsAsync to succeed");
+            Assert(reloadPipes.Count == 1 && string.Equals(reloadPipes[0], DeviceIpcOptions.DefaultPipeName, StringComparison.OrdinalIgnoreCase),
+                $"Expected USB reload to target '{DeviceIpcOptions.DefaultPipeName}', got [{string.Join(", ", reloadPipes)}]");
         }
 
         private static async Task TestUsbDelayedStreamTimeoutAsync()

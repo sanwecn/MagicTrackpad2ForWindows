@@ -83,9 +83,6 @@
     <String id="LiveView.NoDevice">No trackpad connected.</String>
     <String id="LiveView.LegendHover">Hover</String>
     <String id="LiveView.LegendClick">Click</String>
-    <String id="Message.ElevationCancelledTitle">Administrator permission required</String>
-    <String id="Message.ElevationCancelled">Saving driver settings was cancelled because administrator permission was not granted. Your changes were not applied.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.</String>
     <String id="Section.About">About and updates</String>
     <String id="About.AppVersion">Control Panel version</String>
     <String id="About.DriverVersion">Driver version</String>
@@ -188,9 +185,6 @@
     <String id="LiveView.NoDevice">Nessun trackpad connesso.</String>
     <String id="LiveView.LegendHover">Sospeso</String>
     <String id="LiveView.LegendClick">Clic</String>
-    <String id="Message.ElevationCancelledTitle">Autorizzazione amministratore richiesta</String>
-    <String id="Message.ElevationCancelled">Il salvataggio delle impostazioni del driver è stato annullato perché non è stata concessa l'autorizzazione di amministratore. Le modifiche non sono state applicate.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Le impostazioni sono state salvate, ma il ricaricamento immediato non è riuscito per {0}. Ricollega il trackpad o riavvia per applicarle.</String>
     <String id="Section.About">Informazioni e aggiornamenti</String>
     <String id="About.AppVersion">Versione pannello di controllo</String>
     <String id="About.DriverVersion">Versione driver</String>
@@ -293,9 +287,6 @@
     <String id="LiveView.NoDevice">No hay ningún trackpad conectado.</String>
     <String id="LiveView.LegendHover">Flotando</String>
     <String id="LiveView.LegendClick">Clic</String>
-    <String id="Message.ElevationCancelledTitle">Se requieren permisos de administrador</String>
-    <String id="Message.ElevationCancelled">Se canceló el guardado de la configuración del controlador porque no se concedieron permisos de administrador. Los cambios no se aplicaron.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">La configuración se guardó, pero la recarga en vivo falló para {0}. Reconecta el trackpad o reinicia para aplicarla.</String>
     <String id="Section.About">Acerca de y actualizaciones</String>
     <String id="About.AppVersion">Versión del panel de control</String>
     <String id="About.DriverVersion">Versión del controlador</String>
@@ -398,9 +389,6 @@
     <String id="LiveView.NoDevice">Aucun trackpad connecté.</String>
     <String id="LiveView.LegendHover">Survol</String>
     <String id="LiveView.LegendClick">Clic</String>
-    <String id="Message.ElevationCancelledTitle">Autorisation administrateur requise</String>
-    <String id="Message.ElevationCancelled">L'enregistrement des paramètres du pilote a été annulé car l'autorisation administrateur n'a pas été accordée. Vos modifications n'ont pas été appliquées.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Les paramètres ont été enregistrés, mais le rechargement en direct a échoué pour {0}. Reconnectez votre trackpad ou redémarrez pour les appliquer.</String>
     <String id="Section.About">À propos et mises à jour</String>
     <String id="About.AppVersion">Version du panneau de configuration</String>
     <String id="About.DriverVersion">Version du pilote</String>
@@ -503,9 +491,6 @@
     <String id="LiveView.NoDevice">Kein Trackpad verbunden.</String>
     <String id="LiveView.LegendHover">Schwebend</String>
     <String id="LiveView.LegendClick">Klick</String>
-    <String id="Message.ElevationCancelledTitle">Administratorberechtigung erforderlich</String>
-    <String id="Message.ElevationCancelled">Das Speichern der Treibereinstellungen wurde abgebrochen, da keine Administratorberechtigung erteilt wurde. Ihre Änderungen wurden nicht übernommen.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Die Einstellungen wurden gespeichert, aber das sofortige Neuladen ist für {0} fehlgeschlagen. Verbinden Sie das Trackpad erneut oder starten Sie neu, um sie anzuwenden.</String>
     <String id="Section.About">Info und Updates</String>
     <String id="About.AppVersion">Version der Systemsteuerung</String>
     <String id="About.DriverVersion">Treiberversion</String>
@@ -608,9 +593,6 @@
     <String id="LiveView.NoDevice">Nenhum trackpad conectado.</String>
     <String id="LiveView.LegendHover">Pairando</String>
     <String id="LiveView.LegendClick">Clique</String>
-    <String id="Message.ElevationCancelledTitle">Permissão de administrador necessária</String>
-    <String id="Message.ElevationCancelled">O salvamento das configurações do driver foi cancelado porque a permissão de administrador não foi concedida. Suas alterações não foram aplicadas.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">As configurações foram salvas, mas a recarga imediata falhou para {0}. Reconecte o trackpad ou reinicie para aplicá-las.</String>
     <String id="Section.About">Sobre e atualizações</String>
     <String id="About.AppVersion">Versão do painel de controle</String>
     <String id="About.DriverVersion">Versão do driver</String>
@@ -713,9 +695,6 @@
     <String id="LiveView.NoDevice">Трекпад не подключён.</String>
     <String id="LiveView.LegendHover">Наведение</String>
     <String id="LiveView.LegendClick">Нажатие</String>
-    <String id="Message.ElevationCancelledTitle">Требуются права администратора</String>
-    <String id="Message.ElevationCancelled">Сохранение настроек драйвера отменено, так как права администратора не были предоставлены. Изменения не применены.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Настройки сохранены, но немедленная перезагрузка для {0} не удалась. Переподключите трекпад или перезагрузите компьютер, чтобы применить их.</String>
     <String id="Section.About">О программе и обновлениях</String>
     <String id="About.AppVersion">Версия панели управления</String>
     <String id="About.DriverVersion">Версия драйвера</String>
@@ -818,9 +797,6 @@
     <String id="LiveView.NoDevice">未连接触控板。</String>
     <String id="LiveView.LegendHover">悬停</String>
     <String id="LiveView.LegendClick">点按</String>
-    <String id="Message.ElevationCancelledTitle">需要管理员权限</String>
-    <String id="Message.ElevationCancelled">由于未授予管理员权限，已取消保存驱动程序设置。您的更改未应用。</String>
-    <String id="Elevation.ApplyPartialReloadFailed">设置已保存，但 {0} 的实时重载失败。请重新连接触控板或重启以使设置生效。</String>
     <String id="Section.About">关于与更新</String>
     <String id="About.AppVersion">控制面板版本</String>
     <String id="About.DriverVersion">驱动程序版本</String>
@@ -923,9 +899,6 @@
     <String id="LiveView.NoDevice">トラックパッドが接続されていません。</String>
     <String id="LiveView.LegendHover">ホバー</String>
     <String id="LiveView.LegendClick">クリック</String>
-    <String id="Message.ElevationCancelledTitle">管理者権限が必要です</String>
-    <String id="Message.ElevationCancelled">管理者権限が許可されなかったため、ドライバー設定の保存はキャンセルされました。変更は適用されていません。</String>
-    <String id="Elevation.ApplyPartialReloadFailed">設定は保存されましたが、{0} のライブ再読み込みに失敗しました。トラックパッドを再接続するか再起動して適用してください。</String>
     <String id="Section.About">バージョン情報と更新</String>
     <String id="About.AppVersion">コントロールパネルのバージョン</String>
     <String id="About.DriverVersion">ドライバーのバージョン</String>
@@ -1028,9 +1001,6 @@
     <String id="LiveView.NoDevice">연결된 트랙패드가 없습니다.</String>
     <String id="LiveView.LegendHover">호버</String>
     <String id="LiveView.LegendClick">클릭</String>
-    <String id="Message.ElevationCancelledTitle">관리자 권한 필요</String>
-    <String id="Message.ElevationCancelled">관리자 권한이 부여되지 않아 드라이버 설정 저장이 취소되었습니다. 변경 사항이 적용되지 않았습니다.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">설정은 저장되었지만 {0}의 실시간 다시 로드에 실패했습니다. 트랙패드를 다시 연결하거나 다시 시작하여 적용하세요.</String>
     <String id="Section.About">정보 및 업데이트</String>
     <String id="About.AppVersion">제어판 버전</String>
     <String id="About.DriverVersion">드라이버 버전</String>
