@@ -807,6 +807,25 @@ AmtPtpSetFeatures(
 
 			PPTP_DEVICE_INPUT_MODE_REPORT devInputMode = (PPTP_DEVICE_INPUT_MODE_REPORT) packet.reportBuffer;
 
+			// If the host is switching to mouse mode while D0Entry emergency-reset
+			// recovery is pending or in flight, cancel the retry timer and flush
+			// the work item so recovery cannot override mouse mode.
+			if (devInputMode->Mode == PTP_COLLECTION_MOUSE) {
+				InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+				InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+				if (deviceContext->EmergResetRetryTimer != NULL) {
+					WdfTimerStop(deviceContext->EmergResetRetryTimer, TRUE);
+				}
+				if (deviceContext->EmergResetWorkItem != NULL) {
+					WdfWorkItemFlush(deviceContext->EmergResetWorkItem);
+				}
+				if (deviceContext->EmergResetRetryTimer != NULL) {
+					WdfTimerStop(deviceContext->EmergResetRetryTimer, TRUE);
+				}
+				InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+				InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+			}
+
 			// Get current WellSpring mode
 			BOOL bWellspringMode = FALSE;
 			status = AmtPtpGetWellspringMode(
@@ -885,6 +904,13 @@ AmtPtpSetFeatures(
 							goto exit;
 						}
 
+					}
+
+					// Wellspring mode is now active; disarm any pending D0Entry retry timer.
+					InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+					InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+					if (deviceContext->EmergResetRetryTimer != NULL) {
+						WdfTimerStop(deviceContext->EmergResetRetryTimer, FALSE);
 					}
 
 					break;

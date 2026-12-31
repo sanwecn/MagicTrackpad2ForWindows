@@ -1,0 +1,960 @@
+/*
+ * Host-side unit tests for AmtPtpDeviceUsbUm D0Entry Wellspring recovery,
+ * D0Exit D3Final teardown, and mouse-mode recovery cancellation.
+ *
+ * Compiles the real AmtPtpDeviceUsbUm/Device.c and AmtPtpDeviceUsbUm/Hid.c
+ * against deterministic WDF/USB shims.
+ */
+
+#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Minimal Windows / WDF types and SAL annotations ---- */
+#define EXTERN_C_START
+#define EXTERN_C_END
+#define _In_
+#define _In_opt_
+#define _Out_
+#define _Out_opt_
+#define _Inout_
+#define _IRQL_requires_(x)
+#define PASSIVE_LEVEL 0
+#define PAGED_CODE() ((void)0)
+#define UNREFERENCED_PARAMETER(x) ((void)(x))
+#define CONST const
+#define C_ASSERT(e) typedef char __C_ASSERT__[(e) ? 1 : -1]
+#define RTL_FIELD_SIZE(type, field) (sizeof(((type *)0)->field))
+#define min(a, b) (((a) < (b)) ? (a) : (b))
+#define __declspec(x)
+
+typedef int BOOL;
+typedef unsigned char BOOLEAN;
+typedef unsigned char BYTE;
+typedef unsigned char UCHAR, *PUCHAR;
+typedef char CHAR, *PCHAR;
+typedef unsigned short USHORT;
+typedef short SHORT;
+typedef unsigned int UINT;
+typedef int INT;
+typedef uint8_t UINT8;
+typedef uint16_t UINT16;
+typedef uint32_t UINT32;
+typedef int32_t LONG;
+typedef uint32_t ULONG, *PULONG;
+typedef int64_t LONGLONG;
+typedef uint64_t ULONGLONG;
+typedef void VOID, *PVOID;
+typedef BYTE *PBYTE;
+typedef wchar_t WCHAR, *PWCHAR;
+typedef const WCHAR *PCWSTR;
+typedef LONG NTSTATUS;
+typedef PVOID HANDLE;
+
+#define TRUE 1
+#define FALSE 0
+#define WdfTrue 1
+#define WdfFalse 0
+#define WDF_NO_HANDLE NULL
+#define WDF_NO_OBJECT_ATTRIBUTES NULL
+
+#define STATUS_SUCCESS                ((NTSTATUS)0x00000000L)
+#define STATUS_UNSUCCESSFUL           ((NTSTATUS)0xC0000001L)
+#define STATUS_NOT_SUPPORTED          ((NTSTATUS)0xC00000BBL)
+#define STATUS_INVALID_DEVICE_STATE   ((NTSTATUS)0xC0000184L)
+#define STATUS_CANCELLED              ((NTSTATUS)0xC0000120L)
+#define STATUS_IO_TIMEOUT             ((NTSTATUS)0xC00000B5L)
+#define STATUS_DEVICE_REMOVED         ((NTSTATUS)0xC00002B6L)
+#define STATUS_UNKNOWN_REVISION       ((NTSTATUS)0xC0000058L)
+#define STATUS_INVALID_BUFFER_SIZE    ((NTSTATUS)0xC0000206L)
+#define NT_SUCCESS(Status)            (((NTSTATUS)(Status)) >= 0)
+
+#define PagedPool 1
+#define KEY_READ 0x20019
+
+typedef union _LARGE_INTEGER {
+	LONGLONG QuadPart;
+} LARGE_INTEGER, *PLARGE_INTEGER;
+
+typedef struct _UNICODE_STRING {
+	USHORT Length;
+	USHORT MaximumLength;
+	PCWSTR Buffer;
+} UNICODE_STRING, *PUNICODE_STRING;
+
+typedef struct _SRWLOCK {
+	int locked;
+} SRWLOCK, *PSRWLOCK;
+
+static void InitializeSRWLock(PSRWLOCK lock) { lock->locked = 0; }
+static void AcquireSRWLockExclusive(PSRWLOCK lock) { lock->locked = 2; }
+static void ReleaseSRWLockExclusive(PSRWLOCK lock) { lock->locked = 0; }
+static void AcquireSRWLockShared(PSRWLOCK lock) { lock->locked = 1; }
+static void ReleaseSRWLockShared(PSRWLOCK lock) { lock->locked = 0; }
+
+static void RtlZeroMemory(PVOID dst, size_t len) { memset(dst, 0, len); }
+static void RtlCopyMemory(PVOID dst, const void *src, size_t len) { memcpy(dst, src, len); }
+static void RtlInitUnicodeString(PUNICODE_STRING dst, PCWSTR src)
+{
+	dst->Length = 0;
+	dst->MaximumLength = 0;
+	dst->Buffer = src;
+}
+static BOOL QueryPerformanceCounter(PLARGE_INTEGER counter)
+{
+	counter->QuadPart = 123456;
+	return TRUE;
+}
+
+static LONG InterlockedExchange(volatile LONG *target, LONG value)
+{
+	LONG prev = *target;
+	*target = value;
+	return prev;
+}
+
+static LONG InterlockedCompareExchange(volatile LONG *dest, LONG exchange, LONG comparand)
+{
+	LONG prev = *dest;
+	if (prev == comparand) {
+		*dest = exchange;
+	}
+	return prev;
+}
+
+static LONG InterlockedIncrement(volatile LONG *addend)
+{
+	*addend += 1;
+	return *addend;
+}
+
+/* ---- Tracing stubs ---- */
+#define TRACE_LEVEL_ERROR 1
+#define TRACE_LEVEL_WARNING 2
+#define TRACE_LEVEL_INFORMATION 3
+#define TRACE_LEVEL_VERBOSE 4
+#define TRACE_DRIVER 1
+#define TRACE_DEVICE 2
+#define TraceEvents(...) ((void)0)
+#define TraceLoggingWrite(...) ((void)0)
+#define TraceLoggingString(a, b) 0
+#define TraceLoggingUInt16(a, b) 0
+#define EVENT_DEVICE_IDENTIFICATION 0
+#define EVENT_DEVICE_ID_SUBTYPE_NOTFOUND ""
+#define EVENT_DEVICE_ID_SUBTYPE_HIDREG_NOTFOUND ""
+#define EVENT_DRIVER_FUNC_SUBTYPE ""
+static int g_hAmtPtpDeviceTraceProvider = 0;
+
+/* ---- WDF / USB / HID handle & struct stubs ---- */
+typedef PVOID WDFDRIVER;
+typedef PVOID PWDFDEVICE_INIT;
+typedef PVOID WDFDEVICE;
+typedef PVOID WDFOBJECT;
+typedef PVOID WDFUSBDEVICE;
+typedef PVOID WDFUSBPIPE;
+typedef PVOID WDFUSBINTERFACE;
+typedef PVOID WDFQUEUE;
+typedef PVOID WDFREQUEST;
+typedef PVOID WDFMEMORY;
+typedef PVOID WDFKEY;
+typedef PVOID WDFWAITLOCK;
+typedef PVOID WDFTIMER;
+typedef PVOID WDFWORKITEM;
+typedef PVOID WDFIOTARGET;
+typedef PVOID WDFCMRESLIST;
+typedef PVOID WDFCONTEXT;
+typedef ULONG USBD_STATUS;
+typedef ULONG GUID;
+static const GUID GUID_DEVINTERFACE_AmtPtpDevice = 1;
+
+typedef enum _WDF_POWER_DEVICE_STATE {
+	WdfPowerDeviceInvalid = 0,
+	WdfPowerDeviceD0,
+	WdfPowerDeviceD1,
+	WdfPowerDeviceD2,
+	WdfPowerDeviceD3,
+	WdfPowerDeviceD3Final,
+	WdfPowerDevicePrepareForHibernation,
+	WdfPowerDeviceMaximum
+} WDF_POWER_DEVICE_STATE;
+
+typedef enum _WDF_IO_TARGET_SENT_IO_ACTION {
+	WdfIoTargetCancelSentIo = 1
+} WDF_IO_TARGET_SENT_IO_ACTION;
+
+typedef enum _WDF_USB_PIPE_TYPE {
+	WdfUsbPipeTypeInterrupt = 1
+} WDF_USB_PIPE_TYPE;
+
+typedef struct _USB_DEVICE_DESCRIPTOR {
+	USHORT idVendor;
+	USHORT idProduct;
+} USB_DEVICE_DESCRIPTOR;
+
+typedef struct _WDF_USB_DEVICE_INFORMATION {
+	ULONG Traits;
+} WDF_USB_DEVICE_INFORMATION;
+#define WDF_USB_DEVICE_TRAIT_AT_HIGH_SPEED 1
+#define WDF_USB_DEVICE_TRAIT_SELF_POWERED 2
+#define WDF_USB_DEVICE_TRAIT_REMOTE_WAKE_CAPABLE 4
+#define WDF_USB_DEVICE_INFORMATION_INIT(p) memset((p), 0, sizeof(*(p)))
+
+typedef struct _WDF_USB_PIPE_INFORMATION {
+	WDF_USB_PIPE_TYPE PipeType;
+} WDF_USB_PIPE_INFORMATION;
+#define WDF_USB_PIPE_INFORMATION_INIT(p) memset((p), 0, sizeof(*(p)))
+
+typedef struct _WDF_USB_DEVICE_SELECT_CONFIG_PARAMS {
+	struct {
+		struct {
+			WDFUSBINTERFACE ConfiguredUsbInterface;
+			UCHAR NumberConfiguredPipes;
+		} SingleInterface;
+	} Types;
+} WDF_USB_DEVICE_SELECT_CONFIG_PARAMS;
+#define WDF_USB_DEVICE_SELECT_CONFIG_PARAMS_INIT_SINGLE_INTERFACE(p) memset((p), 0, sizeof(*(p)))
+
+typedef struct _WDF_MEMORY_DESCRIPTOR {
+	PVOID Buffer;
+	ULONG BufferLength;
+} WDF_MEMORY_DESCRIPTOR, *PWDF_MEMORY_DESCRIPTOR;
+#define WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(desc, buf, len) do { (desc)->Buffer = (buf); (desc)->BufferLength = (len); } while (0)
+
+typedef enum _WDF_USB_BMREQUEST_DIRECTION {
+	BmRequestHostToDevice = 0,
+	BmRequestDeviceToHost = 1
+} WDF_USB_BMREQUEST_DIRECTION;
+
+typedef enum _WDF_USB_BMREQUEST_RECIPIENT {
+	BmRequestToInterface = 1
+} WDF_USB_BMREQUEST_RECIPIENT;
+
+typedef enum _WDF_USB_BMREQUEST_TYPE {
+	BmRequestClass = 1
+} WDF_USB_BMREQUEST_TYPE;
+
+typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
+	struct {
+		union {
+			struct {
+				UCHAR Direction;
+				UCHAR Type;
+				UCHAR Recipient;
+			} Request;
+		} bm;
+		UCHAR bRequest;
+		USHORT wValue;
+		USHORT wIndex;
+	} Packet;
+} WDF_USB_CONTROL_SETUP_PACKET, *PWDF_USB_CONTROL_SETUP_PACKET;
+
+#define WDF_USB_CONTROL_SETUP_PACKET_INIT(pkt, dir, recip, req, val, idx) do { \
+	memset((pkt), 0, sizeof(*(pkt))); \
+	(pkt)->Packet.bm.Request.Direction = (UCHAR)(dir); \
+	(pkt)->Packet.bm.Request.Recipient = (UCHAR)(recip); \
+	(pkt)->Packet.bRequest = (UCHAR)(req); \
+	(pkt)->Packet.wValue = (USHORT)(val); \
+	(pkt)->Packet.wIndex = (USHORT)(idx); \
+} while (0)
+
+typedef struct _WDF_REQUEST_SEND_OPTIONS {
+	ULONG Flags;
+	LONGLONG Timeout;
+} WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
+#define WDF_REQUEST_SEND_OPTION_TIMEOUT 1
+#define WDF_REQUEST_SEND_OPTIONS_INIT(o, f) do { (o)->Flags = (f); (o)->Timeout = 0; } while (0)
+#define WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(o, t) do { (o)->Timeout = (t); } while (0)
+#define WDF_REL_TIMEOUT_IN_SEC(s) ((LONGLONG)(s) * -10000000LL)
+
+typedef struct _WDF_OBJECT_ATTRIBUTES {
+	WDFOBJECT ParentObject;
+} WDF_OBJECT_ATTRIBUTES, *PWDF_OBJECT_ATTRIBUTES;
+#define WDF_OBJECT_ATTRIBUTES_INIT(a) memset((a), 0, sizeof(*(a)))
+#define WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(a, t) memset((a), 0, sizeof(*(a)))
+
+typedef NTSTATUS EVT_WDF_DEVICE_PREPARE_HARDWARE(WDFDEVICE, WDFCMRESLIST, WDFCMRESLIST);
+typedef NTSTATUS EVT_WDF_DEVICE_D0_ENTRY(WDFDEVICE, WDF_POWER_DEVICE_STATE);
+typedef NTSTATUS EVT_WDF_DEVICE_D0_EXIT(WDFDEVICE, WDF_POWER_DEVICE_STATE);
+typedef VOID EVT_WDF_WORKITEM(WDFWORKITEM);
+typedef VOID EVT_WDF_TIMER(WDFTIMER);
+
+typedef struct _WDF_PNPPOWER_EVENT_CALLBACKS {
+	EVT_WDF_DEVICE_PREPARE_HARDWARE *EvtDevicePrepareHardware;
+	EVT_WDF_DEVICE_D0_ENTRY *EvtDeviceD0Entry;
+	EVT_WDF_DEVICE_D0_EXIT *EvtDeviceD0Exit;
+} WDF_PNPPOWER_EVENT_CALLBACKS;
+#define WDF_PNPPOWER_EVENT_CALLBACKS_INIT(p) memset((p), 0, sizeof(*(p)))
+
+typedef struct _WDF_DEVICE_PNP_CAPABILITIES {
+	int SurpriseRemovalOK;
+} WDF_DEVICE_PNP_CAPABILITIES;
+#define WDF_DEVICE_PNP_CAPABILITIES_INIT(p) memset((p), 0, sizeof(*(p)))
+
+typedef struct _WDF_WORKITEM_CONFIG {
+	EVT_WDF_WORKITEM *EvtWorkItemFunc;
+} WDF_WORKITEM_CONFIG;
+#define WDF_WORKITEM_CONFIG_INIT(c, fn) do { (c)->EvtWorkItemFunc = (fn); } while (0)
+
+typedef struct _WDF_TIMER_CONFIG {
+	EVT_WDF_TIMER *EvtTimerFunc;
+	BOOLEAN AutomaticSerialization;
+} WDF_TIMER_CONFIG;
+#define WDF_TIMER_CONFIG_INIT(c, fn) do { (c)->EvtTimerFunc = (fn); (c)->AutomaticSerialization = TRUE; } while (0)
+
+/* HID types not in win_shims/hidport.h */
+typedef struct _HID_XFER_PACKET {
+	PUCHAR reportBuffer;
+	ULONG reportBufferLen;
+	UCHAR reportId;
+} HID_XFER_PACKET;
+
+typedef UCHAR HID_REPORT_DESCRIPTOR, *PHID_REPORT_DESCRIPTOR;
+
+typedef struct _HID_DEVICE_ATTRIBUTES {
+	ULONG Size;
+	USHORT VendorID;
+	USHORT ProductID;
+	USHORT VersionNumber;
+} HID_DEVICE_ATTRIBUTES, *PHID_DEVICE_ATTRIBUTES;
+
+/* Context accessor macro */
+#define WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(type, name) \
+	static type *name(WDFOBJECT obj);
+
+#include "../AmtPtpDeviceUsbUm/include/AppleDefinition.h"
+#include "../AmtPtpDeviceUsbUm/include/Hid.h"
+#include "../AmtPtpDeviceUsbUm/include/Device.h"
+
+/* Stubs for ControlPanel / Queue / InputInterrupt functions called by Device.c */
+static NTSTATUS AmtPtpControlPanelPipeStart(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
+static VOID AmtPtpControlPanelPipeStop(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); }
+static NTSTATUS AmtPtpDeviceQueueInitialize(WDFDEVICE dev) { UNREFERENCED_PARAMETER(dev); return STATUS_SUCCESS; }
+NTSTATUS AmtPtpConfigContReaderForInterruptEndPoint(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
+VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); }
+VOID AmtPtpThreeFingerDragTimerCallback(WDFTIMER t) { UNREFERENCED_PARAMETER(t); }
+
+/* ---- Test harness mock state ---- */
+typedef struct _MOCK_MEM {
+	void *buf;
+	size_t len;
+} MOCK_MEM;
+
+typedef struct _MOCK_REQUEST {
+	MOCK_MEM inMem;
+	MOCK_MEM outMem;
+	size_t info;
+} MOCK_REQUEST;
+
+typedef struct _MOCK_STATE {
+	DEVICE_CONTEXT ctx;
+	int usbControlTransferCalls;
+	int usbModeReadCalls;
+	int usbModeWriteCalls;
+	int usbHapticWriteCalls;
+	NTSTATUS usbControlStatus;
+	int failNextWellspringCalls;   /* number of upcoming Wellspring mode writes/reads to fail */
+	NTSTATUS failWellspringStatus;
+	BOOLEAN hardwareWellspringOn;
+	BOOLEAN ioTargetStarted;
+	NTSTATUS ioTargetStartStatus;
+	BOOLEAN timerActive;
+	int timerStartCount;
+	int timerStopCount;
+	int workItemEnqueueCount;
+	int workItemFlushCount;
+	BOOLEAN workItemQueued;
+	BOOLEAN runWorkItemOnFlush;
+	EVT_WDF_WORKITEM *workItemFunc;
+	EVT_WDF_TIMER *timerFunc;
+} MOCK_STATE;
+
+static MOCK_STATE g_mock;
+
+static DEVICE_CONTEXT *DeviceGetContext(WDFOBJECT obj)
+{
+	UNREFERENCED_PARAMETER(obj);
+	return &g_mock.ctx;
+}
+
+static WDFDRIVER WdfGetDriver(void) { return (WDFDRIVER)1; }
+static NTSTATUS WdfDriverOpenParametersRegistryKey(WDFDRIVER d, ULONG a, PWDF_OBJECT_ATTRIBUTES attr, WDFKEY *k)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(a);
+	UNREFERENCED_PARAMETER(attr);
+	*k = NULL;
+	return STATUS_UNSUCCESSFUL;
+}
+static NTSTATUS WdfRegistryQueryULong(WDFKEY k, PUNICODE_STRING n, PULONG v)
+{
+	UNREFERENCED_PARAMETER(k);
+	UNREFERENCED_PARAMETER(n);
+	UNREFERENCED_PARAMETER(v);
+	return STATUS_UNSUCCESSFUL;
+}
+static void WdfRegistryClose(WDFKEY k) { UNREFERENCED_PARAMETER(k); }
+
+static void WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT i, WDF_PNPPOWER_EVENT_CALLBACKS *c)
+{
+	UNREFERENCED_PARAMETER(i);
+	UNREFERENCED_PARAMETER(c);
+}
+static NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, WDFDEVICE *d)
+{
+	UNREFERENCED_PARAMETER(i);
+	UNREFERENCED_PARAMETER(a);
+	*d = (WDFDEVICE)&g_mock.ctx;
+	return STATUS_SUCCESS;
+}
+static void WdfDeviceSetPnpCapabilities(WDFDEVICE d, WDF_DEVICE_PNP_CAPABILITIES *c)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(c);
+}
+static NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const GUID *g, PCWSTR r)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(g);
+	UNREFERENCED_PARAMETER(r);
+	return STATUS_SUCCESS;
+}
+static NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES a, WDFWAITLOCK *l)
+{
+	UNREFERENCED_PARAMETER(a);
+	*l = (WDFWAITLOCK)1;
+	return STATUS_SUCCESS;
+}
+static NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFWORKITEM *w)
+{
+	UNREFERENCED_PARAMETER(a);
+	g_mock.workItemFunc = c->EvtWorkItemFunc;
+	*w = (WDFWORKITEM)0x1001;
+	return STATUS_SUCCESS;
+}
+static WDFOBJECT WdfWorkItemGetParentObject(WDFWORKITEM w)
+{
+	UNREFERENCED_PARAMETER(w);
+	return (WDFOBJECT)&g_mock.ctx;
+}
+static void WdfWorkItemEnqueue(WDFWORKITEM w)
+{
+	UNREFERENCED_PARAMETER(w);
+	g_mock.workItemEnqueueCount++;
+	g_mock.workItemQueued = TRUE;
+}
+static void WdfWorkItemFlush(WDFWORKITEM w)
+{
+	g_mock.workItemFlushCount++;
+	if (g_mock.workItemQueued && g_mock.runWorkItemOnFlush && g_mock.workItemFunc != NULL) {
+		g_mock.workItemQueued = FALSE;
+		g_mock.workItemFunc(w);
+	} else {
+		g_mock.workItemQueued = FALSE;
+	}
+}
+static NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFTIMER *t)
+{
+	UNREFERENCED_PARAMETER(a);
+	if (c->EvtTimerFunc == AmtPtpEvtEmergResetRetryTimer) {
+		g_mock.timerFunc = c->EvtTimerFunc;
+		*t = (WDFTIMER)0x2001;
+	} else {
+		*t = (WDFTIMER)0x2002;
+	}
+	return STATUS_SUCCESS;
+}
+static WDFOBJECT WdfTimerGetParentObject(WDFTIMER t)
+{
+	UNREFERENCED_PARAMETER(t);
+	return (WDFOBJECT)&g_mock.ctx;
+}
+static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(dueTime);
+	g_mock.timerStartCount++;
+	g_mock.timerActive = TRUE;
+	return TRUE;
+}
+static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(wait);
+	g_mock.timerStopCount++;
+	g_mock.timerActive = FALSE;
+	return TRUE;
+}
+
+static WDFIOTARGET WdfUsbTargetPipeGetIoTarget(WDFUSBPIPE p) { return (WDFIOTARGET)p; }
+static NTSTATUS WdfIoTargetStart(WDFIOTARGET t)
+{
+	UNREFERENCED_PARAMETER(t);
+	if (NT_SUCCESS(g_mock.ioTargetStartStatus)) {
+		g_mock.ioTargetStarted = TRUE;
+	}
+	return g_mock.ioTargetStartStatus;
+}
+static void WdfIoTargetStop(WDFIOTARGET t, WDF_IO_TARGET_SENT_IO_ACTION a)
+{
+	UNREFERENCED_PARAMETER(t);
+	UNREFERENCED_PARAMETER(a);
+	g_mock.ioTargetStarted = FALSE;
+}
+
+static NTSTATUS WdfUsbTargetDeviceCreate(WDFDEVICE d, PWDF_OBJECT_ATTRIBUTES a, WDFUSBDEVICE *u)
+{
+	UNREFERENCED_PARAMETER(d);
+	UNREFERENCED_PARAMETER(a);
+	*u = (WDFUSBDEVICE)0x3001;
+	return STATUS_SUCCESS;
+}
+static void WdfUsbTargetDeviceGetDeviceDescriptor(WDFUSBDEVICE u, USB_DEVICE_DESCRIPTOR *desc)
+{
+	UNREFERENCED_PARAMETER(u);
+	desc->idVendor = USB_VENDOR_ID_APPLE;
+	desc->idProduct = USB_DEVICE_ID_APPLE_MAGICTRACKPAD2;
+}
+static NTSTATUS WdfUsbTargetDeviceRetrieveInformation(WDFUSBDEVICE u, WDF_USB_DEVICE_INFORMATION *info)
+{
+	UNREFERENCED_PARAMETER(u);
+	info->Traits = WDF_USB_DEVICE_TRAIT_AT_HIGH_SPEED;
+	return STATUS_SUCCESS;
+}
+static WDFUSBINTERFACE WdfUsbTargetDeviceGetInterface(WDFUSBDEVICE u, UCHAR idx)
+{
+	UNREFERENCED_PARAMETER(u);
+	UNREFERENCED_PARAMETER(idx);
+	return (WDFUSBINTERFACE)0x4001;
+}
+static UCHAR WdfUsbInterfaceGetNumConfiguredPipes(WDFUSBINTERFACE i)
+{
+	UNREFERENCED_PARAMETER(i);
+	return 1;
+}
+static WDFUSBPIPE WdfUsbInterfaceGetConfiguredPipe(WDFUSBINTERFACE i, UCHAR idx, WDF_USB_PIPE_INFORMATION *info)
+{
+	UNREFERENCED_PARAMETER(i);
+	UNREFERENCED_PARAMETER(idx);
+	info->PipeType = WdfUsbPipeTypeInterrupt;
+	return (WDFUSBPIPE)0x5001;
+}
+static void WdfUsbTargetPipeSetNoMaximumPacketSizeCheck(WDFUSBPIPE p) { UNREFERENCED_PARAMETER(p); }
+
+static NTSTATUS MockWdfMemoryCreate(PWDF_OBJECT_ATTRIBUTES a, int pool, ULONG tag, size_t size, WDFMEMORY *mem, PVOID *buf)
+{
+	UNREFERENCED_PARAMETER(a);
+	UNREFERENCED_PARAMETER(pool);
+	UNREFERENCED_PARAMETER(tag);
+	MOCK_MEM *m = (MOCK_MEM *)calloc(1, sizeof(MOCK_MEM));
+	assert(m != NULL);
+	m->buf = calloc(1, size);
+	assert(m->buf != NULL);
+	m->len = size;
+	*mem = (WDFMEMORY)m;
+	if (buf != NULL) {
+		*buf = m->buf;
+	}
+	return STATUS_SUCCESS;
+}
+#define WdfMemoryCreate(a, pool, tag, size, mem, buf) \
+	MockWdfMemoryCreate((a), (pool), (tag), (size), (mem), (PVOID *)(buf))
+static void WdfObjectDelete(WDFOBJECT obj)
+{
+	MOCK_MEM *m = (MOCK_MEM *)obj;
+	if (m != NULL) {
+		free(m->buf);
+		free(m);
+	}
+}
+static PVOID WdfMemoryGetBuffer(WDFMEMORY mem, size_t *len)
+{
+	MOCK_MEM *m = (MOCK_MEM *)mem;
+	if (len != NULL) {
+		*len = m->len;
+	}
+	return m->buf;
+}
+static NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, size_t off, PVOID src, size_t len)
+{
+	MOCK_MEM *m = (MOCK_MEM *)mem;
+	if (off + len > m->len) {
+		return STATUS_INVALID_BUFFER_SIZE;
+	}
+	memcpy((UCHAR *)m->buf + off, src, len);
+	return STATUS_SUCCESS;
+}
+static NTSTATUS WdfRequestRetrieveInputMemory(WDFREQUEST req, WDFMEMORY *mem)
+{
+	MOCK_REQUEST *r = (MOCK_REQUEST *)req;
+	*mem = (WDFMEMORY)&r->inMem;
+	return STATUS_SUCCESS;
+}
+static NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
+{
+	MOCK_REQUEST *r = (MOCK_REQUEST *)req;
+	*mem = (WDFMEMORY)&r->outMem;
+	return STATUS_SUCCESS;
+}
+static NTSTATUS MockWdfRequestRetrieveOutputBuffer(WDFREQUEST req, size_t minLen, PVOID *buf, size_t *len)
+{
+	MOCK_REQUEST *r = (MOCK_REQUEST *)req;
+	if (r->outMem.len < minLen) {
+		return STATUS_INVALID_BUFFER_SIZE;
+	}
+	*buf = r->outMem.buf;
+	if (len != NULL) {
+		*len = r->outMem.len;
+	}
+	return STATUS_SUCCESS;
+}
+#define WdfRequestRetrieveOutputBuffer(req, minLen, buf, len) \
+	MockWdfRequestRetrieveOutputBuffer((req), (minLen), (PVOID *)(buf), (len))
+static void WdfRequestSetInformation(WDFREQUEST req, size_t info)
+{
+	MOCK_REQUEST *r = (MOCK_REQUEST *)req;
+	r->info = info;
+}
+
+static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
+	WDFUSBDEVICE UsbDevice,
+	WDFREQUEST Request,
+	PWDF_REQUEST_SEND_OPTIONS RequestOptions,
+	PWDF_USB_CONTROL_SETUP_PACKET SetupPacket,
+	PWDF_MEMORY_DESCRIPTOR MemoryDescriptor,
+	PULONG BytesTransferred
+)
+{
+	UNREFERENCED_PARAMETER(UsbDevice);
+	UNREFERENCED_PARAMETER(Request);
+	UNREFERENCED_PARAMETER(RequestOptions);
+
+	g_mock.usbControlTransferCalls++;
+
+	/* Haptic feature reports (0x0322 / 0x0323) */
+	if (SetupPacket->Packet.wValue == 0x0322 || SetupPacket->Packet.wValue == 0x0323) {
+		g_mock.usbHapticWriteCalls++;
+		if (BytesTransferred != NULL) {
+			*BytesTransferred = MemoryDescriptor->BufferLength;
+		}
+		return STATUS_SUCCESS;
+	}
+
+	/* Wellspring mode read/write */
+	if (g_mock.failNextWellspringCalls > 0) {
+		g_mock.failNextWellspringCalls--;
+		if (BytesTransferred != NULL) {
+			*BytesTransferred = 0;
+		}
+		return g_mock.failWellspringStatus;
+	}
+
+	if (!NT_SUCCESS(g_mock.usbControlStatus)) {
+		if (BytesTransferred != NULL) {
+			*BytesTransferred = 0;
+		}
+		return g_mock.usbControlStatus;
+	}
+
+	const struct BCM5974_CONFIG *cfg = g_mock.ctx.DeviceInfo;
+	unsigned char *buf = (unsigned char *)MemoryDescriptor->Buffer;
+	if (SetupPacket->Packet.bm.Request.Direction == BmRequestDeviceToHost) {
+		g_mock.usbModeReadCalls++;
+		buf[cfg->um_switch_idx] = g_mock.hardwareWellspringOn
+			? (unsigned char)cfg->um_switch_on
+			: (unsigned char)cfg->um_switch_off;
+	} else {
+		g_mock.usbModeWriteCalls++;
+		g_mock.hardwareWellspringOn = (buf[cfg->um_switch_idx] == (unsigned char)cfg->um_switch_on)
+			? TRUE
+			: FALSE;
+	}
+
+	if (BytesTransferred != NULL) {
+		*BytesTransferred = MemoryDescriptor->BufferLength;
+	}
+	return STATUS_SUCCESS;
+}
+
+/* Compile the real driver C files directly */
+#include "../AmtPtpDeviceUsbUm/Device.c"
+#include "../AmtPtpDeviceUsbUm/Hid.c"
+
+static void ResetMockDevice(void)
+{
+	memset(&g_mock, 0, sizeof(g_mock));
+	g_mock.usbControlStatus = STATUS_SUCCESS;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
+	g_mock.runWorkItemOnFlush = TRUE;
+
+	WDFDEVICE dev = (WDFDEVICE)&g_mock.ctx;
+	assert(NT_SUCCESS(AmtPtpCreateDevice((WDFDRIVER)1, NULL)));
+	assert(NT_SUCCESS(AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL)));
+	assert(g_mock.ctx.DeviceInfo != NULL);
+	assert(g_mock.ctx.DeviceInfo->tp_type == TYPE5);
+	assert(g_mock.ctx.EmergResetRetryTimer != NULL);
+	assert(g_mock.ctx.EmergResetWorkItem != NULL);
+}
+
+static NTSTATUS SendReportModeFeature(UCHAR mode)
+{
+	PTP_DEVICE_INPUT_MODE_REPORT report;
+	MOCK_REQUEST req;
+	UCHAR dummyOut[REPORTID_REPORTMODE];
+
+	memset(&report, 0, sizeof(report));
+	report.ReportID = REPORTID_REPORTMODE;
+	report.Mode = mode;
+
+	memset(&req, 0, sizeof(req));
+	req.inMem.buf = &report;
+	req.inMem.len = sizeof(report);
+	/* UMDF HID stores reportId in OutputBufferLength */
+	req.outMem.buf = dummyOut;
+	req.outMem.len = REPORTID_REPORTMODE;
+
+	return AmtPtpSetFeatures((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req);
+}
+
+static void Test1_SurfaceOnlyResumeRestoresWellspring(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.ctx.IsWellspringModeOn = FALSE;
+	g_mock.hardwareWellspringOn = FALSE;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsDeviceActive == 1);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.ioTargetStarted == TRUE);
+	printf("PASS: Test1_SurfaceOnlyResumeRestoresWellspring\n");
+}
+
+static void Test2_MouseModeRemainsInactiveOnD0Entry(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = FALSE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.ctx.IsWellspringModeOn = FALSE;
+	g_mock.hardwareWellspringOn = FALSE;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.usbControlTransferCalls == 0);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test2_MouseModeRemainsInactiveOnD0Entry\n");
+}
+
+static void Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.ctx.IsWellspringModeOn = FALSE;
+	g_mock.failNextWellspringCalls = 1;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.ctx.IsDeviceActive == 1);
+	assert(g_mock.ioTargetStarted == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	assert(g_mock.timerStartCount == 1);
+
+	/* Simulate retry timer firing after bus settles */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	assert(g_mock.ctx.EmergResetInProgress == 1);
+
+	/* Run work item */
+	g_mock.workItemQueued = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.ctx.EmergResetRetryCount == 0);
+	assert(g_mock.ctx.EmergResetInProgress == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers\n");
+}
+
+static void Test4_D0EntryBoundedRetriesExhaustAndStop(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = TRUE;
+	g_mock.ctx.IsWellspringModeOn = FALSE;
+	g_mock.usbControlStatus = STATUS_IO_TIMEOUT;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	for (int attempt = 1; attempt <= AMT_PTP_EMERG_RESET_MAX_RETRIES; attempt++) {
+		AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+		assert(g_mock.workItemQueued == TRUE);
+		g_mock.workItemQueued = FALSE;
+		AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+		assert(g_mock.ctx.EmergResetRetryCount == attempt);
+		assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+		assert(g_mock.timerActive == TRUE);
+	}
+
+	/* One more attempt exceeds AMT_PTP_EMERG_RESET_MAX_RETRIES and stops retrying */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+	g_mock.workItemQueued = FALSE;
+	g_mock.timerActive = FALSE;
+	AmtPtpEvtEmergResetWorkItem(g_mock.ctx.EmergResetWorkItem);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test4_D0EntryBoundedRetriesExhaustAndStop\n");
+}
+
+static void Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = TRUE;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+	/* Simulate dead USB bus (surprise removal) */
+	int callsBeforeExit = g_mock.usbControlTransferCalls;
+	g_mock.usbControlStatus = STATUS_DEVICE_REMOVED;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final);
+	assert(st == STATUS_SUCCESS);
+	assert(g_mock.usbControlTransferCalls == callsBeforeExit);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.ctx.IsDeviceActive == 0);
+	assert(g_mock.ioTargetStarted == FALSE);
+	printf("PASS: Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess\n");
+}
+
+static void Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = TRUE;
+	g_mock.failNextWellspringCalls = 1;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	/* Bus fails during sleep transition */
+	int callsBeforeExit = g_mock.usbControlTransferCalls;
+	g_mock.usbControlStatus = STATUS_DEVICE_REMOVED;
+
+	NTSTATUS st = AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(st == STATUS_SUCCESS);
+	assert(g_mock.usbControlTransferCalls > callsBeforeExit);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.ctx.IsDeviceActive == 0);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.ctx.EmergResetRetryCount == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError\n");
+}
+
+static void Test7_MouseModeSwitchCancelsPendingD0EntryRecovery(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.failNextWellspringCalls = 1;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+
+	/* Host explicitly switches to Mouse mode while recovery timer is pending */
+	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_MOUSE);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.ctx.EmergResetRetryCount == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+
+	/* Even if a racing timer callback runs afterwards, it must NOT re-enable Wellspring */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	printf("PASS: Test7_MouseModeSwitchCancelsPendingD0EntryRecovery\n");
+}
+
+static void Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.failNextWellspringCalls = 1;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	/* Timer already fired and enqueued the work item before mouse switch arrives */
+	AmtPtpEvtEmergResetRetryTimer(g_mock.ctx.EmergResetRetryTimer);
+	assert(g_mock.workItemQueued == TRUE);
+
+	/* Host switches to Mouse mode: WdfWorkItemFlush drains the in-flight work item
+	 * (which enables Wellspring), then AmtPtpGetWellspringMode sees TRUE and disables it. */
+	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_MOUSE);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	printf("PASS: Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring\n");
+}
+
+static void Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery(void)
+{
+	ResetMockDevice();
+	g_mock.ctx.IsSurfaceReportOn = TRUE;
+	g_mock.ctx.IsButtonReportOn = FALSE;
+	g_mock.failNextWellspringCalls = 1;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.ctx.EmergResetRecoveryPending == 1);
+	assert(g_mock.timerActive == TRUE);
+
+	NTSTATUS st = SendReportModeFeature(PTP_COLLECTION_WINDOWS);
+	assert(NT_SUCCESS(st));
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+	assert(g_mock.ctx.EmergResetRetryCount == 0);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery\n");
+}
+
+int main(void)
+{
+	Test1_SurfaceOnlyResumeRestoresWellspring();
+	Test2_MouseModeRemainsInactiveOnD0Entry();
+	Test3_D0EntryTransientTimeoutArmsRecoveryAndRecovers();
+	Test4_D0EntryBoundedRetriesExhaustAndStop();
+	Test5_D0ExitD3FinalSkipsUsbIoAndReturnsSuccess();
+	Test6_D0ExitNonFinalLogsWarningAndReturnsSuccessOnBusError();
+	Test7_MouseModeSwitchCancelsPendingD0EntryRecovery();
+	Test8_MouseModeSwitchFlushesInFlightRecoveryAndTurnsOffWellspring();
+	Test9_WindowsPtpModeSwitchDisarmsPendingD0EntryRecovery();
+	printf("PASSED: All 9 USB D0Entry recovery, D3Final teardown, and mode-switch tests.\n");
+	return 0;
+}

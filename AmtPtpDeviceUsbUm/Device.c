@@ -993,9 +993,11 @@ AmtPtpEvtDeviceD0Entry(
 	PDEVICE_CONTEXT         pDeviceContext;
 	NTSTATUS                status;
 	BOOLEAN                 isTargetStarted;
+	BOOLEAN                 wellspringRestoreFailed;
 
 	pDeviceContext = DeviceGetContext(Device);
 	isTargetStarted = FALSE;
+	wellspringRestoreFailed = FALSE;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION, 
@@ -1019,7 +1021,7 @@ AmtPtpEvtDeviceD0Entry(
 	pDeviceContext->SettingsInitialized = TRUE;
 
 	// Check wellspring mode
-	if (pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
+	if (pDeviceContext->IsSurfaceReportOn || pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
@@ -1032,6 +1034,7 @@ AmtPtpEvtDeviceD0Entry(
 		);
 
 		if (!NT_SUCCESS(status)) {
+			wellspringRestoreFailed = TRUE;
 			TraceEvents(
 				TRACE_LEVEL_WARNING,
 				TRACE_DRIVER,
@@ -1084,6 +1087,14 @@ AmtPtpEvtDeviceD0Entry(
 	}
 
 	isTargetStarted = TRUE;
+
+	if (wellspringRestoreFailed && pDeviceContext->EmergResetRetryTimer != NULL) {
+		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
+		WdfTimerStart(
+			pDeviceContext->EmergResetRetryTimer,
+			AMT_PTP_EMERG_RESET_RETRY_DELAY
+		);
+	}
 
 End:
 
@@ -1179,25 +1190,29 @@ AmtPtpEvtDeviceD0Exit(
 	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
 	pDeviceContext->IsWellspringModeOn = FALSE;
 
-	// Cancel Wellspring mode.
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! -->AmtPtpDeviceEvtDeviceD0Exit - Cancel Wellspring Mode"
-	);
-
-	status = AmtPtpSetWellspringMode(
-		pDeviceContext,
-		FALSE
-	);
-
-	if (!NT_SUCCESS(status)) {
+	// Skip synchronous USB control I/O on final power-down (D3Final), where the
+	// device may already be unplugged or the bus torn down.
+	if (TargetState != WdfPowerDeviceD3Final) {
+		// Cancel Wellspring mode.
 		TraceEvents(
-			TRACE_LEVEL_WARNING,
+			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
-			"%!FUNC! -->AmtPtpDeviceEvtDeviceD0Exit - Cancel Wellspring Mode failed with %!STATUS!",
-			status
+			"%!FUNC! -->AmtPtpDeviceEvtDeviceD0Exit - Cancel Wellspring Mode"
 		);
+
+		status = AmtPtpSetWellspringMode(
+			pDeviceContext,
+			FALSE
+		);
+
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(
+				TRACE_LEVEL_WARNING,
+				TRACE_DRIVER,
+				"%!FUNC! -->AmtPtpDeviceEvtDeviceD0Exit - Cancel Wellspring Mode failed with %!STATUS!",
+				status
+			);
+		}
 	}
 
 	TraceEvents(
@@ -1206,7 +1221,7 @@ AmtPtpEvtDeviceD0Exit(
 		"%!FUNC! <--AmtPtpDeviceEvtDeviceD0Exit"
 	);
 
-	return status;
+	return STATUS_SUCCESS;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
