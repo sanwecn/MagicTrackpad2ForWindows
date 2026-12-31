@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.WinUI3;
+using Microsoft.Win32.SafeHandles;
 
 static class DeviceStatusPollingTests
 {
@@ -23,6 +25,12 @@ static class DeviceStatusPollingTests
 
         VerifyBtOverlappedSyncAndAsyncSuccess().GetAwaiter().GetResult();
         Pass("BtIoctl.OverlappedSyncAndAsyncSuccess", ref passed);
+
+        VerifyBtImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes().GetAwaiter().GetResult();
+        Pass("BtIoctl.ImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes", ref passed);
+
+        VerifyBtPendingSuccessRejectsShortRepliesAndAcceptsFourBytes().GetAwaiter().GetResult();
+        Pass("BtIoctl.PendingSuccessRejectsShortRepliesAndAcceptsFourBytes", ref passed);
 
         VerifyBtCancelBeforeStartDoesNotLeaveRequestRunning().GetAwaiter().GetResult();
         Pass("BtIoctl.CancelBeforeStartDoesNotLeaveRequestRunning", ref passed);
@@ -169,6 +177,132 @@ static class DeviceStatusPollingTests
         AssertEqual(asyncRes.Value, 77u, "Async pending completion value");
         Assert(!coordinator.HasOutstandingRequest, "Slot released after async completion");
         Assert(pendingOp.Disposed, "Async operation disposed after completion");
+    }
+
+    private static async Task VerifyBtImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes()
+    {
+        uint[] shortLengths = new uint[] { 0, 1, 3 };
+        foreach (uint bytesReturned in shortLengths)
+        {
+            FakeBtWin32Api api = new FakeBtWin32Api(
+                immediateSuccess: true,
+                bytesToReturn: bytesReturned,
+                payloadValue: 82);
+            BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(
+                new BtDevice.Win32BtNativeIoctlFactory(api),
+                TimeSpan.FromMilliseconds(20));
+
+            DeviceQueryResult res = await coordinator.SendIoctlAsync(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                TimeSpan.FromMilliseconds(500),
+                CancellationToken.None);
+
+            AssertEqual(res.Status, DeviceQueryStatus.Error, $"Immediate {bytesReturned}-byte battery reply must fail");
+            Assert(!res.IsSuccess, $"Immediate {bytesReturned}-byte battery reply must not succeed");
+            AssertEqual(res.Value, 0u, $"Immediate {bytesReturned}-byte battery reply must not expose value");
+            Assert(!coordinator.HasOutstandingRequest, $"Slot released after immediate {bytesReturned}-byte reply");
+        }
+
+        // Valid 4-byte immediate reply succeeds.
+        FakeBtWin32Api okApi = new FakeBtWin32Api(
+            immediateSuccess: true,
+            bytesToReturn: 4,
+            payloadValue: 82);
+        BtDevice.BtIoctlCoordinator okCoordinator = new BtDevice.BtIoctlCoordinator(
+            new BtDevice.Win32BtNativeIoctlFactory(okApi),
+            TimeSpan.FromMilliseconds(20));
+
+        DeviceQueryResult okRes = await okCoordinator.SendIoctlAsync(
+            BtDevice.IOCTL_GET_BATTERY,
+            expectData: true,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+
+        AssertEqual(okRes.Status, DeviceQueryStatus.Ok, "Immediate 4-byte battery reply succeeds");
+        AssertEqual(okRes.Value, 82u, "Immediate 4-byte battery value");
+        Assert(!okCoordinator.HasOutstandingRequest, "Slot released after immediate 4-byte reply");
+
+        // Reload settings (expectData: false) still succeeds with 0 bytes returned.
+        FakeBtWin32Api reloadApi = new FakeBtWin32Api(
+            immediateSuccess: true,
+            bytesToReturn: 0,
+            payloadValue: 0);
+        BtDevice.BtIoctlCoordinator reloadCoordinator = new BtDevice.BtIoctlCoordinator(
+            new BtDevice.Win32BtNativeIoctlFactory(reloadApi),
+            TimeSpan.FromMilliseconds(20));
+
+        DeviceQueryResult reloadRes = await reloadCoordinator.SendIoctlAsync(
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            expectData: false,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+
+        AssertEqual(reloadRes.Status, DeviceQueryStatus.Ok, "Immediate 0-byte reload reply succeeds");
+        AssertEqual(reloadRes.Value, 0u, "Immediate reload value");
+    }
+
+    private static async Task VerifyBtPendingSuccessRejectsShortRepliesAndAcceptsFourBytes()
+    {
+        uint[] shortLengths = new uint[] { 0, 1, 3 };
+        foreach (uint bytesReturned in shortLengths)
+        {
+            FakeBtWin32Api api = new FakeBtWin32Api(
+                immediateSuccess: false,
+                bytesToReturn: bytesReturned,
+                payloadValue: 67);
+            BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(
+                new BtDevice.Win32BtNativeIoctlFactory(api),
+                TimeSpan.FromMilliseconds(20));
+
+            DeviceQueryResult res = await coordinator.SendIoctlAsync(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                TimeSpan.FromMilliseconds(500),
+                CancellationToken.None);
+
+            AssertEqual(res.Status, DeviceQueryStatus.Error, $"Pending {bytesReturned}-byte battery reply must fail");
+            Assert(!res.IsSuccess, $"Pending {bytesReturned}-byte battery reply must not succeed");
+            AssertEqual(res.Value, 0u, $"Pending {bytesReturned}-byte battery reply must not expose value");
+            Assert(!coordinator.HasOutstandingRequest, $"Slot released after pending {bytesReturned}-byte reply");
+        }
+
+        // Valid 4-byte pending overlapped reply succeeds.
+        FakeBtWin32Api okApi = new FakeBtWin32Api(
+            immediateSuccess: false,
+            bytesToReturn: 4,
+            payloadValue: 67);
+        BtDevice.BtIoctlCoordinator okCoordinator = new BtDevice.BtIoctlCoordinator(
+            new BtDevice.Win32BtNativeIoctlFactory(okApi),
+            TimeSpan.FromMilliseconds(20));
+
+        DeviceQueryResult okRes = await okCoordinator.SendIoctlAsync(
+            BtDevice.IOCTL_GET_BATTERY,
+            expectData: true,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+
+        AssertEqual(okRes.Status, DeviceQueryStatus.Ok, "Pending 4-byte battery reply succeeds");
+        AssertEqual(okRes.Value, 67u, "Pending 4-byte battery value");
+        Assert(!okCoordinator.HasOutstandingRequest, "Slot released after pending 4-byte reply");
+
+        // Reload settings (expectData: false) still succeeds with 0 bytes transferred on pending path.
+        FakeBtWin32Api reloadApi = new FakeBtWin32Api(
+            immediateSuccess: false,
+            bytesToReturn: 0,
+            payloadValue: 0);
+        BtDevice.BtIoctlCoordinator reloadCoordinator = new BtDevice.BtIoctlCoordinator(
+            new BtDevice.Win32BtNativeIoctlFactory(reloadApi),
+            TimeSpan.FromMilliseconds(20));
+
+        DeviceQueryResult reloadRes = await reloadCoordinator.SendIoctlAsync(
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            expectData: false,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+
+        AssertEqual(reloadRes.Status, DeviceQueryStatus.Ok, "Pending 0-byte reload reply succeeds");
+        AssertEqual(reloadRes.Value, 0u, "Pending reload value");
     }
 
     private static async Task VerifyBtCancelBeforeStartDoesNotLeaveRequestRunning()
@@ -582,6 +716,104 @@ static class DeviceStatusPollingTests
         public void Dispose()
         {
             Volatile.Write(ref _disposed, true);
+        }
+    }
+
+    private sealed class FakeBtWin32Api : BtDevice.IBtWin32Api
+    {
+        private readonly bool _immediateSuccess;
+        private readonly uint _bytesToReturn;
+        private readonly uint _payloadValue;
+        private IntPtr _pendingOutBuffer;
+        private uint _pendingOutBufferSize;
+
+        public FakeBtWin32Api(bool immediateSuccess, uint bytesToReturn, uint payloadValue)
+        {
+            _immediateSuccess = immediateSuccess;
+            _bytesToReturn = bytesToReturn;
+            _payloadValue = payloadValue;
+        }
+
+        public SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile,
+            out int lastError)
+        {
+            lastError = 0;
+            return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+        }
+
+        public bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped,
+            ManualResetEvent waitEvent,
+            out int lastError)
+        {
+            if (_immediateSuccess)
+            {
+                WriteReplyBytes(lpOutBuffer, nOutBufferSize, _bytesToReturn, _payloadValue);
+                lpBytesReturned = _bytesToReturn;
+                lastError = 0;
+                return true;
+            }
+
+            _pendingOutBuffer = lpOutBuffer;
+            _pendingOutBufferSize = nOutBufferSize;
+            lpBytesReturned = 0;
+            lastError = BtDevice.ERROR_IO_PENDING;
+
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(10).ConfigureAwait(false);
+                try
+                {
+                    waitEvent.Set();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+
+            return false;
+        }
+
+        public bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            bool bWait,
+            out int lastError)
+        {
+            WriteReplyBytes(_pendingOutBuffer, _pendingOutBufferSize, _bytesToReturn, _payloadValue);
+            lpNumberOfBytesTransferred = _bytesToReturn;
+            lastError = 0;
+            return true;
+        }
+
+        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped) => true;
+
+        private static void WriteReplyBytes(IntPtr buffer, uint bufferSize, uint bytesToWrite, uint value)
+        {
+            if (buffer == IntPtr.Zero || bufferSize == 0 || bytesToWrite == 0)
+                return;
+
+            byte[] raw = BitConverter.GetBytes(value);
+            uint count = Math.Min(Math.Min(bytesToWrite, bufferSize), (uint)raw.Length);
+            for (int i = 0; i < count; i++)
+            {
+                Marshal.WriteByte(buffer, i, raw[i]);
+            }
         }
     }
 }

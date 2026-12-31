@@ -697,9 +697,130 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private sealed class Win32BtNativeIoctlFactory : IBtNativeIoctlFactory
+        internal interface IBtWin32Api
         {
-            public IBtNativeIoctlOperation CreateOperation() => new Win32BtNativeIoctlOperation();
+            SafeFileHandle CreateFile(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile,
+                out int lastError);
+
+            bool DeviceIoControl(
+                SafeFileHandle hDevice,
+                uint dwIoControlCode,
+                IntPtr lpInBuffer,
+                uint nInBufferSize,
+                IntPtr lpOutBuffer,
+                uint nOutBufferSize,
+                out uint lpBytesReturned,
+                IntPtr lpOverlapped,
+                ManualResetEvent waitEvent,
+                out int lastError);
+
+            bool GetOverlappedResult(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped,
+                out uint lpNumberOfBytesTransferred,
+                bool bWait,
+                out int lastError);
+
+            bool CancelIoEx(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped);
+        }
+
+        private sealed class Win32BtApi : IBtWin32Api
+        {
+            public static readonly Win32BtApi Instance = new Win32BtApi();
+
+            public SafeFileHandle CreateFile(
+                string lpFileName,
+                uint dwDesiredAccess,
+                uint dwShareMode,
+                IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition,
+                uint dwFlagsAndAttributes,
+                IntPtr hTemplateFile,
+                out int lastError)
+            {
+                SafeFileHandle handle = BtDevice.CreateFile(
+                    lpFileName,
+                    dwDesiredAccess,
+                    dwShareMode,
+                    lpSecurityAttributes,
+                    dwCreationDisposition,
+                    dwFlagsAndAttributes,
+                    hTemplateFile);
+                lastError = handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+                return handle;
+            }
+
+            public bool DeviceIoControl(
+                SafeFileHandle hDevice,
+                uint dwIoControlCode,
+                IntPtr lpInBuffer,
+                uint nInBufferSize,
+                IntPtr lpOutBuffer,
+                uint nOutBufferSize,
+                out uint lpBytesReturned,
+                IntPtr lpOverlapped,
+                ManualResetEvent waitEvent,
+                out int lastError)
+            {
+                bool success = BtDevice.DeviceIoControl(
+                    hDevice,
+                    dwIoControlCode,
+                    lpInBuffer,
+                    nInBufferSize,
+                    lpOutBuffer,
+                    nOutBufferSize,
+                    out lpBytesReturned,
+                    lpOverlapped);
+                lastError = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool GetOverlappedResult(
+                SafeFileHandle hFile,
+                IntPtr lpOverlapped,
+                out uint lpNumberOfBytesTransferred,
+                bool bWait,
+                out int lastError)
+            {
+                bool success = BtDevice.GetOverlappedResult(
+                    hFile,
+                    lpOverlapped,
+                    out lpNumberOfBytesTransferred,
+                    bWait);
+                lastError = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
+            {
+                return BtDevice.CancelIoEx(hFile, lpOverlapped);
+            }
+        }
+
+        internal sealed class Win32BtNativeIoctlFactory : IBtNativeIoctlFactory
+        {
+            private readonly IBtWin32Api _win32Api;
+
+            public Win32BtNativeIoctlFactory()
+                : this(Win32BtApi.Instance)
+            {
+            }
+
+            internal Win32BtNativeIoctlFactory(IBtWin32Api win32Api)
+            {
+                _win32Api = win32Api ?? throw new ArgumentNullException(nameof(win32Api));
+            }
+
+            public IBtNativeIoctlOperation CreateOperation() => new Win32BtNativeIoctlOperation(_win32Api);
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -714,6 +835,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private sealed class Win32BtNativeIoctlOperation : IBtNativeIoctlOperation
         {
+            private readonly IBtWin32Api _win32Api;
             private readonly object _lock = new object();
             private readonly TaskCompletionSource<NativeIoctlStartResult> _completionTcs =
                 new TaskCompletionSource<NativeIoctlStartResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -728,6 +850,11 @@ namespace AmtPtpControlPanel.WinUI3
             private bool _cancelRequested;
             private bool _disposed;
 
+            public Win32BtNativeIoctlOperation(IBtWin32Api win32Api)
+            {
+                _win32Api = win32Api ?? throw new ArgumentNullException(nameof(win32Api));
+            }
+
             public NativeIoctlStartResult Start(uint code, bool expectData)
             {
                 lock (_lock)
@@ -740,18 +867,18 @@ namespace AmtPtpControlPanel.WinUI3
                     }
                 }
 
-                SafeFileHandle hDevice = CreateFile(
+                SafeFileHandle hDevice = _win32Api.CreateFile(
                     @"\\.\AmtPtpControlDeviceUm",
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     IntPtr.Zero,
                     OPEN_EXISTING,
                     FILE_FLAG_OVERLAPPED,
-                    IntPtr.Zero);
+                    IntPtr.Zero,
+                    out int openError);
 
                 if (hDevice.IsInvalid)
                 {
-                    int openError = Marshal.GetLastWin32Error();
                     hDevice.Dispose();
                     return new NativeIoctlStartResult(
                         NativeIoctlStartStatus.Failed,
@@ -798,23 +925,23 @@ namespace AmtPtpControlPanel.WinUI3
                         _ioctlIssued = true;
                     }
 
-                    bool success = DeviceIoControl(
+                    bool success = _win32Api.DeviceIoControl(
                         hDevice,
                         code,
                         IntPtr.Zero,
                         0,
                         pOutBuffer,
                         outBufferSize,
-                        out _,
-                        pOverlapped);
+                        out uint bytesReturned,
+                        pOverlapped,
+                        waitEvent,
+                        out int ioctlError);
 
                     if (success)
                     {
-                        uint value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : 0;
-                        return new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: value);
+                        return CompleteWithBuffer(expectData, pOutBuffer, bytesReturned);
                     }
 
-                    int ioctlError = Marshal.GetLastWin32Error();
                     if (ioctlError != ERROR_IO_PENDING)
                     {
                         return new NativeIoctlStartResult(
@@ -874,7 +1001,7 @@ namespace AmtPtpControlPanel.WinUI3
                     {
                         try
                         {
-                            CancelIoEx(_hDevice, _pOverlapped);
+                            _win32Api.CancelIoEx(_hDevice, _pOverlapped);
                         }
                         catch
                         {
@@ -897,16 +1024,12 @@ namespace AmtPtpControlPanel.WinUI3
                             NativeIoctlStartStatus.Failed,
                             Win32Error: ERROR_OPERATION_ABORTED);
                     }
-                    else if (GetOverlappedResult(_hDevice, _pOverlapped, out _, bWait: false))
+                    else if (_win32Api.GetOverlappedResult(_hDevice, _pOverlapped, out uint bytesTransferred, bWait: false, out int err))
                     {
-                        uint value = _expectData && _pOutBuffer != IntPtr.Zero
-                            ? (uint)Marshal.ReadInt32(_pOutBuffer)
-                            : 0;
-                        result = new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: value);
+                        result = CompleteWithBuffer(_expectData, _pOutBuffer, bytesTransferred);
                     }
                     else
                     {
-                        int err = Marshal.GetLastWin32Error();
                         result = new NativeIoctlStartResult(
                             NativeIoctlStartStatus.Failed,
                             Win32Error: err);
@@ -914,6 +1037,27 @@ namespace AmtPtpControlPanel.WinUI3
                 }
 
                 _completionTcs.TrySetResult(result);
+            }
+
+            private static NativeIoctlStartResult CompleteWithBuffer(
+                bool expectData,
+                IntPtr pOutBuffer,
+                uint bytesReturned)
+            {
+                if (!expectData)
+                {
+                    return new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: 0);
+                }
+
+                if (pOutBuffer == IntPtr.Zero || bytesReturned < sizeof(uint))
+                {
+                    return new NativeIoctlStartResult(
+                        NativeIoctlStartStatus.Failed,
+                        ErrorMessage: $"Bluetooth driver returned {bytesReturned} bytes; expected at least {sizeof(uint)} bytes.");
+                }
+
+                uint value = (uint)Marshal.ReadInt32(pOutBuffer);
+                return new NativeIoctlStartResult(NativeIoctlStartStatus.Completed, Value: value);
             }
 
             public void Dispose()
