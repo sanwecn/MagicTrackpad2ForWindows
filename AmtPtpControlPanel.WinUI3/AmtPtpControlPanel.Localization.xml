@@ -40,6 +40,7 @@
     <String id="Message.PressureInvalid">Pressure must be greater than or equal to 0.</String>
     <String id="Message.SizeInvalid">Size must be greater than or equal to 0.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
+    <String id="Message.BtReloadFailed">Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry.</String>
     <String id="Battery.LastUpdated">Battery ({0}) --- LAST UPDATED: {1}</String>
     <String id="Section.LiveView">Live view</String>
     <String id="LiveView.Hint">Touch the trackpad</String>
@@ -96,6 +97,7 @@
     <String id="Message.PressureInvalid">La pressione deve essere maggiore o uguale a 0.</String>
     <String id="Message.SizeInvalid">La dimensione deve essere maggiore o uguale a 0.</String>
     <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
+    <String id="Message.BtReloadFailed">Le impostazioni sono state salvate, ma l'applicazione al trackpad Bluetooth non è riuscita (errore {0}). Fai clic su Applica per riprovare.</String>
     <String id="Battery.LastUpdated">Batteria ({0}) --- ULTIMO AGGIORNAMENTO: {1}</String>
     <String id="Section.LiveView">Vista in tempo reale</String>
     <String id="LiveView.Hint">Tocca il trackpad</String>
@@ -152,6 +154,7 @@
     <String id="Message.PressureInvalid">La presión debe ser mayor o igual que 0.</String>
     <String id="Message.SizeInvalid">El tamaño debe ser mayor o igual que 0.</String>
     <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
+    <String id="Message.BtReloadFailed">Se guardó la configuración, pero no se pudo aplicar al trackpad Bluetooth (error {0}). Haz clic en Aplicar para reintentar.</String>
     <String id="Battery.LastUpdated">Batería ({0}) --- ÚLTIMA ACTUALIZACIÓN: {1}</String>
     <String id="Section.LiveView">Vista en vivo</String>
     <String id="LiveView.Hint">Toca el trackpad</String>
@@ -208,6 +211,7 @@
     <String id="Message.PressureInvalid">La pression doit être supérieure ou égale à 0.</String>
     <String id="Message.SizeInvalid">La taille doit être supérieure ou égale à 0.</String>
     <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
+    <String id="Message.BtReloadFailed">Les paramètres ont été enregistrés, mais leur application au trackpad Bluetooth a échoué (erreur {0}). Cliquez sur Appliquer pour réessayer.</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- DERNIÈRE MISE À JOUR : {1}</String>
     <String id="Section.LiveView">Vue en direct</String>
     <String id="LiveView.Hint">Touchez le trackpad</String>
@@ -264,6 +268,7 @@
     <String id="Message.PressureInvalid">Der Druck muss größer oder gleich 0 sein.</String>
     <String id="Message.SizeInvalid">Die Größe muss größer oder gleich 0 sein.</String>
     <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
+    <String id="Message.BtReloadFailed">Die Einstellungen wurden gespeichert, konnten aber nicht auf das Bluetooth-Trackpad angewendet werden (Fehler {0}). Klicken Sie auf Übernehmen, um es erneut zu versuchen.</String>
     <String id="Battery.LastUpdated">Batterie ({0}) --- LETZTES UPDATE: {1}</String>
     <String id="Section.LiveView">Live-Ansicht</String>
     <String id="LiveView.Hint">Berühren Sie das Trackpad</String>
@@ -320,6 +325,7 @@
     <String id="Message.PressureInvalid">A pressão deve ser maior ou igual a 0.</String>
     <String id="Message.SizeInvalid">O tamanho deve ser maior ou igual a 0.</String>
     <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
+    <String id="Message.BtReloadFailed">As configurações foram salvas, mas não foi possível aplicá-las ao trackpad Bluetooth (erro {0}). Clique em Aplicar para tentar novamente.</String>
     <String id="Battery.LastUpdated">Bateria ({0}) --- ÚLTIMA ATUALIZAÇÃO: {1}</String>
     <String id="Section.LiveView">Visualização ao vivo</String>
     <String id="LiveView.Hint">Toque no trackpad</String>
@@ -376,6 +382,7 @@
     <String id="Message.PressureInvalid">Давление должно быть больше или равно 0.</String>
     <String id="Message.SizeInvalid">Размер должен быть больше или равен 0.</String>
     <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
+    <String id="Message.BtReloadFailed">Настройки сохранены, но применить их к Bluetooth-трекпаду не удалось (ошибка {0}). Нажмите «Применить», чтобы повторить попытку.</String>
     <String id="Battery.LastUpdated">Батарея ({0}) --- ПОСЛЕДНЕЕ ОБНОВЛЕНИЕ: {1}</String>
     <String id="Section.LiveView">Просмотр в реальном времени</String>
     <String id="LiveView.Hint">Коснитесь трекпада</String>
@@ -432,6 +439,7 @@
     <String id="Message.PressureInvalid">压力必须大于或等于 0。</String>
     <String id="Message.SizeInvalid">大小必须大于或等于 0。</String>
     <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
+    <String id="Message.BtReloadFailed">设置已保存，但应用到蓝牙触控板失败（错误 {0}）。请点击“应用”重试。</String>
     <String id="Battery.LastUpdated">电池 ({0}) --- 上次更新：{1}</String>
     <String id="Section.LiveView">实时视图</String>
     <String id="LiveView.Hint">触摸触控板</String>
@@ -488,6 +496,7 @@
     <String id="Message.PressureInvalid">圧力は 0 以上である必要があります。</String>
     <String id="Message.SizeInvalid">サイズは 0 以上である必要があります。</String>
     <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
+    <String id="Message.BtReloadFailed">設定は保存されましたが、Bluetooth トラックパッドへの適用に失敗しました（エラー {0}）。「適用」をクリックして再試行してください。</String>
     <String id="Battery.LastUpdated">バッテリー ({0}) --- 最終更新: {1}</String>
     <String id="Section.LiveView">ライブビュー</String>
     <String id="LiveView.Hint">トラックパッドに触れてください</String>
@@ -544,6 +553,7 @@
     <String id="Message.PressureInvalid">압력은 0보다 크거나 같아야 합니다.</String>
     <String id="Message.SizeInvalid">크기는 0보다 크거나 같아야 합니다.</String>
     <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
+    <String id="Message.BtReloadFailed">설정이 저장되었지만 Bluetooth 트랙패드에 적용하지 못했습니다(오류 {0}). 다시 시도하려면 적용을 클릭하세요.</String>
     <String id="Battery.LastUpdated">배터리 ({0}) --- 마지막 업데이트: {1}</String>
     <String id="Section.LiveView">실시간 보기</String>
     <String id="LiveView.Hint">트랙패드를 터치하세요</String>

@@ -88,11 +88,30 @@ namespace AmtPtpControlPanel.WinUI3
         }
     }
 
+    public readonly struct BtIoctlResult
+    {
+        public bool Succeeded { get; }
+        public bool DeviceNotPresent { get; }
+        public int ErrorCode { get; }
+
+        public bool Failed => !Succeeded && !DeviceNotPresent;
+
+        public BtIoctlResult(bool succeeded, bool deviceNotPresent, int errorCode)
+        {
+            Succeeded = succeeded;
+            DeviceNotPresent = deviceNotPresent;
+            ErrorCode = errorCode;
+        }
+    }
+
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
     public static class BtDevice
     {
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
@@ -137,15 +156,20 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static bool SendIoctl(uint code)
         {
-            return ExecuteIoctl(code, out _, false);
+            return ExecuteIoctl(code, out _, false).Succeeded;
         }
 
         public static bool SendIoctl(uint code, out uint result)
         {
-            return ExecuteIoctl(code, out result, true);
+            return ExecuteIoctl(code, out result, true).Succeeded;
         }
 
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData)
+        public static BtIoctlResult SendIoctlWithResult(uint code)
+        {
+            return ExecuteIoctl(code, out _, false);
+        }
+
+        private static BtIoctlResult ExecuteIoctl(uint code, out uint result, bool expectData)
         {
             result = 0;
             SafeFileHandle? hDevice = null;
@@ -163,7 +187,11 @@ namespace AmtPtpControlPanel.WinUI3
                     IntPtr.Zero);
 
                 if (hDevice.IsInvalid)
-                    return false;
+                {
+                    int openError = Marshal.GetLastWin32Error();
+                    bool notPresent = openError == ERROR_FILE_NOT_FOUND || openError == ERROR_PATH_NOT_FOUND;
+                    return new BtIoctlResult(false, notPresent, openError);
+                }
 
                 uint outBufferSize = 0;
                 if (expectData)
@@ -182,10 +210,16 @@ namespace AmtPtpControlPanel.WinUI3
                     out _,
                     IntPtr.Zero);
 
-                if (success && expectData)
+                if (!success)
+                {
+                    int ioctlError = Marshal.GetLastWin32Error();
+                    return new BtIoctlResult(false, false, ioctlError);
+                }
+
+                if (expectData)
                     result = (uint)Marshal.ReadInt32(pOutBuffer);
 
-                return success;
+                return new BtIoctlResult(true, false, 0);
             }
             finally
             {

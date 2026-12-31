@@ -81,18 +81,35 @@ PtpFilterEvtIoDeviceControl(
     switch (IoControlCode)
     {
     case IOCTL_PTPFILTER_RELOAD_SETTINGS:
-		if (driverContext->CDFirstDevice == NULL) {
-			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! CDFirstDevice == NULL");
-			status = STATUS_INVALID_DEVICE_STATE;
-		} else {
-			PtpFilterReadSettings(driverContext);
-			status = PtpFilterSetHapticFeedback(
-				driverContext->CDFirstDevice,
-				driverContext->FeedbackClick,
-				driverContext->FeedbackRelease
-			);
-		}
+    {
+        WDFDEVICE targetDevice = NULL;
+        ULONG feedbackClick;
+        ULONG feedbackRelease;
+
+        PtpFilterReadSettings(driverContext);
+        feedbackClick = driverContext->FeedbackClick;
+        feedbackRelease = driverContext->FeedbackRelease;
+
+        WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+        targetDevice = driverContext->HapticTrackpad;
+        if (targetDevice == NULL) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
+            status = STATUS_DEVICE_NOT_CONNECTED;
+        } else {
+            WdfObjectReference(targetDevice);
+            status = PtpFilterSetHapticFeedback(
+                targetDevice,
+                feedbackClick,
+                feedbackRelease
+            );
+        }
+        WdfWaitLockRelease(driverContext->HapticLock);
+
+        if (targetDevice != NULL) {
+            WdfObjectDereference(targetDevice);
+        }
         break;
+    }
 		
     case IOCTL_PTPFILTER_GET_BATTERY:
         WdfWaitLockAcquire(driverContext->HapticLock, NULL);
@@ -449,7 +466,7 @@ PtpFilterHapticTrackpadStopped(
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
 
-    // Waits for an actuation in flight on this trackpad to finish.
+    // Waits for any in-flight control IOCTL (actuation or settings reload) on this trackpad to finish.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;

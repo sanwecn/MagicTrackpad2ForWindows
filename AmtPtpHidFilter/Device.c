@@ -349,13 +349,15 @@ PtpFilterSelfManagedIoCleanup(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     deviceContext = PtpFilterGetContext(Device);
+    // Before the device and its I/O target are deleted: prevent new control IOCTLs from
+    // targeting this device and wait for any in-flight actuation or settings reload to finish.
+    PtpFilterHapticTrackpadStopped(Device);
+
     if (deviceContext->HapticFeedbackWorkItem != NULL) {
         WdfWorkItemFlush(deviceContext->HapticFeedbackWorkItem);
     }
 
     (void)PtpBatterySuspend(Device);
-    // Before the device and its I/O target are deleted.
-    PtpFilterHapticTrackpadStopped(Device);
 }
 
 NTSTATUS

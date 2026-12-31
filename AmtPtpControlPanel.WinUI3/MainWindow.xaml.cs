@@ -84,16 +84,19 @@ namespace AmtPtpControlPanel.WinUI3
             // Installing or updating the driver empties the USB driver's settings, so it
             // falls back to its defaults while Bluetooth keeps the user's settings. Copy
             // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
+            bool syncedMissingValues = SettingsService.SyncMissingValues();
+            BtIoctlResult btSyncResult = new BtIoctlResult(true, false, 0);
+            if (syncedMissingValues)
             {
-                await Task.Run(() =>
-                {
-                    UsbDevice.ReloadSettings();
-                    BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                });
+                btSyncResult = await Task.Run(ReloadDrivers);
             }
 
             LoadSettings();
+
+            if (syncedMissingValues && btSyncResult.Failed)
+            {
+                await ReportBtReloadFailureAsync(btSyncResult.ErrorCode);
+            }
 
             await UpdateBatteryAsync(showErrorOnFailure: false);
         }
@@ -495,18 +498,33 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 if (await SaveSettingsAsync())
                 {
-                    await Task.Run(() =>
-                    {
-                        UsbDevice.ReloadSettings();
-                        BtDevice.SendIoctl(BtDevice.IOCTL_RELOAD_SETTINGS);
-                    });
+                    BtIoctlResult btReloadResult = await Task.Run(ReloadDrivers);
                     UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
+                    if (btReloadResult.Failed)
+                    {
+                        await ReportBtReloadFailureAsync(btReloadResult.ErrorCode);
+                    }
                 }
             }
             finally
             {
                 ApplyButton.IsEnabled = true;
             }
+        }
+
+        private static BtIoctlResult ReloadDrivers()
+        {
+            UsbDevice.ReloadSettings();
+            return BtDevice.SendIoctlWithResult(BtDevice.IOCTL_RELOAD_SETTINGS);
+        }
+
+        private Task ReportBtReloadFailureAsync(int errorCode)
+        {
+            return ShowErrorAsync(
+                T("Message.Error", "Error"),
+                string.Format(
+                    T("Message.BtReloadFailed", "Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry."),
+                    errorCode));
         }
 
         private void TouchpadSettingsButton_Click(object sender, RoutedEventArgs e)
