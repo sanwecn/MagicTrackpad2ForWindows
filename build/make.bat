@@ -37,8 +37,8 @@ rmdir result /S /Q
 mkdir result
 mkdir result\AMD64
 mkdir result\ARM64
-copy AmtPtpDevice_AMD64.inf result\AMD64\AmtPtpDevice.inf
-copy AmtPtpDevice_ARM64.inf result\ARM64\AmtPtpDevice.inf
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0generate_inf.ps1" -OutputDir "%~dp0result"
+if %errorlevel% neq 0 exit /b %errorlevel%
 copy ..\AmtPtpControlPanel\bin\Release\AmtPtpControlPanel.exe result
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\x64\Release\AmtPtpDeviceUsbUm.dll result\AMD64
 copy ..\AmtPtpDeviceUsbUm\build\AmtPtpDeviceUsbUm\ARM64\Release\AmtPtpDeviceUsbUm.dll result\ARM64
