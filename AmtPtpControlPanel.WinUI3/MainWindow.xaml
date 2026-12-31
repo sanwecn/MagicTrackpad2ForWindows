@@ -88,8 +88,22 @@
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
-                        <!-- Status banner -->
+                        <!-- Update notification and status banner -->
                         <StackPanel Grid.Row="0" Padding="32,0,32,0" Spacing="8">
+                            <InfoBar
+                                x:Name="UpdateInfoBar"
+                                Margin="0,8,0,0"
+                                IsClosable="True"
+                                IsOpen="False"
+                                Severity="Informational"
+                                CloseButtonClick="UpdateInfoBar_CloseButtonClick">
+                                <InfoBar.ActionButton>
+                                    <Button
+                                        x:Name="UpdateDownloadButton"
+                                        Click="UpdateDownloadButton_Click"
+                                        Content="Download update" />
+                                </InfoBar.ActionButton>
+                            </InfoBar>
                             <InfoBar
                                 x:Name="StatusInfoBar"
                                 Closed="InfoBar_Closed"
@@ -534,6 +548,107 @@
                     IsOpen="False"
                     Severity="Informational"
                     Message="Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver." />
+
+                <!-- About and updates -->
+                <Expander
+                    HorizontalAlignment="Stretch"
+                    HorizontalContentAlignment="Stretch"
+                    IsExpanded="False">
+                        <Expander.Header>
+                            <StackPanel Orientation="Horizontal" Spacing="12" Padding="0,16,0,16">
+                                <Border Style="{StaticResource SettingsIconTileStyle}">
+                                    <FontIcon
+                                        Glyph="&#xE946;"
+                                        FontFamily="Segoe MDL2 Assets"
+                                        Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                        HorizontalAlignment="Center"
+                                        VerticalAlignment="Center" />
+                                </Border>
+                                <TextBlock
+                                    x:Name="AboutTitle"
+                                    Margin="0"
+                                    Style="{StaticResource CardTitleStyle}"
+                                    VerticalAlignment="Center"
+                                    Text="About and updates" />
+                            </StackPanel>
+                        </Expander.Header>
+                        <StackPanel Spacing="12">
+                            <Grid ColumnSpacing="16" RowSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock
+                                    x:Name="AppVersionLabel"
+                                    Grid.Row="0"
+                                    Grid.Column="0"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    Text="Control Panel version" />
+                                <TextBlock
+                                    x:Name="AppVersionValue"
+                                    Grid.Row="0"
+                                    Grid.Column="1"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    IsTextSelectionEnabled="True"
+                                    Text="0.0.0-dev" />
+
+                                <TextBlock
+                                    x:Name="DriverVersionLabel"
+                                    Grid.Row="1"
+                                    Grid.Column="0"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    Text="Driver version" />
+                                <TextBlock
+                                    x:Name="DriverVersionValue"
+                                    Grid.Row="1"
+                                    Grid.Column="1"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    IsTextSelectionEnabled="True"
+                                    Text="Not installed" />
+
+                                <TextBlock
+                                    x:Name="UpdateChannelLabel"
+                                    Grid.Row="2"
+                                    Grid.Column="0"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    Text="Update channel" />
+                                <TextBlock
+                                    x:Name="UpdateChannelValue"
+                                    Grid.Row="2"
+                                    Grid.Column="1"
+                                    Style="{StaticResource BodyTextBlockStyle}"
+                                    IsTextSelectionEnabled="True"
+                                    Text="sanwecn/MagicTrackpad2ForWindows" />
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal" Spacing="12">
+                                <Button
+                                    x:Name="CheckUpdatesButton"
+                                    Click="CheckUpdatesButton_Click"
+                                    Content="Check for updates" />
+                                <TextBlock
+                                    x:Name="UpdateStatusText"
+                                    VerticalAlignment="Center"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <CheckBox
+                                x:Name="CheckUpdatesOnStartupCheckBox"
+                                Click="CheckUpdatesOnStartupCheckBox_Click"
+                                Content="Check for updates on startup" />
+                        </StackPanel>
+                    </Expander>
 
                             </StackPanel>
                         </ScrollViewer>
