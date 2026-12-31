@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 using AmtPtpControlPanel.WinUI3;
 
 static class ElevationAndReloadTests
@@ -29,6 +30,9 @@ static class ElevationAndReloadTests
 
         VerifyBluetoothOverlappedIoctlAndTimeout();
         Pass("Reload.BluetoothOverlappedIoctlAndTimeout", ref passed);
+
+        VerifyBluetoothDelayedCompletionBeyondCancelGracePeriod();
+        Pass("Reload.BluetoothDelayedCompletionBeyondCancelGracePeriod", ref passed);
 
         VerifyElevatedHelperWithOneSidedReloadTimeouts();
         Pass("Elevation.ElevatedHelperWithOneSidedReloadTimeouts", ref passed);
@@ -285,6 +289,9 @@ static class ElevationAndReloadTests
 
     private static void VerifyBluetoothOverlappedIoctlAndTimeout()
     {
+        int baselineAllocations = BtDevice.ActiveOverlappedAllocations;
+        int baselineEventRefs = BtDevice.ActiveEventHandleReferences;
+
         // Absent device (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND) -> NotPresent
         FakeBtTransport notFound = new FakeBtTransport { OpenSuccess = false, OpenError = 2 };
         AssertEqual(
@@ -358,7 +365,12 @@ static class ElevationAndReloadTests
         AssertEqual(pendingTimeout.CancelCalls, 1, "BT timeout must call CancelIoEx");
         Assert(pendingTimeout.HandleDisposed, "BT timeout must close device handle");
 
-        // ERROR_IO_PENDING where driver ignores CancelIo -> still returns Failed(ERROR_TIMEOUT) safely
+        // Normal and cancel-within-grace-period paths must immediately return allocations and handle refs to baseline
+        AssertEqual(BtDevice.ActiveOverlappedAllocations, baselineAllocations, "BT normal/cancel paths overlapped allocations baseline");
+        AssertEqual(BtDevice.ActiveEventHandleReferences, baselineEventRefs, "BT normal/cancel paths event handle refs baseline");
+
+        // ERROR_IO_PENDING where driver ignores CancelIo during grace period -> returns Failed(ERROR_TIMEOUT),
+        // keeps resources alive until late completion, then cleans up exactly once back to baseline
         FakeBtTransport stuckDriver = new FakeBtTransport
         {
             StartIoctlSuccess = false,
@@ -366,10 +378,140 @@ static class ElevationAndReloadTests
             WaitCompletes = false,
             CancelWaitCompletes = false
         };
-        TransportReloadResult stuckRes = BtDevice.SendIoctlWithResult(BtDevice.IOCTL_RELOAD_SETTINGS, TimeSpan.FromMilliseconds(100), stuckDriver);
+        TransportReloadResult stuckRes = BtDevice.SendIoctlWithResult(
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            TimeSpan.FromMilliseconds(100),
+            TimeSpan.FromMilliseconds(40),
+            stuckDriver);
         AssertEqual(stuckRes.Status, TransportReloadStatus.Failed, "BT stuck driver status");
         AssertEqual(stuckRes.ErrorCode, BtDevice.ERROR_TIMEOUT, "BT stuck driver ERROR_TIMEOUT");
         AssertEqual(stuckDriver.CancelCalls, 1, "BT stuck driver calls CancelIoEx");
+        AssertEqual(BtDevice.ActiveOverlappedAllocations, baselineAllocations + 1, "BT stuck driver retains overlapped allocation while pending");
+        AssertEqual(BtDevice.ActiveEventHandleReferences, baselineEventRefs + 1, "BT stuck driver retains event handle ref while pending");
+        Assert(stuckDriver.CapturedSafeWaitHandle != null && !stuckDriver.CapturedSafeWaitHandle.IsClosed, "BT stuck driver event handle stays open while pending");
+
+        // Simulate late completion after caller returned
+        Assert(stuckDriver.CapturedWaitEvent != null, "BT stuck driver must capture wait event");
+        stuckDriver.CapturedWaitEvent!.Set();
+
+        Assert(
+            WaitUntil(() =>
+                BtDevice.ActiveOverlappedAllocations == baselineAllocations
+                && BtDevice.ActiveEventHandleReferences == baselineEventRefs
+                && stuckDriver.CapturedSafeWaitHandle!.IsClosed,
+                TimeSpan.FromSeconds(2)),
+            "BT stuck driver late completion must return overlapped allocations, handle refs, and SafeWaitHandle to baseline");
+    }
+
+    private static void VerifyBluetoothDelayedCompletionBeyondCancelGracePeriod()
+    {
+        int baselineAllocations = BtDevice.ActiveOverlappedAllocations;
+        int baselineEventRefs = BtDevice.ActiveEventHandleReferences;
+
+        // 1. Real timed delayed completion strictly beyond timeout + cancellation grace period
+        using ManualResetEvent releaseLateCompletion = new ManualResetEvent(false);
+        DelayedCompletionBtTransport delayedTransport = new DelayedCompletionBtTransport(releaseLateCompletion);
+
+        Stopwatch sw = Stopwatch.StartNew();
+        TransportReloadResult res = BtDevice.SendIoctlWithResult(
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            TimeSpan.FromMilliseconds(60),
+            TimeSpan.FromMilliseconds(50),
+            delayedTransport);
+        sw.Stop();
+
+        AssertEqual(res.Status, TransportReloadStatus.Failed, "BT delayed completion timeout status");
+        AssertEqual(res.ErrorCode, BtDevice.ERROR_TIMEOUT, "BT delayed completion ERROR_TIMEOUT");
+        AssertEqual(delayedTransport.CancelCalls, 1, "BT delayed completion must invoke CancelIoEx");
+        Assert(delayedTransport.HandleDisposed, "BT delayed completion must close device handle");
+        Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"BT delayed completion must return after grace period, took {sw.ElapsedMilliseconds}ms");
+
+        // While the driver has still not completed the IRP beyond the cancellation grace period,
+        // the OVERLAPPED allocation and event DangerousAddRef must remain live.
+        AssertEqual(BtDevice.ActiveOverlappedAllocations, baselineAllocations + 1, "Delayed completion keeps unmanaged OVERLAPPED allocated while in flight");
+        AssertEqual(BtDevice.ActiveEventHandleReferences, baselineEventRefs + 1, "Delayed completion keeps event DangerousAddRef active while in flight");
+        Assert(delayedTransport.CapturedSafeWaitHandle != null && !delayedTransport.CapturedSafeWaitHandle.IsClosed, "Delayed completion keeps event SafeWaitHandle open while in flight");
+
+        // Wait past an additional delay beyond the grace period, then signal late completion.
+        Thread.Sleep(80);
+        AssertEqual(BtDevice.ActiveOverlappedAllocations, baselineAllocations + 1, "Overlapped allocation must remain live until event is signaled");
+        AssertEqual(BtDevice.ActiveEventHandleReferences, baselineEventRefs + 1, "Event handle ref must remain live until event is signaled");
+
+        releaseLateCompletion.Set();
+        Assert(delayedTransport.WaitForLateSignalCompleted(TimeSpan.FromSeconds(2)), "Background late-completion signaler should finish");
+
+        Assert(
+            WaitUntil(() =>
+                BtDevice.ActiveOverlappedAllocations == baselineAllocations
+                && BtDevice.ActiveEventHandleReferences == baselineEventRefs
+                && delayedTransport.CapturedSafeWaitHandle!.IsClosed,
+                TimeSpan.FromSeconds(2)),
+            $"Delayed completion beyond grace period must return allocations ({BtDevice.ActiveOverlappedAllocations} vs {baselineAllocations}), handle refs ({BtDevice.ActiveEventHandleReferences} vs {baselineEventRefs}), and SafeWaitHandle.IsClosed ({delayedTransport.CapturedSafeWaitHandle!.IsClosed}) to baseline");
+
+        // 2. Race boundary: event signaled right as cancel grace wait returns false (before RegisterWaitForSingleObject)
+        FakeBtTransport signalAtHandoff = new FakeBtTransport
+        {
+            StartIoctlSuccess = false,
+            StartIoctlError = BtDevice.ERROR_IO_PENDING,
+            WaitCompletes = false,
+            CancelWaitCompletes = false,
+            SignalEventOnCancelTimeout = true
+        };
+        TransportReloadResult raceRes = BtDevice.SendIoctlWithResult(
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            TimeSpan.FromMilliseconds(40),
+            TimeSpan.FromMilliseconds(30),
+            signalAtHandoff);
+        AssertEqual(raceRes.Status, TransportReloadStatus.Failed, "BT handoff-race timeout status");
+        AssertEqual(raceRes.ErrorCode, BtDevice.ERROR_TIMEOUT, "BT handoff-race ERROR_TIMEOUT");
+        Assert(
+            WaitUntil(() =>
+                BtDevice.ActiveOverlappedAllocations == baselineAllocations
+                && BtDevice.ActiveEventHandleReferences == baselineEventRefs
+                && signalAtHandoff.CapturedSafeWaitHandle != null
+                && signalAtHandoff.CapturedSafeWaitHandle.IsClosed,
+                TimeSpan.FromSeconds(2)),
+            "BT handoff-race late completion must clean up exactly once back to baseline");
+
+        // 3. Repeated delayed completions prove strictly exactly-once cleanup (no leaks, no double-free/underflow)
+        List<SafeWaitHandle> handles = new List<SafeWaitHandle>();
+        for (int i = 0; i < 8; i++)
+        {
+            using ManualResetEvent gate = new ManualResetEvent(false);
+            DelayedCompletionBtTransport iterTransport = new DelayedCompletionBtTransport(gate);
+            TransportReloadResult iterRes = BtDevice.SendIoctlWithResult(
+                BtDevice.IOCTL_RELOAD_SETTINGS,
+                TimeSpan.FromMilliseconds(20),
+                TimeSpan.FromMilliseconds(20),
+                iterTransport);
+            AssertEqual(iterRes.Status, TransportReloadStatus.Failed, $"BT repeated delayed completion {i} status");
+            AssertEqual(iterRes.ErrorCode, BtDevice.ERROR_TIMEOUT, $"BT repeated delayed completion {i} ERROR_TIMEOUT");
+            Assert(iterTransport.CapturedSafeWaitHandle != null, $"BT repeated delayed completion {i} captured handle");
+            handles.Add(iterTransport.CapturedSafeWaitHandle!);
+            gate.Set();
+            Assert(iterTransport.WaitForLateSignalCompleted(TimeSpan.FromSeconds(2)), $"BT repeated delayed completion {i} signaler finished");
+        }
+
+        Assert(
+            WaitUntil(() =>
+                BtDevice.ActiveOverlappedAllocations == baselineAllocations
+                && BtDevice.ActiveEventHandleReferences == baselineEventRefs
+                && handles.TrueForAll(h => h.IsClosed),
+                TimeSpan.FromSeconds(2)),
+            $"Repeated delayed completions must return allocations ({BtDevice.ActiveOverlappedAllocations} vs {baselineAllocations}), handle refs ({BtDevice.ActiveEventHandleReferences} vs {baselineEventRefs}), and all SafeWaitHandles to baseline");
+    }
+
+    private static bool WaitUntil(Func<bool> condition, TimeSpan timeout)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            if (condition())
+                return true;
+            Thread.Sleep(5);
+        }
+
+        return condition();
     }
 
     private static void VerifyElevatedHelperWithOneSidedReloadTimeouts()
@@ -596,10 +738,13 @@ static class ElevationAndReloadTests
         public int StartIoctlError { get; set; }
         public bool WaitCompletes { get; set; }
         public bool CancelWaitCompletes { get; set; } = true;
+        public bool SignalEventOnCancelTimeout { get; set; }
         public bool OverlappedResultSuccess { get; set; }
         public int OverlappedResultError { get; set; }
         public int CancelCalls { get; private set; }
         public bool HandleDisposed { get; private set; }
+        public ManualResetEvent? CapturedWaitEvent { get; private set; }
+        public SafeWaitHandle? CapturedSafeWaitHandle { get; private set; }
 
         public bool TryOpen(out IDisposable? handle, out int openError)
         {
@@ -624,8 +769,20 @@ static class ElevationAndReloadTests
 
         public bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout)
         {
+            if (CapturedWaitEvent == null && waitHandle is ManualResetEvent mre)
+            {
+                CapturedWaitEvent = mre;
+                CapturedSafeWaitHandle = mre.SafeWaitHandle;
+            }
+
             _waitCalls++;
-            return _waitCalls == 1 ? WaitCompletes : CancelWaitCompletes;
+            if (_waitCalls == 1)
+                return WaitCompletes;
+
+            if (!CancelWaitCompletes && SignalEventOnCancelTimeout && CapturedWaitEvent != null)
+                CapturedWaitEvent.Set();
+
+            return CancelWaitCompletes;
         }
 
         public bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError)
@@ -637,6 +794,75 @@ static class ElevationAndReloadTests
         public void CancelIo(IDisposable handle, IntPtr overlapped)
         {
             CancelCalls++;
+        }
+    }
+
+    private sealed class DelayedCompletionBtTransport : BtDevice.IBtOverlappedIoctlTransport
+    {
+        private sealed class FakeHandle : IDisposable
+        {
+            private readonly DelayedCompletionBtTransport _owner;
+            public FakeHandle(DelayedCompletionBtTransport owner) => _owner = owner;
+            public void Dispose() => _owner.HandleDisposed = true;
+        }
+
+        private readonly ManualResetEvent _releaseLateCompletion;
+        private Task? _lateSignalTask;
+        private ManualResetEvent? _capturedEvent;
+
+        public int CancelCalls { get; private set; }
+        public bool HandleDisposed { get; private set; }
+        public SafeWaitHandle? CapturedSafeWaitHandle { get; private set; }
+
+        public DelayedCompletionBtTransport(ManualResetEvent releaseLateCompletion)
+        {
+            _releaseLateCompletion = releaseLateCompletion;
+        }
+
+        public bool TryOpen(out IDisposable? handle, out int openError)
+        {
+            handle = new FakeHandle(this);
+            openError = 0;
+            return true;
+        }
+
+        public bool TryStartIoctl(IDisposable handle, uint code, IntPtr overlapped, out int ioctlError)
+        {
+            Assert(overlapped != IntPtr.Zero, "Overlapped pointer must be allocated");
+            ioctlError = BtDevice.ERROR_IO_PENDING;
+            return false;
+        }
+
+        public bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout)
+        {
+            if (_capturedEvent == null && waitHandle is ManualResetEvent mre)
+            {
+                _capturedEvent = mre;
+                CapturedSafeWaitHandle = mre.SafeWaitHandle;
+                _lateSignalTask = Task.Run(() =>
+                {
+                    _releaseLateCompletion.WaitOne();
+                    mre.Set();
+                });
+            }
+
+            return waitHandle.WaitOne(timeout);
+        }
+
+        public bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError)
+        {
+            resultError = 0;
+            return true;
+        }
+
+        public void CancelIo(IDisposable handle, IntPtr overlapped)
+        {
+            CancelCalls++;
+        }
+
+        public bool WaitForLateSignalCompleted(TimeSpan timeout)
+        {
+            return _lateSignalTask == null || _lateSignalTask.Wait(timeout);
         }
     }
 }

@@ -1166,6 +1166,158 @@ namespace AmtPtpControlPanel
         internal static readonly TimeSpan DefaultReloadTimeout = TimeSpan.FromSeconds(3);
         private const int CancelWaitTimeoutMs = 250;
 
+        private static int _activeOverlappedAllocations;
+        private static int _activeEventHandleReferences;
+
+        internal static int ActiveOverlappedAllocations
+        {
+            get { return Volatile.Read(ref _activeOverlappedAllocations); }
+        }
+
+        internal static int ActiveEventHandleReferences
+        {
+            get { return Volatile.Read(ref _activeEventHandleReferences); }
+        }
+
+        private sealed class OverlappedOperationState
+        {
+            private readonly ManualResetEvent _waitEvent;
+            private readonly bool _eventRefAdded;
+            private readonly object _registrationLock = new object();
+            private IntPtr _overlapped;
+            private RegisteredWaitHandle _registeredWait;
+            private bool _callbackInvoked;
+            private int _cleanedUp;
+
+            public ManualResetEvent WaitEvent
+            {
+                get { return _waitEvent; }
+            }
+
+            public IntPtr OverlappedPtr
+            {
+                get { return _overlapped; }
+            }
+
+            public OverlappedOperationState()
+            {
+                ManualResetEvent waitEvent = null;
+                bool eventRefAdded = false;
+                IntPtr overlappedPtr = IntPtr.Zero;
+
+                try
+                {
+                    waitEvent = new ManualResetEvent(false);
+                    waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
+                    if (eventRefAdded)
+                        Interlocked.Increment(ref _activeEventHandleReferences);
+
+                    int overlappedSize = Marshal.SizeOf(typeof(NativeOverlapped));
+                    overlappedPtr = Marshal.AllocHGlobal(overlappedSize);
+                    Interlocked.Increment(ref _activeOverlappedAllocations);
+
+                    NativeOverlapped overlapped = new NativeOverlapped
+                    {
+                        EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
+                    };
+                    Marshal.StructureToPtr(overlapped, overlappedPtr, false);
+
+                    _waitEvent = waitEvent;
+                    _eventRefAdded = eventRefAdded;
+                    _overlapped = overlappedPtr;
+                }
+                catch
+                {
+                    if (overlappedPtr != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(overlappedPtr);
+                        Interlocked.Decrement(ref _activeOverlappedAllocations);
+                    }
+
+                    if (waitEvent != null)
+                    {
+                        if (eventRefAdded)
+                        {
+                            waitEvent.SafeWaitHandle.DangerousRelease();
+                            Interlocked.Decrement(ref _activeEventHandleReferences);
+                        }
+
+                        waitEvent.Dispose();
+                    }
+
+                    throw;
+                }
+            }
+
+            public void CleanupOnce()
+            {
+                if (Interlocked.Exchange(ref _cleanedUp, 1) != 0)
+                    return;
+
+                IntPtr ptr = Interlocked.Exchange(ref _overlapped, IntPtr.Zero);
+                if (ptr != IntPtr.Zero)
+                {
+                    Marshal.FreeHGlobal(ptr);
+                    Interlocked.Decrement(ref _activeOverlappedAllocations);
+                }
+
+                if (_eventRefAdded)
+                {
+                    _waitEvent.SafeWaitHandle.DangerousRelease();
+                    Interlocked.Decrement(ref _activeEventHandleReferences);
+                }
+
+                _waitEvent.Dispose();
+            }
+
+            public void TransferToLateCompletion()
+            {
+                RegisteredWaitHandle waitToUnregister = null;
+                bool shouldCleanupNow = false;
+
+                lock (_registrationLock)
+                {
+                    _registeredWait = ThreadPool.RegisterWaitForSingleObject(
+                        _waitEvent,
+                        OnLateCompletion,
+                        null,
+                        Timeout.Infinite,
+                        true);
+
+                    if (_callbackInvoked)
+                    {
+                        waitToUnregister = _registeredWait;
+                        _registeredWait = null;
+                        shouldCleanupNow = true;
+                    }
+                }
+
+                if (waitToUnregister != null)
+                    waitToUnregister.Unregister(null);
+
+                if (shouldCleanupNow)
+                    CleanupOnce();
+            }
+
+            private void OnLateCompletion(object state, bool timedOut)
+            {
+                RegisteredWaitHandle waitToUnregister;
+
+                lock (_registrationLock)
+                {
+                    _callbackInvoked = true;
+                    waitToUnregister = _registeredWait;
+                    _registeredWait = null;
+                }
+
+                if (waitToUnregister != null)
+                {
+                    waitToUnregister.Unregister(null);
+                    CleanupOnce();
+                }
+            }
+        }
+
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern SafeFileHandle CreateFile(
             string lpFileName,
@@ -1318,14 +1470,22 @@ namespace AmtPtpControlPanel
             TimeSpan timeout,
             IBtOverlappedIoctlTransport transport)
         {
+            return SendIoctlWithResult(code, timeout, TimeSpan.FromMilliseconds(CancelWaitTimeoutMs), transport);
+        }
+
+        internal static TransportReloadResult SendIoctlWithResult(
+            uint code,
+            TimeSpan timeout,
+            TimeSpan cancelGraceTimeout,
+            IBtOverlappedIoctlTransport transport)
+        {
             if (timeout <= TimeSpan.Zero)
                 return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
 
             IDisposable handle = null;
-            ManualResetEvent waitEvent = null;
-            bool eventRefAdded = false;
-            IntPtr pOverlapped = IntPtr.Zero;
-            bool canFreeOverlapped = true;
+            OverlappedOperationState operationState = null;
+            bool ioPending = false;
+            bool ownershipTransferred = false;
 
             try
             {
@@ -1333,37 +1493,39 @@ namespace AmtPtpControlPanel
                 if (!transport.TryOpen(out handle, out openError) || handle == null)
                     return ClassifyOpenError(openError);
 
-                waitEvent = new ManualResetEvent(false);
-                waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
-
-                int overlappedSize = Marshal.SizeOf(typeof(NativeOverlapped));
-                pOverlapped = Marshal.AllocHGlobal(overlappedSize);
-                NativeOverlapped overlapped = new NativeOverlapped
-                {
-                    EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
-                };
-                Marshal.StructureToPtr(overlapped, pOverlapped, false);
+                operationState = new OverlappedOperationState();
 
                 int ioctlError;
-                if (transport.TryStartIoctl(handle, code, pOverlapped, out ioctlError))
+                if (transport.TryStartIoctl(handle, code, operationState.OverlappedPtr, out ioctlError))
                     return TransportReloadResult.Succeeded();
 
                 if (ioctlError != ERROR_IO_PENDING)
                     return ClassifyIoctlError(ioctlError);
 
-                if (transport.WaitForCompletion(waitEvent, timeout))
+                ioPending = true;
+
+                if (transport.WaitForCompletion(operationState.WaitEvent, timeout))
                 {
+                    ioPending = false;
                     int resultError;
-                    if (transport.TryGetOverlappedResult(handle, pOverlapped, out resultError))
+                    if (transport.TryGetOverlappedResult(handle, operationState.OverlappedPtr, out resultError))
                         return TransportReloadResult.Succeeded();
 
                     return ClassifyIoctlError(resultError);
                 }
 
-                transport.CancelIo(handle, pOverlapped);
-                if (!transport.WaitForCompletion(waitEvent, TimeSpan.FromMilliseconds(CancelWaitTimeoutMs)))
+                transport.CancelIo(handle, operationState.OverlappedPtr);
+                if (transport.WaitForCompletion(operationState.WaitEvent, cancelGraceTimeout))
                 {
-                    canFreeOverlapped = false;
+                    ioPending = false;
+                }
+                else
+                {
+                    // Driver has not yet completed the cancelled IRP within the grace period.
+                    // Hand off ownership so the OVERLAPPED buffer and event handle are cleaned
+                    // up exactly once when the kernel signals late completion.
+                    ownershipTransferred = true;
+                    operationState.TransferToLateCompletion();
                 }
 
                 return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
@@ -1377,17 +1539,22 @@ namespace AmtPtpControlPanel
                 if (handle != null)
                     handle.Dispose();
 
-                if (canFreeOverlapped)
+                if (operationState != null && !ownershipTransferred)
                 {
-                    if (pOverlapped != IntPtr.Zero)
-                        Marshal.FreeHGlobal(pOverlapped);
-
-                    if (waitEvent != null)
+                    if (!ioPending)
                     {
-                        if (eventRefAdded)
-                            waitEvent.SafeWaitHandle.DangerousRelease();
-
-                        waitEvent.Dispose();
+                        operationState.CleanupOnce();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            operationState.TransferToLateCompletion();
+                        }
+                        catch
+                        {
+                            // Keep OVERLAPPED and event handle pinned rather than risking kernel UAF.
+                        }
                     }
                 }
             }
