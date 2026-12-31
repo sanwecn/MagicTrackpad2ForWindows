@@ -541,11 +541,10 @@ namespace AmtPtpControlPanel
 
     internal static class ElevatedApplyHelper
     {
-        private const string ApplySettingsFlag = "--apply-settings";
+        private const string ApplySettingsFlag = "--apply-settings-data";
         private const int ErrorCancelled = 1223;
-        private const string TempFilePrefix = "AmtPtpControlPanel-WinForms-";
-        private const string TempFileExtension = ".settings";
-        private const long MaxPayloadBytes = 4096;
+        private const int MaxPayloadBytes = 4096;
+        private const int MaxEncodedPayloadChars = 6144;
 
         internal const int ExitCodeInvalidPayload = 1;
         internal const int ExitCodeNotElevated = 2;
@@ -589,14 +588,14 @@ namespace AmtPtpControlPanel
             if (args == null || args.Length == 0)
                 return false;
 
-            string payloadPath = null;
+            string encodedPayload = null;
             bool foundFlag = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (string.Equals(args[i], ApplySettingsFlag, StringComparison.OrdinalIgnoreCase))
                 {
                     foundFlag = true;
-                    payloadPath = i + 1 < args.Length ? args[i + 1] : null;
+                    encodedPayload = i + 1 < args.Length ? args[i + 1] : null;
                     break;
                 }
             }
@@ -605,7 +604,7 @@ namespace AmtPtpControlPanel
                 return false;
 
             exitCode = RunElevatedApply(
-                payloadPath,
+                encodedPayload,
                 IsRunningAsAdministrator,
                 ApplyInProcess);
 
@@ -613,17 +612,12 @@ namespace AmtPtpControlPanel
         }
 
         internal static int RunElevatedApply(
-            string payloadPath,
+            string encodedPayload,
             Func<bool> isAdministrator,
             Func<WinFormsTrackpadSettings, WinFormsApplyResult> applyFunc)
         {
-            string normalizedPath;
-            if (!IsAllowedTempPayloadPath(payloadPath, out normalizedPath))
-                return ExitCodeInvalidPayload;
-
-            string content = ReadAndDeletePayload(normalizedPath);
             WinFormsTrackpadSettings settings;
-            if (content == null || !TryDeserialize(content, out settings))
+            if (!TryDecodePayload(encodedPayload, out settings))
                 return ExitCodeInvalidPayload;
 
             if (!isAdministrator())
@@ -792,12 +786,12 @@ namespace AmtPtpControlPanel
 
         public static WinFormsApplyResult ApplyElevated(WinFormsTrackpadSettings settings)
         {
-            return ApplyElevated(settings, tempFilePath =>
+            return ApplyElevated(settings, encodedPayload =>
             {
                 ProcessStartInfo startInfo = new ProcessStartInfo
                 {
                     FileName = Application.ExecutablePath,
-                    Arguments = ApplySettingsFlag + " \"" + tempFilePath + "\"",
+                    Arguments = ApplySettingsFlag + " " + encodedPayload,
                     UseShellExecute = true,
                     Verb = "runas"
                 };
@@ -822,11 +816,10 @@ namespace AmtPtpControlPanel
             if (!IsValid(settings))
                 return WinFormsApplyResult.Failed("Invalid trackpad settings.");
 
-            string tempFilePath = CreateTempPayloadPath();
+            string encodedPayload = EncodePayload(settings);
             try
             {
-                File.WriteAllText(tempFilePath, Serialize(settings));
-                int exitCode = runElevatedProcess(tempFilePath);
+                int exitCode = runElevatedProcess(encodedPayload);
                 return DecodeExitCode(exitCode);
             }
             catch (Win32Exception ex)
@@ -840,17 +833,74 @@ namespace AmtPtpControlPanel
             {
                 return WinFormsApplyResult.Failed(ex.Message);
             }
-            finally
-            {
-                TryDeleteFile(tempFilePath);
-            }
         }
 
-        internal static string CreateTempPayloadPath()
+        internal static string EncodePayload(WinFormsTrackpadSettings settings)
         {
-            return Path.Combine(
-                Path.GetTempPath(),
-                TempFilePrefix + Guid.NewGuid().ToString("N") + TempFileExtension);
+            if (!IsValid(settings))
+                throw new ArgumentException("Invalid trackpad settings.", nameof(settings));
+
+            string serialized = Serialize(settings);
+            byte[] utf8 = Encoding.UTF8.GetBytes(serialized);
+            if (utf8.Length == 0 || utf8.Length > MaxPayloadBytes)
+                throw new ArgumentException("Serialized trackpad settings exceed maximum payload size.", nameof(settings));
+
+            return Convert.ToBase64String(utf8)
+                .TrimEnd('=')
+                .Replace('+', '-')
+                .Replace('/', '_');
+        }
+
+        internal static bool TryDecodePayload(string encodedPayload, out WinFormsTrackpadSettings settings)
+        {
+            settings = null;
+            if (string.IsNullOrWhiteSpace(encodedPayload) || encodedPayload.Length > MaxEncodedPayloadChars)
+                return false;
+
+            for (int i = 0; i < encodedPayload.Length; i++)
+            {
+                char c = encodedPayload[i];
+                bool valid = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-'
+                    || c == '_';
+                if (!valid)
+                    return false;
+            }
+
+            string base64 = encodedPayload.Replace('-', '+').Replace('_', '/');
+            int remainder = base64.Length % 4;
+            if (remainder == 1)
+                return false;
+
+            if (remainder > 0)
+                base64 = base64.PadRight(base64.Length + (4 - remainder), '=');
+
+            byte[] utf8;
+            try
+            {
+                utf8 = Convert.FromBase64String(base64);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+
+            if (utf8.Length == 0 || utf8.Length > MaxPayloadBytes)
+                return false;
+
+            string content;
+            try
+            {
+                content = new UTF8Encoding(false, true).GetString(utf8);
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
+
+            return TryDeserialize(content, out settings);
         }
 
         public static void SaveToRegistry(WinFormsTrackpadSettings s)
@@ -1007,86 +1057,6 @@ namespace AmtPtpControlPanel
                 || (click == 0x000017 && release == 0x000014)
                 || (click == 0x08081E && release == 0x020218)
                 || (click == 0x00001E && release == 0x000018);
-        }
-
-        private static bool IsAllowedTempPayloadPath(string path, out string normalizedPath)
-        {
-            normalizedPath = null;
-            if (string.IsNullOrWhiteSpace(path))
-                return false;
-
-            try
-            {
-                string fullPath = Path.GetFullPath(path);
-                string tempDir = Path.GetFullPath(Path.GetTempPath());
-                if (!tempDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
-                    tempDir += Path.DirectorySeparatorChar;
-
-                if (!fullPath.StartsWith(tempDir, StringComparison.OrdinalIgnoreCase))
-                    return false;
-
-                string fileName = Path.GetFileName(fullPath);
-                if (!fileName.StartsWith(TempFilePrefix, StringComparison.OrdinalIgnoreCase) ||
-                    !fileName.EndsWith(TempFileExtension, StringComparison.OrdinalIgnoreCase))
-                {
-                    return false;
-                }
-
-                string parentDir = Path.GetDirectoryName(fullPath);
-                if (parentDir == null)
-                    return false;
-
-                if (!parentDir.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
-                    parentDir += Path.DirectorySeparatorChar;
-
-                if (!string.Equals(parentDir, tempDir, StringComparison.OrdinalIgnoreCase))
-                    return false;
-
-                normalizedPath = fullPath;
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private static string ReadAndDeletePayload(string filePath)
-        {
-            try
-            {
-                if (!File.Exists(filePath))
-                    return null;
-
-                FileInfo info = new FileInfo(filePath);
-                if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-                    return null;
-
-                if (info.Length <= 0 || info.Length > MaxPayloadBytes)
-                    return null;
-
-                return File.ReadAllText(filePath);
-            }
-            catch
-            {
-                return null;
-            }
-            finally
-            {
-                TryDeleteFile(filePath);
-            }
-        }
-
-        private static void TryDeleteFile(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                    File.Delete(path);
-            }
-            catch
-            {
-            }
         }
     }
 

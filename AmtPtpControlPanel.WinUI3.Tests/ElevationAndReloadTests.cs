@@ -28,6 +28,12 @@ static class ElevationAndReloadTests
         VerifyElevatedHelperExitCodeRoundTripAndOneSidedFailures();
         Pass("Elevation.ElevatedHelperExitCodeRoundTripAndOneSidedFailures", ref passed);
 
+        VerifyCrossAccountPayloadHandoffAndNoArbitraryFileDeletion();
+        Pass("Elevation.CrossAccountPayloadHandoffAndNoArbitraryFileDeletion", ref passed);
+
+        VerifyElevatedReloadOnlyAndRetryFeedback();
+        Pass("Elevation.ElevatedReloadOnlyAndRetryFeedback", ref passed);
+
         VerifyTransportReloadMappingAndBatteryAccessDenied();
         Pass("Reload.TransportMappingAndBatteryAccessDenied", ref passed);
 
@@ -79,13 +85,13 @@ static class ElevationAndReloadTests
 
     private static void VerifyUacCancellation()
     {
-        string? capturedTempPath = null;
+        string? capturedPayload = null;
         ApplyResult result = ElevationHelper.ApplySettingsElevatedAsync(
             CreateValidSettings(),
-            tempPath =>
+            encodedPayload =>
             {
-                capturedTempPath = tempPath;
-                Assert(File.Exists(tempPath), "Temp payload file should exist before launching elevated helper");
+                capturedPayload = encodedPayload;
+                Assert(!string.IsNullOrWhiteSpace(encodedPayload), "Encoded payload should be passed to elevated helper");
                 throw new Win32Exception(1223, "The operation was canceled by the user.");
             }).GetAwaiter().GetResult();
 
@@ -93,12 +99,12 @@ static class ElevationAndReloadTests
         AssertEqual(result.SettingsSaved, false, "UAC cancel must not mark settings saved");
         AssertEqual(result.Usb.Status, TransportReloadStatus.NotAttempted, "UAC cancel USB not attempted");
         AssertEqual(result.Bluetooth.Status, TransportReloadStatus.NotAttempted, "UAC cancel BT not attempted");
-        Assert(capturedTempPath != null && !File.Exists(capturedTempPath), "Temp payload file must be deleted after UAC cancel");
+        Assert(capturedPayload != null && !File.Exists(capturedPayload), "Inline payload must not create files on disk");
 
-        ApplyFeedback feedback = ElevationHelper.BuildApplyFeedback(result);
-        AssertEqual(feedback.NoticeKind, ApplyNoticeKind.Informational, "UAC cancel feedback severity");
-        AssertEqual(feedback.LocalizationKey, "Elevation.ApplyCancelled", "UAC cancel localization key");
-        AssertEqual(feedback.ShouldUpdateLiveViewStopWarning, false, "UAC cancel must not update LiveView stop warning");
+        ApplyFeedback feedback = ElevationHelper.BuildApplyFeedback(result, allowNonAdminChanged: false, Fallback);
+        AssertEqual(feedback.Severity, ApplyStatusSeverity.Informational, "UAC cancel feedback severity");
+        AssertEqual(feedback.RetryAction, ApplyRetryAction.None, "UAC cancel feedback retry action");
+        Assert(feedback.Message.Contains("canceled", StringComparison.OrdinalIgnoreCase), "UAC cancel message");
     }
 
     private static void VerifySaveSuccessAndOneSidedFailuresInProcess()
@@ -114,11 +120,10 @@ static class ElevationAndReloadTests
         AssertEqual(usbFailBtOk.Outcome, ApplyOutcome.PartialSuccess, "USB failed + BT succeeded outcome");
         AssertEqual(usbFailBtOk.SettingsSaved, true, "USB failed + BT succeeded saved");
         AssertEqual(usbFailBtOk.GetFailedTransportsDisplay(), "USB", "USB failed display");
-        ApplyFeedback usbFeedback = ElevationHelper.BuildApplyFeedback(usbFailBtOk);
-        AssertEqual(usbFeedback.NoticeKind, ApplyNoticeKind.Warning, "USB partial success severity");
-        AssertEqual(usbFeedback.LocalizationKey, "Elevation.ApplyPartialReloadFailed", "USB partial success key");
-        Assert(usbFeedback.FormatMessage(Fallback).Contains("USB"), "USB partial success message mentions USB");
-        AssertEqual(usbFeedback.ShouldUpdateLiveViewStopWarning, true, "USB partial success updates LiveView warning");
+        ApplyFeedback usbFeedback = ElevationHelper.BuildApplyFeedback(usbFailBtOk, allowNonAdminChanged: false, Fallback);
+        AssertEqual(usbFeedback.Severity, ApplyStatusSeverity.Error, "USB partial success severity");
+        AssertEqual(usbFeedback.RetryAction, ApplyRetryAction.RetryReload, "USB partial success retry action");
+        Assert(usbFeedback.Message.Contains("USB"), "USB partial success message mentions USB");
 
         // USB fails, Bluetooth not present -> saved + PartialSuccess("USB")
         ApplyResult usbFailBtAbsent = ElevationHelper.ApplySettingsInProcess(
@@ -139,9 +144,10 @@ static class ElevationAndReloadTests
         AssertEqual(usbOkBtFail.Outcome, ApplyOutcome.PartialSuccess, "USB succeeded + BT failed outcome");
         AssertEqual(usbOkBtFail.SettingsSaved, true, "USB succeeded + BT failed saved");
         AssertEqual(usbOkBtFail.GetFailedTransportsDisplay(), "Bluetooth", "BT failed display");
-        ApplyFeedback btFeedback = ElevationHelper.BuildApplyFeedback(usbOkBtFail);
-        AssertEqual(btFeedback.NoticeKind, ApplyNoticeKind.Warning, "BT partial success severity");
-        Assert(btFeedback.FormatMessage(Fallback).Contains("Bluetooth"), "BT partial success message mentions Bluetooth");
+        ApplyFeedback btFeedback = ElevationHelper.BuildApplyFeedback(usbOkBtFail, allowNonAdminChanged: false, Fallback);
+        AssertEqual(btFeedback.Severity, ApplyStatusSeverity.Error, "BT partial success severity");
+        AssertEqual(btFeedback.RetryAction, ApplyRetryAction.RetryReload, "BT partial success retry action");
+        Assert(btFeedback.Message.Contains("Bluetooth"), "BT partial success message mentions Bluetooth");
 
         // USB not present, Bluetooth fails -> saved + PartialSuccess("Bluetooth")
         ApplyResult usbAbsentBtFail = ElevationHelper.ApplySettingsInProcess(
@@ -171,7 +177,9 @@ static class ElevationAndReloadTests
             () => TransportReloadResult.Succeeded());
         AssertEqual(usbAbsentBtOk.Outcome, ApplyOutcome.Succeeded, "USB absent + BT ok outcome");
         AssertEqual(usbAbsentBtOk.SettingsSaved, true, "USB absent + BT ok saved");
-        AssertEqual(ElevationHelper.BuildApplyFeedback(usbAbsentBtOk).NoticeKind, ApplyNoticeKind.None, "Success feedback none");
+        ApplyFeedback okFeedback = ElevationHelper.BuildApplyFeedback(usbAbsentBtOk, allowNonAdminChanged: false, Fallback);
+        AssertEqual(okFeedback.Severity, ApplyStatusSeverity.Success, "Success feedback severity");
+        AssertEqual(okFeedback.RetryAction, ApplyRetryAction.None, "Success feedback retry action");
 
         // Registry save failure -> Failed, SettingsSaved == false, reloads not invoked
         bool usbCalled = false;
@@ -219,45 +227,173 @@ static class ElevationAndReloadTests
 
     private static void VerifyElevatedHelperExitCodeRoundTripAndOneSidedFailures()
     {
-        TransportReloadStatus[] statuses =
+        DeviceIpcFailureKind[] kinds =
         {
-            TransportReloadStatus.Succeeded,
-            TransportReloadStatus.NotPresent,
-            TransportReloadStatus.Failed
+            DeviceIpcFailureKind.None,
+            DeviceIpcFailureKind.Disconnected,
+            DeviceIpcFailureKind.TimedOut,
+            DeviceIpcFailureKind.DeviceError
         };
 
-        foreach (TransportReloadStatus usbStatus in statuses)
+        foreach (DeviceIpcFailureKind usbKind in kinds)
         {
-            foreach (TransportReloadStatus btStatus in statuses)
+            foreach (DeviceIpcFailureKind btKind in kinds)
             {
-                string? capturedPath = null;
+                DeviceReloadResult expectedReload = new DeviceReloadResult(
+                    usbSucceeded: usbKind == DeviceIpcFailureKind.None,
+                    bluetoothSucceeded: btKind == DeviceIpcFailureKind.None,
+                    usbFailureKind: usbKind,
+                    bluetoothFailureKind: btKind);
+
                 ApplyResult decoded = ElevationHelper.ApplySettingsElevatedAsync(
                     CreateValidSettings(),
-                    tempPath =>
+                    encodedPayload =>
                     {
-                        capturedPath = tempPath;
                         int exitCode = ElevationHelper.RunElevatedApply(
-                            tempPath,
+                            encodedPayload,
                             () => true,
-                            s => ElevationHelper.ApplySettingsInProcess(
-                                s,
-                                _ => { },
-                                () => new TransportReloadResult(usbStatus),
-                                () => new TransportReloadResult(btStatus)));
+                            s => ApplyResult.FromReloadResult(expectedReload, settingsSaved: true));
                         return Task.FromResult(exitCode);
                     }).GetAwaiter().GetResult();
 
-                Assert(capturedPath != null && !File.Exists(capturedPath), "Helper must delete payload file");
-                AssertEqual(decoded.SettingsSaved, true, $"Saved preserved for ({usbStatus}, {btStatus})");
-                AssertEqual(decoded.Usb.Status, usbStatus, $"USB status round-trip ({usbStatus}, {btStatus})");
-                AssertEqual(decoded.Bluetooth.Status, btStatus, $"BT status round-trip ({usbStatus}, {btStatus})");
+                AssertEqual(decoded.SettingsSaved, true, $"Saved preserved for ({usbKind}, {btKind})");
+                Assert(decoded.ReloadResult.HasValue, $"ReloadResult preserved for ({usbKind}, {btKind})");
+                AssertEqual(decoded.ReloadResult!.Value.UsbSucceeded, expectedReload.UsbSucceeded, $"USB succeeded round-trip ({usbKind}, {btKind})");
+                AssertEqual(decoded.ReloadResult.Value.BluetoothSucceeded, expectedReload.BluetoothSucceeded, $"BT succeeded round-trip ({usbKind}, {btKind})");
+                AssertEqual(decoded.ReloadResult.Value.UsbFailureKind, expectedReload.UsbFailureKind, $"USB failure kind round-trip ({usbKind}, {btKind})");
+                AssertEqual(decoded.ReloadResult.Value.BluetoothFailureKind, expectedReload.BluetoothFailureKind, $"BT failure kind round-trip ({usbKind}, {btKind})");
 
-                ApplyOutcome expectedOutcome = (usbStatus == TransportReloadStatus.Failed || btStatus == TransportReloadStatus.Failed)
-                    ? ApplyOutcome.PartialSuccess
-                    : ApplyOutcome.Succeeded;
-                AssertEqual(decoded.Outcome, expectedOutcome, $"Outcome for ({usbStatus}, {btStatus})");
+                bool anyFailed = usbKind == DeviceIpcFailureKind.TimedOut || usbKind == DeviceIpcFailureKind.DeviceError
+                    || btKind == DeviceIpcFailureKind.TimedOut || btKind == DeviceIpcFailureKind.DeviceError;
+                ApplyOutcome expectedOutcome = anyFailed ? ApplyOutcome.PartialSuccess : ApplyOutcome.Succeeded;
+                AssertEqual(decoded.Outcome, expectedOutcome, $"Outcome for ({usbKind}, {btKind})");
             }
         }
+    }
+
+    private static void VerifyCrossAccountPayloadHandoffAndNoArbitraryFileDeletion()
+    {
+        // Simulate standard-user profile temp root vs a completely different administrator profile temp root.
+        string standardUserTemp = Path.Combine(Path.GetTempPath(), $"amtptp-std-{Guid.NewGuid():N}");
+        string adminProfileTemp = Path.Combine(Path.GetTempPath(), $"amtptp-adm-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(standardUserTemp);
+        Directory.CreateDirectory(adminProfileTemp);
+
+        string? originalTemp = Environment.GetEnvironmentVariable("TEMP");
+        string? originalTmp = Environment.GetEnvironmentVariable("TMP");
+        string? originalTmpDir = Environment.GetEnvironmentVariable("TMPDIR");
+        string sentinelFile = Path.Combine(standardUserTemp, "do-not-delete.txt");
+        File.WriteAllText(sentinelFile, "sensitive user file");
+
+        try
+        {
+            // 1. Standard user encodes payload under their own temp profile.
+            Environment.SetEnvironmentVariable("TEMP", standardUserTemp);
+            Environment.SetEnvironmentVariable("TMP", standardUserTemp);
+            Environment.SetEnvironmentVariable("TMPDIR", standardUserTemp);
+
+            TrackpadSettings expected = CreateValidSettings();
+            string encodedPayload = ElevationHelper.EncodePayload(expected);
+            Assert(Directory.GetFiles(standardUserTemp).Length == 1, "Encoding payload must not write temp files");
+
+            // 2. Different administrator account decodes and applies payload under a completely different temp profile.
+            Environment.SetEnvironmentVariable("TEMP", adminProfileTemp);
+            Environment.SetEnvironmentVariable("TMP", adminProfileTemp);
+            Environment.SetEnvironmentVariable("TMPDIR", adminProfileTemp);
+
+            string[] helperArgs = { "AmtPtpControlPanel.WinUI3.exe", ElevationHelper.ApplySettingsFlag, encodedPayload };
+            Assert(ElevationHelper.TryExtractApplyPayload(helperArgs, out string? extracted) && extracted == encodedPayload,
+                "Helper must extract inline payload from CLI args");
+
+            TrackpadSettings? applied = null;
+            int exitCode = ElevationHelper.RunElevatedApply(
+                extracted!,
+                () => true,
+                s =>
+                {
+                    applied = s;
+                    return ApplyResult.FromReloadResult(new DeviceReloadResult(true, true), settingsSaved: true);
+                });
+
+            ApplyResult decoded = ElevationHelper.DecodeExitCode(exitCode);
+            AssertEqual(decoded.Outcome, ApplyOutcome.Succeeded, "Cross-account elevated apply must succeed");
+            AssertEqual(decoded.SettingsSaved, true, "Cross-account elevated apply must save settings");
+            Assert(applied != null && applied.ValueEquals(expected), "Cross-account elevated apply must preserve exact settings");
+            Assert(Directory.GetFiles(adminProfileTemp).Length == 0, "Elevated helper must not create temp files");
+
+            // 3. Passing an arbitrary file path (including an existing file) must be rejected and MUST NOT delete the file.
+            int pathExitCode = ElevationHelper.RunElevatedApply(
+                sentinelFile,
+                () => true,
+                _ => throw new InvalidOperationException("Arbitrary file path must never reach apply callback"));
+            AssertEqual(pathExitCode, ElevationHelper.ExitCodeInvalidPayload, "Arbitrary file path must be rejected");
+            Assert(File.Exists(sentinelFile), "Elevated helper must NEVER delete arbitrary files");
+            AssertEqual(File.ReadAllText(sentinelFile), "sensitive user file", "Sentinel file contents must remain intact");
+
+            // 4. Malformed, oversized, and non-Base64Url payloads must be rejected before checking elevation.
+            Assert(!ElevationHelper.TryDecodePayload("", out _, out _), "Empty payload rejected");
+            Assert(!ElevationHelper.TryDecodePayload("not valid!@#", out _, out _), "Invalid characters rejected");
+            Assert(!ElevationHelper.TryDecodePayload(new string('A', 7000), out _, out _), "Oversized payload rejected");
+
+            int notAdminExitCode = ElevationHelper.RunElevatedApply(
+                encodedPayload,
+                () => false,
+                _ => throw new InvalidOperationException("Non-admin must never reach apply callback"));
+            AssertEqual(notAdminExitCode, ElevationHelper.ExitCodeNotElevated, "Non-admin helper must return ExitCodeNotElevated");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("TEMP", originalTemp);
+            Environment.SetEnvironmentVariable("TMP", originalTmp);
+            Environment.SetEnvironmentVariable("TMPDIR", originalTmpDir);
+            try { Directory.Delete(standardUserTemp, true); } catch { }
+            try { Directory.Delete(adminProfileTemp, true); } catch { }
+        }
+    }
+
+    private static void VerifyElevatedReloadOnlyAndRetryFeedback()
+    {
+        string[] reloadArgs = { "AmtPtpControlPanel.WinUI3.exe", ElevationHelper.ReloadSettingsFlag };
+        Assert(ElevationHelper.HasReloadFlag(reloadArgs), "Reload flag should be detected");
+
+        // 1. Elevated retry reload succeeds without saving registry settings.
+        ApplyResult reloadOk = ElevationHelper.ReloadSettingsElevatedAsync(
+            () => Task.FromResult(ElevationHelper.RunElevatedReload(
+                () => true,
+                () => new DeviceReloadResult(usbSucceeded: true, bluetoothSucceeded: false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut))))
+            .GetAwaiter().GetResult();
+
+        AssertEqual(reloadOk.SettingsSaved, false, "Reload-only mode must not claim registry save");
+        AssertEqual(reloadOk.Outcome, ApplyOutcome.PartialSuccess, "Reload-only partial failure outcome");
+        Assert(reloadOk.ReloadResult.HasValue, "Reload-only preserves DeviceReloadResult");
+        AssertEqual(reloadOk.ReloadResult!.Value.BluetoothFailureKind, DeviceIpcFailureKind.TimedOut, "Reload-only preserves BT TimedOut");
+
+        ApplyFeedback partialFeedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            reloadOk.ReloadResult.Value,
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(partialFeedback.Severity, ApplyStatusSeverity.Error, "Reload-only partial failure severity");
+        AssertEqual(partialFeedback.RetryAction, ApplyRetryAction.RetryReload, "Reload-only partial failure keeps RetryReload");
+        Assert(partialFeedback.Detail != null && partialFeedback.Detail.Contains("Timed out"), "Reload-only preserves timeout detail");
+
+        // 2. UAC cancellation during Retry reload preserves RetryReload action.
+        ApplyResult reloadCancelled = ElevationHelper.ReloadSettingsElevatedAsync(
+            () => throw new Win32Exception(1223, "The operation was canceled by the user."))
+            .GetAwaiter().GetResult();
+        AssertEqual(reloadCancelled.Outcome, ApplyOutcome.Cancelled, "Reload-only UAC cancel outcome");
+        ApplyFeedback cancelFeedback = ElevationHelper.BuildApplyFeedback(
+            reloadCancelled,
+            allowNonAdminChanged: false,
+            Fallback,
+            ApplyRetryAction.RetryReload);
+        AssertEqual(cancelFeedback.Severity, ApplyStatusSeverity.Informational, "Reload-only cancel severity");
+        AssertEqual(cancelFeedback.RetryAction, ApplyRetryAction.RetryReload, "Reload-only cancel keeps RetryReload");
+
+        // 3. Non-admin reload helper returns ExitCodeNotElevated.
+        int notElevated = ElevationHelper.RunElevatedReload(
+            () => false,
+            () => throw new InvalidOperationException("Non-admin must not invoke reload"));
+        AssertEqual(notElevated, ElevationHelper.ExitCodeNotElevated, "Non-admin reload returns ExitCodeNotElevated");
     }
 
     private static void VerifyTransportReloadMappingAndBatteryAccessDenied()
@@ -366,14 +502,12 @@ static class ElevationAndReloadTests
             ThreeFingerDragReleaseDelayMs = 750
         };
 
-        string? capturedPath = null;
         ApplyResult elevatedRoundTrip = ElevationHelper.ApplySettingsElevatedAsync(
             expected,
-            tempPath =>
+            encodedPayload =>
             {
-                capturedPath = tempPath;
                 int exitCode = ElevationHelper.RunElevatedApply(
-                    tempPath,
+                    encodedPayload,
                     () => true,
                     s => ElevationHelper.ApplySettingsInProcess(
                         s,
@@ -389,7 +523,6 @@ static class ElevationAndReloadTests
 
         AssertEqual(elevatedRoundTrip.Outcome, ApplyOutcome.Succeeded, "Elevated round-trip without UAC outcome");
         AssertEqual(elevatedRoundTrip.SettingsSaved, true, "Elevated round-trip without UAC SettingsSaved");
-        Assert(capturedPath != null && !File.Exists(capturedPath), "Temp payload deleted after elevated round-trip");
         AssertEqual(usbStore.Count, 12, "USB store received all 12 settings");
         AssertEqual(btStore.Count, 12, "BT store received all 12 settings");
 
@@ -455,8 +588,8 @@ static class ElevationAndReloadTests
 
         ApplyResult usbTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
             settings,
-            tempPath => Task.FromResult(ElevationHelper.RunElevatedApply(
-                tempPath,
+            encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
+                encodedPayload,
                 () => true,
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
@@ -468,6 +601,7 @@ static class ElevationAndReloadTests
         AssertEqual(usbTimedOutResult.Usb.Status, TransportReloadStatus.Failed, "USB timeout marks USB Failed");
         AssertEqual(usbTimedOutResult.Bluetooth.Status, TransportReloadStatus.Succeeded, "USB timeout preserves BT Succeeded");
         AssertEqual(usbTimedOutResult.GetFailedTransportsDisplay(), "USB", "USB timeout display");
+        AssertEqual(usbTimedOutResult.ReloadResult!.Value.UsbFailureKind, DeviceIpcFailureKind.TimedOut, "USB timeout preserves TimedOut kind");
 
         // 2. Save succeeds + USB succeeds + BT DeviceIoControl hangs (times out) -> saved result reaches user as PartialSuccess("Bluetooth")
         DeviceIpcClient btHungClient = new DeviceIpcClient(
@@ -476,8 +610,8 @@ static class ElevationAndReloadTests
 
         ApplyResult btTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
             settings,
-            tempPath => Task.FromResult(ElevationHelper.RunElevatedApply(
-                tempPath,
+            encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
+                encodedPayload,
                 () => true,
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
@@ -489,6 +623,7 @@ static class ElevationAndReloadTests
         AssertEqual(btTimedOutResult.Usb.Status, TransportReloadStatus.Succeeded, "BT timeout preserves USB Succeeded");
         AssertEqual(btTimedOutResult.Bluetooth.Status, TransportReloadStatus.Failed, "BT timeout marks BT Failed");
         AssertEqual(btTimedOutResult.GetFailedTransportsDisplay(), "Bluetooth", "BT timeout display");
+        AssertEqual(btTimedOutResult.ReloadResult!.Value.BluetoothFailureKind, DeviceIpcFailureKind.TimedOut, "BT timeout preserves TimedOut kind");
 
         // 3. Save succeeds + BOTH USB and BT time out -> bounded completion with PartialSuccess("USB, Bluetooth")
         DeviceIpcClient bothHungClient = new DeviceIpcClient(
@@ -498,8 +633,8 @@ static class ElevationAndReloadTests
         Stopwatch sw = Stopwatch.StartNew();
         ApplyResult bothTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
             settings,
-            tempPath => Task.FromResult(ElevationHelper.RunElevatedApply(
-                tempPath,
+            encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
+                encodedPayload,
                 () => true,
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
@@ -515,24 +650,18 @@ static class ElevationAndReloadTests
 
     private static void VerifyElevatedProcessOuterTimeout()
     {
-        string? capturedPath = null;
         TaskCompletionSource<int> hungProcess = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         Stopwatch sw = Stopwatch.StartNew();
         ApplyResult result = ElevationHelper.ApplySettingsElevatedAsync(
             CreateValidSettings(),
-            tempPath =>
-            {
-                capturedPath = tempPath;
-                return hungProcess.Task;
-            },
+            _ => hungProcess.Task,
             TimeSpan.FromMilliseconds(120)).GetAwaiter().GetResult();
         sw.Stop();
 
         AssertEqual(result.Outcome, ApplyOutcome.Failed, "Outer process timeout outcome");
         AssertEqual(result.SettingsSaved, false, "Outer process timeout SettingsSaved");
         Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"Outer process timeout should return promptly, took {sw.ElapsedMilliseconds}ms");
-        Assert(capturedPath != null && !File.Exists(capturedPath), "Outer process timeout must delete temp payload file");
     }
 
     private sealed class FakeUsbTransport : IUsbDeviceTransport

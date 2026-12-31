@@ -313,6 +313,7 @@ namespace AmtPtpControlPanel.Shared
         public const string DefaultBatteryPipeName = "AmtPtpBatteryUsbUmInterface";
         public const string DefaultBluetoothDevicePath = @"\\.\AmtPtpControlDeviceUm";
         public const string DefaultBluetoothBatteryDevicePath = @"\\.\AmtPtpBatteryDeviceUm";
+        public const string DefaultBluetoothHapticDevicePath = @"\\.\AmtPtpHapticDeviceUm";
 
         public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
         public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromMilliseconds(1000);
@@ -322,6 +323,7 @@ namespace AmtPtpControlPanel.Shared
         public string BatteryPipeName { get; set; } = string.Empty;
         public string BluetoothDevicePath { get; set; } = DefaultBluetoothDevicePath;
         public string BluetoothBatteryDevicePath { get; set; } = string.Empty;
+        public string BluetoothHapticDevicePath { get; set; } = string.Empty;
         public TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
         public TimeSpan ReadTimeout { get; set; } = DefaultReadTimeout;
         public TimeSpan BluetoothTimeout { get; set; } = DefaultBluetoothTimeout;
@@ -1310,6 +1312,7 @@ namespace AmtPtpControlPanel.Shared
 
         private readonly string _devicePath;
         private readonly string _batteryDevicePath;
+        private readonly string _hapticDevicePath;
         private readonly TimeSpan _timeout;
         private readonly IBluetoothIoctlExecutor _executor;
 
@@ -1344,6 +1347,18 @@ namespace AmtPtpControlPanel.Shared
             else
             {
                 _batteryDevicePath = _devicePath;
+            }
+            if (!string.IsNullOrEmpty(options.BluetoothHapticDevicePath))
+            {
+                _hapticDevicePath = options.BluetoothHapticDevicePath;
+            }
+            else if (string.Equals(_devicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _hapticDevicePath = DeviceIpcOptions.DefaultBluetoothHapticDevicePath;
+            }
+            else
+            {
+                _hapticDevicePath = _devicePath;
             }
             _timeout = options.BluetoothTimeout > TimeSpan.Zero
                 ? options.BluetoothTimeout
@@ -1415,9 +1430,40 @@ namespace AmtPtpControlPanel.Shared
             return primary;
         }
 
-        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+        public async Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendIoctlAsync(_devicePath, IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu, true, false, cancellationToken);
+            uint strength = feedbackClick & 0xFFFFFFu;
+
+            // Prefer the actuation-only haptic device (\\.\AmtPtpHapticDeviceUm) so
+            // standard users can preview clicks when AllowNonAdminAccess is enabled.
+            // Fall back to the admin control device only if the haptic symlink is absent.
+            IoctlResult primary = await SendIoctlAsync(_hapticDevicePath, IOCTL_PTPFILTER_ACTUATE, strength, true, false, cancellationToken).ConfigureAwait(false);
+            if (primary.Success ||
+                primary.TimedOut ||
+                primary.IsBusy ||
+                primary.IsAccessDenied ||
+                string.Equals(_hapticDevicePath, _devicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return primary;
+            }
+
+            if (!primary.OpenFailed ||
+                (primary.Win32Error != IoctlResult.ErrorFileNotFound && primary.Win32Error != IoctlResult.ErrorPathNotFound))
+            {
+                return primary;
+            }
+
+            IoctlResult fallback = await SendIoctlAsync(_devicePath, IOCTL_PTPFILTER_ACTUATE, strength, true, false, cancellationToken).ConfigureAwait(false);
+            if (fallback.Success || fallback.IsBusy || fallback.TimedOut)
+                return fallback;
+
+            // If the haptic device does not exist (e.g. no Bluetooth trackpad connected) and the
+            // admin-only control device denies an unelevated open, preserve the primary not-found
+            // result so the UI reports NoDevice instead of a misleading AccessDenied.
+            if (fallback.OpenFailed && fallback.IsAccessDenied)
+                return primary;
+
+            return fallback;
         }
 
         public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))

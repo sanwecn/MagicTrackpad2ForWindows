@@ -24,20 +24,39 @@ namespace AmtPtpControlPanel.WinUI3
         private const double LiveViewToolbarStackThresholdDip = 920;
 
         private readonly bool _isAdmin;
+
+        private enum SettingsValidationError
+        {
+            None,
+            PressureInvalid,
+            SizeInvalid,
+            ThreeFingerDragDelayInvalid
+        }
+
+        private sealed record LastApplyContext(
+            DeviceReloadResult? ReloadResult,
+            bool AllowNonAdminChanged,
+            string? RegistryError,
+            bool ElevationCancelled = false,
+            string? ElevationError = null,
+            ApplyRetryAction ElevationRetryAction = ApplyRetryAction.None);
+
         private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
         private bool _isClosed;
         private bool _startupStarted;
-        private bool _isApplying;
-        private bool _isUpdatingBattery;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
         private bool _btBatteryAccessDenied;
-        private ApplyFeedback? _applyFeedback;
         private bool _checkingForUpdates;
         private bool _loadingSettings = true;
         private bool _showingResetDialog;
-        private int _appliedAllowNonAdminAccess;
+        private bool _isDirty;
+        private bool _isApplying;
+        private bool _isUpdatingBattery;
+        private TrackpadSettings? _savedSettings;
+        private LastApplyContext? _lastApplyContext;
+        private ApplyRetryAction _currentRetryAction = ApplyRetryAction.None;
         private bool _isWindowVisible = true;
         private HapticActuationStatus _previewStatus = HapticActuationStatus.Succeeded;
         private readonly HapticPreviewController _previewController;
@@ -218,8 +237,6 @@ namespace AmtPtpControlPanel.WinUI3
             LoadLiveViewOptions();
 
             CancellationToken ct = _closeCts.Token;
-
-            ApplyButton.IsEnabled = false;
             try
             {
                 // Installing or updating the driver empties the USB driver's settings, so it
@@ -235,22 +252,20 @@ namespace AmtPtpControlPanel.WinUI3
                     return;
 
                 ApplySettingsToControls(settings);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            finally
-            {
-                if (!_isClosed)
-                    ApplyButton.IsEnabled = true;
-            }
 
-            await UpdateBatteryAsync(showErrorOnFailure: false);
+                await UpdateBatteryAsync(showErrorOnFailure: false);
 
-            if (_updateService.CheckUpdatesOnStartup)
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                if (_updateService.CheckUpdatesOnStartup)
+                {
+                    await CheckForUpdatesAsync(isStartupCheck: true);
+                }
+            }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
             {
-                await CheckForUpdatesAsync(isStartupCheck: true);
+                // Window closed while startup sync or driver IPC was in flight.
             }
         }
 
@@ -473,7 +488,6 @@ namespace AmtPtpControlPanel.WinUI3
             AutomationProperties.SetName(ThreeFingerDragDelayValue, T("Accessible.ThreeFingerDragDelayValue", "Three-finger drag release delay in milliseconds (0 to 5000)"));
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             AllowNonAdminAccessDescription.Text = T("ctlAllowNonAdminAccessDesc", "Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.");
-            ReconnectInfoBar.Message = T("Message.AllowNonAdminReconnect", "Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.");
 
             AppSettingsTitle.Text = T("Section.AppSettings", "App settings");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
@@ -483,8 +497,6 @@ namespace AmtPtpControlPanel.WinUI3
             StandardUserInfoBar.Message = T(
                 "Elevation.StandardUserBanner",
                 "Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval.");
-            if (_applyFeedback is ApplyFeedback feedback)
-                ApplyStatusInfoBar.Message = feedback.FormatMessage(T);
 
             BatteryTitle.Text = _batteryLevel is uint level
                 ? string.Format("{0} ({1}%)", T("Section.Battery", "Battery"), level)
@@ -512,6 +524,7 @@ namespace AmtPtpControlPanel.WinUI3
             ResetDefaultsButton.Content = T("ctlResetDefaults", "Reset to defaults");
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButtonText.Text = T("ctlApply", "Apply");
+            UpdateDirtyStateLabel();
 
             AboutTitle.Text = T("Section.About", "About and updates");
             AppVersionLabel.Text = T("About.AppVersion", "Control Panel version");
@@ -542,13 +555,21 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             UpdateAllSummaries();
+
+            if (StatusInfoBar.IsOpen && _lastApplyContext != null)
+                RenderApplyFeedback(_lastApplyContext);
         }
 
         private void ApplySettingsToControls(TrackpadSettings s)
         {
-            _appliedAllowNonAdminAccess = s.AllowNonAdminAccess != 0 ? 1 : 0;
             ApplySettingsToUi(s);
+
+            _savedSettings = TryBuildSettingsFromControls(out TrackpadSettings normalized)
+                ? normalized
+                : s.CreateNormalizedSnapshot();
+
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
+            UpdateDirtyState();
         }
 
         private void LoadAboutAndUpdateInfo()
@@ -601,6 +622,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (_checkingForUpdates || _isClosed)
                 return;
 
+            CancellationToken ct = _closeCts.Token;
             _checkingForUpdates = true;
             CheckUpdatesButton.IsEnabled = false;
             if (!isStartupCheck)
@@ -612,9 +634,9 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 UpdateCheckResult result = await _updateService.CheckForUpdatesAsync(
                     isStartupCheck,
-                    _closeCts.Token);
+                    ct);
 
-                if (_isClosed)
+                if (_isClosed || ct.IsCancellationRequested)
                     return;
 
                 if (!isStartupCheck)
@@ -741,6 +763,7 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateLiftControlsState();
             UpdateThreeFingerDragControlsState();
             UpdateAllSummaries();
+            UpdateDirtyState();
         }
 
         private void LoadLiveViewOptions()
@@ -921,6 +944,7 @@ namespace AmtPtpControlPanel.WinUI3
             ClearPreviewStatus();
             UpdateClickControlsState();
             UpdateClickSummary();
+            UpdateDirtyState();
         }
 
         private void FeedbackSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -929,6 +953,7 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateClickSummary();
+            UpdateDirtyState();
             ScheduleDebouncedPreview();
         }
 
@@ -938,6 +963,7 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateClickSummary();
+            UpdateDirtyState();
             ScheduleDebouncedPreview();
         }
 
@@ -1077,12 +1103,49 @@ namespace AmtPtpControlPanel.WinUI3
 
             UpdateLiftControlsState();
             UpdateLiftSummary();
+            UpdateDirtyState();
         }
 
         private void UpdateLiftControlsState()
         {
             StopPressureValue.IsEnabled = StopPressure.IsChecked == true;
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
+        }
+
+        private void UpdateDirtyState()
+        {
+            if (_savedSettings == null)
+            {
+                _isDirty = false;
+            }
+            else if (TryBuildSettingsFromControls(out TrackpadSettings current))
+            {
+                _isDirty = !current.ValueEquals(_savedSettings);
+            }
+            else
+            {
+                _isDirty = true;
+            }
+
+            ApplyButton.IsEnabled = !_isApplying && _isDirty;
+            UpdateDirtyStateLabel();
+        }
+
+        private void UpdateDirtyStateLabel()
+        {
+            DirtyStateText.Text = _isDirty
+                ? T("Status.UnsavedChanges", "Unsaved changes")
+                : T("Status.AllChangesSaved", "All changes saved");
+        }
+
+        private void SetApplyingState(bool applying)
+        {
+            _isApplying = applying;
+            ApplyProgressRing.IsActive = applying;
+            ApplyProgressRing.Visibility = applying ? Visibility.Visible : Visibility.Collapsed;
+            ApplyButton.IsEnabled = !applying && _isDirty;
+            ResetDefaultsButton.IsEnabled = !applying;
+            StatusInfoBarRetryButton.IsEnabled = !applying;
         }
 
         private void UpdateThreeFingerDragControlsState()
@@ -1097,48 +1160,15 @@ namespace AmtPtpControlPanel.WinUI3
 
             UpdateThreeFingerDragControlsState();
             UpdateAdvancedSummary();
+            UpdateDirtyState();
         }
 
-        private void ApplyStatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
+        private void ThreeFingerDragDelayValue_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
         {
-            _applyFeedback = null;
-        }
+            if (_loadingSettings)
+                return;
 
-        private void HandleApplyResult(ApplyResult result, int newAllowNonAdminAccess)
-        {
-            ApplyFeedback feedback = ElevationHelper.BuildApplyFeedback(result);
-
-            if (feedback.NoticeKind == ApplyNoticeKind.None)
-            {
-                ClearApplyStatusNotice();
-            }
-            else
-            {
-                _applyFeedback = feedback;
-                ApplyStatusInfoBar.Severity = feedback.NoticeKind switch
-                {
-                    ApplyNoticeKind.Warning => InfoBarSeverity.Warning,
-                    ApplyNoticeKind.Error => InfoBarSeverity.Error,
-                    _ => InfoBarSeverity.Informational
-                };
-                ApplyStatusInfoBar.Message = feedback.FormatMessage(T);
-                ApplyStatusInfoBar.IsOpen = true;
-            }
-
-            if (feedback.ShouldUpdateLiveViewStopWarning)
-                UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
-
-            if (result.SettingsSaved && SettingsUiLogic.ShouldShowReconnectNotice(_appliedAllowNonAdminAccess, newAllowNonAdminAccess))
-            {
-                _appliedAllowNonAdminAccess = newAllowNonAdminAccess;
-                ReconnectInfoBar.IsOpen = true;
-            }
-        }
-
-        private void ClearApplyStatusNotice()
-        {
-            _applyFeedback = null;
-            ApplyStatusInfoBar.IsOpen = false;
+            UpdateDirtyState();
         }
 
         private void LiftThresholdValue_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
@@ -1147,6 +1177,7 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateLiftSummary();
+            UpdateDirtyState();
         }
 
         private void OpenLiveViewDetailsButton_Click(object sender, RoutedEventArgs e)
@@ -1166,6 +1197,7 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateAdvancedSummary();
+            UpdateDirtyState();
         }
 
         private void UpdateAllSummaries()
@@ -1214,7 +1246,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_showingResetDialog)
+            if (_isApplying || _showingResetDialog)
                 return;
 
             _showingResetDialog = true;
@@ -1244,56 +1276,281 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
+            await ApplySettingsAsync();
+        }
+
+        private async void StatusInfoBarRetryButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_isApplying)
+                return;
+
+            if (_currentRetryAction == ApplyRetryAction.RetryApply)
+            {
+                await ApplySettingsAsync();
+            }
+            else if (_currentRetryAction == ApplyRetryAction.RetryReload)
+            {
+                bool allowNonAdminChanged = _lastApplyContext?.AllowNonAdminChanged ?? false;
+                await ReloadDriversAndShowStatusAsync(allowNonAdminChanged);
+            }
+        }
+
+        private async Task ApplySettingsAsync()
+        {
             if (_isApplying || _isClosed)
                 return;
 
-            _isApplying = true;
-            ApplyButton.IsEnabled = false;
-            CancellationToken ct = _closeCts.Token;
+            if (!TryBuildSettingsFromControls(out TrackpadSettings current, out SettingsValidationError validationError))
+            {
+                string errorMessage = validationError switch
+                {
+                    SettingsValidationError.PressureInvalid =>
+                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."),
+                    SettingsValidationError.SizeInvalid =>
+                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."),
+                    SettingsValidationError.ThreeFingerDragDelayInvalid =>
+                        T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."),
+                    _ => T("Message.Error", "Error")
+                };
 
+                await ShowErrorAsync(T("Message.Error", "Error"), errorMessage);
+                return;
+            }
+
+            bool allowNonAdminChanged = _savedSettings != null
+                && SettingsUiLogic.ShouldShowReconnectNotice(_savedSettings.AllowNonAdminAccess, current.AllowNonAdminAccess);
+
+            CancellationToken ct = _closeCts.Token;
+            SetApplyingState(true);
             try
             {
-                TrackpadSettings? settings = await TryBuildSettingsAsync();
-                if (settings == null || _isClosed || ct.IsCancellationRequested)
-                    return;
-
-                int newAllowNonAdminAccess = settings.AllowNonAdminAccess != 0 ? 1 : 0;
-
                 if (_isAdmin)
                 {
-                    ApplyResult result = await ElevationHelper.ApplySettingsInProcessAsync(settings, ct);
+                    try
+                    {
+                        await SettingsService.SaveAsync(current, ct);
+                    }
+                    catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (_isClosed)
+                            return;
+
+                        _lastApplyContext = new LastApplyContext(null, allowNonAdminChanged, ex.Message);
+                        RenderApplyFeedback(_lastApplyContext);
+                        return;
+                    }
+
                     if (_isClosed || ct.IsCancellationRequested)
                         return;
 
-                    if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
-                    {
-                        await ShowErrorAsync(
-                            T("Message.Error", "Error"),
-                            string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage));
-                    }
-                    else
-                    {
-                        HandleApplyResult(result, newAllowNonAdminAccess);
-                    }
+                    _savedSettings = current.Clone();
+                    UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
+                    UpdateDirtyState();
+
+                    DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+
+                    if (_isClosed || ct.IsCancellationRequested)
+                        return;
+
+                    _lastApplyContext = new LastApplyContext(
+                        reloadResult,
+                        allowNonAdminChanged,
+                        null);
+                    RenderApplyFeedback(_lastApplyContext);
                 }
                 else
                 {
-                    ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(settings);
+                    ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(current);
                     if (_isClosed || ct.IsCancellationRequested)
                         return;
 
-                    HandleApplyResult(result, newAllowNonAdminAccess);
+                    if (result.SettingsSaved)
+                    {
+                        _savedSettings = current.Clone();
+                        UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
+                        UpdateDirtyState();
+
+                        _lastApplyContext = new LastApplyContext(
+                            result.ReloadResult ?? new DeviceReloadResult(false, false),
+                            allowNonAdminChanged,
+                            null);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
+                    else if (result.Outcome == ApplyOutcome.Cancelled)
+                    {
+                        _lastApplyContext = new LastApplyContext(
+                            null,
+                            allowNonAdminChanged,
+                            null,
+                            ElevationCancelled: true,
+                            ElevationRetryAction: ApplyRetryAction.None);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
+                    else
+                    {
+                        _lastApplyContext = new LastApplyContext(
+                            null,
+                            allowNonAdminChanged,
+                            null,
+                            ElevationError: result.ErrorMessage ?? "",
+                            ElevationRetryAction: ApplyRetryAction.RetryApply);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
             {
+                // Window closed while Apply was in flight.
             }
             finally
             {
-                _isApplying = false;
                 if (!_isClosed)
-                    ApplyButton.IsEnabled = true;
+                    SetApplyingState(false);
+                else
+                    _isApplying = false;
             }
+        }
+
+        private async Task ReloadDriversAndShowStatusAsync(bool allowNonAdminChanged)
+        {
+            if (_isApplying || _isClosed)
+                return;
+
+            CancellationToken ct = _closeCts.Token;
+            SetApplyingState(true);
+            try
+            {
+                if (_isAdmin)
+                {
+                    DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+
+                    if (_isClosed || ct.IsCancellationRequested)
+                        return;
+
+                    _lastApplyContext = new LastApplyContext(
+                        reloadResult,
+                        allowNonAdminChanged,
+                        null);
+                    RenderApplyFeedback(_lastApplyContext);
+                }
+                else
+                {
+                    ApplyResult result = await ElevationHelper.ReloadSettingsElevatedAsync();
+                    if (_isClosed || ct.IsCancellationRequested)
+                        return;
+
+                    if (result.ReloadResult is DeviceReloadResult reloadResult)
+                    {
+                        _lastApplyContext = new LastApplyContext(
+                            reloadResult,
+                            allowNonAdminChanged,
+                            null);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
+                    else if (result.Outcome == ApplyOutcome.Cancelled)
+                    {
+                        _lastApplyContext = new LastApplyContext(
+                            null,
+                            allowNonAdminChanged,
+                            null,
+                            ElevationCancelled: true,
+                            ElevationRetryAction: ApplyRetryAction.RetryReload);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
+                    else
+                    {
+                        _lastApplyContext = new LastApplyContext(
+                            null,
+                            allowNonAdminChanged,
+                            null,
+                            ElevationError: result.ErrorMessage ?? "",
+                            ElevationRetryAction: ApplyRetryAction.RetryReload);
+                        RenderApplyFeedback(_lastApplyContext);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while Retry reload was in flight.
+            }
+            finally
+            {
+                if (!_isClosed)
+                    SetApplyingState(false);
+                else
+                    _isApplying = false;
+            }
+        }
+
+        private void RenderApplyFeedback(LastApplyContext context)
+        {
+            ApplyFeedback feedback;
+            if (context.ElevationCancelled)
+            {
+                feedback = ApplyOutcomeEvaluator.EvaluateElevationCancelled(T, context.ElevationRetryAction);
+            }
+            else if (context.ElevationError != null)
+            {
+                feedback = ApplyOutcomeEvaluator.EvaluateElevationFailed(
+                    context.ElevationError,
+                    T,
+                    context.ElevationRetryAction);
+            }
+            else if (context.RegistryError != null)
+            {
+                feedback = ApplyOutcomeEvaluator.EvaluateRegistrySaveError(context.RegistryError, T);
+            }
+            else
+            {
+                feedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+                    context.ReloadResult!.Value,
+                    context.AllowNonAdminChanged,
+                    T);
+            }
+
+            _currentRetryAction = feedback.RetryAction;
+
+            StatusInfoBar.Severity = feedback.Severity switch
+            {
+                ApplyStatusSeverity.Success => InfoBarSeverity.Success,
+                ApplyStatusSeverity.Warning => InfoBarSeverity.Warning,
+                ApplyStatusSeverity.Error => InfoBarSeverity.Error,
+                _ => InfoBarSeverity.Informational
+            };
+
+            StatusInfoBar.Message = feedback.Message;
+
+            if (!string.IsNullOrWhiteSpace(feedback.Detail))
+            {
+                StatusInfoBarDetailText.Text = feedback.Detail;
+                StatusInfoBarDetailText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                StatusInfoBarDetailText.Text = "";
+                StatusInfoBarDetailText.Visibility = Visibility.Collapsed;
+            }
+
+            if (feedback.RetryAction == ApplyRetryAction.RetryApply)
+            {
+                StatusInfoBarRetryButton.Content = T("Status.Retry", "Retry");
+                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
+            }
+            else if (feedback.RetryAction == ApplyRetryAction.RetryReload)
+            {
+                StatusInfoBarRetryButton.Content = T("Status.RetryReload", "Retry reload");
+                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                StatusInfoBarRetryButton.Visibility = Visibility.Collapsed;
+            }
+
+            StatusInfoBar.IsOpen = true;
         }
 
         private void TouchpadSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -1321,13 +1578,16 @@ namespace AmtPtpControlPanel.WinUI3
             if (_isUpdatingBattery || _isClosed)
                 return;
 
+            CancellationToken ct = _closeCts.Token;
             _isUpdatingBattery = true;
             UpdateBatteryButton.IsEnabled = false;
-            CancellationToken ct = _closeCts.Token;
+            BatteryProgressRing.IsActive = true;
+            BatteryProgressRing.Visibility = Visibility.Visible;
 
             try
             {
                 BatteryQueryResult result = await DeviceIpcClient.Default.GetBatteryAsync(ct);
+
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
@@ -1337,8 +1597,10 @@ namespace AmtPtpControlPanel.WinUI3
                 if (result.Success)
                 {
                     ShowBattery(result.SourceName, result.Level);
+                    return;
                 }
-                else if (showErrorOnFailure && !_btBatteryAccessDenied)
+
+                if (showErrorOnFailure && !_btBatteryAccessDenied)
                 {
                     await ShowErrorAsync(
                         T("Message.Error", "Error"),
@@ -1347,14 +1609,19 @@ namespace AmtPtpControlPanel.WinUI3
                             : T("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."));
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
             {
+                // Window closed while battery refresh was in flight.
             }
             finally
             {
                 _isUpdatingBattery = false;
                 if (!_isClosed)
+                {
+                    BatteryProgressRing.IsActive = false;
+                    BatteryProgressRing.Visibility = Visibility.Collapsed;
                     UpdateBatteryButton.IsEnabled = true;
+                }
             }
         }
 
@@ -1395,9 +1662,13 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private async Task<TrackpadSettings?> TryBuildSettingsAsync()
+        private bool TryBuildSettingsFromControls(out TrackpadSettings s) =>
+            TryBuildSettingsFromControls(out s, out _);
+
+        private bool TryBuildSettingsFromControls(out TrackpadSettings s, out SettingsValidationError validationError)
         {
-            TrackpadSettings s = new TrackpadSettings();
+            s = new TrackpadSettings();
+            validationError = SettingsValidationError.None;
 
             ClickMode clickMode = GetSelectedClickMode();
             s.FeedbackClick = GetSelectedFeedbackClick();
@@ -1434,10 +1705,8 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (!TryReadInt(StopPressureValue, out s.StopPressure) || !SettingsUiLogic.IsValidThreshold(s.StopPressure))
                 {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."));
-                    return null;
+                    validationError = SettingsValidationError.PressureInvalid;
+                    return false;
                 }
             }
             else
@@ -1446,10 +1715,8 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (!TryReadInt(StopSizeValue, out s.StopSize) || !SettingsUiLogic.IsValidThreshold(s.StopSize))
                 {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."));
-                    return null;
+                    validationError = SettingsValidationError.SizeInvalid;
+                    return false;
                 }
             }
 
@@ -1461,14 +1728,11 @@ namespace AmtPtpControlPanel.WinUI3
             if (!TryReadInt(ThreeFingerDragDelayValue, out s.ThreeFingerDragReleaseDelayMs) ||
                 !SettingsUiLogic.IsValidThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs))
             {
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."));
-                return null;
+                validationError = SettingsValidationError.ThreeFingerDragDelayInvalid;
+                return false;
             }
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
-
-            return s;
+            return true;
         }
 
         private static bool TryReadInt(NumberBox box, out int value)

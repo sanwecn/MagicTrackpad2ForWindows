@@ -78,6 +78,8 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 
 ## Notes
 
-- The original WinForms project is left untouched in `../AmtPtpControlPanel`.
+- The legacy WinForms project in `../AmtPtpControlPanel` also uses an
+  `asInvoker` manifest and on-demand UAC elevation on Apply (see `Program.cs`,
+  `app.manifest`, and `Main.cs`).
 - Translations are embedded; to change them, edit
   `AmtPtpControlPanel.Localization.xml` and rebuild.

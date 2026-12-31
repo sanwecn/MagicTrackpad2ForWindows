@@ -31,6 +31,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Bluetooth: immediate-success path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothImmediateSuccessBytesReturnedAsync),
                 ("Bluetooth: GetOverlappedResult path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothOverlappedResultBytesReturnedAsync),
                 ("Bluetooth: prefers read-only battery device with GENERIC_READ and falls back to control device", TestBluetoothReadOnlyBatteryEndpointPreferenceAndFallbackAsync),
+                ("Bluetooth: prefers actuation-only haptic device (allowed, denied, and fallback) while keeping reload privileged and battery read-only", TestBluetoothHapticEndpointAllowedDeniedAndFallbackAsync),
                 ("USB: fake delayed stream times out on response and disposes stream", TestUsbDelayedStreamTimeoutAsync),
                 ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
                 ("USB: caller cancellation aborts delayed stream before read deadline", TestUsbCallerCancellationAsync),
@@ -580,39 +581,159 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(absentControlReloadApi.IoctlCalls.Count == 0,
                 $"Expected no IOCTL dispatched when control device is absent, got {absentControlReloadApi.IoctlCalls.Count}");
 
-            // 5) ActuateAsync targets the admin control device directly with GENERIC_READ | GENERIC_WRITE and never reaches the read-only battery device.
+            // 5) ActuateAsync targets the actuation-only haptic device with GENERIC_READ | GENERIC_WRITE and never reaches the read-only battery device.
             var actuateApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 0u, payloadValue: 0u);
             var actuateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(actuateApi));
             IoctlResult actuateRes = await actuateClient.ActuateAsync(0x060617u);
             Assert(actuateRes.Success, "Expected ActuateAsync to succeed");
             Assert(actuateApi.OpenCalls.Count == 1, $"Expected 1 CreateFile call for actuate, got {actuateApi.OpenCalls.Count}");
-            Assert(string.Equals(actuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
-                $"Expected actuate to target control device, got '{actuateApi.OpenCalls[0].FileName}'");
+            Assert(string.Equals(actuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected actuate to target haptic device, got '{actuateApi.OpenCalls[0].FileName}'");
             Assert(actuateApi.OpenCalls[0].DesiredAccess == GenericReadWrite,
                 $"Expected GENERIC_READ|GENERIC_WRITE for actuate, got 0x{actuateApi.OpenCalls[0].DesiredAccess:X8}");
             Assert(actuateApi.IoctlCalls.Count == 1 &&
-                   string.Equals(actuateApi.IoctlCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(actuateApi.IoctlCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) &&
                    actuateApi.IoctlCalls[0].ControlCode == BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE,
-                "Expected IOCTL_PTPFILTER_ACTUATE to be dispatched only to the admin control device");
+                "Expected IOCTL_PTPFILTER_ACTUATE to be dispatched to the haptic device");
 
-            // 6) Even when the admin control device is absent, ActuateAsync never falls back to the read-only battery device.
-            var absentControlActuateApi = new FakeNativeOverlappedIoctlApi(
+            // 6) Even when both haptic and control devices are absent, ActuateAsync never falls back to the read-only battery device.
+            var absentActuateApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : 0);
+            var absentActuateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(absentActuateApi));
+            IoctlResult absentActuateRes = await absentActuateClient.ActuateAsync(0x060617u);
+            Assert(!absentActuateRes.Success && absentActuateRes.IsDisconnected,
+                $"Expected Disconnected when haptic and control devices are absent for actuate, got Success={absentActuateRes.Success}, Kind={absentActuateRes.FailureKind}");
+            Assert(absentActuateApi.OpenCalls.Count == 2 &&
+                   string.Equals(absentActuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(absentActuateApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected actuate never to open the read-only battery device, got {absentActuateApi.OpenCalls.Count} calls");
+            Assert(absentActuateApi.IoctlCalls.Count == 0,
+                $"Expected no IOCTL dispatched when haptic and control devices are absent for actuate, got {absentActuateApi.IoctlCalls.Count}");
+        }
+
+        private static async Task TestBluetoothHapticEndpointAllowedDeniedAndFallbackAsync()
+        {
+            const uint GenericRead = 0x80000000u;
+            const uint GenericReadWrite = 0x80000000u | 0x40000000u;
+
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(500)
+            };
+
+            var absentUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
+
+            // 1) Allowed unelevated preview (AllowNonAdminAccess == 1):
+            //    AmtPtpHapticDeviceUm succeeds while AmtPtpControlDeviceUm would deny access.
+            var allowedApi = new FakeNativeOverlappedIoctlApi(
                 completePending: false,
                 bytesReturned: 0u,
                 payloadValue: 0u,
                 openErrorResolver: (path, _) =>
                     string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorAccessDenied
+                        : 0);
+            var allowedBt = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(allowedApi));
+            HapticActuationStatus allowedStatus = await new DeviceIpcClient(absentUsb, allowedBt).ActuateAsync(0x060617u);
+            Assert(allowedStatus == HapticActuationStatus.Succeeded,
+                $"Expected Succeeded via AmtPtpHapticDeviceUm when allowed, got {allowedStatus}");
+            Assert(allowedApi.OpenCalls.Count == 1 &&
+                   string.Equals(allowedApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   allowedApi.OpenCalls[0].DesiredAccess == GenericReadWrite,
+                $"Expected single GENERIC_READ|GENERIC_WRITE open on haptic device, got {allowedApi.OpenCalls.Count} calls");
+            Assert(allowedApi.IoctlCalls.Count == 1 &&
+                   allowedApi.IoctlCalls[0].ControlCode == BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE,
+                "Expected IOCTL_PTPFILTER_ACTUATE on haptic device");
+
+            // 2) Denied unelevated preview (AllowNonAdminAccess == 0):
+            //    AmtPtpHapticDeviceUm denies access -> returns AccessDenied directly without opening control or battery devices.
+            var deniedApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorAccessDenied
+                        : 0);
+            var deniedBt = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(deniedApi));
+            HapticActuationStatus deniedStatus = await new DeviceIpcClient(absentUsb, deniedBt).ActuateAsync(0x060617u);
+            Assert(deniedStatus == HapticActuationStatus.AccessDenied,
+                $"Expected AccessDenied when AmtPtpHapticDeviceUm denies access, got {deniedStatus}");
+            Assert(deniedApi.OpenCalls.Count == 1 &&
+                   string.Equals(deniedApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected denied haptic open not to fall back to control or battery device, got {deniedApi.OpenCalls.Count} calls");
+            Assert(deniedApi.IoctlCalls.Count == 0, "Expected no IOCTL dispatched when haptic device open is denied");
+
+            // 3) Absent haptic device (e.g. older driver) + elevated admin: falls back to AmtPtpControlDeviceUm and succeeds.
+            var fallbackAdminApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase)
                         ? IoctlResult.ErrorFileNotFound
                         : 0);
-            var absentControlActuateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(absentControlActuateApi));
-            IoctlResult absentControlActuateRes = await absentControlActuateClient.ActuateAsync(0x060617u);
-            Assert(!absentControlActuateRes.Success && absentControlActuateRes.IsDisconnected,
-                $"Expected Disconnected when control device is absent for actuate, got Success={absentControlActuateRes.Success}, Kind={absentControlActuateRes.FailureKind}");
-            Assert(absentControlActuateApi.OpenCalls.Count == 1 &&
-                   string.Equals(absentControlActuateApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
-                $"Expected actuate never to open the read-only battery device, got {absentControlActuateApi.OpenCalls.Count} calls");
-            Assert(absentControlActuateApi.IoctlCalls.Count == 0,
-                $"Expected no IOCTL dispatched when control device is absent for actuate, got {absentControlActuateApi.IoctlCalls.Count}");
+            var fallbackAdminBt = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fallbackAdminApi));
+            HapticActuationStatus fallbackAdminStatus = await new DeviceIpcClient(absentUsb, fallbackAdminBt).ActuateAsync(0x060617u);
+            Assert(fallbackAdminStatus == HapticActuationStatus.Succeeded,
+                $"Expected fallback to control device to succeed for admin, got {fallbackAdminStatus}");
+            Assert(fallbackAdminApi.OpenCalls.Count == 2 &&
+                   string.Equals(fallbackAdminApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(fallbackAdminApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected [haptic, control] fallback sequence, got {fallbackAdminApi.OpenCalls.Count} calls");
+
+            // 4) Absent haptic device (no BT trackpad connected) + unelevated user where control device denies access:
+            //    Preserve primary not-found (NoDevice) rather than reporting a misleading AccessDenied.
+            var noBtTrackpadApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 0u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                            ? IoctlResult.ErrorAccessDenied
+                            : 0);
+            var noBtTrackpadBt = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(noBtTrackpadApi));
+            HapticActuationStatus noBtTrackpadStatus = await new DeviceIpcClient(absentUsb, noBtTrackpadBt).ActuateAsync(0x060617u);
+            Assert(noBtTrackpadStatus == HapticActuationStatus.NoDevice,
+                $"Expected NoDevice when haptic device is absent and control device denies unelevated open, got {noBtTrackpadStatus}");
+
+            // 5) Reload remains privileged on AmtPtpControlDeviceUm and battery remains read-only on AmtPtpBatteryDeviceUm.
+            var privilegeBoundaryApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 4u,
+                payloadValue: 67u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorAccessDenied
+                        : 0);
+            var boundaryBt = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(privilegeBoundaryApi));
+
+            IoctlResult boundaryReload = await boundaryBt.ReloadSettingsAsync();
+            Assert(!boundaryReload.Success && boundaryReload.IsAccessDenied,
+                $"Expected ReloadSettingsAsync to remain privileged and fail with AccessDenied, got Success={boundaryReload.Success}, Win32={boundaryReload.Win32Error}");
+
+            IoctlResult boundaryBattery = await boundaryBt.GetBatteryAsync();
+            Assert(boundaryBattery.Success && boundaryBattery.Value == 67u,
+                $"Expected GetBatteryAsync to succeed read-only on battery device, got Success={boundaryBattery.Success}, Value={boundaryBattery.Value}");
+            Assert(privilegeBoundaryApi.OpenCalls.Count == 2 &&
+                   string.Equals(privilegeBoundaryApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   privilegeBoundaryApi.OpenCalls[0].DesiredAccess == GenericReadWrite &&
+                   string.Equals(privilegeBoundaryApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   privilegeBoundaryApi.OpenCalls[1].DesiredAccess == GenericRead,
+                "Expected ReloadSettingsAsync to target privileged control device and GetBatteryAsync to target read-only battery device");
         }
 
         private static async Task TestUsbReadOnlyBatteryPipePreferenceAndFallbackAsync()
@@ -1233,8 +1354,8 @@ namespace AmtPtpControlPanel.Shared.Tests
 
             IoctlResult btRes = await btClient.ActuateAsync(0xFF060617u);
             Assert(btRes.Success, "Expected BT ActuateAsync to succeed");
-            Assert(string.Equals(btExecutor.LastDevicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
-                $"Expected BT ActuateAsync to target control device, got '{btExecutor.LastDevicePath}'");
+            Assert(string.Equals(btExecutor.LastDevicePath, DeviceIpcOptions.DefaultBluetoothHapticDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected BT ActuateAsync to target haptic device, got '{btExecutor.LastDevicePath}'");
             Assert(btExecutor.LastControlCode == BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, "Expected IOCTL_PTPFILTER_ACTUATE");
             Assert(btExecutor.LastHasInput, "Expected BT ActuateAsync to send input buffer");
             Assert(btExecutor.LastInput == 0x060617u, $"Expected 24-bit masked strength 0x060617, got 0x{btExecutor.LastInput:X8}");
