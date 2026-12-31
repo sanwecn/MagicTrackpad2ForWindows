@@ -8,61 +8,10 @@ using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
 using Microsoft.Win32.SafeHandles;
+using Xunit;
 
-static class HapticPreviewTests
+public sealed class HapticPreviewTests
 {
-    public static int RunAll()
-    {
-        int passed = 0;
-
-        VerifyDelayedFakeCoalescing().GetAwaiter().GetResult();
-        Pass("HapticPreview.DelayedFakeCoalescing", ref passed);
-
-        VerifyCancellationAndDrainOnClose().GetAwaiter().GetResult();
-        Pass("HapticPreview.CancellationAndDrainOnClose", ref passed);
-
-        VerifyRecoveryFromStalledFirstPreviewWithPending().GetAwaiter().GetResult();
-        Pass("HapticPreview.RecoveryFromStalledFirstPreviewWithPending", ref passed);
-
-        VerifyRecoveryFromUnresponsiveStalledPreview().GetAwaiter().GetResult();
-        Pass("HapticPreview.RecoveryFromUnresponsiveStalledPreview", ref passed);
-
-        VerifyCancelPendingSuppressesStaleStatus().GetAwaiter().GetResult();
-        Pass("HapticPreview.CancelPendingSuppressesStaleStatus", ref passed);
-
-        VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer().GetAwaiter().GetResult();
-        Pass("HapticPreview.BtIoctlTimeoutLateCompletionOwnershipTransfer", ref passed);
-
-        VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal().GetAwaiter().GetResult();
-        Pass("HapticPreview.CancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal", ref passed);
-
-        VerifyStalledBtIoctlRecoversWorkerForNextPreview().GetAwaiter().GetResult();
-        Pass("HapticPreview.StalledBtIoctlRecoversWorkerForNextPreview", ref passed);
-
-        VerifyBtIoctlRejectsShortOutputOnSyncPath().GetAwaiter().GetResult();
-        Pass("HapticPreview.BtIoctlRejectsShortOutputOnSyncPath", ref passed);
-
-        VerifyBtIoctlRejectsShortOutputOnOverlappedPath().GetAwaiter().GetResult();
-        Pass("HapticPreview.BtIoctlRejectsShortOutputOnOverlappedPath", ref passed);
-
-        VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath().GetAwaiter().GetResult();
-        Pass("HapticPreview.BtIoctlRejectsShortOutputOnCancellationDrainPath", ref passed);
-
-        VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload().GetAwaiter().GetResult();
-        Pass("HapticPreview.BusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload", ref passed);
-
-        VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave().GetAwaiter().GetResult();
-        Pass("HapticPreview.MissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave", ref passed);
-
-        VerifyEndpointTargetsForBatteryReloadAndActuate().GetAwaiter().GetResult();
-        Pass("HapticPreview.EndpointTargetsForBatteryReloadAndActuate", ref passed);
-
-        VerifyProtocolPayloadsAndErrorClassification();
-        Pass("HapticPreview.ProtocolPayloadsAndErrorClassification", ref passed);
-
-        return passed;
-    }
-
     private static void Assert(bool condition, string message)
     {
         if (!condition)
@@ -86,17 +35,12 @@ static class HapticPreviewTests
         }
     }
 
-    private static void Pass(string name, ref int passed)
-    {
-        passed++;
-        Console.WriteLine($"[PASS] {name}");
-    }
-
     /// <summary>
     /// Delayed fake demonstrating serialization (maxInFlight == 1) and latest-value coalescing
     /// when rapid slider updates arrive while an actuation is in flight.
     /// </summary>
-    private static async Task VerifyDelayedFakeCoalescing()
+    [Fact]
+    public async Task VerifyDelayedFakeCoalescing()
     {
         List<uint> started = new();
         List<(bool ForMax, HapticActuationStatus Status)> completed = new();
@@ -166,7 +110,8 @@ static class HapticPreviewTests
     /// Delayed fake demonstrating that Dispose() cancels the in-flight token, drains the
     /// in-flight operation before returning, drops pending requests, and emits no callback.
     /// </summary>
-    private static async Task VerifyCancellationAndDrainOnClose()
+    [Fact]
+    public async Task VerifyCancellationAndDrainOnClose()
     {
         List<uint> started = new();
         int callbacks = 0;
@@ -225,7 +170,8 @@ static class HapticPreviewTests
     /// Delayed fake demonstrating recovery from a stalled first preview when a newer preview
     /// is queued while the first preview is stalled.
     /// </summary>
-    private static async Task VerifyRecoveryFromStalledFirstPreviewWithPending()
+    [Fact]
+    public async Task VerifyRecoveryFromStalledFirstPreviewWithPending()
     {
         List<uint> started = new();
         List<HapticActuationStatus> completed = new();
@@ -287,7 +233,8 @@ static class HapticPreviewTests
     /// Delayed fake demonstrating recovery even when a stalled first preview ignores its
     /// CancellationToken completely, followed by a new preview after timeout.
     /// </summary>
-    private static async Task VerifyRecoveryFromUnresponsiveStalledPreview()
+    [Fact]
+    public async Task VerifyRecoveryFromUnresponsiveStalledPreview()
     {
         List<HapticActuationStatus> completed = new();
         TaskCompletionSource<HapticActuationStatus> neverCompletes = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -327,7 +274,8 @@ static class HapticPreviewTests
         AssertEqual(completed[1], HapticActuationStatus.Succeeded, "Subsequent preview should succeed");
     }
 
-    private static async Task VerifyCancelPendingSuppressesStaleStatus()
+    [Fact]
+    public async Task VerifyCancelPendingSuppressesStaleStatus()
     {
         List<uint> started = new();
         int callbacks = 0;
@@ -369,7 +317,8 @@ static class HapticPreviewTests
     /// calling GetOverlappedResult(..., bWait: true) and keeps the event, native buffers, and
     /// device handle alive until late completion signals.
     /// </summary>
-    private static async Task VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer()
+    [Fact]
+    public async Task VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer()
     {
         FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: false);
         DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromMilliseconds(50) };
@@ -409,7 +358,8 @@ static class HapticPreviewTests
     /// promptly, resources remain alive until late completion, and no pending or post-disposal
     /// preview is ever sent.
     /// </summary>
-    private static async Task VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal()
+    [Fact]
+    public async Task VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal()
     {
         FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: false);
         DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromSeconds(5) };
@@ -468,7 +418,8 @@ static class HapticPreviewTests
     /// after the bounded timeout leaves the stalled IRP in late-completion ownership, the
     /// worker immediately executes the queued preview while the first IRP is still pending.
     /// </summary>
-    private static async Task VerifyStalledBtIoctlRecoversWorkerForNextPreview()
+    [Fact]
+    public async Task VerifyStalledBtIoctlRecoversWorkerForNextPreview()
     {
         FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: true);
         DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromMilliseconds(50) };
@@ -514,7 +465,8 @@ static class HapticPreviewTests
         Assert(fakeApi.Handles[1].IsClosed, "Second synchronous device handle should already be disposed");
     }
 
-    private static async Task VerifyBtIoctlRejectsShortOutputOnSyncPath()
+    [Fact]
+    public async Task VerifyBtIoctlRejectsShortOutputOnSyncPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 1u, 2u, 3u })
         {
@@ -539,7 +491,8 @@ static class HapticPreviewTests
         Assert(fullApi.Handle.IsClosed, "Device handle must be disposed after sync success");
     }
 
-    private static async Task VerifyBtIoctlRejectsShortOutputOnOverlappedPath()
+    [Fact]
+    public async Task VerifyBtIoctlRejectsShortOutputOnOverlappedPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 2u, 3u })
         {
@@ -566,19 +519,24 @@ static class HapticPreviewTests
         Assert(fullApi.Handle.IsClosed, "Device handle must be disposed after overlapped success");
     }
 
-    private static async Task VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath()
+    [Fact]
+    public async Task VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 3u })
         {
             OutputLengthNativeApi api = new(OutputLengthMode.CancelDrainComplete, bytesReturned: shortLen, outputValue: 0x00000042u);
             IBluetoothIoctlExecutor executor = BluetoothDeviceClient.CreateOverlappedExecutor(api);
 
-            using CancellationTokenSource cts = new(TimeSpan.FromMilliseconds(25));
+            using CancellationTokenSource cts = new();
+            Task<IoctlResult> execTask = executor.ExecuteAsync(DeviceIpcOptions.DefaultBluetoothDevicePath, BluetoothDeviceClient.IOCTL_GET_BATTERY, true, cts.Token);
+            await api.IoctlEntered.Task;
+            cts.Cancel();
+
             bool caughtCancel = false;
             IoctlResult? returned = null;
             try
             {
-                returned = await executor.ExecuteAsync(DeviceIpcOptions.DefaultBluetoothDevicePath, BluetoothDeviceClient.IOCTL_GET_BATTERY, true, cts.Token);
+                returned = await execTask;
             }
             catch (OperationCanceledException)
             {
@@ -623,7 +581,8 @@ static class HapticPreviewTests
     /// haptic target produces a fast, bounded Busy preview outcome without falling back to USB
     /// or triggering any settings reload.
     /// </summary>
-    private static async Task VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload()
+    [Fact]
+    public async Task VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload()
     {
         TrackingUsbTransport usb = new(() => Task.FromResult(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None)));
         TrackingBluetoothTransport bt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false)));
@@ -658,7 +617,8 @@ static class HapticPreviewTests
     /// Verifies that a missing #11 haptic target (ERROR_DEVICE_NOT_CONNECTED = 1167) falls back
     /// to USB, returns a bounded NoDevice outcome when USB is also absent, and never invokes reload.
     /// </summary>
-    private static async Task VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave()
+    [Fact]
+    public async Task VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave()
     {
         TrackingUsbTransport missingUsb = new(() => Task.FromResult(new UsbPipeResult(false, 0u, "Pipe not found", DeviceIpcFailureKind.Disconnected)));
         TrackingBluetoothTransport missingBt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false)));
@@ -695,7 +655,8 @@ static class HapticPreviewTests
     /// - ReloadSettingsAsync and ActuateAsync always target the control endpoints and never touch the battery endpoints,
     ///   even when the control endpoint is absent.
     /// </summary>
-    private static async Task VerifyEndpointTargetsForBatteryReloadAndActuate()
+    [Fact]
+    public async Task VerifyEndpointTargetsForBatteryReloadAndActuate()
     {
         const uint GenericRead = 0x80000000u;
         const uint GenericReadWrite = 0x80000000u | 0x40000000u;
@@ -1020,6 +981,8 @@ static class HapticPreviewTests
         public SafeFileHandle Handle => _handle;
         public ManualResetEvent? WaitEvent => _waitEvent;
         public int CancelCalls { get; private set; }
+        public TaskCompletionSource<bool> IoctlEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public SafeFileHandle CreateFile(
             string lpFileName,
@@ -1074,6 +1037,7 @@ static class HapticPreviewTests
                 _waitEvent?.Set();
             }
 
+            IoctlEntered.TrySetResult(true);
             return false;
         }
 
@@ -1272,7 +1236,8 @@ static class HapticPreviewTests
         }
     }
 
-    private static void VerifyProtocolPayloadsAndErrorClassification()
+    [Fact]
+    public void VerifyProtocolPayloadsAndErrorClassification()
     {
         // Verify Bluetooth ACTUATE IOCTL code: CTL_CODE(0x22, 0x802, METHOD_BUFFERED=0, FILE_WRITE_ACCESS=2)
         AssertEqual(BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, 0x0022A008u, "IOCTL_PTPFILTER_ACTUATE code");
