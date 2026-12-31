@@ -459,6 +459,8 @@ static class TouchpadReaderTests
             VerifyOutOfBoundsDataIndexIgnored();
             AmtPtpControlPanel.WinUI3.Tests.SubclassLifecycleTests.RunAll(Pass);
 
+            _passed += SettingsUiLogicTests.RunAll();
+
             Console.WriteLine($"ALL {_passed} TESTS PASSED.");
             return 0;
         }

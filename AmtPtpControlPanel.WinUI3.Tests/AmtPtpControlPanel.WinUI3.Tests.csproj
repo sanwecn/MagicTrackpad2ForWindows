@@ -12,6 +12,7 @@
 
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="SettingsService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
   </ItemGroup>
