@@ -30,6 +30,18 @@ static class HapticPreviewTests
         VerifyCancelPendingSuppressesStaleStatus().GetAwaiter().GetResult();
         Pass("HapticPreview.CancelPendingSuppressesStaleStatus", ref passed);
 
+        VerifyQueuedFailureDroppedAfterCancelPending().GetAwaiter().GetResult();
+        Pass("HapticPreview.QueuedFailureDroppedAfterCancelPending", ref passed);
+
+        VerifyQueuedOlderFailureDroppedAfterNewerEnqueue().GetAwaiter().GetResult();
+        Pass("HapticPreview.QueuedOlderFailureDroppedAfterNewerEnqueue", ref passed);
+
+        VerifyQueuedFailureDroppedAfterDispose().GetAwaiter().GetResult();
+        Pass("HapticPreview.QueuedFailureDroppedAfterDispose", ref passed);
+
+        VerifyQueuedLatestCompletionAppliedNormally().GetAwaiter().GetResult();
+        Pass("HapticPreview.QueuedLatestCompletionAppliedNormally", ref passed);
+
         VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer().GetAwaiter().GetResult();
         Pass("HapticPreview.BtIoctlTimeoutLateCompletionOwnershipTransfer", ref passed);
 
@@ -361,6 +373,195 @@ static class HapticPreviewTests
 
         AssertEqual(started.Count, 1, "Pending preview must be dropped by CancelPending");
         AssertEqual(callbacks, 0, "Stale in-flight status must be suppressed after CancelPending");
+    }
+
+    private static void DrainUiQueue(Queue<Action> uiQueue)
+    {
+        while (true)
+        {
+            Action? next;
+            lock (uiQueue)
+            {
+                next = uiQueue.Count > 0 ? uiQueue.Dequeue() : null;
+            }
+            if (next == null)
+                break;
+            next();
+        }
+    }
+
+    private static async Task VerifyQueuedFailureDroppedAfterCancelPending()
+    {
+        Queue<Action> uiQueue = new();
+        HapticActuationStatus uiStatus = HapticActuationStatus.Succeeded;
+        bool isClosed = false;
+        HapticPreviewController? controller = null;
+
+        controller = new HapticPreviewController(
+            (_, _) => Task.FromResult(HapticActuationStatus.NoDevice),
+            (_, status, version) =>
+            {
+                lock (uiQueue)
+                {
+                    uiQueue.Enqueue(() =>
+                    {
+                        if (isClosed || !controller!.IsCurrentVersion(version))
+                            return;
+
+                        uiStatus = status;
+                    });
+                }
+            },
+            operationTimeout: TimeSpan.FromSeconds(2),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        using (controller)
+        {
+            controller.Enqueue(0x040415u, forMaximumOption: false);
+            await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+            // User switches click mode or reloads settings before the queued UI delegate runs.
+            controller.CancelPending();
+            uiStatus = HapticActuationStatus.Succeeded;
+
+            DrainUiQueue(uiQueue);
+
+            AssertEqual(uiStatus, HapticActuationStatus.Succeeded, "Queued stale failure must not overwrite cleared UI status after CancelPending");
+        }
+    }
+
+    private static async Task VerifyQueuedOlderFailureDroppedAfterNewerEnqueue()
+    {
+        Queue<Action> uiQueue = new();
+        List<HapticActuationStatus> appliedStatuses = new();
+        HapticActuationStatus uiStatus = HapticActuationStatus.Succeeded;
+        bool isClosed = false;
+        TaskCompletionSource<bool> secondEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<HapticActuationStatus> secondGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        HapticPreviewController? controller = null;
+
+        controller = new HapticPreviewController(
+            async (strength, ct) =>
+            {
+                if (strength == 0x040415u)
+                    return HapticActuationStatus.NoDevice;
+
+                secondEntered.TrySetResult(true);
+                return await secondGate.Task.WaitAsync(ct).ConfigureAwait(false);
+            },
+            (_, status, version) =>
+            {
+                lock (uiQueue)
+                {
+                    uiQueue.Enqueue(() =>
+                    {
+                        if (isClosed || !controller!.IsCurrentVersion(version))
+                            return;
+
+                        uiStatus = status;
+                        appliedStatuses.Add(status);
+                    });
+                }
+            },
+            operationTimeout: TimeSpan.FromSeconds(2),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        using (controller)
+        {
+            controller.Enqueue(0x040415u, forMaximumOption: false);
+            await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+            // A newer preview starts before the older failure's UI delegate runs.
+            controller.Enqueue(0x08081Eu, forMaximumOption: false);
+            await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+            // Drain the older queued UI delegate while the newer preview is in flight.
+            DrainUiQueue(uiQueue);
+            AssertEqual(appliedStatuses.Count, 0, "Queued older failure must be dropped after a newer Enqueue");
+            AssertEqual(uiStatus, HapticActuationStatus.Succeeded, "UI status must remain unchanged when older queued failure is dropped");
+
+            // Complete the newer preview and verify its UI delegate applies normally.
+            secondGate.TrySetResult(HapticActuationStatus.Busy);
+            await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+            DrainUiQueue(uiQueue);
+            AssertEqual(appliedStatuses.Count, 1, "Latest preview completion should apply once");
+            AssertEqual(uiStatus, HapticActuationStatus.Busy, "Latest preview status should update UI status");
+        }
+    }
+
+    private static async Task VerifyQueuedFailureDroppedAfterDispose()
+    {
+        Queue<Action> uiQueue = new();
+        HapticActuationStatus uiStatus = HapticActuationStatus.Succeeded;
+        HapticPreviewController? controller = null;
+
+        controller = new HapticPreviewController(
+            (_, _) => Task.FromResult(HapticActuationStatus.Failed),
+            (_, status, version) =>
+            {
+                lock (uiQueue)
+                {
+                    uiQueue.Enqueue(() =>
+                    {
+                        if (!controller!.IsCurrentVersion(version))
+                            return;
+
+                        uiStatus = status;
+                    });
+                }
+            },
+            operationTimeout: TimeSpan.FromSeconds(2),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        controller.Enqueue(0x060617u, forMaximumOption: false);
+        await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Controller is disposed before the queued UI delegate runs.
+        controller.Dispose();
+
+        DrainUiQueue(uiQueue);
+        AssertEqual(uiStatus, HapticActuationStatus.Succeeded, "Queued failure must be dropped after Dispose");
+    }
+
+    private static async Task VerifyQueuedLatestCompletionAppliedNormally()
+    {
+        Queue<Action> uiQueue = new();
+        List<(bool ForMax, HapticActuationStatus Status)> applied = new();
+        HapticActuationStatus uiStatus = HapticActuationStatus.Succeeded;
+        bool isClosed = false;
+        HapticPreviewController? controller = null;
+
+        controller = new HapticPreviewController(
+            (_, _) => Task.FromResult(HapticActuationStatus.AccessDenied),
+            (forMax, status, version) =>
+            {
+                lock (uiQueue)
+                {
+                    uiQueue.Enqueue(() =>
+                    {
+                        if (isClosed || !controller!.IsCurrentVersion(version))
+                            return;
+
+                        uiStatus = status;
+                        applied.Add((forMax, status));
+                    });
+                }
+            },
+            operationTimeout: TimeSpan.FromSeconds(2),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        using (controller)
+        {
+            controller.Enqueue(0xFFFFFFu, forMaximumOption: true);
+            await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+            DrainUiQueue(uiQueue);
+
+            AssertEqual(applied.Count, 1, "Valid latest completion should be applied");
+            AssertEqual(applied[0].ForMax, true, "ForMaximumOption should be preserved");
+            AssertEqual(uiStatus, HapticActuationStatus.AccessDenied, "Valid latest completion status should update UI status");
+        }
     }
 
     /// <summary>
