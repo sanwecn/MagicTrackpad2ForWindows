@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using Microsoft.UI;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -18,6 +19,7 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
+        private const int PreviewDebounceMs = 120;
         private const double MainPaneNarrowThresholdDip = 680;
         private const double LiveViewToolbarStackThresholdDip = 920;
 
@@ -30,10 +32,13 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
         private bool _checkingForUpdates;
-        private bool _loadingSettings;
+        private bool _loadingSettings = true;
         private bool _showingResetDialog;
         private int _appliedAllowNonAdminAccess;
         private bool _isWindowVisible = true;
+        private HapticActuationStatus _previewStatus = HapticActuationStatus.Succeeded;
+        private readonly HapticPreviewController _previewController;
+        private readonly DispatcherQueueTimer _previewDebounceTimer;
         private uint? _batteryLevel;
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
@@ -50,6 +55,15 @@ namespace AmtPtpControlPanel.WinUI3
         public MainWindow()
         {
             InitializeComponent();
+
+            _previewController = new HapticPreviewController(
+                DeviceIpcClient.Default.ActuateAsync,
+                OnHapticPreviewCompleted);
+
+            _previewDebounceTimer = DispatcherQueue.CreateTimer();
+            _previewDebounceTimer.Interval = TimeSpan.FromMilliseconds(PreviewDebounceMs);
+            _previewDebounceTimer.IsRepeating = false;
+            _previewDebounceTimer.Tick += PreviewDebounceTimer_Tick;
 
             NavView.SelectedItem = NavMainItem;
 
@@ -422,8 +436,12 @@ namespace AmtPtpControlPanel.WinUI3
             LightLabel.Text = T("ctlLightLabel", "Light");
             MediumLabel.Text = T("ctlMediumLabel", "Medium");
             FirmLabel.Text = T("ctlFirmLabel", "Firm");
+            TestClickLabel.Text = T("ctlTestClick", "Test click");
+            PreviewHintText.Text = T("Preview.LiveHint", "Changes preview on your trackpad immediately. Click Apply to save.");
+            MaximumPreviewCapNote.Text = T("Preview.SafetyCapNote", "Preview strength is capped for hardware safety.");
             DisableFeedback.Content = T("ctlDisableFeedback", "Disable haptic feedback and force touch button completely");
             MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud)");
+            UpdatePreviewStatusText();
 
             LiftFingerTitle.Text = T("groupBox3", "When you lift your finger");
             StopDoNothing.Content = T("ctlStopDoNothing", "Do nothing");
@@ -700,6 +718,9 @@ namespace AmtPtpControlPanel.WinUI3
                 _loadingSettings = false;
             }
 
+            _previewDebounceTimer.Stop();
+            _previewController.CancelPending();
+            ClearPreviewStatus();
             UpdateClickControlsState();
             UpdateLiftControlsState();
             UpdateThreeFingerDragControlsState();
@@ -752,6 +773,8 @@ namespace AmtPtpControlPanel.WinUI3
         private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
             _isClosed = true;
+            _previewDebounceTimer.Stop();
+            _previewController.Dispose();
             _closeCts.Cancel();
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
@@ -877,6 +900,9 @@ namespace AmtPtpControlPanel.WinUI3
             if (_loadingSettings)
                 return;
 
+            _previewDebounceTimer.Stop();
+            _previewController.CancelPending();
+            ClearPreviewStatus();
             UpdateClickControlsState();
             UpdateClickSummary();
         }
@@ -887,6 +913,7 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateClickSummary();
+            ScheduleDebouncedPreview();
         }
 
         private void ClickOptionsControl_Changed(object sender, RoutedEventArgs e)
@@ -895,14 +922,21 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateClickSummary();
+            ScheduleDebouncedPreview();
         }
 
         private void UpdateClickControlsState()
         {
-            bool macEnabled = GetSelectedClickMode() == ClickMode.StandardMacOS;
+            ClickMode mode = GetSelectedClickMode();
+            bool macEnabled = mode == ClickMode.StandardMacOS;
+            bool maxEnabled = mode == ClickMode.MaximumFeedback;
+
             SilentClicking.IsEnabled = macEnabled;
             FeedbackSlider.IsEnabled = macEnabled;
             MacOSOptionsPanel.Opacity = macEnabled ? 1.0 : 0.5;
+            TestClickButton.IsEnabled = macEnabled || maxEnabled;
+            PreviewHintText.Visibility = macEnabled ? Visibility.Visible : Visibility.Collapsed;
+            MaximumPreviewCapNote.Visibility = maxEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
         private ClickMode GetSelectedClickMode()
@@ -912,6 +946,109 @@ namespace AmtPtpControlPanel.WinUI3
             if (ReferenceEquals(ClickModeRadioButtons.SelectedItem, MaximumFeedback) || MaximumFeedback.IsChecked == true)
                 return ClickMode.MaximumFeedback;
             return ClickMode.StandardMacOS;
+        }
+
+        private void ScheduleDebouncedPreview()
+        {
+            if (_isClosed || _loadingSettings || GetSelectedClickMode() != ClickMode.StandardMacOS)
+                return;
+
+            _previewDebounceTimer.Stop();
+            _previewDebounceTimer.Start();
+        }
+
+        private void PreviewDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
+        {
+            if (_isClosed || _loadingSettings || GetSelectedClickMode() != ClickMode.StandardMacOS)
+                return;
+
+            TriggerHapticPreview(forMaximumOption: false);
+        }
+
+        private void TestClickButton_Click(object sender, RoutedEventArgs e)
+        {
+            ClickMode mode = GetSelectedClickMode();
+            if (_isClosed || mode == ClickMode.Disabled)
+                return;
+
+            _previewDebounceTimer.Stop();
+            TriggerHapticPreview(forMaximumOption: mode == ClickMode.MaximumFeedback);
+        }
+
+        private void TriggerHapticPreview(bool forMaximumOption)
+        {
+            if (_isClosed || GetSelectedClickMode() == ClickMode.Disabled)
+                return;
+
+            int feedbackClick = GetSelectedFeedbackClick();
+            if (feedbackClick == 0)
+                return;
+
+            _previewController.Enqueue((uint)feedbackClick, forMaximumOption);
+        }
+
+        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_isClosed)
+                    return;
+
+                _previewStatus = status;
+                UpdatePreviewStatusText();
+            });
+        }
+
+        private void ClearPreviewStatus()
+        {
+            _previewStatus = HapticActuationStatus.Succeeded;
+            UpdatePreviewStatusText();
+        }
+
+        private void UpdatePreviewStatusText()
+        {
+            string text = FormatPreviewStatus(_previewStatus);
+            PreviewStatusText.Text = text;
+            PreviewStatusText.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+        }
+
+        private static string FormatPreviewStatus(HapticActuationStatus status)
+        {
+            return status switch
+            {
+                HapticActuationStatus.NoDevice => T("Preview.NoDevice", "No connected Magic Trackpad 2 found to preview click."),
+                HapticActuationStatus.AccessDenied => T("Preview.AccessDenied", "Access to the trackpad driver was denied. Run as administrator or enable non-admin access."),
+                HapticActuationStatus.Busy => T("Preview.Busy", "Trackpad is busy. Try again in a moment."),
+                HapticActuationStatus.Failed => T("Preview.Failed", "Could not send haptic preview to the trackpad."),
+                _ => ""
+            };
+        }
+
+        private int GetSelectedFeedbackClick()
+        {
+            ClickMode mode = GetSelectedClickMode();
+            return ComputeFeedbackClick(
+                disableFeedback: mode == ClickMode.Disabled,
+                maximumFeedback: mode == ClickMode.MaximumFeedback,
+                sliderValue: FeedbackSlider.Value,
+                silentClicking: SilentClicking.IsChecked == true);
+        }
+
+        internal static int ComputeFeedbackClick(bool disableFeedback, bool maximumFeedback, double sliderValue, bool silentClicking)
+        {
+            if (disableFeedback)
+                return 0;
+
+            if (maximumFeedback)
+                return 0xffffff;
+
+            int strength = (int)Math.Round(sliderValue);
+            int feedbackClick = strength == 0 ? 0x040415 : strength == 1 ? 0x060617 : 0x08081e;
+
+            if (silentClicking)
+                feedbackClick &= 0x0000ff;
+
+            return feedbackClick;
         }
 
         private void StopOptions_Checked(object sender, RoutedEventArgs e)
@@ -1176,16 +1313,16 @@ namespace AmtPtpControlPanel.WinUI3
             TrackpadSettings s = new TrackpadSettings();
 
             ClickMode clickMode = GetSelectedClickMode();
+            s.FeedbackClick = GetSelectedFeedbackClick();
+
             if (clickMode == ClickMode.Disabled)
             {
                 s.ButtonDisabled = 1;
-                s.FeedbackClick = 0;
                 s.FeedbackRelease = 0;
             }
             else if (clickMode == ClickMode.MaximumFeedback)
             {
                 s.ButtonDisabled = 0;
-                s.FeedbackClick = 0xffffff;
                 s.FeedbackRelease = 0xffffff;
             }
             else
@@ -1193,14 +1330,10 @@ namespace AmtPtpControlPanel.WinUI3
                 s.ButtonDisabled = 0;
 
                 int strength = (int)Math.Round(FeedbackSlider.Value);
-                s.FeedbackClick = strength == 0 ? 0x040415 : strength == 1 ? 0x060617 : 0x08081e;
                 s.FeedbackRelease = strength == 0 ? 0x000010 : strength == 1 ? 0x000014 : 0x020218;
 
                 if (SilentClicking.IsChecked == true)
-                {
-                    s.FeedbackClick &= 0x0000ff;
                     s.FeedbackRelease &= 0x0000ff;
-                }
             }
 
             if (StopDoNothing.IsChecked == true)
