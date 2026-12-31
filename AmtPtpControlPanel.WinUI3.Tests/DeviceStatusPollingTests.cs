@@ -147,6 +147,8 @@ static class DeviceStatusPollingTests
             new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
             now);
         AssertEqual(btDriverError.State, DeviceConnectionState.Unavailable, "BT driver error + USB disconnected -> Unavailable");
+        AssertEqual(btDriverError.BluetoothAccessDenied, true, "BT access denial retains the permissions hint");
+        AssertEqual(bothTimedOut.BluetoothAccessDenied, false, "Timeout does not imply access denial");
         AssertEqual(btDriverError.BatteryLevel, (uint?)null, "BT driver error clears battery level");
 
         DeviceStatusSnapshot usbDriverError = DeviceStatusResolver.Resolve(

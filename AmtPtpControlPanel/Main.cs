@@ -4,9 +4,11 @@ using System.ComponentModel;
 using System.Data;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
@@ -20,27 +22,22 @@ namespace AmtPtpControlPanel
 {
     public partial class Main : Form
     {
+        private const uint BCM_SETSHIELD = 0x160C;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        private readonly bool _isAdmin;
         private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
         private bool _isClosing;
         private bool _loadStarted;
         private bool _isApplying;
         private bool _isUpdatingBattery;
 
-        private sealed class WinFormsTrackpadSettings
-        {
-            public Int32 ButtonDisabled = 0;
-            public Int32 FeedbackClick = 0x060617;
-            public Int32 FeedbackRelease = 0x000014;
-            public Int32 StopPressure = -1;
-            public Int32 StopSize = -1;
-            public Int32 IgnoreButtonFinger = 0;
-            public Int32 IgnoreNearFingers = 1;
-            public Int32 PalmRejection = 1;
-        }
-
         public Main()
         {
             InitializeComponent();
+            _isAdmin = ElevatedApplyHelper.IsRunningAsAdministrator();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -73,9 +70,36 @@ namespace AmtPtpControlPanel
             {
                 using (new ButtonWait((Button)sender))
                 {
-                    if (await SaveSettingsAsync(ct))
+                    WinFormsTrackpadSettings settings;
+                    if (!TryBuildSettings(out settings))
+                        return;
+
+                    if (_isAdmin)
                     {
-                        await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                        WinFormsApplyResult result = await ElevatedApplyHelper.ApplyInProcessAsync(settings, ct);
+                        if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                            return;
+
+                        if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
+                        {
+                            MessageBox.Show(
+                                string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage),
+                                LocalizationManager.GetString("Message.Error", "Error"),
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Error);
+                        }
+                        else
+                        {
+                            ShowApplyFeedback(result);
+                        }
+                    }
+                    else
+                    {
+                        WinFormsApplyResult result = await Task.Run(() => ElevatedApplyHelper.ApplyElevated(settings));
+                        if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                            return;
+
+                        ShowApplyFeedback(result);
                     }
                 }
             }
@@ -86,6 +110,28 @@ namespace AmtPtpControlPanel
             {
                 _isApplying = false;
             }
+        }
+
+        private static void ShowApplyFeedback(WinFormsApplyResult result)
+        {
+            WinFormsApplyFeedback feedback = ElevatedApplyHelper.BuildApplyFeedback(result);
+            if (feedback.DialogKind == WinFormsApplyDialogKind.None)
+                return;
+
+            string message = feedback.FormatMessage(LocalizationManager.GetString);
+            string title = feedback.DialogKind == WinFormsApplyDialogKind.Information
+                ? LocalizationManager.GetString("Main", "Magic Trackpad 2 Control Panel")
+                : feedback.DialogKind == WinFormsApplyDialogKind.Warning
+                    ? LocalizationManager.GetString("Main", "Magic Trackpad 2 Control Panel")
+                    : LocalizationManager.GetString("Message.Error", "Error");
+
+            MessageBoxIcon icon = feedback.DialogKind == WinFormsApplyDialogKind.Information
+                ? MessageBoxIcon.Information
+                : feedback.DialogKind == WinFormsApplyDialogKind.Warning
+                    ? MessageBoxIcon.Warning
+                    : MessageBoxIcon.Error;
+
+            MessageBox.Show(message, title, MessageBoxButtons.OK, icon);
         }
 
         private void ctlClickOptions_CheckedChanged(object sender, EventArgs e)
@@ -183,6 +229,12 @@ namespace AmtPtpControlPanel
             _loadStarted = true;
 
             LocalizationManager.Apply(this);
+
+            if (!_isAdmin)
+            {
+                ctlApply.FlatStyle = FlatStyle.System;
+                SendMessage(ctlApply.Handle, BCM_SETSHIELD, IntPtr.Zero, (IntPtr)1);
+            }
 
             ctlStopPressureValue.Location = new Point(ctlStopPressure.Right, ctlStopPressureValue.Location.Y);
             ctlStopPressureLabel.Location = new Point(ctlStopPressureValue.Right, ctlStopPressureLabel.Location.Y);
@@ -290,9 +342,10 @@ namespace AmtPtpControlPanel
                 ctlPalmRejection.Checked = true;
         }
 
-        private async Task<bool> SaveSettingsAsync(CancellationToken cancellationToken)
+        private bool TryBuildSettings(out WinFormsTrackpadSettings settings)
         {
             WinFormsTrackpadSettings s = new WinFormsTrackpadSettings();
+            settings = s;
 
             if (ctlDisableFeedback.Checked)
             {
@@ -357,55 +410,653 @@ namespace AmtPtpControlPanel
             s.IgnoreNearFingers = ctlIgnoreNearFingers.Checked ? 1 : 0;
             s.PalmRejection = ctlPalmRejection.Checked ? 1 : 0;
 
+            return true;
+        }
+    }
+
+    internal sealed class WinFormsTrackpadSettings
+    {
+        public int ButtonDisabled;
+        public int FeedbackClick = 0x060617;
+        public int FeedbackRelease = 0x000014;
+        public int StopPressure = -1;
+        public int StopSize = -1;
+        public int IgnoreButtonFinger;
+        public int IgnoreNearFingers = 1;
+        public int PalmRejection = 1;
+    }
+
+    internal enum ApplyOutcome
+    {
+        Succeeded,
+        PartialSuccess,
+        Cancelled,
+        Failed
+    }
+
+    internal sealed class WinFormsApplyResult
+    {
+        public ApplyOutcome Outcome { get; }
+        public bool SettingsSaved { get; }
+        public TransportReloadResult Usb { get; }
+        public TransportReloadResult Bluetooth { get; }
+        public string ErrorMessage { get; }
+
+        public WinFormsApplyResult(
+            ApplyOutcome outcome,
+            bool settingsSaved,
+            TransportReloadResult usb,
+            TransportReloadResult bluetooth,
+            string errorMessage = null)
+        {
+            Outcome = outcome;
+            SettingsSaved = settingsSaved;
+            Usb = usb;
+            Bluetooth = bluetooth;
+            ErrorMessage = errorMessage;
+        }
+
+        public string GetFailedTransportsDisplay()
+        {
+            bool usbFailed = Usb.Status == TransportReloadStatus.Failed;
+            bool btFailed = Bluetooth.Status == TransportReloadStatus.Failed;
+
+            if (usbFailed && btFailed)
+                return "USB, Bluetooth";
+            if (usbFailed)
+                return "USB";
+            if (btFailed)
+                return "Bluetooth";
+            return "";
+        }
+
+        public static WinFormsApplyResult FromReloadResults(TransportReloadResult usb, TransportReloadResult bluetooth)
+        {
+            bool anyFailed = usb.Status == TransportReloadStatus.Failed
+                || bluetooth.Status == TransportReloadStatus.Failed;
+
+            return new WinFormsApplyResult(
+                anyFailed ? ApplyOutcome.PartialSuccess : ApplyOutcome.Succeeded,
+                true,
+                usb,
+                bluetooth);
+        }
+
+        public static WinFormsApplyResult Cancelled()
+        {
+            return new WinFormsApplyResult(
+                ApplyOutcome.Cancelled,
+                false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted());
+        }
+
+        public static WinFormsApplyResult Failed(string errorMessage = null)
+        {
+            return new WinFormsApplyResult(
+                ApplyOutcome.Failed,
+                false,
+                TransportReloadResult.NotAttempted(),
+                TransportReloadResult.NotAttempted(),
+                errorMessage);
+        }
+    }
+
+    internal enum WinFormsApplyDialogKind
+    {
+        None,
+        Information,
+        Warning,
+        Error
+    }
+
+    internal readonly struct WinFormsApplyFeedback
+    {
+        public WinFormsApplyDialogKind DialogKind { get; }
+        public string LocalizationKey { get; }
+        public string FallbackTemplate { get; }
+        public string FormatArg { get; }
+
+        public WinFormsApplyFeedback(
+            WinFormsApplyDialogKind dialogKind,
+            string localizationKey,
+            string fallbackTemplate,
+            string formatArg)
+        {
+            DialogKind = dialogKind;
+            LocalizationKey = localizationKey;
+            FallbackTemplate = fallbackTemplate;
+            FormatArg = formatArg;
+        }
+
+        public string FormatMessage(Func<string, string, string> localize)
+        {
+            if (LocalizationKey == null || FallbackTemplate == null)
+                return "";
+
+            string template = localize(LocalizationKey, FallbackTemplate);
+            return FormatArg != null ? string.Format(template, FormatArg) : template;
+        }
+    }
+
+    internal static class ElevatedApplyHelper
+    {
+        private const string ApplySettingsFlag = "--apply-settings-data";
+        private const int ErrorCancelled = 1223;
+        private const int MaxPayloadBytes = 4096;
+        private const int MaxEncodedPayloadChars = 6144;
+
+        internal const int ExitCodeInvalidPayload = 1;
+        internal const int ExitCodeNotElevated = 2;
+        internal const int ExitCodeSaveFailed = 3;
+        internal const int ExitCodeTimedOut = 4;
+        internal const int ExitCodeSavedMask = 0x100;
+
+        internal static readonly TimeSpan DefaultElevatedProcessTimeout = TimeSpan.FromSeconds(15);
+
+        private static readonly string[] ValueNames =
+        {
+            "ButtonDisabled",
+            "FeedbackClick",
+            "FeedbackRelease",
+            "StopPressure",
+            "StopSize",
+            "IgnoreButtonFinger",
+            "IgnoreNearFingers",
+            "PalmRejection"
+        };
+
+        public static bool IsRunningAsAdministrator()
+        {
             try
             {
-                await Task.Run(() => SaveSettingsToRegistry(s, cancellationToken), cancellationToken);
-            }
-            catch (OperationCanceledException)
-            {
-                return false;
-            }
-            catch (Exception ex)
-            {
-                if (!_isClosing && !IsDisposed && !cancellationToken.IsCancellationRequested)
+                using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
                 {
-                    MessageBox.Show(
-                        string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex),
-                        LocalizationManager.GetString("Message.Error", "Error"),
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
+                    WindowsPrincipal principal = new WindowsPrincipal(identity);
+                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
                 }
+            }
+            catch
+            {
                 return false;
             }
+        }
+
+        public static bool TryRunFromArgs(string[] args, out int exitCode)
+        {
+            exitCode = 0;
+            if (args == null || args.Length == 0)
+                return false;
+
+            string encodedPayload = null;
+            bool foundFlag = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], ApplySettingsFlag, StringComparison.OrdinalIgnoreCase))
+                {
+                    foundFlag = true;
+                    encodedPayload = i + 1 < args.Length ? args[i + 1] : null;
+                    break;
+                }
+            }
+
+            if (!foundFlag)
+                return false;
+
+            exitCode = RunElevatedApply(
+                encodedPayload,
+                IsRunningAsAdministrator,
+                ApplyInProcess);
 
             return true;
         }
 
-        private static void SaveSettingsToRegistry(WinFormsTrackpadSettings s, CancellationToken cancellationToken)
+        internal static int RunElevatedApply(
+            string encodedPayload,
+            Func<bool> isAdministrator,
+            Func<WinFormsTrackpadSettings, WinFormsApplyResult> applyFunc)
         {
+            WinFormsTrackpadSettings settings;
+            if (!TryDecodePayload(encodedPayload, out settings))
+                return ExitCodeInvalidPayload;
+
+            if (!isAdministrator())
+                return ExitCodeNotElevated;
+
+            try
+            {
+                WinFormsApplyResult result = applyFunc(settings);
+                return EncodeExitCode(result);
+            }
+            catch
+            {
+                return ExitCodeSaveFailed;
+            }
+        }
+
+        public static WinFormsApplyResult ApplyInProcess(WinFormsTrackpadSettings settings)
+        {
+            return ApplyInProcessAsync(settings, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        public static Task<WinFormsApplyResult> ApplyInProcessAsync(
+            WinFormsTrackpadSettings settings,
+            CancellationToken cancellationToken)
+        {
+            return ApplyInProcessAsync(
+                settings,
+                (s, ct) => Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    SaveToRegistry(s);
+                }, ct),
+                ct => DeviceIpcClient.Default.ReloadSettingsAsync(ct),
+                cancellationToken);
+        }
+
+        internal static async Task<WinFormsApplyResult> ApplyInProcessAsync(
+            WinFormsTrackpadSettings settings,
+            Func<WinFormsTrackpadSettings, CancellationToken, Task> saveActionAsync,
+            Func<CancellationToken, Task<DeviceReloadResult>> reloadAsync,
+            CancellationToken cancellationToken)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
             cancellationToken.ThrowIfCancellationRequested();
 
-            Action<string, string> save = (string key, string name) =>
+            try
             {
-                cancellationToken.ThrowIfCancellationRequested();
+                await saveActionAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
 
-                using (RegistryKey keyServices = Registry.LocalMachine.OpenSubKey(key, true))
-                using (RegistryKey keyAmtPtpDeviceUsbUm = keyServices.CreateSubKey(name, true))
-                using (RegistryKey keyParameters = keyAmtPtpDeviceUsbUm.CreateSubKey("Parameters", true))
+            DeviceReloadResult reloadResult = await reloadAsync(cancellationToken).ConfigureAwait(false);
+            TransportReloadResult usbResult = TransportReloadResult.FromIpc(
+                reloadResult.UsbSucceeded,
+                reloadResult.UsbFailureKind);
+            TransportReloadResult btResult = TransportReloadResult.FromIpc(
+                reloadResult.BluetoothSucceeded,
+                reloadResult.BluetoothFailureKind);
+            return WinFormsApplyResult.FromReloadResults(usbResult, btResult);
+        }
+
+        internal static WinFormsApplyResult ApplyInProcess(
+            WinFormsTrackpadSettings settings,
+            Action<WinFormsTrackpadSettings> saveAction,
+            Func<TransportReloadResult> reloadUsb,
+            Func<TransportReloadResult> reloadBluetooth)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
+            try
+            {
+                saveAction(settings);
+            }
+            catch (Exception ex)
+            {
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
+
+            TransportReloadResult usbResult = reloadUsb();
+            TransportReloadResult btResult = reloadBluetooth();
+            return WinFormsApplyResult.FromReloadResults(usbResult, btResult);
+        }
+
+        internal static int EncodeExitCode(WinFormsApplyResult result)
+        {
+            if (result == null || !result.SettingsSaved)
+                return ExitCodeSaveFailed;
+
+            int usbBits = ((int)result.Usb.Status) & 0x03;
+            int btBits = ((int)result.Bluetooth.Status) & 0x03;
+            return ExitCodeSavedMask | (usbBits << 2) | btBits;
+        }
+
+        internal static WinFormsApplyResult DecodeExitCode(int exitCode)
+        {
+            if (exitCode == 0)
+            {
+                return WinFormsApplyResult.FromReloadResults(
+                    TransportReloadResult.Succeeded(),
+                    TransportReloadResult.Succeeded());
+            }
+
+            if ((exitCode & ~0x0F) == ExitCodeSavedMask)
+            {
+                TransportReloadStatus usbStatus = (TransportReloadStatus)((exitCode >> 2) & 0x03);
+                TransportReloadStatus btStatus = (TransportReloadStatus)(exitCode & 0x03);
+
+                if (usbStatus != TransportReloadStatus.NotAttempted &&
+                    btStatus != TransportReloadStatus.NotAttempted)
                 {
-                    keyParameters.SetValue("ButtonDisabled", s.ButtonDisabled);
-                    keyParameters.SetValue("FeedbackClick", s.FeedbackClick);
-                    keyParameters.SetValue("FeedbackRelease", s.FeedbackRelease);
-                    keyParameters.SetValue("StopPressure", s.StopPressure);
-                    keyParameters.SetValue("StopSize", s.StopSize);
-                    keyParameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    keyParameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
-                    keyParameters.SetValue("PalmRejection", s.PalmRejection);
+                    return WinFormsApplyResult.FromReloadResults(
+                        new TransportReloadResult(usbStatus),
+                        new TransportReloadResult(btStatus));
                 }
+            }
+
+            if (exitCode == ExitCodeTimedOut)
+                return WinFormsApplyResult.Failed("Timed out waiting for elevated apply helper.");
+
+            return WinFormsApplyResult.Failed("Elevated apply failed with exit code " + exitCode + ".");
+        }
+
+        internal static WinFormsApplyFeedback BuildApplyFeedback(WinFormsApplyResult result)
+        {
+            switch (result.Outcome)
+            {
+                case ApplyOutcome.Succeeded:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.None,
+                        null,
+                        null,
+                        null);
+
+                case ApplyOutcome.PartialSuccess:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Warning,
+                        "Elevation.ApplyPartialReloadFailed",
+                        "Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.",
+                        result.GetFailedTransportsDisplay());
+
+                case ApplyOutcome.Cancelled:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Information,
+                        "Elevation.ApplyCancelled",
+                        "Administrator approval was canceled. Your changes were not applied.",
+                        null);
+
+                default:
+                    return new WinFormsApplyFeedback(
+                        WinFormsApplyDialogKind.Error,
+                        "Elevation.ApplyFailed",
+                        "Failed to apply driver settings with administrator privileges.",
+                        null);
+            }
+        }
+
+        public static WinFormsApplyResult ApplyElevated(WinFormsTrackpadSettings settings)
+        {
+            return ApplyElevated(settings, encodedPayload =>
+            {
+                ProcessStartInfo startInfo = new ProcessStartInfo
+                {
+                    FileName = Application.ExecutablePath,
+                    Arguments = ApplySettingsFlag + " " + encodedPayload,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                };
+
+                using (Process process = Process.Start(startInfo))
+                {
+                    if (process == null)
+                        return ExitCodeSaveFailed;
+
+                    if (!process.WaitForExit((int)DefaultElevatedProcessTimeout.TotalMilliseconds))
+                        return ExitCodeTimedOut;
+
+                    return process.ExitCode;
+                }
+            });
+        }
+
+        internal static WinFormsApplyResult ApplyElevated(
+            WinFormsTrackpadSettings settings,
+            Func<string, int> runElevatedProcess)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
+            string encodedPayload = EncodePayload(settings);
+            try
+            {
+                int exitCode = runElevatedProcess(encodedPayload);
+                return DecodeExitCode(exitCode);
+            }
+            catch (Win32Exception ex)
+            {
+                if (ex.NativeErrorCode == ErrorCancelled)
+                    return WinFormsApplyResult.Cancelled();
+
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
+            catch (Exception ex)
+            {
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
+        }
+
+        internal static string EncodePayload(WinFormsTrackpadSettings settings)
+        {
+            if (!IsValid(settings))
+                throw new ArgumentException("Invalid trackpad settings.", nameof(settings));
+
+            string serialized = Serialize(settings);
+            byte[] utf8 = Encoding.UTF8.GetBytes(serialized);
+            if (utf8.Length == 0 || utf8.Length > MaxPayloadBytes)
+                throw new ArgumentException("Serialized trackpad settings exceed maximum payload size.", nameof(settings));
+
+            return Convert.ToBase64String(utf8)
+                .TrimEnd('=')
+                .Replace('+', '-')
+                .Replace('/', '_');
+        }
+
+        internal static bool TryDecodePayload(string encodedPayload, out WinFormsTrackpadSettings settings)
+        {
+            settings = null;
+            if (string.IsNullOrWhiteSpace(encodedPayload) || encodedPayload.Length > MaxEncodedPayloadChars)
+                return false;
+
+            for (int i = 0; i < encodedPayload.Length; i++)
+            {
+                char c = encodedPayload[i];
+                bool valid = (c >= 'A' && c <= 'Z')
+                    || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-'
+                    || c == '_';
+                if (!valid)
+                    return false;
+            }
+
+            string base64 = encodedPayload.Replace('-', '+').Replace('_', '/');
+            int remainder = base64.Length % 4;
+            if (remainder == 1)
+                return false;
+
+            if (remainder > 0)
+                base64 = base64.PadRight(base64.Length + (4 - remainder), '=');
+
+            byte[] utf8;
+            try
+            {
+                utf8 = Convert.FromBase64String(base64);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+
+            if (utf8.Length == 0 || utf8.Length > MaxPayloadBytes)
+                return false;
+
+            string content;
+            try
+            {
+                content = new UTF8Encoding(false, true).GetString(utf8);
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
+
+            return TryDeserialize(content, out settings);
+        }
+
+        public static void SaveToRegistry(WinFormsTrackpadSettings s)
+        {
+            if (!IsValid(s))
+                throw new ArgumentException("Invalid trackpad settings.", nameof(s));
+
+            SaveKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services", "AmtPtpDeviceUsbUm", s);
+            SaveKey(@"SYSTEM\CurrentControlSet\Services", "AmtPtpHidFilter", s);
+        }
+
+        private static void SaveKey(string baseKey, string serviceName, WinFormsTrackpadSettings s)
+        {
+            using (RegistryKey keyServices = Registry.LocalMachine.OpenSubKey(baseKey, true))
+            {
+                if (keyServices == null)
+                    throw new Exception("Unable to open registry key '" + baseKey + "' for writing.");
+
+                using (RegistryKey keyService = keyServices.CreateSubKey(serviceName, true))
+                using (RegistryKey keyParameters = keyService.CreateSubKey("Parameters", true))
+                {
+                    WriteValues((name, value) => keyParameters.SetValue(name, value), s);
+                }
+            }
+        }
+
+        internal static void WriteValues(Action<string, int> setValue, WinFormsTrackpadSettings s)
+        {
+            // Only write the settings the legacy WinForms UI can edit, preserving
+            // newer keys such as InvertMovement, AllowNonAdminAccess, ThreeFingerDrag,
+            // and ThreeFingerDragReleaseDelayMs.
+            setValue("ButtonDisabled", s.ButtonDisabled);
+            setValue("FeedbackClick", s.FeedbackClick);
+            setValue("FeedbackRelease", s.FeedbackRelease);
+            setValue("StopPressure", s.StopPressure);
+            setValue("StopSize", s.StopSize);
+            setValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
+            setValue("IgnoreNearFingers", s.IgnoreNearFingers);
+            setValue("PalmRejection", s.PalmRejection);
+        }
+
+        public static bool IsValid(WinFormsTrackpadSettings s)
+        {
+            if (s == null)
+                return false;
+
+            if (!IsBinaryFlag(s.ButtonDisabled))
+                return false;
+
+            if (!IsValidFeedbackPair(s.ButtonDisabled, s.FeedbackClick, s.FeedbackRelease))
+                return false;
+
+            if (s.StopPressure < -1 || s.StopSize < -1)
+                return false;
+
+            if (s.StopPressure >= 0 && s.StopSize >= 0)
+                return false;
+
+            return IsBinaryFlag(s.IgnoreButtonFinger)
+                && IsBinaryFlag(s.IgnoreNearFingers)
+                && IsBinaryFlag(s.PalmRejection);
+        }
+
+        public static string Serialize(WinFormsTrackpadSettings s)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("ButtonDisabled=").Append(s.ButtonDisabled.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("FeedbackClick=").Append(s.FeedbackClick.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("FeedbackRelease=").Append(s.FeedbackRelease.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("StopPressure=").Append(s.StopPressure.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("StopSize=").Append(s.StopSize.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("IgnoreButtonFinger=").Append(s.IgnoreButtonFinger.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("IgnoreNearFingers=").Append(s.IgnoreNearFingers.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("PalmRejection=").Append(s.PalmRejection.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            return sb.ToString();
+        }
+
+        public static bool TryDeserialize(string content, out WinFormsTrackpadSettings settings)
+        {
+            settings = null;
+            if (string.IsNullOrWhiteSpace(content))
+                return false;
+
+            Dictionary<string, int> values = new Dictionary<string, int>(StringComparer.Ordinal);
+            string[] lines = content.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+            foreach (string rawLine in lines)
+            {
+                string line = rawLine.Trim();
+                if (line.Length == 0)
+                    continue;
+
+                int sep = line.IndexOf('=');
+                if (sep <= 0 || sep >= line.Length - 1)
+                    return false;
+
+                string key = line.Substring(0, sep).Trim();
+                string rawValue = line.Substring(sep + 1).Trim();
+
+                int parsed;
+                if (!int.TryParse(rawValue, NumberStyles.Integer, CultureInfo.InvariantCulture, out parsed))
+                    return false;
+
+                if (values.ContainsKey(key))
+                    return false;
+
+                values[key] = parsed;
+            }
+
+            if (values.Count != ValueNames.Length)
+                return false;
+
+            foreach (string expectedKey in ValueNames)
+            {
+                if (!values.ContainsKey(expectedKey))
+                    return false;
+            }
+
+            WinFormsTrackpadSettings parsedSettings = new WinFormsTrackpadSettings
+            {
+                ButtonDisabled = values["ButtonDisabled"],
+                FeedbackClick = values["FeedbackClick"],
+                FeedbackRelease = values["FeedbackRelease"],
+                StopPressure = values["StopPressure"],
+                StopSize = values["StopSize"],
+                IgnoreButtonFinger = values["IgnoreButtonFinger"],
+                IgnoreNearFingers = values["IgnoreNearFingers"],
+                PalmRejection = values["PalmRejection"]
             };
 
-            save(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services", "AmtPtpDeviceUsbUm");
-            save(@"SYSTEM\CurrentControlSet\Services", "AmtPtpHidFilter");
+            if (!IsValid(parsedSettings))
+                return false;
+
+            settings = parsedSettings;
+            return true;
+        }
+
+        private static bool IsBinaryFlag(int value)
+        {
+            return value == 0 || value == 1;
+        }
+
+        private static bool IsValidFeedbackPair(int buttonDisabled, int click, int release)
+        {
+            if (buttonDisabled == 1)
+                return click == 0 && release == 0;
+
+            if (click == 0xFFFFFF && release == 0xFFFFFF)
+                return true;
+
+            return (click == 0x040415 && release == 0x000010)
+                || (click == 0x000015 && release == 0x000010)
+                || (click == 0x060617 && release == 0x000014)
+                || (click == 0x000017 && release == 0x000014)
+                || (click == 0x08081E && release == 0x020218)
+                || (click == 0x00001E && release == 0x000018);
         }
     }
 

@@ -53,6 +53,18 @@ namespace AmtPtpControlPanel.Shared
             DeviceIpcFailureKind failureKind,
             DeviceIpcFailureKind bluetoothFailureKind,
             DeviceIpcFailureKind usbFailureKind)
+            : this(success, source, level, failureKind, bluetoothFailureKind, usbFailureKind, false)
+        {
+        }
+
+        public BatteryQueryResult(
+            bool success,
+            DeviceBatterySource source,
+            uint level,
+            DeviceIpcFailureKind failureKind,
+            DeviceIpcFailureKind bluetoothFailureKind,
+            DeviceIpcFailureKind usbFailureKind,
+            bool bluetoothAccessDenied)
         {
             Success = success;
             Source = source;
@@ -60,6 +72,7 @@ namespace AmtPtpControlPanel.Shared
             FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
             BluetoothFailureKind = bluetoothFailureKind;
             UsbFailureKind = usbFailureKind;
+            BluetoothAccessDenied = bluetoothAccessDenied;
         }
 
         public bool Success { get; }
@@ -68,6 +81,7 @@ namespace AmtPtpControlPanel.Shared
         public DeviceIpcFailureKind FailureKind { get; }
         public DeviceIpcFailureKind BluetoothFailureKind { get; }
         public DeviceIpcFailureKind UsbFailureKind { get; }
+        public bool BluetoothAccessDenied { get; }
         public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
         public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
 
@@ -85,6 +99,62 @@ namespace AmtPtpControlPanel.Shared
                         return string.Empty;
                 }
             }
+        }
+    }
+
+    public enum TransportReloadStatus
+    {
+        NotAttempted = 0,
+        Succeeded = 1,
+        NotPresent = 2,
+        Failed = 3
+    }
+
+    public readonly struct TransportReloadResult
+    {
+        public TransportReloadStatus Status { get; }
+        public int ErrorCode { get; }
+        public string Detail { get; }
+
+        public TransportReloadResult(TransportReloadStatus status, int errorCode = 0, string detail = "")
+        {
+            Status = status;
+            ErrorCode = errorCode;
+            Detail = detail ?? string.Empty;
+        }
+
+        public static TransportReloadResult NotAttempted()
+        {
+            return new TransportReloadResult(TransportReloadStatus.NotAttempted);
+        }
+
+        public static TransportReloadResult Succeeded()
+        {
+            return new TransportReloadResult(TransportReloadStatus.Succeeded);
+        }
+
+        public static TransportReloadResult NotPresent(int errorCode = 0, string detail = "")
+        {
+            return new TransportReloadResult(TransportReloadStatus.NotPresent, errorCode, detail);
+        }
+
+        public static TransportReloadResult Failed(string detail = "", int errorCode = 0)
+        {
+            return new TransportReloadResult(TransportReloadStatus.Failed, errorCode, detail);
+        }
+
+        public static TransportReloadResult FromIpc(bool succeeded, DeviceIpcFailureKind failureKind)
+        {
+            if (succeeded)
+                return Succeeded();
+
+            if (failureKind == DeviceIpcFailureKind.Disconnected)
+                return NotPresent();
+
+            if (failureKind == DeviceIpcFailureKind.TimedOut)
+                return Failed("Timed out waiting for driver reload.", 1460);
+
+            return Failed("Driver reload failed.");
         }
     }
 
@@ -265,6 +335,7 @@ namespace AmtPtpControlPanel.Shared
         public const string DefaultBatteryPipeName = "AmtPtpBatteryUsbUmInterface";
         public const string DefaultBluetoothDevicePath = @"\\.\AmtPtpControlDeviceUm";
         public const string DefaultBluetoothBatteryDevicePath = @"\\.\AmtPtpBatteryDeviceUm";
+        public const string DefaultBluetoothHapticDevicePath = @"\\.\AmtPtpHapticDeviceUm";
 
         public static readonly TimeSpan DefaultConnectTimeout = TimeSpan.FromMilliseconds(250);
         public static readonly TimeSpan DefaultReadTimeout = TimeSpan.FromMilliseconds(1000);
@@ -274,6 +345,7 @@ namespace AmtPtpControlPanel.Shared
         public string BatteryPipeName { get; set; } = string.Empty;
         public string BluetoothDevicePath { get; set; } = DefaultBluetoothDevicePath;
         public string BluetoothBatteryDevicePath { get; set; } = string.Empty;
+        public string BluetoothHapticDevicePath { get; set; } = string.Empty;
         public TimeSpan ConnectTimeout { get; set; } = DefaultConnectTimeout;
         public TimeSpan ReadTimeout { get; set; } = DefaultReadTimeout;
         public TimeSpan BluetoothTimeout { get; set; } = DefaultBluetoothTimeout;
@@ -1262,6 +1334,7 @@ namespace AmtPtpControlPanel.Shared
 
         private readonly string _devicePath;
         private readonly string _batteryDevicePath;
+        private readonly string _hapticDevicePath;
         private readonly TimeSpan _timeout;
         private readonly IBluetoothIoctlExecutor _executor;
 
@@ -1296,6 +1369,18 @@ namespace AmtPtpControlPanel.Shared
             else
             {
                 _batteryDevicePath = _devicePath;
+            }
+            if (!string.IsNullOrEmpty(options.BluetoothHapticDevicePath))
+            {
+                _hapticDevicePath = options.BluetoothHapticDevicePath;
+            }
+            else if (string.Equals(_devicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                _hapticDevicePath = DeviceIpcOptions.DefaultBluetoothHapticDevicePath;
+            }
+            else
+            {
+                _hapticDevicePath = _devicePath;
             }
             _timeout = options.BluetoothTimeout > TimeSpan.Zero
                 ? options.BluetoothTimeout
@@ -1367,9 +1452,40 @@ namespace AmtPtpControlPanel.Shared
             return primary;
         }
 
-        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+        public async Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendIoctlAsync(_devicePath, IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu, true, false, cancellationToken);
+            uint strength = feedbackClick & 0xFFFFFFu;
+
+            // Prefer the actuation-only haptic device (\\.\AmtPtpHapticDeviceUm) so
+            // standard users can preview clicks when AllowNonAdminAccess is enabled.
+            // Fall back to the admin control device only if the haptic symlink is absent.
+            IoctlResult primary = await SendIoctlAsync(_hapticDevicePath, IOCTL_PTPFILTER_ACTUATE, strength, true, false, cancellationToken).ConfigureAwait(false);
+            if (primary.Success ||
+                primary.TimedOut ||
+                primary.IsBusy ||
+                primary.IsAccessDenied ||
+                string.Equals(_hapticDevicePath, _devicePath, StringComparison.OrdinalIgnoreCase))
+            {
+                return primary;
+            }
+
+            if (!primary.OpenFailed ||
+                (primary.Win32Error != IoctlResult.ErrorFileNotFound && primary.Win32Error != IoctlResult.ErrorPathNotFound))
+            {
+                return primary;
+            }
+
+            IoctlResult fallback = await SendIoctlAsync(_devicePath, IOCTL_PTPFILTER_ACTUATE, strength, true, false, cancellationToken).ConfigureAwait(false);
+            if (fallback.Success || fallback.IsBusy || fallback.TimedOut)
+                return fallback;
+
+            // If the haptic device does not exist (e.g. no Bluetooth trackpad connected) and the
+            // admin-only control device denies an unelevated open, preserve the primary not-found
+            // result so the UI reports NoDevice instead of a misleading AccessDenied.
+            if (fallback.OpenFailed && fallback.IsAccessDenied)
+                return primary;
+
+            return fallback;
         }
 
         public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
@@ -1526,6 +1642,8 @@ namespace AmtPtpControlPanel.Shared
                     DeviceIpcFailureKind.None);
             }
 
+            bool btAccessDenied = !btResult.Success && btResult.Win32Error == IoctlResult.ErrorAccessDenied;
+
             cancellationToken.ThrowIfCancellationRequested();
 
             UsbPipeResult usbResult = await _usb.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
@@ -1537,7 +1655,8 @@ namespace AmtPtpControlPanel.Shared
                     usbResult.Payload,
                     DeviceIpcFailureKind.None,
                     btResult.FailureKind,
-                    DeviceIpcFailureKind.None);
+                    DeviceIpcFailureKind.None,
+                    btAccessDenied);
             }
 
             DeviceIpcFailureKind combinedFailure;
@@ -1561,7 +1680,8 @@ namespace AmtPtpControlPanel.Shared
                 0u,
                 combinedFailure,
                 btResult.FailureKind,
-                usbResult.FailureKind);
+                usbResult.FailureKind,
+                btAccessDenied);
         }
 
         /// <summary>

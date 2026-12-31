@@ -20,6 +20,8 @@ namespace AmtPtpControlPanel.WinUI3
         uint? BatteryLevel,
         DateTime? LastChecked)
     {
+        public bool BluetoothAccessDenied { get; init; }
+
         public static DeviceStatusSnapshot Checking =>
             new DeviceStatusSnapshot(DeviceConnectionState.Checking, DeviceBatterySource.None, null, null);
 
@@ -87,7 +89,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (IsUnavailableFailure(btResult.FailureKind) ||
                 IsUnavailableFailure(usbResult.FailureKind))
             {
-                return DeviceStatusSnapshot.Unavailable;
+                return DeviceStatusSnapshot.Unavailable with { BluetoothAccessDenied = btResult.IsAccessDenied };
             }
 
             return DeviceStatusSnapshot.Disconnected;
@@ -112,7 +114,7 @@ namespace AmtPtpControlPanel.WinUI3
                 IsUnavailableFailure(result.BluetoothFailureKind) ||
                 IsUnavailableFailure(result.UsbFailureKind))
             {
-                return DeviceStatusSnapshot.Unavailable;
+                return DeviceStatusSnapshot.Unavailable with { BluetoothAccessDenied = result.BluetoothAccessDenied };
             }
 
             return DeviceStatusSnapshot.Disconnected;
