@@ -71,6 +71,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Generate and Validate Driver INF Files
+        shell: powershell
+        run: |
+          .\build\generate_inf.ps1
+          .\build\generate_inf.ps1 -Flat -ValidateOnly
+          .\build\test_generate_inf.ps1
+
+      - name: Test Driver INF Generator (pwsh)
+        shell: pwsh
+        run: |
+          ./build/test_generate_inf.ps1
+
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
         with:
@@ -101,7 +113,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
         shell: bash
         run: |
-          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=${{ matrix.cab_name }}\n.Set DestinationDir=${{ matrix.arch_dir }}\nbuild\\AmtPtpDevice_${{ matrix.arch_dir }}.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.pdb\n' > ${{ matrix.ddf_name }}
+          echo -e '.OPTION EXPLICIT\n.Set CabinetFileCountThreshold=0\n.Set FolderFileCountThreshold=0\n.Set FolderSizeThreshold=0\n.Set MaxCabinetSize=0\n.Set MaxDiskFileCount=0\n.Set MaxDiskSize=0\n.Set CompressionType=MSZIP\n.Set Cabinet=on\n.Set Compress=on\n.Set CabinetNameTemplate=${{ matrix.cab_name }}\n.Set DestinationDir=${{ matrix.arch_dir }}\nbuild\\result\\${{ matrix.arch_dir }}\\AmtPtpDevice.inf\tAmtPtpDevice.inf\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.dll\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.sys\nAmtPtpDeviceUsbUm\\build\\AmtPtpDeviceUsbUm\\${{ matrix.platform }}\\Release\\AmtPtpDeviceUsbUm.pdb\nAmtPtpHidFilter\\build\\AmtPtpHidFilter\\${{ matrix.platform }}\\Release\\AmtPtpHidFilter.pdb\n' > ${{ matrix.ddf_name }}
           makecab -f ${{ matrix.ddf_name }}
 
       - name: Upload Driver Package

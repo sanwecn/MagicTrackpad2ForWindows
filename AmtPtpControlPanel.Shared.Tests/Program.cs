@@ -61,6 +61,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                     sw.Stop();
                     failed++;
                     Console.WriteLine($"  [FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.Message}");
+                    Console.Error.WriteLine($"::error::[{targetLabel}] [FAIL] {name} ({sw.ElapsedMilliseconds} ms): {ex.Message}");
                 }
             }
 
@@ -659,13 +660,20 @@ namespace AmtPtpControlPanel.Shared.Tests
                 Task serverTask = Task.Run(async () =>
                 {
                     await server.WaitForConnectionAsync();
-                    byte[] cmd = new byte[1];
-                    int n = await server.ReadAsync(cmd, 0, 1);
-                    if (n > 0)
+                    try
                     {
-                        serverReceivedCommand = true;
-                        await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
-                        await server.FlushAsync();
+                        byte[] cmd = new byte[1];
+                        int n = await server.ReadAsync(cmd, 0, 1);
+                        if (n > 0)
+                        {
+                            serverReceivedCommand = true;
+                            await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                            await server.FlushAsync();
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        // Expected on Windows when client disconnects immediately after rejecting owner.
                     }
                 });
 
@@ -700,13 +708,20 @@ namespace AmtPtpControlPanel.Shared.Tests
                     Task serverTask = Task.Run(async () =>
                     {
                         await server.WaitForConnectionAsync();
-                        byte[] cmd = new byte[1];
-                        int n = await server.ReadAsync(cmd, 0, 1);
-                        if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
+                        try
                         {
-                            serverReceivedCommand = true;
-                            await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
-                            await server.FlushAsync();
+                            byte[] cmd = new byte[1];
+                            int n = await server.ReadAsync(cmd, 0, 1);
+                            if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
+                            {
+                                serverReceivedCommand = true;
+                                await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                                await server.FlushAsync();
+                            }
+                        }
+                        catch (IOException)
+                        {
+                            // Expected on Windows when client disconnects immediately after rejecting owner.
                         }
                     });
 
