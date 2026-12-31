@@ -6,14 +6,16 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AmtPtpControlPanel.WinUI3.Tests</RootNamespace>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
-    <Compile Include="..\AmtPtpControlPanel.WinUI3\PnpDeviceService.cs" Link="Sources\PnpDeviceService.cs" />
-    <Compile Include="..\AmtPtpControlPanel.WinUI3\DeviceInterop.cs" Link="Sources\DeviceInterop.cs" />
-    <Compile Include="..\AmtPtpControlPanel.WinUI3\SettingsService.cs" Link="Sources\SettingsService.cs" />
-    <Compile Include="..\AmtPtpControlPanel.WinUI3\DiagnosticsService.cs" Link="Sources\DiagnosticsService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="Sources/TouchpadReader.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/PnpDeviceService.cs" Link="Sources/PnpDeviceService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="Sources/DeviceInterop.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="Sources/SettingsService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="Sources/DiagnosticsService.cs" />
   </ItemGroup>
 
 </Project>

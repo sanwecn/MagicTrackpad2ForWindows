@@ -21,6 +21,9 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _isWindowVisible = true;
+        private bool _liveViewRunning;
+        private bool _windowClosed;
         private bool _isProbingBattery;
         private bool _isRefreshingDiagnostics;
         private bool _isRestartingDriver;
@@ -81,7 +84,10 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
-            Closed += (s, e) => LiveView.Shutdown();
+            VisibilityChanged += MainWindow_VisibilityChanged;
+            Activated += MainWindow_Activated;
+            AppWindow.Changed += AppWindow_Changed;
+            Closed += MainWindow_Closed;
         }
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -384,6 +390,63 @@ namespace AmtPtpControlPanel.WinUI3
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void MainWindow_VisibilityChanged(object sender, WindowVisibilityChangedEventArgs args)
+        {
+            _isWindowVisible = args.Visible;
+            UpdateLiveViewState();
+        }
+
+        private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
+                UpdateLiveViewState();
+        }
+
+        private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
+        {
+            if (args.DidPresenterChange || args.DidVisibilityChange)
+                UpdateLiveViewState();
+        }
+
+        private void MainWindow_Closed(object sender, WindowEventArgs args)
+        {
+            _windowClosed = true;
+            _liveViewRunning = false;
+            VisibilityChanged -= MainWindow_VisibilityChanged;
+            Activated -= MainWindow_Activated;
+            AppWindow.Changed -= AppWindow_Changed;
+            LiveView.Shutdown();
+        }
+
+        private bool ShouldRunLiveView()
+        {
+            if (_windowClosed || !ReferenceEquals(NavView.SelectedItem, NavLiveViewItem))
+                return false;
+
+            if (!_isWindowVisible || !AppWindow.IsVisible)
+                return false;
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+                return false;
+
+            return true;
+        }
+
+        private void UpdateLiveViewState()
+        {
+            if (ShouldRunLiveView())
+            {
+                if (!_liveViewRunning)
+                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            }
+            else if (_liveViewRunning)
+            {
+                _liveViewRunning = false;
+                LiveView.Stop();
+            }
+        }
+
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
         {
             if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
@@ -391,11 +454,11 @@ namespace AmtPtpControlPanel.WinUI3
                 MainPane.Visibility = Visibility.Collapsed;
                 DiagnosticsPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
-                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+                UpdateLiveViewState();
             }
             else if (ReferenceEquals(args.SelectedItem, NavDiagnosticsItem))
             {
-                LiveView.Stop();
+                UpdateLiveViewState();
                 MainPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 DiagnosticsPane.Visibility = Visibility.Visible;
@@ -403,7 +466,7 @@ namespace AmtPtpControlPanel.WinUI3
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
-                LiveView.Stop();
+                UpdateLiveViewState();
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 DiagnosticsPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
@@ -425,6 +488,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
+            if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
+            {
+                UpdateLiveViewState();
+                return;
+            }
+
             if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 

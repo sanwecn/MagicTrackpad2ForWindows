@@ -28,6 +28,7 @@ namespace AmtPtpControlPanel.WinUI3
         private const double DefaultContactMm = 9;
         private const double MinContactMm = 9;
         private const double GlowMm = 8;
+        private const double OpacitySnapThreshold = 0.005;
         private const double SpotBaseSize = 100;
 
         // A fixed blue for fingers and orange for palms, so the two are always easy to
@@ -58,7 +59,7 @@ namespace AmtPtpControlPanel.WinUI3
         private double _padHeight;
         private double _lastTick;
         private double _lastFrame = double.NegativeInfinity;
-        private double _lastDetails;
+        private double _lastDetails = double.NegativeInfinity;
         private double _click;
         private bool _buttonDown;
         private bool _rendering;
@@ -159,6 +160,15 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 _showDetails = value;
                 _details.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+                if (value && _spots.Count > 0)
+                {
+                    _lastDetails = double.NegativeInfinity;
+                    StartRendering();
+                }
+                else if (_details.Text.Length > 0)
+                {
+                    _details.Text = "";
+                }
             }
         }
 
@@ -167,37 +177,48 @@ namespace AmtPtpControlPanel.WinUI3
         private static string T(string key, string fallback) =>
             LocalizationManager.GetString(key, fallback);
 
-        public void Start(IntPtr hwnd)
+        public bool Start(IntPtr hwnd)
         {
-            _readError = !_reader.Start(hwnd);
+            bool started = _reader.Start(hwnd);
+            _readError = !started;
             ApplyLocalization();
-
-            if (!_rendering)
-            {
-                _lastTick = Now;
-                CompositionTarget.Rendering += OnRendering;
-                _rendering = true;
-            }
+            return started;
         }
 
         public void Stop()
         {
             _reader.Stop();
-
-            if (_rendering)
-            {
-                CompositionTarget.Rendering -= OnRendering;
-                _rendering = false;
-            }
+            StopRendering();
 
             foreach (Spot spot in _spots.Values)
                 ReturnSpot(spot);
             _spots.Clear();
+            _lastFrame = double.NegativeInfinity;
+            _lastDetails = double.NegativeInfinity;
             _buttonDown = false;
             _click = 0;
             _clickGlow.Opacity = 0;
             _hint.Opacity = 1;
             _details.Text = "";
+        }
+
+        private void StartRendering()
+        {
+            if (_rendering)
+                return;
+
+            _lastTick = Now;
+            CompositionTarget.Rendering += OnRendering;
+            _rendering = true;
+        }
+
+        private void StopRendering()
+        {
+            if (!_rendering)
+                return;
+
+            CompositionTarget.Rendering -= OnRendering;
+            _rendering = false;
         }
 
         public void Shutdown()
@@ -256,9 +277,22 @@ namespace AmtPtpControlPanel.WinUI3
                 if (spot.Number == 0 && IsShown(spot))
                     spot.Number = NextFreeNumber();
             }
+
+            StartRendering();
         }
 
         private bool IsShown(Spot spot) => spot.Seen && (spot.Target.Tip || ShowHover);
+
+        private bool HasShownContacts()
+        {
+            foreach (Spot spot in _spots.Values)
+            {
+                if (spot.Number > 0 && IsShown(spot))
+                    return true;
+            }
+
+            return false;
+        }
 
         private int NextFreeNumber()
         {
@@ -370,15 +404,39 @@ namespace AmtPtpControlPanel.WinUI3
 
             double clickTarget = _buttonDown && !stale ? 1 : 0;
             _click += (clickTarget - _click) * (1 - Math.Exp(-dt * (clickTarget > _click ? 30 : 6)));
+            if (Math.Abs(_click - clickTarget) < OpacitySnapThreshold)
+                _click = clickTarget;
             _clickGlow.Opacity = _click;
 
             double hintTarget = anyVisible ? 0 : 1;
-            _hint.Opacity += (hintTarget - _hint.Opacity) * (1 - Math.Exp(-dt * 8));
+            double hintOpacity = _hint.Opacity + (hintTarget - _hint.Opacity) * (1 - Math.Exp(-dt * 8));
+            if (Math.Abs(hintOpacity - hintTarget) < OpacitySnapThreshold)
+                hintOpacity = hintTarget;
+            _hint.Opacity = hintOpacity;
 
-            if (_showDetails && now - _lastDetails > 0.1)
+            if (_showDetails)
             {
-                _lastDetails = now;
-                UpdateDetails(stale);
+                if (!stale && HasShownContacts())
+                {
+                    if (now - _lastDetails > 0.1)
+                    {
+                        _lastDetails = now;
+                        UpdateDetails(stale);
+                    }
+                }
+                else if (_details.Text.Length > 0)
+                {
+                    _lastDetails = double.NegativeInfinity;
+                    _details.Text = "";
+                }
+            }
+
+            if (_spots.Count == 0 &&
+                (stale || !_buttonDown) &&
+                _clickGlow.Opacity == 0 &&
+                _hint.Opacity == 1)
+            {
+                StopRendering();
             }
         }
 

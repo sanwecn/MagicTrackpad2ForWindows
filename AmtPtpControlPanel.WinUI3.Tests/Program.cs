@@ -24,8 +24,11 @@ internal static class Program
         Run("Localization XML has complete key parity across all 10 languages", TestLocalizationParity);
 
         Console.WriteLine();
-        Console.WriteLine($"Summary: {_passed} passed, {_failed} failed.");
-        return _failed == 0 ? 0 : 1;
+        Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
+        Console.WriteLine();
+
+        int touchpadExitCode = TouchpadReaderTests.RunAll();
+        return _failed == 0 && touchpadExitCode == 0 ? 0 : 1;
     }
 
     private static void TestSupportedUsbIds()
