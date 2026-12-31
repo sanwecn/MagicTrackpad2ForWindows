@@ -470,11 +470,11 @@ PtpFilterThreeFingerDragTimerCallback(
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
-	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
-
-	if (action.TimerAction == TFD_TIMER_START) {
+	if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
 	}
+	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+
 	PtpFilterTryDeliverPendingRelease(deviceContext);
 }
 
@@ -496,11 +496,10 @@ PtpFilterResetThreeFingerDrag(
 		return;
 	}
 
+	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	if (deviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStop(deviceContext->ThreeFingerDragTimer, FALSE);
 	}
-
-	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdReset(&deviceContext->ThreeFingerDragState, &scanTime);
 	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
 
@@ -668,6 +667,13 @@ PtpFilterInputParseMT2Report(
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
 					syntheticDownInFlight = TRUE;
 				}
+				if (DeviceContext->ThreeFingerDragTimer != NULL) {
+					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+					} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+					}
+				}
 			}
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 
@@ -692,12 +698,6 @@ PtpFilterInputParseMT2Report(
 				}
 				return;
 			} else {
-				if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-					WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-				} else if (tfdAction.TimerAction == TFD_TIMER_START) {
-					WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
-				}
-
 				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 					RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
 					ptpOutputReport.ContactCount = tfdAction.Report.ContactCount;

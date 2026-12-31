@@ -233,8 +233,8 @@ AmtPtpServiceTouchInputInterrupt(
 )
 {
 	NTSTATUS Status;
-	WDFREQUEST Request;
-	WDFMEMORY  RequestMemory;
+	WDFREQUEST Request = NULL;
+	WDFMEMORY  RequestMemory = NULL;
 	PTP_REPORT PtpReport;
 	LARGE_INTEGER CurrentPerfCounter;
 	LONGLONG PerfCounterDelta;
@@ -267,6 +267,7 @@ AmtPtpServiceTouchInputInterrupt(
 	);
 
 	if (!NT_SUCCESS(Status)) {
+		Request = NULL;
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
@@ -397,8 +398,15 @@ AmtPtpServiceTouchInputInterrupt(
 		Request,
 		Status
 	);
+	Request = NULL;
 
 exit:
+	if (Request != NULL) {
+		WdfRequestComplete(
+			Request,
+			Status
+		);
+	}
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,
@@ -541,11 +549,11 @@ AmtPtpThreeFingerDragTimerCallback(
 
 	WdfWaitLockAcquire(deviceContext->ThreeFingerDragLock, NULL);
 	TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
-	WdfWaitLockRelease(deviceContext->ThreeFingerDragLock);
-
-	if (action.TimerAction == TFD_TIMER_START) {
+	if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
 	}
+	WdfWaitLockRelease(deviceContext->ThreeFingerDragLock);
+
 	AmtPtpTryDeliverPendingRelease(deviceContext);
 }
 
@@ -561,11 +569,10 @@ AmtPtpResetThreeFingerDrag(
 		return;
 	}
 
+	WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 	if (DeviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
 	}
-
-	WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 	TfdReset(&DeviceContext->ThreeFingerDragState, &scanTime);
 	WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 
@@ -581,8 +588,8 @@ AmtPtpServiceTouchInputInterruptType5(
 {
 
 	NTSTATUS   Status;
-	WDFREQUEST Request;
-	WDFMEMORY  RequestMemory;
+	WDFREQUEST Request = NULL;
+	WDFMEMORY  RequestMemory = NULL;
 	PTP_REPORT_MT2 PtpReport;
 	PTP_SETTINGS settings;
 	BOOLEAN syntheticDownInFlight = FALSE;
@@ -597,6 +604,32 @@ AmtPtpServiceTouchInputInterruptType5(
 	);
 
 	Status = STATUS_SUCCESS;
+
+	// Validate buffer length and Type 5 ReportId (0x31) before touching InputQueue.
+	if (Buffer == NULL || NumBytesTransferred < sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5)) {
+		Status = (Buffer == NULL) ? STATUS_INVALID_PARAMETER : STATUS_INVALID_BUFFER_SIZE;
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! Invalid Type 5 report buffer or length (%llu bytes)",
+			(ULONGLONG) NumBytesTransferred
+		);
+		goto exit;
+	}
+
+	full_report = (const struct TRACKPAD_COMBINED_REPORT_TYPE5 *) Buffer;
+	mt_report = &full_report->MTReport;
+
+	if (mt_report->ReportId != 0x31) {
+		TraceEvents(
+			TRACE_LEVEL_VERBOSE,
+			TRACE_DRIVER,
+			"%!FUNC! Dropping non-0x31 report (ReportId = 0x%02x)",
+			mt_report->ReportId
+		);
+		Status = STATUS_SUCCESS;
+		goto exit;
+	}
 
 	// Clear the whole report so the contact slots beyond ContactCount, and
 	// ContactCount itself when surface reporting is off, do not carry stack data.
@@ -620,6 +653,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	);
 
 	if (!NT_SUCCESS(Status)) {
+		Request = NULL;
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION, 
 			TRACE_DRIVER, 
@@ -642,9 +676,6 @@ AmtPtpServiceTouchInputInterruptType5(
 		goto exit;
 	}
 
-	full_report = (const struct TRACKPAD_COMBINED_REPORT_TYPE5 *) Buffer;
-	mt_report = &full_report->MTReport;
-
 	timestamp = (mt_report->TimestampHigh << 5) | mt_report->TimestampLow;
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
@@ -661,7 +692,7 @@ AmtPtpServiceTouchInputInterruptType5(
 		DeviceContext->InputSettingsGeneration = settings.Generation;
 	}
 
-	if (settings.ButtonDisabled)
+	if (!DeviceContext->IsButtonReportOn || settings.ButtonDisabled)
 		PtpReport.IsButtonClicked = 0;
 
 	// Type 5 finger report
@@ -671,7 +702,7 @@ AmtPtpServiceTouchInputInterruptType5(
 		AMT_MT2_RELEASED_SLOTS releasedSlots;
 		size_t k;
 
-		raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_REPORT_TYPE5)) / sizeof(struct TRACKPAD_FINGER_TYPE5);
+		raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5)) / sizeof(struct TRACKPAD_FINGER_TYPE5);
 
 		bounds.XMin = DeviceContext->DeviceInfo->x.min;
 		bounds.XMax = DeviceContext->DeviceInfo->x.max;
@@ -789,6 +820,13 @@ AmtPtpServiceTouchInputInterruptType5(
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
 					syntheticDownInFlight = TRUE;
 				}
+				if (DeviceContext->ThreeFingerDragTimer != NULL) {
+					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+					} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+					}
+				}
 			}
 			WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 
@@ -797,9 +835,11 @@ AmtPtpServiceTouchInputInterruptType5(
 				if (!NT_SUCCESS(Status)) {
 					WdfRequestComplete(Request, Status);
 				}
+				Request = NULL;
 				goto exit;
 			} else if (deliverPendingNow) {
 				BOOLEAN delivered = AmtPtpCompleteButtonUpRequest(Request, pendingScanTime);
+				Request = NULL;
 				WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 				TfdFinishPendingReleaseDelivery(
 					&DeviceContext->ThreeFingerDragState,
@@ -812,12 +852,6 @@ AmtPtpServiceTouchInputInterruptType5(
 				}
 				goto exit;
 			} else {
-				if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-					WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-				} else if (tfdAction.TimerAction == TFD_TIMER_START) {
-					WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
-				}
-
 				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 					RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
 					PtpReport.ContactCount = tfdAction.Report.ContactCount;
@@ -854,6 +888,7 @@ AmtPtpServiceTouchInputInterruptType5(
 			Status
 		);
 		WdfRequestComplete(Request, Status);
+		Request = NULL;
 		if (syntheticDownInFlight) {
 			AmtPtpFinishSyntheticDown(DeviceContext);
 		}
@@ -871,12 +906,19 @@ AmtPtpServiceTouchInputInterruptType5(
 		Request, 
 		Status
 	);
+	Request = NULL;
 
 	if (syntheticDownInFlight) {
 		AmtPtpFinishSyntheticDown(DeviceContext);
 	}
 
 exit:
+	if (Request != NULL) {
+		WdfRequestComplete(
+			Request,
+			Status
+		);
+	}
 	TraceEvents(
 		TRACE_LEVEL_VERBOSE, 
 		TRACE_DRIVER, 
