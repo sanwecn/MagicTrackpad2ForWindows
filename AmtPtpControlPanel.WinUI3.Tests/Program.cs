@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
 namespace AmtPtpControlPanel.WinUI3.Tests
 {
@@ -164,46 +165,10 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         }
     }
 
-    internal static class Program
+    public sealed class SettingsServiceTests
     {
-        private static int _passed;
-        private static int _failed;
-
-        private static async Task<int> Main()
-        {
-            Run("Load_ReadsUsbFallsBackToBtAndDefaults", Load_ReadsUsbFallsBackToBtAndDefaults);
-            Run("Load_ReportsConflictingUsbAndBluetoothValues", Load_ReportsConflictingUsbAndBluetoothValues);
-            Run("Load_ReportsKeyOpenAndValueReadErrors", Load_ReportsKeyOpenAndValueReadErrors);
-            Run("SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting", SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting);
-            Run("SyncMissingValues_SkipsWhenOnlyOneDriverInstalled", SyncMissingValues_SkipsWhenOnlyOneDriverInstalled);
-            Run("SyncMissingValues_ReportsErrors", SyncMissingValues_ReportsErrors);
-            Run(nameof(Save_PreservesUnsupportedValues), Save_PreservesUnsupportedValues);
-            Run(nameof(Conflict_RequiresSuccessfulSave), Conflict_RequiresSuccessfulSave);
-            Run("SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection", SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection);
-            Run("SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection", SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection);
-            Run("Save_UsbOnlyDoesNotCreateBluetoothServiceKey", Save_UsbOnlyDoesNotCreateBluetoothServiceKey);
-            Run("Save_BluetoothOnlyDoesNotCreateUsbServiceKey", Save_BluetoothOnlyDoesNotCreateUsbServiceKey);
-            Run("Save_NeitherDriverInstalledThrowsWithoutCreatingKeys", Save_NeitherDriverInstalledThrowsWithoutCreatingKeys);
-            Run("Save_BothDriversWritesBothKeys", Save_BothDriversWritesBothKeys);
-            Run("Save_SecondWriteFailureRollsBackExistingFirstDriverValues", Save_SecondWriteFailureRollsBackExistingFirstDriverValues);
-            Run("Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey", Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey);
-            Run("Save_FirstWritePartialFailureRollsBackFirstDriver", Save_FirstWritePartialFailureRollsBackFirstDriver);
-            Run("Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey", Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey);
-            Run("Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite", Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite);
-            Run("ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit", ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit);
-            Run("UsbDevice_ClassifiesAbsentVsFailureCorrectly", UsbDevice_ClassifiesAbsentVsFailureCorrectly);
-            Run("BtDevice_ClassifiesAbsentVsFailureCorrectly", BtDevice_ClassifiesAbsentVsFailureCorrectly);
-
-            Console.WriteLine();
-            Console.WriteLine($"Total: {_passed + _failed}, Passed: {_passed}, Failed: {_failed}");
-
-            Console.WriteLine();
-            int diagnosticsExitCode = await DiagnosticsTests.RunAllAsync();
-            int touchpadExitCode = TouchpadReaderTests.RunAll();
-            return (_failed == 0 && diagnosticsExitCode == 0 && touchpadExitCode == 0) ? 0 : 1;
-        }
-
-        private static void Save_PreservesUnsupportedValues()
+        [Fact]
+        public void Save_PreservesUnsupportedValues()
         {
             foreach (bool onUsb in new[] { true, false })
             {
@@ -231,7 +196,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             }
         }
 
-        private static void Conflict_RequiresSuccessfulSave()
+        [Fact]
+        public void Conflict_RequiresSuccessfulSave()
         {
             var registry = new InMemoryRegistry();
             registry.EnsurePath(SettingsService.UmdfParametersPath).Values["PalmRejection"] = 0;
@@ -256,21 +222,6 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(state.RequiresApply(true), "Subsequent edits should still enable Apply.");
         }
 
-        private static void Run(string name, Action test)
-        {
-            try
-            {
-                test();
-                _passed++;
-                Console.WriteLine($"[PASS] {name}");
-            }
-            catch (Exception ex)
-            {
-                _failed++;
-                Console.WriteLine($"[FAIL] {name}: {ex.Message}");
-            }
-        }
-
         private static void Assert(bool condition, string message)
         {
             if (!condition)
@@ -283,7 +234,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 throw new Exception($"{message} (expected: {expected}, actual: {actual})");
         }
 
-        private static void Load_ReadsUsbFallsBackToBtAndDefaults()
+        [Fact]
+        public void Load_ReadsUsbFallsBackToBtAndDefaults()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -301,7 +253,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(0x08081E, result.Settings.FeedbackClick, "Expected default FeedbackClick.");
         }
 
-        private static void Load_ReportsConflictingUsbAndBluetoothValues()
+        [Fact]
+        public void Load_ReportsConflictingUsbAndBluetoothValues()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -325,7 +278,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(0, result.Settings.PalmRejection, "Expected USB value to be loaded.");
         }
 
-        private static void Load_ReportsKeyOpenAndValueReadErrors()
+        [Fact]
+        public void Load_ReportsKeyOpenAndValueReadErrors()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode bt = reg.EnsurePath(SettingsService.FilterParametersPath);
@@ -350,7 +304,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(1, result.Settings.PalmRejection, "Expected readable BT value to still load.");
         }
 
-        private static void SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting()
+        [Fact]
+        public void SyncMissingValues_CopiesBothWaysAndReportsConflictsWithoutOverwriting()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -374,7 +329,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(1, bt.Values["PalmRejection"], "Expected BT PalmRejection untouched.");
         }
 
-        private static void SyncMissingValues_SkipsWhenOnlyOneDriverInstalled()
+        [Fact]
+        public void SyncMissingValues_SkipsWhenOnlyOneDriverInstalled()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usb = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -389,7 +345,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Expected BT service key not to be created.");
         }
 
-        private static void SyncMissingValues_ReportsErrors()
+        [Fact]
+        public void SyncMissingValues_ReportsErrors()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -407,7 +364,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(result.Errors.Any(e => e.Contains("Write denied")), "Expected write denied error.");
         }
 
-        private static void SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection()
+        [Fact]
+        public void SyncMissingValues_DoesNotOverwriteOnReadErrorInEitherDirection()
         {
             // Direction 1: USB read throws IOException while BT has a different value;
             // USB must NOT be overwritten, while genuinely missing keys still sync both ways.
@@ -473,7 +431,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(1, usb2.Values["AllowNonAdminAccess"], "Expected missing USB key AllowNonAdminAccess synced from BT.");
         }
 
-        private static void SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection()
+        [Fact]
+        public void SyncMissingValues_DoesNotOverwriteOnUnexpectedTypeInEitherDirection()
         {
             // Unexpected non-int type on USB (string) and on BT (byte[]) must not be overwritten,
             // must record errors, and genuinely missing keys must still sync both ways.
@@ -502,7 +461,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(1, usb.Values["AllowNonAdminAccess"], "Expected missing USB key AllowNonAdminAccess synced.");
         }
 
-        private static void Save_UsbOnlyDoesNotCreateBluetoothServiceKey()
+        [Fact]
+        public void Save_UsbOnlyDoesNotCreateBluetoothServiceKey()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
@@ -519,7 +479,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Expected Bluetooth service key NOT to be created.");
         }
 
-        private static void Save_BluetoothOnlyDoesNotCreateUsbServiceKey()
+        [Fact]
+        public void Save_BluetoothOnlyDoesNotCreateUsbServiceKey()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase);
@@ -535,7 +496,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Expected USB service key NOT to be created.");
         }
 
-        private static void Save_NeitherDriverInstalledThrowsWithoutCreatingKeys()
+        [Fact]
+        public void Save_NeitherDriverInstalledThrowsWithoutCreatingKeys()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase);
@@ -558,7 +520,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Expected no BT service key created.");
         }
 
-        private static void Save_BothDriversWritesBothKeys()
+        [Fact]
+        public void Save_BothDriversWritesBothKeys()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
@@ -582,7 +545,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(1, btParams.Values["AllowNonAdminAccess"], "BT AllowNonAdminAccess mismatch.");
         }
 
-        private static void Save_SecondWriteFailureRollsBackExistingFirstDriverValues()
+        [Fact]
+        public void Save_SecondWriteFailureRollsBackExistingFirstDriverValues()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -625,7 +589,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(!btParams.Values.ContainsKey("ButtonDisabled"), "Expected partial BT ButtonDisabled removed on rollback.");
         }
 
-        private static void Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey()
+        [Fact]
+        public void Save_SecondWriteFailureRemovesNewlyCreatedParametersSubkey()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
@@ -653,7 +618,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Expected newly created BT Parameters subkey to be deleted on rollback.");
         }
 
-        private static void Save_FirstWritePartialFailureRollsBackFirstDriver()
+        [Fact]
+        public void Save_FirstWritePartialFailureRollsBackFirstDriver()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -679,7 +645,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(!usbParams.Values.ContainsKey("FeedbackClick"), "Expected newly written USB FeedbackClick removed.");
         }
 
-        private static void Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey()
+        [Fact]
+        public void Save_RollbackPreservesConcurrentWriterValuesAndNonEmptyKey()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             reg.EnsurePath(SettingsService.WudfServicesBase + @"\" + SettingsService.UmdfServiceName);
@@ -722,7 +689,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(456, btParams.Values["ConcurrentBtValue"], "Expected concurrent BT value preserved.");
         }
 
-        private static void Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite()
+        [Fact]
+        public void Save_PartialFailureRollbackPreservesUntouchedConcurrentWrite()
         {
             InMemoryRegistry reg = new InMemoryRegistry();
             InMemoryRegistryNode usbParams = reg.EnsurePath(SettingsService.UmdfParametersPath);
@@ -759,7 +727,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             AssertEqual(99, usbParams.Values["UnrelatedSetting"], "Expected unrelated setting preserved.");
         }
 
-        private static void ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit()
+        [Fact]
+        public void ThreeFingerDragKeys_SyncConflictLoadAndTwoKeyOnlyEdit()
         {
             // 1. Missing-value sync both ways for ThreeFingerDrag (USB -> BT) and
             //    ThreeFingerDragReleaseDelayMs (BT -> USB).
@@ -957,7 +926,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
-        private static void UsbDevice_ClassifiesAbsentVsFailureCorrectly()
+        [Fact]
+        public async Task UsbDevice_ClassifiesAbsentVsFailureCorrectly()
         {
             DeviceIpcOptions options = new DeviceIpcOptions
             {
@@ -965,65 +935,66 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 ReadTimeout = TimeSpan.FromMilliseconds(150)
             };
 
-            UsbPipeResult connectTimeout = new UsbPipeClient(
+            UsbPipeResult connectTimeout = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromException<Stream>(new TimeoutException())))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(connectTimeout.IsDisconnected,
                 "Timeout connecting to USB pipe should be Disconnected.");
 
-            UsbPipeResult missingPipe = new UsbPipeClient(
+            UsbPipeResult missingPipe = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromException<Stream>(new FileNotFoundException())))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(missingPipe.IsDisconnected,
                 "Missing USB pipe should be Disconnected.");
 
-            UsbPipeResult accessDenied = new UsbPipeClient(
+            UsbPipeResult accessDenied = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromException<Stream>(new UnauthorizedAccessException("Denied"))))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(!accessDenied.IsDisconnected && accessDenied.FailureKind == DeviceIpcFailureKind.DeviceError,
                 "Access denied on USB pipe should be DeviceError.");
 
-            UsbPipeResult statusOk = new UsbPipeClient(
+            UsbPipeResult statusOk = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusOk, 0 }))))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(statusOk.Success, "StatusOk should succeed.");
 
-            UsbPipeResult statusFail = new UsbPipeClient(
+            UsbPipeResult statusFail = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusFail, 0 }))))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(!statusFail.Success && statusFail.FailureKind == DeviceIpcFailureKind.DeviceError,
                 "StatusFail should be DeviceError.");
 
-            UsbPipeResult statusUnknown = new UsbPipeClient(
+            UsbPipeResult statusUnknown = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { UsbPipeClient.StatusUnknown, 0 }))))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(!statusUnknown.Success && statusUnknown.FailureKind == DeviceIpcFailureKind.DeviceError,
                 "StatusUnknown should be DeviceError.");
 
-            UsbPipeResult statusUnexpected = new UsbPipeClient(
+            UsbPipeResult statusUnexpected = await new UsbPipeClient(
                 options,
                 new SingleResponseConnector(_ => Task.FromResult<Stream>(new FixedResponseStream(new byte[] { 0x7F, 0 }))))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(!statusUnexpected.Success && statusUnexpected.FailureKind == DeviceIpcFailureKind.DeviceError,
                 "Unexpected status byte should be DeviceError.");
 
-            DeviceReloadResult combined = new DeviceIpcClient(
+            DeviceReloadResult combined = await new DeviceIpcClient(
                 new StubUsbTransport(statusFail),
                 new StubBluetoothTransport(IoctlResult.CreateDisconnected(IoctlResult.ErrorFileNotFound, openFailed: true)))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(combined.UsbFailed && !combined.BluetoothFailed && combined.AnyFailed,
                 "Expected USB failure and absent Bluetooth in combined reload diagnostics.");
             Assert(combined.UsbErrorMessage.Contains("Driver reported failure"),
                 $"Expected USB error detail to be preserved, got '{combined.UsbErrorMessage}'.");
         }
 
-        private static void BtDevice_ClassifiesAbsentVsFailureCorrectly()
+        [Fact]
+        public async Task BtDevice_ClassifiesAbsentVsFailureCorrectly()
         {
             AssertEqual(DeviceIpcFailureKind.Disconnected,
                 IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorFileNotFound, openFailed: true),
@@ -1051,10 +1022,10 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 IoctlResult.ClassifyWin32Failure(false, IoctlResult.ErrorSemTimeout, openFailed: false),
                 "ERROR_SEM_TIMEOUT on IOCTL should be TimedOut.");
 
-            DeviceReloadResult combined = new DeviceIpcClient(
+            DeviceReloadResult combined = await new DeviceIpcClient(
                 new StubUsbTransport(new UsbPipeResult(false, 0u, "Driver pipe not found.", DeviceIpcFailureKind.Disconnected)),
                 new StubBluetoothTransport(new IoctlResult(false, 0u, IoctlResult.ErrorGenFailure, false)))
-                .ReloadSettingsAsync().GetAwaiter().GetResult();
+                .ReloadSettingsAsync();
             Assert(!combined.UsbFailed && combined.BluetoothFailed && combined.AnyFailed,
                 "Expected Bluetooth DeviceError and absent USB in combined reload diagnostics.");
             AssertEqual(IoctlResult.ErrorGenFailure, combined.BluetoothErrorCode,
