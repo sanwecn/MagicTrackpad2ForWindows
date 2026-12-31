@@ -1204,11 +1204,11 @@ namespace AmtPtpControlPanel.WinUI3
             _previewController.Enqueue((uint)feedbackClick, forMaximumOption);
         }
 
-        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status)
+        private void OnHapticPreviewCompleted(bool forMaximumOption, HapticActuationStatus status, int version)
         {
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (_isClosed)
+                if (_isClosed || !_previewController.IsCurrentVersion(version))
                     return;
 
                 _previewStatus = status;
