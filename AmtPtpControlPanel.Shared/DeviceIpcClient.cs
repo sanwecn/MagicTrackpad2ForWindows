@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -190,7 +191,9 @@ namespace AmtPtpControlPanel.Shared
             DeviceIpcFailureKind usbFailureKind,
             DeviceIpcFailureKind bluetoothFailureKind,
             int bluetoothErrorCode,
-            bool bluetoothDeviceNotPresent)
+            bool bluetoothDeviceNotPresent,
+            string usbErrorMessage = "",
+            string bluetoothErrorMessage = "")
         {
             UsbSucceeded = usbSucceeded;
             BluetoothSucceeded = bluetoothSucceeded;
@@ -198,6 +201,8 @@ namespace AmtPtpControlPanel.Shared
             BluetoothFailureKind = bluetoothSucceeded ? DeviceIpcFailureKind.None : bluetoothFailureKind;
             BluetoothErrorCode = bluetoothSucceeded ? 0 : bluetoothErrorCode;
             BluetoothDeviceNotPresent = !bluetoothSucceeded && bluetoothDeviceNotPresent;
+            UsbErrorMessage = usbSucceeded ? string.Empty : (usbErrorMessage ?? string.Empty);
+            BluetoothErrorMessage = bluetoothSucceeded ? string.Empty : (bluetoothErrorMessage ?? string.Empty);
         }
 
         public bool UsbSucceeded { get; }
@@ -208,6 +213,10 @@ namespace AmtPtpControlPanel.Shared
         public int BluetoothErrorCode { get; }
         public bool BluetoothDeviceNotPresent { get; }
         public bool BluetoothFailed { get { return !BluetoothSucceeded && !BluetoothDeviceNotPresent; } }
+        public string UsbErrorMessage { get; }
+        public string BluetoothErrorMessage { get; }
+        public bool UsbFailed { get { return !UsbSucceeded && UsbFailureKind != DeviceIpcFailureKind.Disconnected; } }
+        public bool AnyFailed { get { return UsbFailed || BluetoothFailed; } }
         public bool AnyTimedOut
         {
             get
@@ -289,6 +298,20 @@ namespace AmtPtpControlPanel.Shared
         public bool IsAccessDenied { get { return !Success && Win32Error == ErrorAccessDenied; } }
         public bool IsBusy { get { return !Success && Win32Error == ErrorBusy; } }
 
+        public string GetErrorMessage()
+        {
+            if (Success)
+                return string.Empty;
+
+            if (TimedOut)
+                return "Timed out waiting for Bluetooth driver response.";
+
+            if (Win32Error != 0)
+                return new Win32Exception(Win32Error).Message;
+
+            return "Bluetooth driver reported failure.";
+        }
+
         public static IoctlResult CreateTimeout()
         {
             return new IoctlResult(false, 0u, ErrorSemTimeout, false, DeviceIpcFailureKind.TimedOut);
@@ -318,7 +341,6 @@ namespace AmtPtpControlPanel.Shared
                 case ErrorPathNotFound:
                 case ErrorInvalidHandle:
                 case ErrorNotReady:
-                case ErrorGenFailure:
                 case ErrorBrokenPipe:
                 case ErrorNoSuchDevice:
                 case ErrorDeviceNotConnected:
@@ -1620,7 +1642,9 @@ namespace AmtPtpControlPanel.Shared
                 usbResult.FailureKind,
                 btResult.FailureKind,
                 btResult.Win32Error,
-                btNotPresent);
+                btNotPresent,
+                usbResult.ErrorMessage,
+                btResult.GetErrorMessage());
         }
 
         /// <summary>

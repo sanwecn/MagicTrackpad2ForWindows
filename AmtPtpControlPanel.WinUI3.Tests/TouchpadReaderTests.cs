@@ -561,7 +561,7 @@ static class TouchpadReaderTests
 
     private static int _passed;
 
-    static int Main()
+    internal static int RunAll()
     {
         try
         {

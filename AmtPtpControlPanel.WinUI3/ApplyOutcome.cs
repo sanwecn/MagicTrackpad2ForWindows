@@ -112,9 +112,9 @@ namespace AmtPtpControlPanel.WinUI3
 
                 List<string> details = new List<string>();
                 if (usbFailed)
-                    details.Add(FormatFailureDetail("USB", reloadResult.UsbFailureKind));
+                    details.Add(FormatFailureDetail("USB", reloadResult.UsbFailureKind, reloadResult.UsbErrorMessage));
                 if (btFailed)
-                    details.Add(FormatFailureDetail("Bluetooth", reloadResult.BluetoothFailureKind));
+                    details.Add(FormatFailureDetail("Bluetooth", reloadResult.BluetoothFailureKind, reloadResult.BluetoothErrorMessage));
 
                 return new ApplyFeedback(
                     ApplyStatusSeverity.Error,
@@ -220,14 +220,19 @@ namespace AmtPtpControlPanel.WinUI3
                 && failureKind != DeviceIpcFailureKind.Disconnected;
         }
 
-        private static string FormatFailureDetail(string transport, DeviceIpcFailureKind failureKind)
+        private static string FormatFailureDetail(string transport, DeviceIpcFailureKind failureKind, string? errorMessage = null)
         {
-            return failureKind switch
+            string baseDetail = failureKind switch
             {
                 DeviceIpcFailureKind.TimedOut => $"{transport}: Timed out waiting for driver response",
                 DeviceIpcFailureKind.DeviceError => $"{transport}: Driver error",
                 _ => $"{transport}: Unknown error"
             };
+
+            if (failureKind == DeviceIpcFailureKind.DeviceError && !string.IsNullOrWhiteSpace(errorMessage))
+                return $"{baseDetail} ({errorMessage})";
+
+            return baseDetail;
         }
     }
 }
