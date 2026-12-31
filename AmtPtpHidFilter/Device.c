@@ -7,16 +7,20 @@
 #pragma alloc_text (PAGE, PtpFilterCreateDevice)
 #endif
 
-static LONG
-PtpFilterPowerEpochActivate(
+static VOID
+PtpFilterStartTransportRecovery(
     _In_ PDEVICE_CONTEXT DeviceContext
 )
 {
-    LONG epoch = InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0);
-    if ((epoch & 1) == 0) {
-        epoch = InterlockedIncrement(&DeviceContext->PowerEpoch);
+    WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+    if ((DeviceContext->PowerEpoch & 1) == 0) {
+        InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
-    return epoch;
+    InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
+    if (DeviceContext->HidTransportRecoveryTimer != NULL) {
+        WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
+    }
+    WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
 
 static VOID
@@ -25,18 +29,24 @@ PtpFilterStopTransportRecovery(
     _In_ BOOLEAN WaitForCallbacks
 )
 {
-    // Advance PowerEpoch from odd (active) to even (inactive) first so any
-    // concurrent completion, timer, or work item immediately sees the device
-    // is no longer active and will not arm recovery or set DeviceConfigured
-    // back to TRUE.
-    if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
+    // Atomically advance PowerEpoch from odd (active) to even (inactive), clear
+    // DeviceConfigured, and cancel any pending recovery timer while holding RecoveryLock.
+    // Any stale completion, timer, or work-item submitter acquiring RecoveryLock
+    // afterwards sees the updated epoch and will neither touch DeviceConfigured nor
+    // arm/stop the timer or enqueue the work item.
+    WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+    if ((DeviceContext->PowerEpoch & 1) != 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
-
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
-
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
-        WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, WaitForCallbacks);
+        WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, FALSE);
+    }
+    WdfSpinLockRelease(DeviceContext->RecoveryLock);
+
+    // Blocking waits must run at PASSIVE_LEVEL outside RecoveryLock.
+    if (WaitForCallbacks && DeviceContext->HidTransportRecoveryTimer != NULL) {
+        WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, TRUE);
     }
 
     if (DeviceContext->HidTransportRecoveryWorkItem != NULL) {
@@ -141,6 +151,15 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize recovery state spin lock
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfSpinLockCreate(&deviceAttributes, &deviceContext->RecoveryLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfSpinLockCreate failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Initialize HID recovery timer
     WDF_TIMER_CONFIG_INIT(&timerConfig, PtpFilterRecoveryTimerCallback);
     timerConfig.AutomaticSerialization = TRUE;
@@ -218,8 +237,12 @@ PtpFilterPrepareHardware(
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
     deviceContext->VersionNumber = 0;
-    InterlockedExchange(&deviceContext->PowerEpoch, 0);
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    if ((deviceContext->PowerEpoch & 1) != 0) {
+        InterlockedIncrement(&deviceContext->PowerEpoch);
+    }
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
@@ -336,16 +359,13 @@ PtpFilterSelfManagedIoInit(
     driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
     PtpFilterReadSettings(driverContext);
 
-    // Activate power epoch and allow reads before starting the recovery timer so an
-    // immediate callback sees the active epoch.
-    PtpFilterPowerEpochActivate(deviceContext);
-    InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
-
     // Configure from the recovery timer, not here: this callback is on the PnP start path,
     // and after a fresh pairing the pad may never acknowledge the first SET_FEATURE, which
     // held the start (and the touch pad above it) until the Bluetooth link dropped. Allow
     // reads now: the pad may still be in multitouch mode from its previous host.
-    WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
+    // Activate power epoch, allow reads, and arm the initial 1-second timer atomically
+    // under RecoveryLock so stale completions cannot race with timer/state ownership.
+    PtpFilterStartTransportRecovery(deviceContext);
 
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
@@ -410,13 +430,10 @@ PtpFilterSelfManagedIoRestart(
         goto exit;
     }
 
-    // Activate power epoch and allow reads before starting the recovery timer.
-    PtpFilterPowerEpochActivate(deviceContext);
-    InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
-
-    // As in self-managed IO init, do not block the power-up path on the pad: the
-    // recovery timer reconfigures it.
-    WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
+    // As in self-managed IO init, do not block the power-up path on the pad:
+    // atomically activate the new power epoch, allow reads, and arm the 1-second
+    // recovery timer under RecoveryLock.
+    PtpFilterStartTransportRecovery(deviceContext);
     PtpBatteryStart(Device);
 
 exit:
@@ -803,6 +820,7 @@ PtpFilterRecoveryTimerCallback(
     NTSTATUS status;
     LONG epoch;
     LONG currentEpoch;
+    BOOLEAN shouldReplenish = FALSE;
 
     device = WdfTimerGetParentObject(Timer);
     deviceContext = PtpFilterGetContext(device);
@@ -812,24 +830,23 @@ PtpFilterRecoveryTimerCallback(
         return;
     }
 
-    epoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+    // A passive-level timer callback runs on a system work item, so a timer re-armed by input
+    // while this callback waits on the pad starts a second callback. Check active epoch and
+    // claim ConfigurationInProgress atomically under RecoveryLock.
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    epoch = deviceContext->PowerEpoch;
     if ((epoch & 1) == 0) {
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device not in active power epoch (%ld), skipping recovery", epoch);
         return;
     }
-
-    // A passive-level timer callback runs on a system work item, so a timer re-armed by input
-    // while this callback waits on the pad starts a second callback. Configure once at a time.
-    if (InterlockedCompareExchange(&deviceContext->ConfigurationInProgress, 1, 0) != 0) {
+    if (deviceContext->ConfigurationInProgress != 0) {
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! Configuration already in progress");
         return;
     }
-
-    // Re-check epoch after acquiring ConfigurationInProgress.
-    if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-        InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
-        return;
-    }
+    InterlockedExchange(&deviceContext->ConfigurationInProgress, 1);
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
 
     // Configure here, off the PnP and power paths: a pad that is slow to acknowledge, or
     // never does, then holds up only this callback.
@@ -837,44 +854,37 @@ PtpFilterRecoveryTimerCallback(
 
     // Only publish DeviceConfigured or schedule a retry if we are still in the same
     // active power epoch. A suspend/D0 exit or removal invalidates this callback.
-    currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    currentEpoch = deviceContext->PowerEpoch;
+    InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
     if (currentEpoch != epoch) {
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during configuration (%ld -> %ld), discarding result",
-            epoch, currentEpoch);
-        InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
         // If the device already resumed into a newer active epoch while we held
         // ConfigurationInProgress, ensure the new epoch still gets configured.
         if ((currentEpoch & 1) != 0) {
             WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
-            if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != currentEpoch) {
-                WdfTimerStop(deviceContext->HidTransportRecoveryTimer, FALSE);
-            }
         }
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during configuration (%ld -> %ld), discarding result",
+            epoch, currentEpoch);
         return;
     }
 
     if (NT_SUCCESS(status)) {
         InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
-        // If suspend/D0 exit raced with setting DeviceConfigured = TRUE, clear it back
-        // immediately so replenish cannot issue reads outside the active epoch.
-        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-            InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
-            InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
-            return;
-        }
+        shouldReplenish = TRUE;
     }
     else {
         // Retry after 2 seconds while still in the same active power epoch.
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterConfigureMultiTouch failed, Status = %!STATUS!", status);
         WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
-        if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != epoch) {
-            WdfTimerStop(deviceContext->HidTransportRecoveryTimer, FALSE);
-            InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
-            return;
-        }
     }
-    InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
 
-    // Bring the transport reads back up to one per queued HID read (a no-op while not configured).
-    PtpFilterInputReplenishTransportRequests(device);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterConfigureMultiTouch failed, Status = %!STATUS!", status);
+    }
+
+    if (shouldReplenish) {
+        // Bring the transport reads back up to one per queued HID read (a no-op while not configured).
+        PtpFilterInputReplenishTransportRequests(device);
+    }
 }

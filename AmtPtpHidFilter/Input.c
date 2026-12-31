@@ -14,13 +14,11 @@ PtpFilterArmRecoveryTimerForEpoch(
 		return;
 	}
 
-	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch) {
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch) {
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
-		// If suspend/D0 exit raced with WdfTimerStart, stop the timer we just armed.
-		if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != ExpectedEpoch) {
-			WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, FALSE);
-		}
 	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
 
 static VOID
@@ -29,14 +27,35 @@ PtpFilterScheduleTransportRecovery(
 	_In_ LONG ExpectedEpoch
 )
 {
-	if ((ExpectedEpoch & 1) == 0 ||
-		InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != ExpectedEpoch) {
+	if ((ExpectedEpoch & 1) == 0) {
 		return;
 	}
 
-	if (InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE) != FALSE) {
-		PtpFilterArmRecoveryTimerForEpoch(DeviceContext, ExpectedEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+		DeviceContext->DeviceConfigured != FALSE) {
+		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+}
+
+static VOID
+PtpFilterEnqueueRecoveryWorkItemForEpoch(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG ExpectedEpoch
+)
+{
+	if ((ExpectedEpoch & 1) == 0) {
+		return;
+	}
+
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+		DeviceContext->DeviceConfigured != FALSE) {
+		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
 
 VOID
@@ -549,9 +568,7 @@ PtpFilterInputParseReport(
 	default:
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
 			"%!FUNC! Unhandled packet (Report ID: 0x%x)", reportId);
-		if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == PowerEpoch) {
-			WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
-		}
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, PowerEpoch);
 		break;
 	}
 }
@@ -616,9 +633,7 @@ PtpFilterInputRequestCompletionCallback(
 
 	// Pre-flight check 1: if size is 0, this is not something we need. Ignore the read, and issue next request.
 	if (responseLength <= 0) {
-		if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) == requestEpoch) {
-			WdfWorkItemEnqueue(requestContext->DeviceContext->HidTransportRecoveryWorkItem);
-		}
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(deviceContext, requestEpoch);
 		goto cleanup;
 	}
 

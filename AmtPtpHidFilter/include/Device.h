@@ -71,6 +71,10 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
+    // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
+    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem between power transitions
+    // and concurrent I/O completions or recovery callbacks.
+    WDFSPINLOCK RecoveryLock;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
     // right before WdfRequestSend, decremented when the send fails or the request
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
@@ -85,7 +89,7 @@ typedef struct _DEVICE_CONTEXT
     // Device State. Non-zero (TRUE) while transport reads may be issued. Set when self-managed
     // I/O starts or restarts, before the multitouch configuration has run; cleared on D0
     // exit/suspend and on a transport failure until the recovery timer has reconfigured the
-    // device. Always accessed via interlocked operations.
+    // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
 
 	// for locking the pointer
