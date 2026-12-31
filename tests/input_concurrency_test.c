@@ -673,6 +673,8 @@ static VOID TestConcurrentMt2CompletionsSettingsAndReplenish(VOID)
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
+    ctx->IsSurfaceReportOn = TRUE;
+    ctx->IsButtonReportOn = TRUE;
     ctx->PrevPtpReportAux1.Id = (UINT32)-1;
     ctx->PrevPtpReportAux2.Id = (UINT32)-1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));

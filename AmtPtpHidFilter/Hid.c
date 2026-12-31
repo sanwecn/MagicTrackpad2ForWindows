@@ -286,12 +286,12 @@ PtpFilterSetHidFeatures(
 )
 {
 	NTSTATUS status = STATUS_SUCCESS;
+	PDEVICE_CONTEXT deviceContext;
 	PHID_XFER_PACKET hidPacket;
 	WDF_REQUEST_PARAMETERS requestParameters;
 
-	UNREFERENCED_PARAMETER(Device);
-
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Entry");
+	deviceContext = PtpFilterGetContext(Device);
 
 	WDF_REQUEST_PARAMETERS_INIT(&requestParameters);
 	WdfRequestGetParameters(Request, &requestParameters);
@@ -358,6 +358,20 @@ PtpFilterSetHidFeatures(
 		}
 
 		PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT InputSelection = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT)hidPacket->reportBuffer;
+		BOOLEAN buttonReportOn = InputSelection->ButtonReport ? TRUE : FALSE;
+		BOOLEAN surfaceReportOn = InputSelection->SurfaceReport ? TRUE : FALSE;
+
+		InterlockedExchange(&deviceContext->IsButtonReportOn, buttonReportOn ? TRUE : FALSE);
+		if (!buttonReportOn)
+		{
+			InterlockedIncrement(&deviceContext->ButtonReportGeneration);
+		}
+		InterlockedExchange(&deviceContext->IsSurfaceReportOn, surfaceReportOn ? TRUE : FALSE);
+		if (!surfaceReportOn)
+		{
+			InterlockedIncrement(&deviceContext->SurfaceReportGeneration);
+			PtpFilterResetThreeFingerDrag(Device);
+		}
 
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_FUNCSWITCH requested Button = %d, Surface = %d",
 			InputSelection->ButtonReport, InputSelection->SurfaceReport);

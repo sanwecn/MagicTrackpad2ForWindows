@@ -17,6 +17,8 @@
 #include <Driver.h>
 
 static int gChecksPassed = 0;
+static int gResetThreeFingerDragCalls = 0;
+static WDFDEVICE gLastResetDevice = NULL;
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -102,6 +104,12 @@ NTSTATUS WdfRequestGetStatus(WDFREQUEST req)
 {
     UNREFERENCED_PARAMETER(req);
     return STATUS_UNSUCCESSFUL;
+}
+
+VOID PtpFilterResetThreeFingerDrag(WDFDEVICE dev)
+{
+    gResetThreeFingerDragCalls++;
+    gLastResetDevice = dev;
 }
 
 static VOID InitMockRequest(
@@ -380,11 +388,19 @@ static VOID TestSetFeatureValidation(WDFDEVICE dev)
             pkt.reportId = REPORTID_FUNCSWITCH;
             pkt.reportBuffer = (PUCHAR)report;
             pkt.reportBufferLen = sizeof(*report);
+            gResetThreeFingerDragCalls = 0;
+            gLastResetDevice = NULL;
             InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
             status = PtpFilterSetHidFeatures(dev, &req);
             CHECK(status == STATUS_SUCCESS);
             CHECK(req.Information == 0);
             CHECK(req.SetInfoCalls == 0);
+            if (surf == 0) {
+                CHECK(gResetThreeFingerDragCalls == 1);
+                CHECK(gLastResetDevice == dev);
+            } else {
+                CHECK(gResetThreeFingerDragCalls == 0);
+            }
             free(report);
         }
     }

@@ -864,6 +864,8 @@ static WDFDEVICE CreateTestDevice(VOID)
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
     ctx->PrevPtpReportAux1.Id = (UINT32)-1;
     ctx->PrevPtpReportAux2.Id = (UINT32)-1;
+    ctx->IsSurfaceReportOn = TRUE;
+    ctx->IsButtonReportOn = TRUE;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
     TfdInit(&ctx->ThreeFingerDragState);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));

@@ -1415,6 +1415,8 @@ static WDFDEVICE CreateTestDevice(VOID)
     TfdInit(&ctx->ThreeFingerDragState);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
     ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
+    ctx->IsSurfaceReportOn = TRUE;
+    ctx->IsButtonReportOn = TRUE;
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
     gMock.InFlightHead = 0;
