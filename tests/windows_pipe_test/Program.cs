@@ -45,26 +45,35 @@ namespace WindowsPipeContractTests
                 return 1;
             }
 
-            bool isPrivileged = PipeTest_IsCurrentProcessPrivileged();
-            Console.WriteLine($"Running Windows user-mode pipe contract tests (process privileged={isPrivileged})...");
-
-            Assert(
-                PipeTest_StartServer(allowNonAdminAccess: 1, batteryLevel: ExpectedBatteryLevel),
-                "PipeTest_StartServer failed (is the real AmtPtpDeviceUsbUm driver currently running?)");
-
             try
             {
-                TestActualIdentificationClients(isPrivileged);
-                TestAnonymousClientContract();
-                TestStalledClientRecovery(isPrivileged);
-            }
-            finally
-            {
-                PipeTest_StopServer();
-            }
+                bool isPrivileged = PipeTest_IsCurrentProcessPrivileged();
+                Console.WriteLine($"Running Windows user-mode pipe contract tests (process privileged={isPrivileged})...");
 
-            Console.WriteLine("ALL WINDOWS USER-MODE PIPE CONTRACT TESTS PASSED!");
-            return 0;
+                Assert(
+                    PipeTest_StartServer(allowNonAdminAccess: 1, batteryLevel: ExpectedBatteryLevel),
+                    "PipeTest_StartServer failed (is the real AmtPtpDeviceUsbUm driver currently running?)");
+
+                try
+                {
+                    TestActualIdentificationClients(isPrivileged);
+                    TestAnonymousClientContract();
+                    TestStalledClientRecovery(isPrivileged);
+                }
+                finally
+                {
+                    PipeTest_StopServer();
+                }
+
+                Console.WriteLine("ALL WINDOWS USER-MODE PIPE CONTRACT TESTS PASSED!");
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"::error::{ex.GetType().Name}: {ex.Message}");
+                Console.Error.WriteLine(ex);
+                return 1;
+            }
         }
 
         private static void TestActualIdentificationClients(bool isPrivileged)
