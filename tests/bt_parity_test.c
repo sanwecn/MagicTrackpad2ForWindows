@@ -8,12 +8,13 @@
 
 #include <Driver.h>
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 // ============================================================================
-// Minimal mock KMDF runtime for single-threaded Hid.c + Input.c + Device.c
+// Minimal mock KMDF runtime for Hid.c + Input.c + Device.c (with real locks)
 // ============================================================================
 
 struct _MOCK_OBJECT {
@@ -28,6 +29,8 @@ struct _MOCK_OBJECT {
 	WDF_REQUEST_PARAMETERS params;
 	BOOLEAN completed;
 	BOOLEAN requeued;
+	pthread_mutex_t mutex;
+	BOOLEAN mutexInitialized;
 };
 
 static int g_Checks = 0;
@@ -57,16 +60,38 @@ static DRIVER_CONTEXT g_DriverCtx;
 static struct _MOCK_OBJECT g_DeviceObj;
 static DEVICE_CONTEXT g_DeviceCtx;
 static DEVICE_OBJECT g_WdmDevObj;
-static struct _MOCK_OBJECT g_DummyLock;
+static struct _MOCK_OBJECT g_SpinLocks[16];
+static int g_SpinLockCount = 0;
+static struct _MOCK_OBJECT g_HapticLockObj;
+static struct _MOCK_OBJECT g_SettingsLockObj;
 static struct _MOCK_OBJECT g_DummyTimer;
 static struct _MOCK_OBJECT g_DummyWorkItem;
 static struct _MOCK_OBJECT g_DummyLookaside;
 static struct _MOCK_OBJECT g_DummyQueue;
 
+static pthread_mutex_t g_MockStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static WDFREQUEST g_NextHidReadRequest = NULL;
 static int g_CompletedCount = 0;
 static ULONGLONG g_MockNowMs = 100ULL;
 static int g_TimerStopCount = 0;
+
+// Deterministic pause hook triggered right after InputStateLock is released
+// (after PtpFilterInputParseMT2Report samples IsSurfaceReportOn and decodes
+// contacts, before it acquires ThreeFingerDragLock).
+static pthread_mutex_t g_PauseMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_PauseCond = PTHREAD_COND_INITIALIZER;
+static BOOLEAN g_PauseOnInputStateUnlock = FALSE;
+static BOOLEAN g_FramePaused = FALSE;
+static BOOLEAN g_AllowFrameResume = FALSE;
+
+static struct _MOCK_OBJECT *AllocMockLock(VOID)
+{
+	struct _MOCK_OBJECT *obj = &g_SpinLocks[g_SpinLockCount++];
+	memset(obj, 0, sizeof(*obj));
+	pthread_mutex_init(&obj->mutex, NULL);
+	obj->mutexInitialized = TRUE;
+	return obj;
+}
 
 PVOID MockGetContext(WDFOBJECT obj)
 {
@@ -125,28 +150,59 @@ NTSTATUS WdfLookasideListCreate(PWDF_OBJECT_ATTRIBUTES attrs, SIZE_T bufSize, UL
 NTSTATUS WdfSpinLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFSPINLOCK *lock)
 {
 	UNREFERENCED_PARAMETER(attrs);
-	*lock = &g_DummyLock;
+	*lock = AllocMockLock();
 	return STATUS_SUCCESS;
 }
 
-VOID WdfSpinLockAcquire(WDFSPINLOCK lock) { UNREFERENCED_PARAMETER(lock); }
-VOID WdfSpinLockRelease(WDFSPINLOCK lock) { UNREFERENCED_PARAMETER(lock); }
+VOID WdfSpinLockAcquire(WDFSPINLOCK lock)
+{
+	if (lock && lock->mutexInitialized) {
+		pthread_mutex_lock(&lock->mutex);
+	}
+}
+
+VOID WdfSpinLockRelease(WDFSPINLOCK lock)
+{
+	if (lock && lock->mutexInitialized) {
+		pthread_mutex_unlock(&lock->mutex);
+	}
+
+	if (lock != NULL && lock == g_DeviceCtx.InputStateLock) {
+		pthread_mutex_lock(&g_PauseMutex);
+		if (g_PauseOnInputStateUnlock) {
+			g_PauseOnInputStateUnlock = FALSE;
+			g_FramePaused = TRUE;
+			pthread_cond_broadcast(&g_PauseCond);
+			while (!g_AllowFrameResume) {
+				pthread_cond_wait(&g_PauseCond, &g_PauseMutex);
+			}
+		}
+		pthread_mutex_unlock(&g_PauseMutex);
+	}
+}
 
 NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock)
 {
 	UNREFERENCED_PARAMETER(attrs);
-	*lock = &g_DummyLock;
+	*lock = AllocMockLock();
 	return STATUS_SUCCESS;
 }
 
 NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
 {
-	UNREFERENCED_PARAMETER(lock);
 	UNREFERENCED_PARAMETER(timeout);
+	if (lock && lock->mutexInitialized) {
+		pthread_mutex_lock(&lock->mutex);
+	}
 	return STATUS_SUCCESS;
 }
 
-VOID WdfWaitLockRelease(WDFWAITLOCK lock) { UNREFERENCED_PARAMETER(lock); }
+VOID WdfWaitLockRelease(WDFWAITLOCK lock)
+{
+	if (lock && lock->mutexInitialized) {
+		pthread_mutex_unlock(&lock->mutex);
+	}
+}
 
 NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer)
 {
@@ -167,7 +223,9 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 {
 	UNREFERENCED_PARAMETER(timer);
 	UNREFERENCED_PARAMETER(wait);
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_TimerStopCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
 	return TRUE;
 }
 
@@ -207,11 +265,14 @@ VOID WdfIoQueueGetState(WDFQUEUE q, ULONG *queueReqs, ULONG *driverReqs)
 NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST *req)
 {
 	UNREFERENCED_PARAMETER(q);
+	pthread_mutex_lock(&g_MockStateMutex);
 	if (g_NextHidReadRequest == NULL) {
+		pthread_mutex_unlock(&g_MockStateMutex);
 		return STATUS_NO_MORE_ENTRIES;
 	}
 	*req = g_NextHidReadRequest;
 	g_NextHidReadRequest = NULL;
+	pthread_mutex_unlock(&g_MockStateMutex);
 	return STATUS_SUCCESS;
 }
 
@@ -294,7 +355,9 @@ VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
 		req->status = status;
 		req->completed = TRUE;
 	}
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_CompletedCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
 }
 
 VOID WdfRequestCompleteWithInformation(WDFREQUEST req, NTSTATUS status, SIZE_T info)
@@ -304,13 +367,17 @@ VOID WdfRequestCompleteWithInformation(WDFREQUEST req, NTSTATUS status, SIZE_T i
 		req->status = status;
 		req->completed = TRUE;
 	}
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_CompletedCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
 }
 
 NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST r, WDFQUEUE q)
 {
 	UNREFERENCED_PARAMETER(q);
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_NextHidReadRequest = r;
+	pthread_mutex_unlock(&g_MockStateMutex);
 	return STATUS_SUCCESS;
 }
 
@@ -535,11 +602,29 @@ static VOID SetupBluetoothDevice(VOID)
 
 	memset(&g_DriverObj, 0, sizeof(g_DriverObj));
 	memset(&g_DriverCtx, 0, sizeof(g_DriverCtx));
+	g_SpinLockCount = 0;
+	memset(&g_HapticLockObj, 0, sizeof(g_HapticLockObj));
+	pthread_mutex_init(&g_HapticLockObj.mutex, NULL);
+	g_HapticLockObj.mutexInitialized = TRUE;
+	memset(&g_SettingsLockObj, 0, sizeof(g_SettingsLockObj));
+	pthread_mutex_init(&g_SettingsLockObj.mutex, NULL);
+	g_SettingsLockObj.mutexInitialized = TRUE;
+
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_NextHidReadRequest = NULL;
 	g_MockNowMs = 100ULL;
 	g_TimerStopCount = 0;
+	pthread_mutex_unlock(&g_MockStateMutex);
+
+	pthread_mutex_lock(&g_PauseMutex);
+	g_PauseOnInputStateUnlock = FALSE;
+	g_FramePaused = FALSE;
+	g_AllowFrameResume = FALSE;
+	pthread_mutex_unlock(&g_PauseMutex);
+
 	g_DriverObj.context = &g_DriverCtx;
-	g_DriverCtx.HapticLock = &g_DummyLock;
+	g_DriverCtx.HapticLock = &g_HapticLockObj;
+	g_DriverCtx.SettingsLock = &g_SettingsLockObj;
 	g_DriverCtx.StopPressure = 0xffffffffu;
 	g_DriverCtx.StopSize = 0xffffffffu;
 	g_DriverCtx.IgnoreNearFingers = TRUE;
@@ -606,7 +691,9 @@ static BOOLEAN FeedBtMt2Frame(
 	memset(outReport, 0xCC, sizeof(*outReport));
 	outReq.buffer = outReport;
 	outReq.bufferSize = sizeof(*outReport);
+	pthread_mutex_lock(&g_MockStateMutex);
 	g_NextHidReadRequest = &outReq;
+	pthread_mutex_unlock(&g_MockStateMutex);
 
 	struct _MOCK_OBJECT inMem;
 	memset(&inMem, 0, sizeof(inMem));
@@ -949,12 +1036,173 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 	}
 }
 
+typedef struct _PAUSED_FRAME_ARGS {
+	UINT32 Timestamp18;
+	UCHAR Button;
+	TRACKPAD_FINGER_TYPE5 Fingers[3];
+	size_t FingerCount;
+	PTP_REPORT OutReport;
+	BOOLEAN Completed;
+} PAUSED_FRAME_ARGS;
+
+static void *PausedFrameThreadMain(void *arg)
+{
+	PAUSED_FRAME_ARGS *args = (PAUSED_FRAME_ARGS *)arg;
+	args->Completed = FeedBtMt2Frame(
+		args->Timestamp18,
+		args->Button,
+		args->Fingers,
+		args->FingerCount,
+		&args->OutReport
+	);
+	return NULL;
+}
+
+static VOID ArmInputStateReleasePause(VOID)
+{
+	pthread_mutex_lock(&g_PauseMutex);
+	g_PauseOnInputStateUnlock = TRUE;
+	g_FramePaused = FALSE;
+	g_AllowFrameResume = FALSE;
+	pthread_mutex_unlock(&g_PauseMutex);
+}
+
+static VOID WaitForFramePause(VOID)
+{
+	pthread_mutex_lock(&g_PauseMutex);
+	while (!g_FramePaused) {
+		pthread_cond_wait(&g_PauseCond, &g_PauseMutex);
+	}
+	pthread_mutex_unlock(&g_PauseMutex);
+}
+
+static VOID ResumePausedFrame(VOID)
+{
+	pthread_mutex_lock(&g_PauseMutex);
+	g_AllowFrameResume = TRUE;
+	pthread_cond_broadcast(&g_PauseCond);
+	pthread_mutex_unlock(&g_PauseMutex);
+}
+
+static VOID TestPausedFrameSurfaceOffRace(VOID)
+{
+	// Subtest 1: Pause the first 3-finger frame immediately after
+	// PtpFilterInputParseMT2Report samples IsSurfaceReportOn and releases
+	// InputStateLock. Complete SendFuncSwitch(1, 0, ...) and verify IDLE.
+	// Resume the paused pre-switch frame and verify it does NOT re-arm TFD
+	// (Surface=0, Phase=IDLE, Contacts=0). Then re-enable surface and verify
+	// the first frame after re-enable works cleanly.
+	{
+		SetupBluetoothDevice();
+		g_DriverCtx.ThreeFingerDrag = TRUE;
+		g_DriverCtx.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 0;
+		args.FingerCount = 3;
+		args.Fingers[0] = MakeFinger(-2678, 1479, 1, 4, 80); // (1000, 1000)
+		args.Fingers[1] = MakeFinger(-2478, 1479, 2, 4, 80); // (1200, 1000)
+		args.Fingers[2] = MakeFinger(-2278, 1479, 3, 4, 80); // (1400, 1000)
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused race 1: pthread_create");
+
+		WaitForFramePause();
+
+		// Complete surface-off switch while the pre-switch frame is paused
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 1: SendFuncSwitch(1, 0)");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused race 1: Surface=0 before resume");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: IDLE after SendFuncSwitch(1, 0)");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused race 1: pthread_join");
+
+		CHECK(args.Completed, "Paused race 1: pre-switch frame completed");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused race 1: Surface remains 0 after resume");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: pre-switch frame did NOT re-arm TFD");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 1: pre-switch frame contacts suppressed");
+		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused race 1: pre-switch frame button == 0");
+
+		// Re-enable surface and verify the first frame after re-enable
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 1: SendFuncSwitch(1, 1)");
+		g_MockNowMs = 200ULL;
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x200, 0, oneFinger, 1, &rep), "Paused race 1: first frame after re-enable");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: TFD stays IDLE on 1-finger frame");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused race 1: first post-re-enable frame IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Paused race 1: first post-re-enable frame ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Paused race 1: first post-re-enable frame X");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1600, "Paused race 1: first post-re-enable frame Y");
+	}
+
+	// Subtest 2: Surface turns OFF and then back ON while the pre-switch
+	// 3-finger frame is paused. SurfaceReportGeneration must still block the
+	// pre-switch frame from re-arming TFD, and the first 3-finger gesture after
+	// re-enable must arm and drag cleanly.
+	{
+		SetupBluetoothDevice();
+		g_DriverCtx.ThreeFingerDrag = TRUE;
+		g_DriverCtx.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+		g_MockNowMs = 100ULL;
+
+		PAUSED_FRAME_ARGS args;
+		memset(&args, 0, sizeof(args));
+		args.Timestamp18 = 0x100;
+		args.Button = 0;
+		args.FingerCount = 3;
+		args.Fingers[0] = MakeFinger(-2678, 1479, 1, 4, 80); // (1000, 1000)
+		args.Fingers[1] = MakeFinger(-2478, 1479, 2, 4, 80); // (1200, 1000)
+		args.Fingers[2] = MakeFinger(-2278, 1479, 3, 4, 80); // (1400, 1000)
+
+		ArmInputStateReleasePause();
+		pthread_t frameThread;
+		CHECK(pthread_create(&frameThread, NULL, PausedFrameThreadMain, &args) == 0, "Paused race 2: pthread_create");
+
+		WaitForFramePause();
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 2: SendFuncSwitch(1, 0)");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: IDLE after surface off");
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 2: SendFuncSwitch(1, 1)");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), TRUE, "Paused race 2: Surface=1 before resume");
+
+		ResumePausedFrame();
+		CHECK(pthread_join(frameThread, NULL) == 0, "Paused race 2: pthread_join");
+
+		CHECK(args.Completed, "Paused race 2: pre-switch frame completed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: pre-switch frame did NOT re-arm after OFF->ON");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 2: pre-switch frame contacts suppressed after OFF->ON");
+
+		// First frame after re-enable (3-finger down -> ARMED, then move -> DRAGGING)
+		g_MockNowMs = 200ULL;
+		PTP_REPORT rep;
+		CHECK(FeedBtMt2Frame(0x200, 0, args.Fingers, 3, &rep), "Paused race 2: first 3-finger frame after re-enable");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "Paused race 2: first post-re-enable 3-finger frame arms TFD");
+
+		g_MockNowMs = 210ULL;
+		TRACKPAD_FINGER_TYPE5 moved[3] = {
+			MakeFinger(-2578, 1479, 1, 4, 80), // (1100, 1000)
+			MakeFinger(-2378, 1479, 2, 4, 80), // (1300, 1000)
+			MakeFinger(-2178, 1479, 3, 4, 80), // (1500, 1000)
+		};
+		CHECK(FeedBtMt2Frame(0x210, 0, moved, 3, &rep), "Paused race 2: post-re-enable 3-finger drag move");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "Paused race 2: entered DRAGGING cleanly");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused race 2: synthetic drag button-down");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Paused race 2: synthetic drag 1-finger contact");
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
 	TestSettingsReloadResetsPointerLock();
 	TestHidFeaturePacketValidation();
 	TestSurfaceOffResetsActiveThreeFingerDrag();
+	TestPausedFrameSurfaceOffRace();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

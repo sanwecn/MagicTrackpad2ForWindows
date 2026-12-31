@@ -139,9 +139,13 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG TransportFailureGeneration;
     LONG RecoveryDragResetGeneration;
 
-	// Selective reporting flags (REPORTID_FUNCSWITCH), defaulting to TRUE
-	BOOLEAN         IsSurfaceReportOn;
-	BOOLEAN         IsButtonReportOn;
+	// Selective reporting flags (REPORTID_FUNCSWITCH), defaulting to TRUE.
+	// Accessed via interlocked operations; SurfaceReportGeneration increments on
+	// every surface-off transition before PtpFilterResetThreeFingerDrag so an
+	// in-flight pre-switch frame cannot re-arm three-finger drag after reset.
+	volatile LONG   IsSurfaceReportOn;
+	volatile LONG   IsButtonReportOn;
+	volatile LONG   SurfaceReportGeneration;
 
 	// for locking the pointer (guarded by InputStateLock)
 	WDFSPINLOCK     InputStateLock;

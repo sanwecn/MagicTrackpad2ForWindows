@@ -358,11 +358,14 @@ PtpFilterSetHidFeatures(
 		}
 
 		PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT InputSelection = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT)hidPacket->reportBuffer;
+		BOOLEAN buttonReportOn = InputSelection->ButtonReport ? TRUE : FALSE;
+		BOOLEAN surfaceReportOn = InputSelection->SurfaceReport ? TRUE : FALSE;
 
-		deviceContext->IsButtonReportOn = InputSelection->ButtonReport ? TRUE : FALSE;
-		deviceContext->IsSurfaceReportOn = InputSelection->SurfaceReport ? TRUE : FALSE;
-		if (!deviceContext->IsSurfaceReportOn)
+		InterlockedExchange(&deviceContext->IsButtonReportOn, buttonReportOn ? TRUE : FALSE);
+		InterlockedExchange(&deviceContext->IsSurfaceReportOn, surfaceReportOn ? TRUE : FALSE);
+		if (!surfaceReportOn)
 		{
+			InterlockedIncrement(&deviceContext->SurfaceReportGeneration);
 			PtpFilterResetThreeFingerDrag(Device);
 		}
 

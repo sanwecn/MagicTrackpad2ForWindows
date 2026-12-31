@@ -154,6 +154,7 @@ PtpFilterCreateDevice(
 	// Initialize selective reporting defaults, pointer lock vars, and spin lock
 	deviceContext->IsSurfaceReportOn = TRUE;
 	deviceContext->IsButtonReportOn = TRUE;
+	deviceContext->SurfaceReportGeneration = 0;
 	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
 	deviceContext->InputSettingsGeneration = 0;

@@ -108,10 +108,10 @@ bt_parity_hid.o: ../AmtPtpHidFilter/Hid.c ../AmtPtpHidFilter/include/Device.h \
 bt_parity_test.o: bt_parity_test.c ../AmtPtpHidFilter/include/Driver.h \
 	../AmtPtpHidFilter/include/Device.h ../AmtPtpHidFilter/include/HidMiniport.h \
 	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS)
-	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c bt_parity_test.c -o $@
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -pthread -c bt_parity_test.c -o $@
 
 $(BT_PARITY_TARGET): $(BT_PARITY_OBJS)
-	$(CC) $(CFLAGS) $(BT_PARITY_OBJS) -o $@
+	$(CC) $(CFLAGS) -pthread $(BT_PARITY_OBJS) -o $@
 
 hid_feature_hid.o: ../AmtPtpHidFilter/Hid.c ../AmtPtpHidFilter/include/Driver.h \
 	../AmtPtpHidFilter/include/HidMiniport.h ../common/include/PtpProtocol.h $(POOL_SHIMS)

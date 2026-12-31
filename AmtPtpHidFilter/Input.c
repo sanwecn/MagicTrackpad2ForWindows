@@ -544,6 +544,7 @@ PtpFilterInputParseMT2Report(
 	const TRACKPAD_REPORT_TYPE5* mt_report;
 	UINT32 timestamp;
 	BOOLEAN isSurfaceReportOn;
+	LONG surfaceReportGeneration;
 	AMT_MT2_AXIS_BOUNDS bounds;
 	AMT_MT2_DECODER_SETTINGS settings;
 	AMT_MT2_RELEASED_SLOTS releasedSlots;
@@ -608,7 +609,8 @@ PtpFilterInputParseMT2Report(
 
 	PtpFilterReadSettingsSnapshot(driverContext, &settingsSnapshot);
 
-	if (!DeviceContext->IsButtonReportOn || settingsSnapshot.ButtonDisabled) {
+	if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
+		settingsSnapshot.ButtonDisabled) {
 		ptpOutputReport.IsButtonClicked = 0;
 	}
 
@@ -623,8 +625,12 @@ PtpFilterInputParseMT2Report(
 	}
 
 	// Report required content
-	// Touch
-	isSurfaceReportOn = DeviceContext->IsSurfaceReportOn;
+	// Touch: sample SurfaceReportGeneration before IsSurfaceReportOn so a
+	// concurrent surface-off (which clears IsSurfaceReportOn before
+	// incrementing SurfaceReportGeneration) cannot be paired with a pre-off
+	// TRUE flag.
+	surfaceReportGeneration = InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0);
+	isSurfaceReportOn = (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE);
 	if (isSurfaceReportOn) {
 		SIZE_T raw_n;
 
@@ -702,6 +708,7 @@ PtpFilterInputParseMT2Report(
 			BOOLEAN deferFrame = FALSE;
 			BOOLEAN staleFrame = FALSE;
 			BOOLEAN deliverPendingNow = FALSE;
+			BOOLEAN surfaceSuppressed = FALSE;
 			TFD_U16 pendingScanTime = 0;
 
 			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
@@ -714,6 +721,9 @@ PtpFilterInputParseMT2Report(
 			} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
 				TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
 				deliverPendingNow = TRUE;
+			} else if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) == FALSE ||
+				InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0) != surfaceReportGeneration) {
+				surfaceSuppressed = TRUE;
 			} else {
 				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
 				if (TfdActionIsSyntheticDown(&tfdAction)) {
@@ -763,6 +773,16 @@ PtpFilterInputParseMT2Report(
 					PtpFilterTryDeliverPendingRelease(DeviceContext);
 				}
 				return;
+			} else if (surfaceSuppressed) {
+				// Surface reporting was turned off (and three-finger drag reset)
+				// after this frame sampled IsSurfaceReportOn. Suppress decoded
+				// contacts so this pre-switch frame neither emits stale contacts
+				// nor re-arms three-finger drag.
+				RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
+				ptpOutputReport.ContactCount = 0;
+				if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE) {
+					ptpOutputReport.IsButtonClicked = 0;
+				}
 			} else {
 				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 					RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
