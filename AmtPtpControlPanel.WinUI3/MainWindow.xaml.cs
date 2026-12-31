@@ -17,6 +17,8 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _isWindowVisible = true;
+        private bool _liveViewRunning;
         private DeviceStatusSnapshot _deviceStatus = DeviceStatusSnapshot.Checking;
         private ApplyOutcomeKind? _lastApplyOutcome;
         private readonly DispatcherTimer _pollTimer;
@@ -98,6 +100,8 @@ namespace AmtPtpControlPanel.WinUI3
 
             RootGrid.Loaded += MainWindow_Loaded;
             RootGrid.ActualThemeChanged += (s, e) => UpdateTitleBarButtonColors();
+            VisibilityChanged += MainWindow_VisibilityChanged;
+            Activated += MainWindow_Activated;
             Closed += MainWindow_Closed;
         }
 
@@ -144,6 +148,10 @@ namespace AmtPtpControlPanel.WinUI3
         private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
             _isClosed = true;
+            _liveViewRunning = false;
+            VisibilityChanged -= MainWindow_VisibilityChanged;
+            Activated -= MainWindow_Activated;
+            AppWindow.Changed -= AppWindow_Changed;
             _pollTimer.Stop();
             _deviceChangeDebounceTimer.Stop();
             _deviceChangeWatcher.Dispose();
@@ -159,6 +167,9 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
 
             UpdateMinimizedState();
+
+            if (args.DidPresenterChange || args.DidVisibilityChange)
+                UpdateLiveViewState();
         }
 
         private void UpdateMinimizedState()
@@ -476,17 +487,58 @@ namespace AmtPtpControlPanel.WinUI3
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void MainWindow_VisibilityChanged(object sender, WindowVisibilityChangedEventArgs args)
+        {
+            _isWindowVisible = args.Visible;
+            UpdateLiveViewState();
+        }
+
+        private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
+        {
+            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
+                UpdateLiveViewState();
+        }
+
+        private bool ShouldRunLiveView()
+        {
+            if (_isClosed || !ReferenceEquals(NavView.SelectedItem, NavLiveViewItem))
+                return false;
+
+            if (!_isWindowVisible || !AppWindow.IsVisible)
+                return false;
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+                return false;
+
+            return true;
+        }
+
+        private void UpdateLiveViewState()
+        {
+            if (ShouldRunLiveView())
+            {
+                if (!_liveViewRunning)
+                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+            }
+            else if (_liveViewRunning)
+            {
+                _liveViewRunning = false;
+                LiveView.Stop();
+            }
+        }
+
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
         {
             if (ReferenceEquals(args.SelectedItem, NavLiveViewItem))
             {
                 MainPane.Visibility = Visibility.Collapsed;
                 LiveViewPane.Visibility = Visibility.Visible;
-                LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+                UpdateLiveViewState();
             }
             else if (ReferenceEquals(args.SelectedItem, NavMainItem))
             {
-                LiveView.Stop();
+                UpdateLiveViewState();
                 LiveViewPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
@@ -497,6 +549,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void NavView_ItemInvoked(NavigationView sender, NavigationViewItemInvokedEventArgs args)
         {
+            if (ReferenceEquals(args.InvokedItemContainer, NavLiveViewItem))
+            {
+                UpdateLiveViewState();
+                return;
+            }
+
             if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
                 return;
 
@@ -759,94 +817,94 @@ namespace AmtPtpControlPanel.WinUI3
             switch (_deviceStatus.State)
             {
                 case DeviceConnectionState.Connected when _deviceStatus.BatteryLevel is uint level:
-                {
-                    string transportName = GetTransportDisplayName(_deviceStatus.Transport);
-                    DeviceConnectionText.Text = string.Format(
-                        T("Device.ConnectedVia", "Connected via {0}"),
-                        transportName);
+                    {
+                        string transportName = GetTransportDisplayName(_deviceStatus.Transport);
+                        DeviceConnectionText.Text = string.Format(
+                            T("Device.ConnectedVia", "Connected via {0}"),
+                            transportName);
 
-                    BatteryPercentText.Text = $"{level}%";
-                    BatteryPercentBadge.Visibility = Visibility.Visible;
+                        BatteryPercentText.Text = $"{level}%";
+                        BatteryPercentBadge.Visibility = Visibility.Visible;
 
-                    BatteryProgressBar.Visibility = Visibility.Visible;
-                    BatteryProgressBar.IsIndeterminate = false;
-                    BatteryProgressBar.Value = level;
+                        BatteryProgressBar.Visibility = Visibility.Visible;
+                        BatteryProgressBar.IsIndeterminate = false;
+                        BatteryProgressBar.Value = level;
 
-                    int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
-                    int glyphCode = _deviceStatus.Transport == DeviceTransport.Usb
-                        ? 0xF5FD + bucket
-                        : 0xF5F2 + bucket;
-                    BatteryIcon.Glyph = ((char)glyphCode).ToString();
-                    BatteryIcon.Opacity = 1.0;
+                        int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
+                        int glyphCode = _deviceStatus.Transport == DeviceTransport.Usb
+                            ? 0xF5FD + bucket
+                            : 0xF5F2 + bucket;
+                        BatteryIcon.Glyph = ((char)glyphCode).ToString();
+                        BatteryIcon.Opacity = 1.0;
 
-                    string timestamp = (_deviceStatus.LastChecked ?? DateTime.Now)
-                        .ToString("t", CultureInfo.CurrentCulture);
-                    BatteryStatusText.Text = string.Format(
-                        T("Battery.LastChecked", "Last checked: {0} \u00B7 Auto-refresh active"),
-                        timestamp);
-                    break;
-                }
+                        string timestamp = (_deviceStatus.LastChecked ?? DateTime.Now)
+                            .ToString("t", CultureInfo.CurrentCulture);
+                        BatteryStatusText.Text = string.Format(
+                            T("Battery.LastChecked", "Last checked: {0} \u00B7 Auto-refresh active"),
+                            timestamp);
+                        break;
+                    }
 
                 case DeviceConnectionState.WarmingUp:
-                {
-                    string transportName = GetTransportDisplayName(_deviceStatus.Transport);
-                    DeviceConnectionText.Text = string.Format(
-                        T("Device.WarmingUp", "Connected via {0} \u00B7 Reading battery\u2026"),
-                        transportName);
+                    {
+                        string transportName = GetTransportDisplayName(_deviceStatus.Transport);
+                        DeviceConnectionText.Text = string.Format(
+                            T("Device.WarmingUp", "Connected via {0} \u00B7 Reading battery\u2026"),
+                            transportName);
 
-                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
-                    BatteryPercentText.Text = "";
+                        BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                        BatteryPercentText.Text = "";
 
-                    BatteryProgressBar.Visibility = Visibility.Visible;
-                    BatteryProgressBar.Value = 0;
-                    BatteryProgressBar.IsIndeterminate = true;
+                        BatteryProgressBar.Visibility = Visibility.Visible;
+                        BatteryProgressBar.Value = 0;
+                        BatteryProgressBar.IsIndeterminate = true;
 
-                    BatteryIcon.Glyph = "\uF608";
-                    BatteryIcon.Opacity = 0.85;
+                        BatteryIcon.Glyph = "\uF608";
+                        BatteryIcon.Opacity = 0.85;
 
-                    BatteryStatusText.Text = T(
-                        "Device.WarmingUpHint",
-                        "Waiting for initial battery reading from trackpad\u2026");
-                    break;
-                }
+                        BatteryStatusText.Text = T(
+                            "Device.WarmingUpHint",
+                            "Waiting for initial battery reading from trackpad\u2026");
+                        break;
+                    }
 
                 case DeviceConnectionState.Checking:
-                {
-                    DeviceConnectionText.Text = T("Device.Checking", "Checking device status\u2026");
+                    {
+                        DeviceConnectionText.Text = T("Device.Checking", "Checking device status\u2026");
 
-                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
-                    BatteryPercentText.Text = "";
+                        BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                        BatteryPercentText.Text = "";
 
-                    BatteryProgressBar.Visibility = Visibility.Visible;
-                    BatteryProgressBar.Value = 0;
-                    BatteryProgressBar.IsIndeterminate = true;
+                        BatteryProgressBar.Visibility = Visibility.Visible;
+                        BatteryProgressBar.Value = 0;
+                        BatteryProgressBar.IsIndeterminate = true;
 
-                    BatteryIcon.Glyph = "\uF608";
-                    BatteryIcon.Opacity = 0.7;
+                        BatteryIcon.Glyph = "\uF608";
+                        BatteryIcon.Opacity = 0.7;
 
-                    BatteryStatusText.Text = "";
-                    break;
-                }
+                        BatteryStatusText.Text = "";
+                        break;
+                    }
 
                 default:
-                {
-                    DeviceConnectionText.Text = T("Device.Disconnected", "Disconnected");
+                    {
+                        DeviceConnectionText.Text = T("Device.Disconnected", "Disconnected");
 
-                    BatteryPercentBadge.Visibility = Visibility.Collapsed;
-                    BatteryPercentText.Text = "";
+                        BatteryPercentBadge.Visibility = Visibility.Collapsed;
+                        BatteryPercentText.Text = "";
 
-                    BatteryProgressBar.IsIndeterminate = false;
-                    BatteryProgressBar.Value = 0;
-                    BatteryProgressBar.Visibility = Visibility.Collapsed;
+                        BatteryProgressBar.IsIndeterminate = false;
+                        BatteryProgressBar.Value = 0;
+                        BatteryProgressBar.Visibility = Visibility.Collapsed;
 
-                    BatteryIcon.Glyph = "\uF608";
-                    BatteryIcon.Opacity = 0.5;
+                        BatteryIcon.Glyph = "\uF608";
+                        BatteryIcon.Opacity = 0.5;
 
-                    BatteryStatusText.Text = T(
-                        "Device.DisconnectedHint",
-                        "No Magic Trackpad 2 connected via USB or Bluetooth. Connect via USB or wake Bluetooth to refresh automatically.");
-                    break;
-                }
+                        BatteryStatusText.Text = T(
+                            "Device.DisconnectedHint",
+                            "No Magic Trackpad 2 connected via USB or Bluetooth. Connect via USB or wake Bluetooth to refresh automatically.");
+                        break;
+                    }
             }
         }
 
