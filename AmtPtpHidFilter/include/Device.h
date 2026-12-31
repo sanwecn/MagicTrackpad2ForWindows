@@ -33,6 +33,7 @@ typedef struct _BCM5974_PARAM {
 typedef struct _BATTERY_CONTEXT {
     WDFIOTARGET Target;
     WDFTIMER Timer;
+    WDFSPINLOCK Lock;
     volatile LONG Epoch; // odd while running, even while stopped
     volatile LONG Busy;
     LONG SampleEpoch;
@@ -158,6 +159,10 @@ typedef struct _DEVICE_CONTEXT
 	TFD_STATE       ThreeFingerDragState;
 	WDFSPINLOCK     ThreeFingerDragLock;
 	WDFTIMER        ThreeFingerDragTimer;
+	// TRUE from PtpFilterStopThreeFingerDragTimer until the next active PowerEpoch
+	// starts; guarded by ThreeFingerDragLock to exclude WdfTimerStart/WdfTimerStop
+	// while a synchronous WdfTimerStop(..., TRUE) drain is in progress.
+	BOOLEAN         ThreeFingerDragTimerStopping;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -259,5 +264,6 @@ PtpFilterSendHidOutputReport(
 VOID PtpBatteryInitialize(WDFDEVICE Device);
 VOID PtpBatteryStart(WDFDEVICE Device);
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpBatterySuspend;
+VOID PtpBatteryCleanup(WDFDEVICE Device);
 
 EXTERN_C_END

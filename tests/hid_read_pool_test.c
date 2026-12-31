@@ -145,6 +145,7 @@ static struct {
     LONG TimerStopCalls;
     LONG TfdTimerStartCalls;
     LONG TfdTimerStopCalls;
+    LONG TfdTimerBlockingStopCalls;
     volatile LONG TfdTimerArmed;
     LONG WorkItemEnqueueCalls;
     WDFTIMER LastTimerStarted;
@@ -237,6 +238,7 @@ static VOID ResetMockCounters(VOID)
     gMock.TimerStopCalls = 0;
     gMock.TfdTimerStartCalls = 0;
     gMock.TfdTimerStopCalls = 0;
+    gMock.TfdTimerBlockingStopCalls = 0;
     __atomic_store_n(&gMock.TfdTimerArmed, 0, __ATOMIC_SEQ_CST);
     gMock.WorkItemEnqueueCalls = 0;
     gMock.LastTimerStarted = NULL;
@@ -776,6 +778,7 @@ BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
         PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
         if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
             CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+            CHECK(!devCtx->ThreeFingerDragTimerStopping);
             InterlockedIncrement(&gMock.TfdTimerStartCalls);
             __atomic_store_n(&gMock.TfdTimerArmed, 1, __ATOMIC_SEQ_CST);
         }
@@ -789,9 +792,24 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
     if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
         PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
         if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
-            CHECK(wait == FALSE);
-            CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
-            InterlockedIncrement(&gMock.TfdTimerStopCalls);
+            if (wait) {
+                BOOLEAN stopping;
+                CHECK(!IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+                CHECK(devCtx->RecoveryLock == NULL ||
+                      !IsSpinLockHeldByCurrentThread(devCtx->RecoveryLock));
+                if (devCtx->ThreeFingerDragLock != NULL) {
+                    CHECK(pthread_mutex_lock(&devCtx->ThreeFingerDragLock->SpinLock) == 0);
+                    stopping = devCtx->ThreeFingerDragTimerStopping;
+                    CHECK(pthread_mutex_unlock(&devCtx->ThreeFingerDragLock->SpinLock) == 0);
+                } else {
+                    stopping = devCtx->ThreeFingerDragTimerStopping;
+                }
+                CHECK(stopping == TRUE);
+                InterlockedIncrement(&gMock.TfdTimerBlockingStopCalls);
+            } else {
+                CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+                InterlockedIncrement(&gMock.TfdTimerStopCalls);
+            }
             __atomic_store_n(&gMock.TfdTimerArmed, 0, __ATOMIC_SEQ_CST);
         }
     }
@@ -1426,6 +1444,10 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     free(ctx->HapticIoTarget);
     free(ctx->Battery.Target);
     free(ctx->Battery.Timer);
+    if (ctx->Battery.Lock) {
+        pthread_mutex_destroy(&ctx->Battery.Lock->SpinLock);
+        free(ctx->Battery.Lock);
+    }
     free(ctx->HidReadQueue);
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);
@@ -4274,8 +4296,11 @@ static VOID TestThreeFingerDragTimerLockSerialization(VOID)
     CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
     CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
     CHECK(!TfdHasPendingRelease(&ctx->ThreeFingerDragState));
+    CHECK(gMock.TfdTimerBlockingStopCalls == 0);
 
     PtpFilterSelfManagedIoCleanup(dev);
+    CHECK(gMock.TfdTimerBlockingStopCalls == 1);
+    CHECK(__atomic_load_n(&gMock.TfdTimerArmed, __ATOMIC_SEQ_CST) == 0);
     DestroyTestDevice(dev);
     CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
     printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
