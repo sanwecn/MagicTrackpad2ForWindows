@@ -2,6 +2,19 @@
 
 EXTERN_C_START
 
+typedef struct _PTP_SETTINGS {
+	BOOL                        ButtonDisabled;
+	ULONG                       StopPressure;
+	ULONG                       StopSize;
+	BOOL                        IgnoreButtonFinger;
+	BOOL                        IgnoreNearFingers;
+	BOOL                        PalmRejection;
+	BOOL                        InvertMovement;
+	ULONG                       FeedbackClick;
+	ULONG                       FeedbackRelease;
+	ULONGLONG                   Generation;
+} PTP_SETTINGS, *PPTP_SETTINGS;
+
 // Device context struct
 typedef struct _DEVICE_CONTEXT
 {
@@ -27,15 +40,21 @@ typedef struct _DEVICE_CONTEXT
 	LARGE_INTEGER				PerfCounter;
 
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
-	BOOL						PrevPtpReportAuxAndSettingsInited;
+	ULONGLONG                   InputSettingsGeneration;
 	UCHAR                       PrevIsButtonClicked;
-	BOOL                        ButtonDisabled;
-	ULONG                       StopPressure;
-	ULONG                       StopSize;
-	BOOL                        IgnoreButtonFinger;
-	BOOL                        IgnoreNearFingers;
-	BOOL                        PalmRejection;
-	BOOL                        InvertMovement;
+	SRWLOCK                     SettingsLock;
+	PTP_SETTINGS                Settings;
+	BOOLEAN                     SettingsInitialized;
+
+	//
+	// Emergency reset work item and delayed retry timer
+	//
+	WDFWORKITEM                 EmergResetWorkItem;
+	WDFTIMER                    EmergResetRetryTimer;
+	volatile LONG               EmergResetInProgress;
+	volatile LONG               IsDeviceActive;
+	volatile LONG               EmergResetRecoveryPending;
+	volatile LONG               EmergResetRetryCount;
 
 	//
 	// Battery-level named-pipe server
@@ -58,6 +77,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 // Pool tags
 //
 #define POOL_TAG_PTP_CONTROL 'PTPC'
+
+//
+// Timeout for synchronous USB control transfers
+//
+#define AMT_PTP_USB_CONTROL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(3)
+
+//
+// Maximum retry attempts and backoff delay after a failed emergency reset while the device is active
+//
+#define AMT_PTP_EMERG_RESET_MAX_RETRIES 3
+#define AMT_PTP_EMERG_RESET_RETRY_DELAY WDF_REL_TIMEOUT_IN_SEC(1)
 
 //
 // Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
@@ -83,6 +113,8 @@ AmtPtpCreateDevice(
 EVT_WDF_DEVICE_PREPARE_HARDWARE AmtPtpEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_D0_ENTRY AmtPtpEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AmtPtpEvtDeviceD0Exit;
+EVT_WDF_WORKITEM AmtPtpEvtEmergResetWorkItem;
+EVT_WDF_TIMER AmtPtpEvtEmergResetRetryTimer;
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
@@ -129,6 +161,20 @@ _IRQL_requires_(PASSIVE_LEVEL)
 ULONG ReadSettingValue(
 	_In_ PWCHAR SettingName,
 	_In_ ULONG DefaultValue
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpLoadSettings(
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN UseDefaultsOnOpenFailure
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpGetSettings(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ PPTP_SETTINGS Settings
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

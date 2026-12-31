@@ -21,6 +21,33 @@ AmtPtpGetDeviceConfig(
 	return NULL;
 }
 
+#define PTP_DEFAULT_BUTTON_DISABLED       0UL
+#define PTP_DEFAULT_STOP_PRESSURE         0xffffffffUL
+#define PTP_DEFAULT_STOP_SIZE             0xffffffffUL
+#define PTP_DEFAULT_IGNORE_BUTTON_FINGER  0UL
+#define PTP_DEFAULT_IGNORE_NEAR_FINGERS   1UL
+#define PTP_DEFAULT_PALM_REJECTION        0UL
+#define PTP_DEFAULT_INVERT_MOVEMENT       0UL
+#define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL
+#define PTP_DEFAULT_FEEDBACK_RELEASE      0x020218UL
+
+static VOID
+AmtPtpInitDefaultSettings(
+	_Out_ PPTP_SETTINGS Settings
+)
+{
+	Settings->ButtonDisabled = PTP_DEFAULT_BUTTON_DISABLED ? TRUE : FALSE;
+	Settings->StopPressure = PTP_DEFAULT_STOP_PRESSURE;
+	Settings->StopSize = PTP_DEFAULT_STOP_SIZE;
+	Settings->IgnoreButtonFinger = PTP_DEFAULT_IGNORE_BUTTON_FINGER ? TRUE : FALSE;
+	Settings->IgnoreNearFingers = PTP_DEFAULT_IGNORE_NEAR_FINGERS ? TRUE : FALSE;
+	Settings->PalmRejection = PTP_DEFAULT_PALM_REJECTION ? TRUE : FALSE;
+	Settings->InvertMovement = PTP_DEFAULT_INVERT_MOVEMENT ? TRUE : FALSE;
+	Settings->FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
+	Settings->FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+	Settings->Generation = 0;
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpCreateDevice(
@@ -31,6 +58,10 @@ AmtPtpCreateDevice(
 	WDF_PNPPOWER_EVENT_CALLBACKS		pnpPowerCallbacks;
 	WDF_DEVICE_PNP_CAPABILITIES         pnpCaps;
 	WDF_OBJECT_ATTRIBUTES				deviceAttributes;
+	WDF_WORKITEM_CONFIG					workitemConfig;
+	WDF_OBJECT_ATTRIBUTES				workitemAttributes;
+	WDF_TIMER_CONFIG					timerConfig;
+	WDF_OBJECT_ATTRIBUTES				timerAttributes;
 	PDEVICE_CONTEXT						deviceContext;
 	WDFDEVICE							device;
 	NTSTATUS							status;
@@ -78,6 +109,48 @@ AmtPtpCreateDevice(
 	// run under framework verifier mode.
 	//
 	deviceContext = DeviceGetContext(device);
+	InitializeSRWLock(&deviceContext->SettingsLock);
+	AmtPtpInitDefaultSettings(&deviceContext->Settings);
+	deviceContext->Settings.Generation = 1;
+
+	//
+	// Create work item to handle emergency device resets off the interrupt callback.
+	//
+	WDF_WORKITEM_CONFIG_INIT(&workitemConfig, AmtPtpEvtEmergResetWorkItem);
+	WDF_OBJECT_ATTRIBUTES_INIT(&workitemAttributes);
+	workitemAttributes.ParentObject = device;
+
+	status = WdfWorkItemCreate(
+		&workitemConfig,
+		&workitemAttributes,
+		&deviceContext->EmergResetWorkItem
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfWorkItemCreate failed with Status code %!STATUS!", status);
+		return status;
+	}
+
+	//
+	// Create timer to schedule bounded delayed emergency reset retries independent of new input.
+	//
+	WDF_TIMER_CONFIG_INIT(&timerConfig, AmtPtpEvtEmergResetRetryTimer);
+	timerConfig.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+	timerAttributes.ParentObject = device;
+
+	status = WdfTimerCreate(
+		&timerConfig,
+		&timerAttributes,
+		&deviceContext->EmergResetRetryTimer
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfTimerCreate failed with Status code %!STATUS!", status);
+		return status;
+	}
 
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
@@ -263,6 +336,7 @@ AmtPtpGetWellspringMode(
 	NTSTATUS						status;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	WDFMEMORY						bufHandle = NULL;
 	unsigned char*					buffer;
@@ -317,10 +391,13 @@ AmtPtpGetWellspringMode(
 	// Set stuffs right
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -369,6 +446,45 @@ cleanup:
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
+static ULONG
+ReadSettingValueFromKey(
+	_In_ WDFKEY Key,
+	_In_ PCWSTR SettingName,
+	_In_ ULONG DefaultValue
+)
+{
+	NTSTATUS				status;
+	ULONG					value = DefaultValue;
+	UNICODE_STRING			valueName;
+
+	RtlInitUnicodeString(&valueName, SettingName);
+
+	status = WdfRegistryQueryULong(Key, &valueName, &value);
+	if (!NT_SUCCESS(status))
+	{
+		value = DefaultValue;
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfRegistryQueryULong (%ws) failed with %!STATUS!",
+			SettingName,
+			status
+		);
+		return value;
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! read value of %ws is %u",
+		SettingName,
+		value
+	);
+
+	return value;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 ULONG ReadSettingValue(
 	_In_ PWCHAR SettingName,
 	_In_ ULONG DefaultValue
@@ -377,7 +493,6 @@ ULONG ReadSettingValue(
 	WDFKEY					key = NULL;
 	NTSTATUS				status;
 	ULONG					value = DefaultValue;
-	UNICODE_STRING			valueName;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
@@ -404,28 +519,7 @@ ULONG ReadSettingValue(
 		goto cleanup;
 	}
 
-	RtlInitUnicodeString(&valueName, SettingName);
-
-	status = WdfRegistryQueryULong(key, &valueName, &value);
-	if (!NT_SUCCESS(status))
-	{
-		value = DefaultValue;
-		TraceEvents(
-			TRACE_LEVEL_ERROR,
-			TRACE_DEVICE,
-			"%!FUNC! WdfRegistryQueryULong failed with %!STATUS!",
-			status
-		);
-		goto cleanup;
-	}
-
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! read value of %ws is %u",
-		SettingName,
-		value
-	);
+	value = ReadSettingValueFromKey(key, SettingName, DefaultValue);
 
 cleanup:
 	if (key != NULL)
@@ -444,6 +538,94 @@ cleanup:
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
+AmtPtpLoadSettings(
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN UseDefaultsOnOpenFailure
+)
+{
+	WDFKEY					key = NULL;
+	NTSTATUS				status;
+	PTP_SETTINGS			settings;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	status = WdfDriverOpenParametersRegistryKey(
+		WdfGetDriver(),
+		KEY_READ,
+		WDF_NO_OBJECT_ATTRIBUTES,
+		&key);
+
+	if (!NT_SUCCESS(status))
+	{
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS!",
+			status
+		);
+
+		if (UseDefaultsOnOpenFailure)
+		{
+			AmtPtpInitDefaultSettings(&settings);
+			AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+			settings.Generation = DeviceContext->Settings.Generation + 1;
+			DeviceContext->Settings = settings;
+			ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
+		}
+
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Exit: %!STATUS!",
+			status
+		);
+		return status;
+	}
+
+	settings.ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", PTP_DEFAULT_BUTTON_DISABLED) ? TRUE : FALSE;
+	settings.StopPressure = ReadSettingValueFromKey(key, L"StopPressure", PTP_DEFAULT_STOP_PRESSURE);
+	settings.StopSize = ReadSettingValueFromKey(key, L"StopSize", PTP_DEFAULT_STOP_SIZE);
+	settings.IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", PTP_DEFAULT_IGNORE_BUTTON_FINGER) ? TRUE : FALSE;
+	settings.IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", PTP_DEFAULT_IGNORE_NEAR_FINGERS) ? TRUE : FALSE;
+	settings.PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", PTP_DEFAULT_PALM_REJECTION) ? TRUE : FALSE;
+	settings.InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", PTP_DEFAULT_INVERT_MOVEMENT) ? TRUE : FALSE;
+	settings.FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
+	settings.FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
+
+	WdfRegistryClose(key);
+
+	AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+	settings.Generation = DeviceContext->Settings.Generation + 1;
+	DeviceContext->Settings = settings;
+	ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit: %!STATUS!",
+		STATUS_SUCCESS
+	);
+	return STATUS_SUCCESS;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpGetSettings(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ PPTP_SETTINGS Settings
+)
+{
+	AcquireSRWLockShared(&DeviceContext->SettingsLock);
+	*Settings = DeviceContext->Settings;
+	ReleaseSRWLockShared(&DeviceContext->SettingsLock);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
 AmtPtpSetWellspringMode(
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ BOOL IsWellspringModeOn
@@ -453,6 +635,7 @@ AmtPtpSetWellspringMode(
 	NTSTATUS						status;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	WDFMEMORY						bufHandle = NULL;
 	unsigned char*					buffer;
@@ -463,14 +646,14 @@ AmtPtpSetWellspringMode(
 		"%!FUNC! Entry"
 	);
 
-	// Push the haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
-	// Other families have no haptics, so skip the registry reads and the transfers.
+	// Push the cached haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
+	// Other families have no haptics, so skip the transfers.
 	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
 	{
-		ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-		ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
+		PTP_SETTINGS settings;
 
-		AmtPtpSetHapticFeedback(DeviceContext, feedbackClick, feedbackRelease);
+		AmtPtpGetSettings(DeviceContext, &settings);
+		AmtPtpSetHapticFeedback(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
 	}
 
 	// Type 3 does not need a mode switch.
@@ -516,10 +699,13 @@ AmtPtpSetWellspringMode(
 	// Set stuffs right
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice, 
 		WDF_NO_HANDLE, 
-		NULL, 
+		&sendOptions, 
 		&setupPacket, 
 		&memoryDescriptor, 
 		&cbTransferred
@@ -570,7 +756,7 @@ AmtPtpSetWellspringMode(
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice, 
 		WDF_NO_HANDLE, 
-		NULL, 
+		&sendOptions, 
 		&setupPacket, 
 		&memoryDescriptor, 
 		&cbTransferred
@@ -628,6 +814,7 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 	PBYTE							buffer;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
+	WDF_REQUEST_SEND_OPTIONS		sendOptions;
 	ULONG							cbTransferred = 0;
 	CONST BYTE						mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
 	CONST BYTE						mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 }; // WARNING: sizeof(mt2Release) MUST BE == TO sizeof(mt2Click)!
@@ -687,10 +874,13 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
+	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
+
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -730,7 +920,7 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,
 		WDF_NO_HANDLE,
-		NULL,
+		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
 		&cbTransferred
@@ -779,6 +969,20 @@ AmtPtpEvtDeviceD0Entry(
 		DbgDevicePowerString(PreviousState)
 	);
 
+	// Load and cache all driver settings once before entering Wellspring mode or starting I/O.
+	// Allow explicit defaults on first initialization; subsequent D0 entries preserve
+	// last-known settings if the registry key cannot be opened.
+	status = AmtPtpLoadSettings(pDeviceContext, !pDeviceContext->SettingsInitialized);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! <--AmtPtpDeviceEvtDeviceD0Entry - AmtPtpLoadSettings failed with %!STATUS!",
+			status
+		);
+	}
+	pDeviceContext->SettingsInitialized = TRUE;
+
 	// Check wellspring mode
 	if (pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
 		TraceEvents(
@@ -822,6 +1026,14 @@ AmtPtpEvtDeviceD0Entry(
 	);
 
 	//
+	// Mark the device active and clear any stale emergency-reset recovery state
+	// before starting the interrupt pipe.
+	//
+	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	InterlockedExchange(&pDeviceContext->IsDeviceActive, 1);
+
+	//
 	// Since continuous reader is configured for this interrupt-pipe, we must explicitly start
 	// the I/O target to get the framework to post read requests.
 	//
@@ -841,6 +1053,8 @@ AmtPtpEvtDeviceD0Entry(
 End:
 
 	if (!NT_SUCCESS(status)) {
+		InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
+
 		//
 		// Stop the pipe server before tearing down so the worker thread
 		// does not outlive the device context.
@@ -856,6 +1070,15 @@ End:
 				WdfUsbTargetPipeGetIoTarget(pDeviceContext->InterruptPipe), 
 				WdfIoTargetCancelSentIo
 			);
+			if (pDeviceContext->EmergResetRetryTimer != NULL) {
+				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+			}
+			if (pDeviceContext->EmergResetWorkItem != NULL) {
+				WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+			}
+			if (pDeviceContext->EmergResetRetryTimer != NULL) {
+				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+			}
 		}
 	}
 
@@ -899,6 +1122,23 @@ AmtPtpEvtDeviceD0Exit(
 		pDeviceContext->InterruptPipe),
 		WdfIoTargetCancelSentIo
 	);
+
+	// Mark the device inactive to prevent any queued or in-flight emergency reset
+	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
+	// then cancel/drain the timer and flush the work item before power-down.
+	InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
+	if (pDeviceContext->EmergResetRetryTimer != NULL) {
+		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+	}
+	if (pDeviceContext->EmergResetWorkItem != NULL) {
+		WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+	}
+	if (pDeviceContext->EmergResetRetryTimer != NULL) {
+		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+	}
+	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	pDeviceContext->IsWellspringModeOn = FALSE;
 
 	// Cancel Wellspring mode.
 	TraceEvents(
@@ -1069,6 +1309,14 @@ AmtPtpEmergResetDevice(
 			status);
 	}
 
+	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device is no longer active, skipping Wellspring mode re-enable");
+		return STATUS_CANCELLED;
+	}
+
 	status = AmtPtpSetWellspringMode(
 		DeviceContext,
 		TRUE);
@@ -1088,6 +1336,129 @@ AmtPtpEmergResetDevice(
 
 	return status;
 
+}
+
+VOID
+AmtPtpEvtEmergResetRetryTimer(
+	_In_ WDFTIMER Timer
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
+
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0 &&
+		pDeviceContext->EmergResetWorkItem != NULL &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+		WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
+}
+
+VOID
+AmtPtpEvtEmergResetWorkItem(
+	_In_ WDFWORKITEM WorkItem
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+	NTSTATUS        status;
+	BOOLEAN         scheduleRetryTimer = FALSE;
+
+	PAGED_CODE();
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
+
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device is not active, skipping emergency reset"
+		);
+		goto exit;
+	}
+
+	if (!pDeviceContext->IsWellspringModeOn &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Wellspring mode is disabled, skipping emergency reset"
+		);
+		goto exit;
+	}
+
+	status = AmtPtpEmergResetDevice(pDeviceContext);
+	if (NT_SUCCESS(status)) {
+		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+		InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+		if (pDeviceContext->EmergResetRetryTimer != NULL) {
+			WdfTimerStop(pDeviceContext->EmergResetRetryTimer, FALSE);
+		}
+	} else {
+		LONG retryCount;
+
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! AmtPtpEmergResetDevice failed with %!STATUS!",
+			status
+		);
+
+		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0) {
+			retryCount = InterlockedIncrement(&pDeviceContext->EmergResetRetryCount);
+			if (retryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES) {
+				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
+				scheduleRetryTimer = TRUE;
+			} else {
+				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+				TraceEvents(
+					TRACE_LEVEL_ERROR,
+					TRACE_DRIVER,
+					"%!FUNC! Emergency reset retry limit (%d) reached; stopping retries",
+					AMT_PTP_EMERG_RESET_MAX_RETRIES
+				);
+			}
+		} else {
+			InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+		}
+	}
+
+exit:
+	InterlockedExchange(&pDeviceContext->EmergResetInProgress, 0);
+
+	if (scheduleRetryTimer &&
+		pDeviceContext->EmergResetRetryTimer != NULL &&
+		InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
+		WdfTimerStart(
+			pDeviceContext->EmergResetRetryTimer,
+			AMT_PTP_EMERG_RESET_RETRY_DELAY
+		);
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -1141,7 +1512,7 @@ AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (hapt
 
 	// A click that comes seconds late is useless; don't let an unresponsive device hold the pipe.
 	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, WDF_REL_TIMEOUT_IN_SEC(3));
+	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
 
 	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
 		DeviceContext->UsbDevice,

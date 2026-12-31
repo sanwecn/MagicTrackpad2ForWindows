@@ -33,6 +33,7 @@ typedef void* LPVOID;
 typedef const void* LPCVOID;
 typedef void* HANDLE;
 typedef int BOOL;
+typedef unsigned char BOOLEAN;
 typedef unsigned char UCHAR;
 typedef unsigned char BYTE;
 typedef unsigned short USHORT;
@@ -132,6 +133,16 @@ typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
     } Packet;
 } WDF_USB_CONTROL_SETUP_PACKET, *PWDF_USB_CONTROL_SETUP_PACKET;
 
+typedef struct _WDF_REQUEST_SEND_OPTIONS {
+    ULONG    Size;
+    ULONG    Flags;
+    LONGLONG Timeout;
+} WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
+
+#define WDF_REQUEST_SEND_OPTION_TIMEOUT 0x00000001u
+#define WDF_REL_TIMEOUT_IN_SEC(Time)    ((LONGLONG)(Time) * -10000000LL)
+#define AMT_PTP_USB_CONTROL_TIMEOUT     WDF_REL_TIMEOUT_IN_SEC(3)
+
 #define BmRequestDeviceToHost 1
 #define BmRequestToInterface  1
 #define BmRequestClass        1
@@ -142,10 +153,36 @@ typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
 #define WDF_USB_CONTROL_SETUP_PACKET_INIT(pkt, dir, rec, req, val, idx) \
     do { (void)(pkt); (void)(dir); (void)(rec); (void)(req); (void)(val); (void)(idx); } while (0)
 
+#define WDF_REQUEST_SEND_OPTIONS_INIT(opts, flags) \
+    do { \
+        RtlZeroMemory((opts), sizeof(WDF_REQUEST_SEND_OPTIONS)); \
+        (opts)->Size = sizeof(WDF_REQUEST_SEND_OPTIONS); \
+        (opts)->Flags = (flags); \
+    } while (0)
+
+#define WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(opts, timeout) \
+    do { \
+        (opts)->Flags |= WDF_REQUEST_SEND_OPTION_TIMEOUT; \
+        (opts)->Timeout = (timeout); \
+    } while (0)
+
+typedef struct _PTP_SETTINGS {
+    BOOL      ButtonDisabled;
+    ULONG     StopPressure;
+    ULONG     StopSize;
+    BOOL      IgnoreButtonFinger;
+    BOOL      IgnoreNearFingers;
+    BOOL      PalmRejection;
+    BOOL      InvertMovement;
+    ULONG     FeedbackClick;
+    ULONG     FeedbackRelease;
+    ULONGLONG Generation;
+} PTP_SETTINGS, *PPTP_SETTINGS;
+
 typedef struct _DEVICE_CONTEXT {
     WDFUSBDEVICE   UsbDevice;
     BOOL           IsMt2;
-    BOOL           PrevPtpReportAuxAndSettingsInited;
+    PTP_SETTINGS   Settings;
     HANDLE         ControlPanelPipeThread;
     HANDLE         ControlPanelPipeHandle;
     HANDLE         ControlPanelStopEvent;
@@ -254,12 +291,17 @@ static struct {
     DWORD        lastWriteTimeoutMs;
     DWORD        lastDrainTimeoutMs;
 
+    int          loadSettingsCount;
     int          setHapticFeedbackCount;
     ULONG        lastFeedbackClick;
     ULONG        lastFeedbackRelease;
     int          actuateCount;
     ULONG        lastActuateStrength;
     int          batteryControlTransferCount;
+    BOOL         lastBatteryTransferHadOptions;
+    ULONG        lastBatteryTransferOptionsSize;
+    ULONG        lastBatteryTransferFlags;
+    LONGLONG     lastBatteryTransferTimeout;
 
     /* Blocking hook for orderly stop tests */
     BOOL         blockConnectUntilStop;
@@ -339,6 +381,24 @@ static ULONG ReadSettingValue(LPCWSTR name, ULONG defaultValue)
     return defaultValue;
 }
 
+static NTSTATUS AmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpenFailure)
+{
+    (void)useDefaultsOnOpenFailure;
+    /* Must NEVER be called while impersonating a pipe client! */
+    assert(!g_mock.impersonating);
+    g_mock.loadSettingsCount++;
+    ctx->Settings.FeedbackClick = g_mock.feedbackClickSetting;
+    ctx->Settings.FeedbackRelease = g_mock.feedbackReleaseSetting;
+    ctx->Settings.Generation++;
+    return STATUS_SUCCESS;
+}
+
+static VOID AmtPtpGetSettings(PDEVICE_CONTEXT ctx, PPTP_SETTINGS settings)
+{
+    assert(!g_mock.impersonating);
+    *settings = ctx->Settings;
+}
+
 static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
 {
     (void)ctx;
@@ -362,15 +422,25 @@ static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
 static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     WDFUSBDEVICE dev,
     PVOID req,
-    PVOID opts,
+    PWDF_REQUEST_SEND_OPTIONS opts,
     PWDF_USB_CONTROL_SETUP_PACKET pkt,
     PWDF_MEMORY_DESCRIPTOR mem,
     ULONG* cbTransferred)
 {
     UCHAR* buf;
-    (void)dev; (void)req; (void)opts; (void)pkt;
+    (void)dev; (void)req; (void)pkt;
     assert(!g_mock.impersonating);
     g_mock.batteryControlTransferCount++;
+    g_mock.lastBatteryTransferHadOptions = (opts != NULL);
+    if (opts != NULL) {
+        g_mock.lastBatteryTransferOptionsSize = opts->Size;
+        g_mock.lastBatteryTransferFlags = opts->Flags;
+        g_mock.lastBatteryTransferTimeout = opts->Timeout;
+    } else {
+        g_mock.lastBatteryTransferOptionsSize = 0;
+        g_mock.lastBatteryTransferFlags = 0;
+        g_mock.lastBatteryTransferTimeout = 0;
+    }
     buf = (UCHAR*)mem->Buffer;
     buf[0] = 0;
     buf[1] = 0;
@@ -864,7 +934,7 @@ static void test_elevated_reload(void)
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
     ctx.IsMt2 = TRUE;
-    ctx.PrevPtpReportAuxAndSettingsInited = TRUE;
+    ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x060617;
     g_mock.feedbackReleaseSetting = 0x010110;
@@ -893,15 +963,20 @@ static void test_elevated_reload(void)
     assert(g_mock.sessions[0].gotResponse);
     assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
     assert(g_mock.sessions[0].responseBytes[1] == 0);
+    assert(g_mock.loadSettingsCount == 1);
     assert(g_mock.setHapticFeedbackCount == 1);
     assert(g_mock.lastFeedbackClick == 0x060617);
     assert(g_mock.lastFeedbackRelease == 0x010110);
-    assert(ctx.PrevPtpReportAuxAndSettingsInited == FALSE);
+    assert(ctx.Settings.Generation == 2);
 
     assert(g_mock.sessions[1].gotResponse);
     assert(g_mock.sessions[1].responseBytes[0] == CONTROLPANEL_STATUS_OK);
     assert(g_mock.sessions[1].responseBytes[1] == 87);
     assert(g_mock.batteryControlTransferCount == 1);
+    assert(g_mock.lastBatteryTransferHadOptions);
+    assert(g_mock.lastBatteryTransferOptionsSize == sizeof(WDF_REQUEST_SEND_OPTIONS));
+    assert((g_mock.lastBatteryTransferFlags & WDF_REQUEST_SEND_OPTION_TIMEOUT) != 0);
+    assert(g_mock.lastBatteryTransferTimeout == AMT_PTP_USB_CONTROL_TIMEOUT);
 
     assert(g_mock.impersonateCallCount == 2);
     assert(g_mock.revertCallCount == 2);
@@ -920,6 +995,7 @@ static void test_ordinary_haptic_access(void)
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
     ctx.IsMt2 = TRUE;
+    ctx.Settings.FeedbackClick = 0x040415;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x040415;
 
@@ -968,7 +1044,7 @@ static void test_denied_reload(void)
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
     ctx.IsMt2 = TRUE;
-    ctx.PrevPtpReportAuxAndSettingsInited = TRUE;
+    ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
     /* Session 0: Unprivileged interactive user attempts RELOAD_SETTINGS */
@@ -1004,9 +1080,10 @@ static void test_denied_reload(void)
     assert(g_mock.sessions[0].gotResponse && g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
     assert(g_mock.sessions[1].gotResponse && g_mock.sessions[1].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
     assert(g_mock.sessions[2].gotResponse && g_mock.sessions[2].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
+    assert(g_mock.loadSettingsCount == 0);
     assert(g_mock.setHapticFeedbackCount == 0);
     assert(g_mock.batteryControlTransferCount == 0);
-    assert(ctx.PrevPtpReportAuxAndSettingsInited == TRUE);
+    assert(ctx.Settings.Generation == 1);
     /* Impersonation succeeded for sessions 0 and 2 (failed on anonymous session 1) */
     assert(g_mock.impersonateCallCount == 3);
     assert(g_mock.revertCallCount == 2);
@@ -1021,7 +1098,7 @@ static void test_revert_to_self_failure_fails_closed(void)
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
     ctx.IsMt2 = TRUE;
-    ctx.PrevPtpReportAuxAndSettingsInited = TRUE;
+    ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
     /* Session 0: RevertToSelf fails during RELOAD_SETTINGS auth check */
@@ -1050,7 +1127,9 @@ static void test_revert_to_self_failure_fails_closed(void)
 
     assert(ctx.ControlPanelPipeRunning == 0);
     assert(ctx.ControlPanelPipeHandle == NULL);
+    assert(g_mock.loadSettingsCount == 0);
     assert(g_mock.setHapticFeedbackCount == 0);
+    assert(ctx.Settings.Generation == 1);
     assert(g_mock.actuateCount == 0);
     assert(!g_mock.sessions[0].gotResponse);
     assert(!g_mock.sessions[1].gotResponse);
