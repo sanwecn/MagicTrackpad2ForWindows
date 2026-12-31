@@ -21,7 +21,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// size, shape and angle that the trackpad measures. Palms are drawn in a warm color,
     /// and the pad lights up while the button is clicked.
     /// </summary>
-    public sealed class TrackpadLiveView : Grid
+    public sealed class TrackpadLiveView : Grid, ILiveViewController
     {
         private const double MaxPadWidth = 520;
         private const double ShadowSpread = 16;
@@ -271,13 +271,13 @@ namespace AmtPtpControlPanel.WinUI3
             return started;
         }
 
-        public void Retry()
+        public bool Retry()
         {
             if (_hwnd == IntPtr.Zero)
-                return;
+                return false;
 
             Stop();
-            Start(_hwnd);
+            return Start(_hwnd);
         }
 
         public void Stop()
