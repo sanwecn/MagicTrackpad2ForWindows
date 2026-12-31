@@ -33,6 +33,9 @@ static class DeviceInteropTests
         VerifyBtOverlappedSuccessAndSyncSuccess();
         Pass("DeviceInterop.BtOverlappedSuccessAndSyncSuccess", ref passed);
 
+        VerifyBtShortBatteryRepliesRejected();
+        Pass("DeviceInterop.BtShortBatteryRepliesRejected", ref passed);
+
         VerifyBtStalledIoctlCancelsAndTimesOut();
         Pass("DeviceInterop.BtStalledIoctlCancelsAndTimesOut", ref passed);
 
@@ -270,6 +273,108 @@ static class DeviceInteropTests
         AssertEqual(asyncResult.Kind, TransportResultKind.Succeeded, "Overlapped BT IOCTL should succeed");
         AssertEqual(asyncApi.LastInputValue, 0x060617u, "Overlapped BT IOCTL input value");
         AssertEqual(asyncApi.CancelCalls, 0, "Completed IOCTL should not invoke CancelIoEx");
+
+        // Overlapped completion with 4-byte output value (GetBattery)
+        var asyncBatteryApi = new FakeBtControlDeviceApi
+        {
+            CompleteSynchronously = false,
+            PendingCompletionDelayMs = 20,
+            OutputValue = 64u
+        };
+
+        TransportResult asyncBatteryResult = BtDevice.ExecuteIoctl(
+            asyncBatteryApi,
+            BtDevice.IOCTL_GET_BATTERY,
+            null,
+            out uint asyncBattery,
+            expectData: true,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+
+        AssertEqual(asyncBatteryResult.Kind, TransportResultKind.Succeeded, "Overlapped BT GetBattery should succeed with 4 bytes");
+        AssertEqual(asyncBattery, 64u, "Overlapped BT GetBattery output value");
+        AssertEqual(asyncBatteryApi.CancelCalls, 0, "Completed GetBattery IOCTL should not invoke CancelIoEx");
+    }
+
+    private static void VerifyBtShortBatteryRepliesRejected()
+    {
+        uint[] shortLengths = { 0u, 1u, 2u, 3u };
+
+        foreach (uint shortLen in shortLengths)
+        {
+            // Immediate (synchronous) completion with fewer than 4 bytes supplied
+            var syncShortApi = new FakeBtControlDeviceApi
+            {
+                CompleteSynchronously = true,
+                OutputValue = 0x12345678u,
+                BytesReturnedOverride = shortLen
+            };
+
+            TransportResult syncResult = BtDevice.ExecuteIoctl(
+                syncShortApi,
+                BtDevice.IOCTL_GET_BATTERY,
+                null,
+                out uint syncBattery,
+                expectData: true,
+                TimeSpan.FromMilliseconds(500),
+                CancellationToken.None);
+
+            AssertEqual(syncResult.Kind, TransportResultKind.Rejected, $"Sync BT short reply ({shortLen} bytes) must be Rejected");
+            AssertEqual(syncBattery, 0u, $"Sync BT short reply ({shortLen} bytes) must leave battery output at 0");
+
+            // Delayed (overlapped) completion with fewer than 4 bytes supplied
+            var asyncShortApi = new FakeBtControlDeviceApi
+            {
+                CompleteSynchronously = false,
+                PendingCompletionDelayMs = 10,
+                OutputValue = 0x12345678u,
+                BytesReturnedOverride = shortLen
+            };
+
+            TransportResult asyncResult = BtDevice.ExecuteIoctl(
+                asyncShortApi,
+                BtDevice.IOCTL_GET_BATTERY,
+                null,
+                out uint asyncBattery,
+                expectData: true,
+                TimeSpan.FromMilliseconds(500),
+                CancellationToken.None);
+
+            AssertEqual(asyncResult.Kind, TransportResultKind.Rejected, $"Delayed BT short reply ({shortLen} bytes) must be Rejected");
+            AssertEqual(asyncBattery, 0u, $"Delayed BT short reply ({shortLen} bytes) must leave battery output at 0");
+        }
+
+        // Commands that do not expect output data (e.g. reload/actuate) still succeed with 0 bytes returned
+        var syncNoDataApi = new FakeBtControlDeviceApi
+        {
+            CompleteSynchronously = true,
+            BytesReturnedOverride = 0u
+        };
+        TransportResult syncNoData = BtDevice.ExecuteIoctl(
+            syncNoDataApi,
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            null,
+            out _,
+            expectData: false,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+        AssertEqual(syncNoData.Kind, TransportResultKind.Succeeded, "Sync BT no-data IOCTL should succeed with 0 bytes");
+
+        var asyncNoDataApi = new FakeBtControlDeviceApi
+        {
+            CompleteSynchronously = false,
+            PendingCompletionDelayMs = 10,
+            BytesReturnedOverride = 0u
+        };
+        TransportResult asyncNoData = BtDevice.ExecuteIoctl(
+            asyncNoDataApi,
+            BtDevice.IOCTL_RELOAD_SETTINGS,
+            null,
+            out _,
+            expectData: false,
+            TimeSpan.FromMilliseconds(500),
+            CancellationToken.None);
+        AssertEqual(asyncNoData.Kind, TransportResultKind.Succeeded, "Delayed BT no-data IOCTL should succeed with 0 bytes");
     }
 
     private static void VerifyBtStalledIoctlCancelsAndTimesOut()
@@ -511,12 +616,14 @@ static class DeviceInteropTests
         public int PendingCompletionDelayMs { get; set; }
         public int OverlappedResultError { get; set; }
         public uint OutputValue { get; set; }
+        public uint? BytesReturnedOverride { get; set; }
 
         public uint LastFlagsAndAttributes { get; private set; }
         public uint LastInputValue { get; private set; }
         public int CancelCalls { get; private set; }
 
         private ManualResetEvent? _pendingEvent;
+        private uint _lastOutBufferSize;
 
         public SafeFileHandle CreateControlDevice(string path, uint desiredAccess, uint shareMode, uint creationDisposition, uint flagsAndAttributes, out int lastError)
         {
@@ -543,6 +650,8 @@ static class DeviceInteropTests
             ManualResetEvent waitEvent,
             out int lastError)
         {
+            _lastOutBufferSize = outBufferSize;
+
             if (inBuffer != null && inBufferSize >= sizeof(uint))
                 LastInputValue = *(uint*)inBuffer;
 
@@ -550,7 +659,7 @@ static class DeviceInteropTests
             {
                 if (outBuffer != null && outBufferSize >= sizeof(uint))
                     *(uint*)outBuffer = OutputValue;
-                bytesReturned = outBufferSize;
+                bytesReturned = BytesReturnedOverride ?? outBufferSize;
                 lastError = 0;
                 return true;
             }
@@ -598,7 +707,7 @@ static class DeviceInteropTests
                 return false;
             }
 
-            bytesReturned = sizeof(uint);
+            bytesReturned = BytesReturnedOverride ?? _lastOutBufferSize;
             lastError = 0;
             return true;
         }

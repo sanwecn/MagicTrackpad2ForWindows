@@ -650,7 +650,7 @@ namespace AmtPtpControlPanel.WinUI3
                     inSize,
                     outPtr,
                     outSize,
-                    out _,
+                    out uint bytesReturned,
                     &block->Overlapped,
                     waitEvent,
                     out int ioctlError);
@@ -658,7 +658,12 @@ namespace AmtPtpControlPanel.WinUI3
                 if (completedSync)
                 {
                     if (expectData)
+                    {
+                        if (bytesReturned < sizeof(uint))
+                            return new TransportResult(TransportResultKind.Rejected, $"Bluetooth driver returned short output ({bytesReturned} bytes; expected {sizeof(uint)}).");
+
                         result = block->OutValue;
+                    }
                     return new TransportResult(TransportResultKind.Succeeded);
                 }
 
@@ -681,12 +686,17 @@ namespace AmtPtpControlPanel.WinUI3
 
                 if (signaled == 0)
                 {
-                    bool overlappedOk = api.GetOverlappedResult(hDevice, &block->Overlapped, out _, wait: false, out int overlappedErr);
+                    bool overlappedOk = api.GetOverlappedResult(hDevice, &block->Overlapped, out uint overlappedBytesReturned, wait: false, out int overlappedErr);
                     if (!overlappedOk)
                         return TransportErrorClassifier.FromWin32Error(overlappedErr);
 
                     if (expectData)
+                    {
+                        if (overlappedBytesReturned < sizeof(uint))
+                            return new TransportResult(TransportResultKind.Rejected, $"Bluetooth driver returned short output ({overlappedBytesReturned} bytes; expected {sizeof(uint)}).");
+
                         result = block->OutValue;
+                    }
                     return new TransportResult(TransportResultKind.Succeeded);
                 }
 
