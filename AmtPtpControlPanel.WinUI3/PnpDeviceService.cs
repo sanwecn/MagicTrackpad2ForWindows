@@ -42,6 +42,7 @@ namespace AmtPtpControlPanel.WinUI3
         public PnpDeviceDisabledState DisabledState { get; init; } = PnpDeviceDisabledState.NotDisabled;
         public bool RemainsDisabled => DisabledState == PnpDeviceDisabledState.ConfirmedDisabled;
         public bool DisabledStateUnknown => DisabledState == PnpDeviceDisabledState.Unknown;
+        public bool RequiresReboot { get; init; }
         public bool WorkerStillRunning { get; init; }
         public int EnableAttempts { get; init; }
         public string Message { get; init; } = "";
@@ -59,6 +60,7 @@ namespace AmtPtpControlPanel.WinUI3
         public int SucceededCount => Outcomes.Count(o => o.Succeeded);
         public bool AnyRemainsDisabled => Outcomes.Any(o => o.RemainsDisabled);
         public bool AnyDisabledStateUnknown => Outcomes.Any(o => o.DisabledStateUnknown);
+        public bool AnyRequiresReboot => Outcomes.Any(o => o.RequiresReboot);
         public bool AllSucceeded =>
             !RequiresElevation &&
             !AlreadyInProgress &&
@@ -584,9 +586,10 @@ namespace AmtPtpControlPanel.WinUI3
                 0x00000005 => "CR_INVALID_DEVNODE",
                 0x0000000D => "CR_NO_SUCH_DEVNODE",
                 0x0000001A => "CR_BUFFER_SMALL",
+                0x00000022 => "CR_NEED_RESTART",
                 0x00000025 => "CR_NO_SUCH_VALUE",
                 0x00000028 => "CR_NOT_DISABLEABLE",
-                0x0000002E => "CR_NEED_RESTART",
+                0x0000002E => "CR_NO_SUCH_REGISTRY_KEY",
                 0x00000033 => "CR_ACCESS_DENIED",
                 _ => $"0x{cr:X8}"
             };
@@ -599,9 +602,11 @@ namespace AmtPtpControlPanel.WinUI3
         public const uint CR_INVALID_DEVNODE = 0x00000005;
         public const uint CR_NO_SUCH_DEVNODE = 0x0000000D;
         private const uint CR_BUFFER_SMALL = 0x0000001A;
+        public const uint CR_NEED_RESTART = 0x00000022;
         public const uint CR_NOT_DISABLEABLE = 0x00000028;
-        public const uint CR_NEED_RESTART = 0x0000002E;
+        public const uint CR_NO_SUCH_REGISTRY_KEY = 0x0000002E;
         public const uint CR_ACCESS_DENIED = 0x00000033;
+        public const uint CM_PROB_NEED_RESTART = 14;
 
         private const uint CM_GETIDLIST_FILTER_NONE = 0x00000000;
         private const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
@@ -938,20 +943,21 @@ namespace AmtPtpControlPanel.WinUI3
 
                 enableAttempts++;
                 uint enableCr = backend.EnableDevNode(devInst, 0);
-                if (enableCr == CR_SUCCESS)
+                if (enableCr == CR_SUCCESS || enableCr == CR_NEED_RESTART)
                 {
                     progress?.MarkFinishedNotDisabled();
+                    bool requiresReboot = disableCr == CR_NEED_RESTART || enableCr == CR_NEED_RESTART;
                     string msg;
                     if (relocatedDuringRetry)
                     {
-                        msg = disableCr == CR_NEED_RESTART
-                            ? $"Restarted after re-locating device and retrying enable (attempt {enableAttempts}/{totalAttempts}; Windows indicated a reboot may still be required)."
+                        msg = requiresReboot
+                            ? $"Restart completed after re-locating device and retrying enable (attempt {enableAttempts}/{totalAttempts}); Windows requires a reboot to finish applying the change ({PnpStatusFormatter.FormatConfigRet(enableCr == CR_NEED_RESTART ? enableCr : disableCr)})."
                             : $"Restarted successfully after re-locating device and retrying enable (attempt {enableAttempts}/{totalAttempts}).";
                     }
                     else
                     {
-                        msg = disableCr == CR_NEED_RESTART
-                            ? "Restarted (Windows indicated a reboot may still be required)."
+                        msg = requiresReboot
+                            ? $"Restart completed; Windows requires a reboot to finish applying the change ({PnpStatusFormatter.FormatConfigRet(enableCr == CR_NEED_RESTART ? enableCr : disableCr)})."
                             : "Restarted successfully.";
                     }
 
@@ -961,8 +967,10 @@ namespace AmtPtpControlPanel.WinUI3
                         Transport = target.Transport,
                         Succeeded = true,
                         DisabledState = PnpDeviceDisabledState.NotDisabled,
+                        RequiresReboot = requiresReboot,
                         EnableAttempts = enableAttempts,
-                        Message = msg
+                        Message = msg,
+                        RecoveryGuidance = requiresReboot ? BuildRebootRequiredGuidance(target) : ""
                     };
                 }
 
@@ -979,14 +987,35 @@ namespace AmtPtpControlPanel.WinUI3
                     problemCode == 0)
                 {
                     progress?.MarkFinishedNotDisabled();
+                    bool requiresReboot = disableCr == CR_NEED_RESTART;
                     return new PnpDeviceRestartOutcome
                     {
                         InstanceId = target.InstanceId,
                         Transport = target.Transport,
                         Succeeded = true,
                         DisabledState = PnpDeviceDisabledState.NotDisabled,
+                        RequiresReboot = requiresReboot,
                         EnableAttempts = enableAttempts,
-                        Message = $"Device is running after re-enable retry ({enableAttempts}/{totalAttempts})."
+                        Message = requiresReboot
+                            ? $"Device is running after re-enable retry ({enableAttempts}/{totalAttempts}); Windows indicated a reboot is required."
+                            : $"Device is running after re-enable retry ({enableAttempts}/{totalAttempts}).",
+                        RecoveryGuidance = requiresReboot ? BuildRebootRequiredGuidance(target) : ""
+                    };
+                }
+
+                if (problemCode == CM_PROB_NEED_RESTART)
+                {
+                    progress?.MarkFinishedNotDisabled();
+                    return new PnpDeviceRestartOutcome
+                    {
+                        InstanceId = target.InstanceId,
+                        Transport = target.Transport,
+                        Succeeded = true,
+                        DisabledState = PnpDeviceDisabledState.NotDisabled,
+                        RequiresReboot = true,
+                        EnableAttempts = enableAttempts,
+                        Message = $"Windows requires a reboot to finish restarting the device ({PnpStatusFormatter.FormatProblemCode(problemCode)}).",
+                        RecoveryGuidance = BuildRebootRequiredGuidance(target)
                     };
                 }
 
@@ -1025,6 +1054,12 @@ namespace AmtPtpControlPanel.WinUI3
         {
             return $"The PnP restart for {target.InstanceId} timed out before Windows confirmed whether the device was disabled. " +
                    "Wait for the background PnP operation to finish, then click Refresh or check the device status in Device Manager (devmgmt.msc).";
+        }
+
+        public static string BuildRebootRequiredGuidance(PnpDeviceInfo target)
+        {
+            return $"Windows reported that {target.InstanceId} requires a system restart (Code 14 / CR_NEED_RESTART) to finish applying the driver restart. " +
+                   "Save your work and restart Windows. The trackpad driver is not disabled.";
         }
 
         private static IReadOnlyList<PnpDeviceInfo> EnumerateTrackpadDevices(CancellationToken cancellationToken)

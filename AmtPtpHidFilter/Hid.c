@@ -213,6 +213,13 @@ PtpFilterGetHidFeatures(
 		goto exit;
 	}
 
+	if (hidContent->reportBuffer == NULL)
+	{
+		status = STATUS_INVALID_PARAMETER;
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_HID, "%!FUNC! Report buffer is NULL");
+		goto exit;
+	}
+
 	switch (hidContent->reportId)
 	{
 	case REPORTID_DEVICE_CAPS:
@@ -301,11 +308,25 @@ PtpFilterSetHidFeatures(
 		goto exit;
 	}
 
+	if (hidPacket->reportBuffer == NULL)
+	{
+		status = STATUS_INVALID_PARAMETER;
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_HID, "%!FUNC! Report buffer is NULL");
+		goto exit;
+	}
+
 	switch (hidPacket->reportId)
 	{
 	case REPORTID_REPORTMODE:
 	{
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_REPORTMODE is requested");
+
+		if (hidPacket->reportBufferLen < sizeof(PTP_DEVICE_INPUT_MODE_REPORT))
+		{
+			status = STATUS_INVALID_BUFFER_SIZE;
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_HID, "%!FUNC! Report buffer is too small");
+			goto exit;
+		}
 
 		PPTP_DEVICE_INPUT_MODE_REPORT DeviceInputMode = (PPTP_DEVICE_INPUT_MODE_REPORT)hidPacket->reportBuffer;
 		switch (DeviceInputMode->Mode)
@@ -328,6 +349,13 @@ PtpFilterSetHidFeatures(
 	case REPORTID_FUNCSWITCH:
 	{
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_FUNCSWITCH is requested");
+
+		if (hidPacket->reportBufferLen < sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))
+		{
+			status = STATUS_INVALID_BUFFER_SIZE;
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_HID, "%!FUNC! Report buffer is too small");
+			goto exit;
+		}
 
 		PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT InputSelection = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT)hidPacket->reportBuffer;
 
