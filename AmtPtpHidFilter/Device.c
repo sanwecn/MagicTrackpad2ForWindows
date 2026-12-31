@@ -147,9 +147,17 @@ PtpFilterCreateDevice(
         goto exit;
     }
 	
-	// Initialize pointer lock vars
+	// Initialize pointer lock vars and spin lock
 	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+	deviceAttributes.ParentObject = device;
+	status = WdfSpinLockCreate(&deviceAttributes, &deviceContext->InputStateLock);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfSpinLockCreate (InputState) failed: %!STATUS!", status);
+		goto exit;
+	}
 
 	// Initialize three-finger drag state machine, lock, and release timer
 	TfdInit(&deviceContext->ThreeFingerDragState);

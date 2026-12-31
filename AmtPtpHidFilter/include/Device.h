@@ -126,7 +126,8 @@ typedef struct _DEVICE_CONTEXT
     // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
 
-	// for locking the pointer
+	// for locking the pointer (guarded by InputStateLock)
+	WDFSPINLOCK     InputStateLock;
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
 

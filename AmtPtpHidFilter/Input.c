@@ -135,7 +135,7 @@ PtpFilterInputReplenishTransportRequests(
 	// request and does not reissue), under-issue is corrected by the next upstream
 	// request.
 	WdfIoQueueGetState(deviceContext->HidReadQueue, &queuedRequests, NULL);
-	outstandingReads = deviceContext->OutstandingTransportReads;
+	outstandingReads = InterlockedCompareExchange(&deviceContext->OutstandingTransportReads, 0, 0);
 	deficit = (LONG) queuedRequests - outstandingReads;
 
 	if (deficit > 1) {
@@ -508,6 +508,7 @@ PtpFilterInputParseMT2Report(
 	AMT_MT2_AXIS_BOUNDS bounds;
 	AMT_MT2_DECODER_SETTINGS settings;
 	AMT_MT2_RELEASED_SLOTS releasedSlots;
+	PTP_SETTINGS_SNAPSHOT settingsSnapshot;
 	size_t k;
 	BOOLEAN syntheticDownInFlight = FALSE;
 	
@@ -558,7 +559,9 @@ PtpFilterInputParseMT2Report(
 	ptpOutputReport.IsButtonClicked = (UCHAR) mt_report->Button;
 	ptpOutputReport.ScanTime = (USHORT) timestamp * 10;
 
-	if (driverContext->ButtonDisabled)
+	PtpFilterReadSettingsSnapshot(driverContext, &settingsSnapshot);
+
+	if (settingsSnapshot.ButtonDisabled)
 		ptpOutputReport.IsButtonClicked = 0;
 
 	// Report required content
@@ -570,13 +573,14 @@ PtpFilterInputParseMT2Report(
 	bounds.YMin = DeviceContext->Y.min;
 	bounds.YMax = DeviceContext->Y.max;
 
-	settings.StopPressure = driverContext->StopPressure;
-	settings.StopSize = driverContext->StopSize;
-	settings.IgnoreButtonFinger = driverContext->IgnoreButtonFinger;
-	settings.IgnoreNearFingers = driverContext->IgnoreNearFingers;
-	settings.PalmRejection = driverContext->PalmRejection;
-	settings.InvertMovement = driverContext->InvertMovement;
+	settings.StopPressure = settingsSnapshot.StopPressure;
+	settings.StopSize = settingsSnapshot.StopSize;
+	settings.IgnoreButtonFinger = settingsSnapshot.IgnoreButtonFinger;
+	settings.IgnoreNearFingers = settingsSnapshot.IgnoreNearFingers;
+	settings.PalmRejection = settingsSnapshot.PalmRejection;
+	settings.InvertMovement = settingsSnapshot.InvertMovement;
 
+	WdfSpinLockAcquire(DeviceContext->InputStateLock);
 	AmtPtpMt2DecodeContacts(
 		mt_report->Fingers,
 		raw_n,
@@ -589,13 +593,14 @@ PtpFilterInputParseMT2Report(
 		&releasedSlots
 	);
 
+	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
+	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
+	WdfSpinLockRelease(DeviceContext->InputStateLock);
+
 	for (k = 0; k < releasedSlots.Count; k++) {
 		UINT32 releasedId = releasedSlots.ReleasedIds[k];
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
 	}
-	
-	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
-	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 
 	// Run shared three-finger drag state machine (dispatch-safe, no allocations).
 	{
@@ -604,8 +609,8 @@ PtpFilterInputParseMT2Report(
 		TFD_ACTION tfdAction;
 		UCHAR c;
 
-		tfdConfig.Enabled = driverContext->ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
-		tfdConfig.ReleaseDelayMs = driverContext->ThreeFingerDragReleaseDelayMs;
+		tfdConfig.Enabled = settingsSnapshot.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.ReleaseDelayMs = settingsSnapshot.ThreeFingerDragReleaseDelayMs;
 		tfdConfig.MaxX = (TFD_U16)(DeviceContext->X.max - DeviceContext->X.min);
 		tfdConfig.MaxY = (TFD_U16)(DeviceContext->Y.max - DeviceContext->Y.min);
 

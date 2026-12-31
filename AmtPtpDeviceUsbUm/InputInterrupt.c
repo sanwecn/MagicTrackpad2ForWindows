@@ -650,93 +650,104 @@ AmtPtpServiceTouchInputInterruptType5(
 
 	AmtPtpGetSettings(DeviceContext, &settings);
 
-	if (DeviceContext->InputSettingsGeneration != settings.Generation)
-	{
-		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
-		DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
-		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
-		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
-		DeviceContext->PrevIsButtonClicked = 0;
-		DeviceContext->InputSettingsGeneration = settings.Generation;
-	}
-
 	if (settings.ButtonDisabled)
 		PtpReport.IsButtonClicked = 0;
 
-	// Type 5 finger report
-	if (DeviceContext->IsSurfaceReportOn) {
-		AMT_MT2_AXIS_BOUNDS bounds;
-		AMT_MT2_DECODER_SETTINGS decoderSettings;
+	{
 		AMT_MT2_RELEASED_SLOTS releasedSlots;
 		size_t k;
 
-		raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_REPORT_TYPE5)) / sizeof(struct TRACKPAD_FINGER_TYPE5);
+		releasedSlots.Count = 0;
 
-		bounds.XMin = DeviceContext->DeviceInfo->x.min;
-		bounds.XMax = DeviceContext->DeviceInfo->x.max;
-		bounds.YMin = DeviceContext->DeviceInfo->y.min;
-		bounds.YMax = DeviceContext->DeviceInfo->y.max;
+		WdfWaitLockAcquire(DeviceContext->InputStateLock, NULL);
 
-		decoderSettings.StopPressure = settings.StopPressure;
-		decoderSettings.StopSize = settings.StopSize;
-		decoderSettings.IgnoreButtonFinger = settings.IgnoreButtonFinger ? TRUE : FALSE;
-		decoderSettings.IgnoreNearFingers = settings.IgnoreNearFingers ? TRUE : FALSE;
-		decoderSettings.PalmRejection = settings.PalmRejection ? TRUE : FALSE;
-		decoderSettings.InvertMovement = settings.InvertMovement ? TRUE : FALSE;
-
-		AmtPtpMt2DecodeContacts(
-			mt_report->Fingers,
-			raw_n,
-			&bounds,
-			&decoderSettings,
-			&DeviceContext->PrevPtpReportAux1,
-			&DeviceContext->PrevPtpReportAux2,
-			DeviceContext->PrevIsButtonClicked,
-			&PtpReport,
-			&releasedSlots
-		);
-
-		for (k = 0; k < releasedSlots.Count; k++) {
-			UINT32 releasedId = releasedSlots.ReleasedIds[k];
-			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
+		if (DeviceContext->InputSettingsGeneration != settings.Generation)
+		{
+			DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
+			DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
+			DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+			DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
+			DeviceContext->PrevIsButtonClicked = 0;
+			DeviceContext->InputSettingsGeneration = settings.Generation;
 		}
 
-#ifdef INPUT_CONTENT_TRACE
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DRIVER,
-			"%!FUNC! with %llu points.",
-			(size_t)PtpReport.ContactCount
-		);
-#endif
+		// Type 5 finger report
+		if (DeviceContext->IsSurfaceReportOn) {
+			AMT_MT2_AXIS_BOUNDS bounds;
+			AMT_MT2_DECODER_SETTINGS decoderSettings;
 
-#ifdef INPUT_CONTENT_TRACE
-		for (size_t i = 0; i < PtpReport.ContactCount; i++) {
-			const struct TRACKPAD_FINGER_TYPE5* f = &mt_report->Fingers[i];
+			raw_n = (NumBytesTransferred - sizeof(struct TRACKPAD_REPORT_TYPE5)) / sizeof(struct TRACKPAD_FINGER_TYPE5);
 
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_INPUT,
-				"%!FUNC!: Point %llu, ContactID = %lu, X = %d, Y = %d, TipSwitch = %d, Confidence = %d, tMajor = %d, tMinor = %d, finger type = %d, rotate = %d, pressure = %d, size = %d",
-				i,
-				PtpReport.Contacts[i].ContactID,
-				PtpReport.Contacts[i].X,
-				PtpReport.Contacts[i].Y,
-				PtpReport.Contacts[i].TipSwitch,
-				PtpReport.Contacts[i].Confidence,
-				AmtRawToInteger(f->TouchMajor) << 1,
-				AmtRawToInteger(f->TouchMinor) << 1,
-				f->Finger,
-				f->Orientation,
-				f->Pressure,
-				f->Size
+			bounds.XMin = DeviceContext->DeviceInfo->x.min;
+			bounds.XMax = DeviceContext->DeviceInfo->x.max;
+			bounds.YMin = DeviceContext->DeviceInfo->y.min;
+			bounds.YMax = DeviceContext->DeviceInfo->y.max;
+
+			decoderSettings.StopPressure = settings.StopPressure;
+			decoderSettings.StopSize = settings.StopSize;
+			decoderSettings.IgnoreButtonFinger = settings.IgnoreButtonFinger ? TRUE : FALSE;
+			decoderSettings.IgnoreNearFingers = settings.IgnoreNearFingers ? TRUE : FALSE;
+			decoderSettings.PalmRejection = settings.PalmRejection ? TRUE : FALSE;
+			decoderSettings.InvertMovement = settings.InvertMovement ? TRUE : FALSE;
+
+			AmtPtpMt2DecodeContacts(
+				mt_report->Fingers,
+				raw_n,
+				&bounds,
+				&decoderSettings,
+				&DeviceContext->PrevPtpReportAux1,
+				&DeviceContext->PrevPtpReportAux2,
+				DeviceContext->PrevIsButtonClicked,
+				&PtpReport,
+				&releasedSlots
 			);
 		}
-#endif
-	}
 
-	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
-	DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+		// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
+		DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+
+		WdfWaitLockRelease(DeviceContext->InputStateLock);
+
+		if (DeviceContext->IsSurfaceReportOn) {
+			for (k = 0; k < releasedSlots.Count; k++) {
+				UINT32 releasedId = releasedSlots.ReleasedIds[k];
+				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
+			}
+
+#ifdef INPUT_CONTENT_TRACE
+			TraceEvents(
+				TRACE_LEVEL_INFORMATION,
+				TRACE_DRIVER,
+				"%!FUNC! with %llu points.",
+				(size_t)PtpReport.ContactCount
+			);
+#endif
+
+#ifdef INPUT_CONTENT_TRACE
+			for (size_t i = 0; i < PtpReport.ContactCount; i++) {
+				const struct TRACKPAD_FINGER_TYPE5* f = &mt_report->Fingers[i];
+
+				TraceEvents(
+					TRACE_LEVEL_INFORMATION,
+					TRACE_INPUT,
+					"%!FUNC!: Point %llu, ContactID = %lu, X = %d, Y = %d, TipSwitch = %d, Confidence = %d, tMajor = %d, tMinor = %d, finger type = %d, rotate = %d, pressure = %d, size = %d",
+					i,
+					PtpReport.Contacts[i].ContactID,
+					PtpReport.Contacts[i].X,
+					PtpReport.Contacts[i].Y,
+					PtpReport.Contacts[i].TipSwitch,
+					PtpReport.Contacts[i].Confidence,
+					AmtRawToInteger(f->TouchMajor) << 1,
+					AmtRawToInteger(f->TouchMinor) << 1,
+					f->Finger,
+					f->Orientation,
+					f->Pressure,
+					f->Size
+				);
+			}
+#endif
+		}
+	}
 
 	// Run shared three-finger drag state machine.
 	if (DeviceContext->IsSurfaceReportOn) {

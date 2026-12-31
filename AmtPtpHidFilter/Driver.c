@@ -56,6 +56,14 @@ DriverEntry(
         return status;
     }
 
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = driver;
+    status = WdfSpinLockCreate(&attributes, &PtpFilterDriverGetContext(driver)->SettingsLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfSpinLockCreate (SettingsLock) failed %!STATUS!", status);
+        return status;
+    }
+
     PtpFilterPublishHapticSettings(
         PtpFilterDriverGetContext(driver),
         PTP_DEFAULT_FEEDBACK_CLICK,

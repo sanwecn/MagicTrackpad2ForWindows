@@ -156,11 +156,20 @@ AmtPtpCreateDevice(
 		return status;
 	}
 
-	// Initialize three-finger drag state machine, lock, and release timer
+	// Initialize decoder state lock, three-finger drag state machine, lock, and release timer
 	TfdInit(&deviceContext->ThreeFingerDragState);
 	{
 		WDF_OBJECT_ATTRIBUTES tfdAttributes;
 		WDF_TIMER_CONFIG tfdTimerConfig;
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->InputStateLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (InputState) failed with Status code %!STATUS!", status);
+			return status;
+		}
 
 		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
 		tfdAttributes.ParentObject = device;

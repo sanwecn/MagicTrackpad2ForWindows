@@ -1218,6 +1218,7 @@ static WDFDRIVER CreateTestDriver(VOID)
     PDRIVER_CONTEXT dctx = PtpFilterDriverGetContext(drv);
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &dctx->HapticLock)));
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &dctx->ReloadLock)));
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &dctx->SettingsLock)));
     PtpFilterPublishHapticSettings(dctx, PTP_DEFAULT_FEEDBACK_CLICK, PTP_DEFAULT_FEEDBACK_RELEASE);
     dctx->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
     gMock.ActiveDriver = drv;
@@ -1247,6 +1248,7 @@ static VOID DestroyTestDriver(WDFDRIVER drv)
     WdfObjectDelete(gMock.BatteryDevice);
     WdfObjectDelete(gMock.ControlQueue);
     WdfObjectDelete(gMock.ControlDevice);
+    WdfObjectDelete(dctx->SettingsLock);
     WdfObjectDelete(dctx->ReloadLock);
     WdfObjectDelete(dctx->HapticLock);
     WdfObjectDelete(drv);
@@ -1266,6 +1268,9 @@ static WDFDEVICE CreateTestTrackpad(WDFDRIVER drv)
     ExInitializeRundownProtection(&ctx->HapticRundown);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
+    ctx->PrevPtpReportAux1.Id = (UINT32)-1;
+    ctx->PrevPtpReportAux2.Id = (UINT32)-1;
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
     TfdInit(&ctx->ThreeFingerDragState);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
     ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
