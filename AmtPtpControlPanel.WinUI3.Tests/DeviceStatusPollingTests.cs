@@ -456,7 +456,8 @@ static class DeviceStatusPollingTests
         DeviceQueryResult stalledResult = await UsbDevice.GetBatteryWithStatusAsync(
             TimeSpan.FromMilliseconds(120),
             CancellationToken.None,
-            pipeName);
+            pipeName,
+            verifyServerIdentity: false);
 
         AssertEqual(stalledResult.Status, DeviceQueryStatus.TimedOut, "Stalled USB pipe read must return TimedOut");
 
@@ -486,7 +487,8 @@ static class DeviceStatusPollingTests
         DeviceQueryResult recovered = await UsbDevice.GetBatteryWithStatusAsync(
             TimeSpan.FromMilliseconds(500),
             CancellationToken.None,
-            pipeName);
+            pipeName,
+            verifyServerIdentity: false);
 
         await healthyServer;
 
