@@ -285,6 +285,16 @@ AmtPtpWaitForOverlappedIoOrStop(
     // Stop requested, timeout expired, or wait failed. Cancel the pending I/O
     // and reap it so the OVERLAPPED is no longer in use before we return.
     //
+    if (waitResult == WAIT_TIMEOUT) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+            "%!FUNC! overlapped pipe I/O timed out after %lu ms", timeoutMs);
+    }
+    else if (waitResult != WAIT_OBJECT_0) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE,
+            "%!FUNC! WaitForMultipleObjects returned %lu (err=%lu)",
+            waitResult, GetLastError());
+    }
+
     CancelIoEx(hPipe, pov);
     {
         DWORD dummy = 0;

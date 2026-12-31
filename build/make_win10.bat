@@ -25,7 +25,7 @@ if %errorlevel% neq 0 exit /b %errorlevel%
 "%inf2catPath%" /driver:result\AMD64 /os:10_X64
 if %errorlevel% neq 0 exit /b %errorlevel%
 
-signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /t http://timestamp.digicert.com result\AMD64\AmtPtpDevice.cat
+signtool sign /v /fd sha256 /sha1 "%sha1TpDr%" /tr http://timestamp.digicert.com /td sha256 result\AMD64\AmtPtpDevice.cat
 if %errorlevel% neq 0 exit /b %errorlevel%
 
 echo ---------
