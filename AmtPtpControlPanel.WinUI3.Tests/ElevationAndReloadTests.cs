@@ -7,47 +7,12 @@ using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
-static class ElevationAndReloadTests
+[Collection("TempPath")]
+public sealed class ElevationAndReloadTests
 {
     private static readonly Func<string, string, string> Fallback = (_, fallback) => fallback;
-
-    public static int RunAll()
-    {
-        int passed = 0;
-
-        VerifyUacCancellation();
-        Pass("Elevation.UacCancellation", ref passed);
-
-        VerifySaveSuccessAndOneSidedFailuresInProcess();
-        Pass("Elevation.SaveSuccessAndOneSidedFailuresInProcess", ref passed);
-
-        VerifyAsyncApplyInProcessWithDeviceIpcClient();
-        Pass("Elevation.AsyncApplyInProcessWithDeviceIpcClient", ref passed);
-
-        VerifyElevatedHelperExitCodeRoundTripAndOneSidedFailures();
-        Pass("Elevation.ElevatedHelperExitCodeRoundTripAndOneSidedFailures", ref passed);
-
-        VerifyCrossAccountPayloadHandoffAndNoArbitraryFileDeletion();
-        Pass("Elevation.CrossAccountPayloadHandoffAndNoArbitraryFileDeletion", ref passed);
-
-        VerifyElevatedReloadOnlyAndRetryFeedback();
-        Pass("Elevation.ElevatedReloadOnlyAndRetryFeedback", ref passed);
-
-        VerifyTransportReloadMappingAndBatteryAccessDenied();
-        Pass("Reload.TransportMappingAndBatteryAccessDenied", ref passed);
-
-        VerifySettingsRoundTripWithoutUac();
-        Pass("Elevation.SettingsRoundTripWithoutUac", ref passed);
-
-        VerifyElevatedHelperWithOneSidedReloadTimeouts();
-        Pass("Elevation.ElevatedHelperWithOneSidedReloadTimeouts", ref passed);
-
-        VerifyElevatedProcessOuterTimeout();
-        Pass("Elevation.ElevatedProcessOuterTimeout", ref passed);
-
-        return passed;
-    }
 
     private static void Assert(bool condition, string message)
     {
@@ -59,12 +24,6 @@ static class ElevationAndReloadTests
     {
         if (!EqualityComparer<T>.Default.Equals(actual, expected))
             throw new Exception($"Assertion failed ({message}): expected '{expected}', got '{actual}'");
-    }
-
-    private static void Pass(string name, ref int passed)
-    {
-        passed++;
-        Console.WriteLine($"[PASS] {name}");
     }
 
     private static TrackpadSettings CreateValidSettings() => new TrackpadSettings
@@ -83,17 +42,18 @@ static class ElevationAndReloadTests
         ThreeFingerDragReleaseDelayMs = 450
     };
 
-    private static void VerifyUacCancellation()
+    [Fact]
+    public async Task VerifyUacCancellation()
     {
         string? capturedPayload = null;
-        ApplyResult result = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(
             CreateValidSettings(),
             encodedPayload =>
             {
                 capturedPayload = encodedPayload;
                 Assert(!string.IsNullOrWhiteSpace(encodedPayload), "Encoded payload should be passed to elevated helper");
                 throw new Win32Exception(1223, "The operation was canceled by the user.");
-            }).GetAwaiter().GetResult();
+            });
 
         AssertEqual(result.Outcome, ApplyOutcome.Cancelled, "UAC cancel outcome");
         AssertEqual(result.SettingsSaved, false, "UAC cancel must not mark settings saved");
@@ -107,7 +67,8 @@ static class ElevationAndReloadTests
         Assert(feedback.Message.Contains("canceled", StringComparison.OrdinalIgnoreCase), "UAC cancel message");
     }
 
-    private static void VerifySaveSuccessAndOneSidedFailuresInProcess()
+    [Fact]
+    public void VerifySaveSuccessAndOneSidedFailuresInProcess()
     {
         TrackpadSettings settings = CreateValidSettings();
 
@@ -194,38 +155,37 @@ static class ElevationAndReloadTests
         Assert(!usbCalled && !btCalled, "Reloads must not run when save fails");
     }
 
-    private static void VerifyAsyncApplyInProcessWithDeviceIpcClient()
+    [Fact]
+    public async Task VerifyAsyncApplyInProcessWithDeviceIpcClient()
     {
         TrackpadSettings settings = CreateValidSettings();
 
-        ApplyResult disconnectedUsbOkBt = ElevationHelper.ApplySettingsInProcessAsync(
+        ApplyResult disconnectedUsbOkBt = await ElevationHelper.ApplySettingsInProcessAsync(
             settings,
             (_, _) => Task.CompletedTask,
-            _ => Task.FromResult(new DeviceReloadResult(false, true, DeviceIpcFailureKind.Disconnected, DeviceIpcFailureKind.None)))
-            .GetAwaiter().GetResult();
+            _ => Task.FromResult(new DeviceReloadResult(false, true, DeviceIpcFailureKind.Disconnected, DeviceIpcFailureKind.None)));
         AssertEqual(disconnectedUsbOkBt.Outcome, ApplyOutcome.Succeeded, "Async disconnected USB + ok BT is Succeeded");
         AssertEqual(disconnectedUsbOkBt.Usb.Status, TransportReloadStatus.NotPresent, "Disconnected USB maps to NotPresent");
         AssertEqual(disconnectedUsbOkBt.Bluetooth.Status, TransportReloadStatus.Succeeded, "Ok BT maps to Succeeded");
 
-        ApplyResult timedOutBt = ElevationHelper.ApplySettingsInProcessAsync(
+        ApplyResult timedOutBt = await ElevationHelper.ApplySettingsInProcessAsync(
             settings,
             (_, _) => Task.CompletedTask,
-            _ => Task.FromResult(new DeviceReloadResult(true, false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut)))
-            .GetAwaiter().GetResult();
+            _ => Task.FromResult(new DeviceReloadResult(true, false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut)));
         AssertEqual(timedOutBt.Outcome, ApplyOutcome.PartialSuccess, "Async timed out BT is PartialSuccess");
         AssertEqual(timedOutBt.SettingsSaved, true, "Async timed out BT keeps SettingsSaved");
         AssertEqual(timedOutBt.GetFailedTransportsDisplay(), "Bluetooth", "Async timed out BT display");
 
-        ApplyResult deviceErrorUsb = ElevationHelper.ApplySettingsInProcessAsync(
+        ApplyResult deviceErrorUsb = await ElevationHelper.ApplySettingsInProcessAsync(
             settings,
             (_, _) => Task.CompletedTask,
-            _ => Task.FromResult(new DeviceReloadResult(false, false, DeviceIpcFailureKind.DeviceError, DeviceIpcFailureKind.Disconnected)))
-            .GetAwaiter().GetResult();
+            _ => Task.FromResult(new DeviceReloadResult(false, false, DeviceIpcFailureKind.DeviceError, DeviceIpcFailureKind.Disconnected)));
         AssertEqual(deviceErrorUsb.Outcome, ApplyOutcome.PartialSuccess, "Async device error USB is PartialSuccess");
         AssertEqual(deviceErrorUsb.GetFailedTransportsDisplay(), "USB", "Async device error USB display");
     }
 
-    private static void VerifyElevatedHelperExitCodeRoundTripAndOneSidedFailures()
+    [Fact]
+    public async Task VerifyElevatedHelperExitCodeRoundTripAndOneSidedFailures()
     {
         DeviceIpcFailureKind[] kinds =
         {
@@ -245,7 +205,7 @@ static class ElevationAndReloadTests
                     usbFailureKind: usbKind,
                     bluetoothFailureKind: btKind);
 
-                ApplyResult decoded = ElevationHelper.ApplySettingsElevatedAsync(
+                ApplyResult decoded = await ElevationHelper.ApplySettingsElevatedAsync(
                     CreateValidSettings(),
                     encodedPayload =>
                     {
@@ -254,7 +214,7 @@ static class ElevationAndReloadTests
                             () => true,
                             s => ApplyResult.FromReloadResult(expectedReload, settingsSaved: true));
                         return Task.FromResult(exitCode);
-                    }).GetAwaiter().GetResult();
+                    });
 
                 AssertEqual(decoded.SettingsSaved, true, $"Saved preserved for ({usbKind}, {btKind})");
                 Assert(decoded.ReloadResult.HasValue, $"ReloadResult preserved for ({usbKind}, {btKind})");
@@ -271,7 +231,8 @@ static class ElevationAndReloadTests
         }
     }
 
-    private static void VerifyCrossAccountPayloadHandoffAndNoArbitraryFileDeletion()
+    [Fact]
+    public void VerifyCrossAccountPayloadHandoffAndNoArbitraryFileDeletion()
     {
         // Simulate standard-user profile temp root vs a completely different administrator profile temp root.
         string standardUserTemp = Path.Combine(Path.GetTempPath(), $"amtptp-std-{Guid.NewGuid():N}");
@@ -351,17 +312,17 @@ static class ElevationAndReloadTests
         }
     }
 
-    private static void VerifyElevatedReloadOnlyAndRetryFeedback()
+    [Fact]
+    public async Task VerifyElevatedReloadOnlyAndRetryFeedback()
     {
         string[] reloadArgs = { "AmtPtpControlPanel.WinUI3.exe", ElevationHelper.ReloadSettingsFlag };
         Assert(ElevationHelper.HasReloadFlag(reloadArgs), "Reload flag should be detected");
 
         // 1. Elevated retry reload succeeds without saving registry settings.
-        ApplyResult reloadOk = ElevationHelper.ReloadSettingsElevatedAsync(
+        ApplyResult reloadOk = await ElevationHelper.ReloadSettingsElevatedAsync(
             () => Task.FromResult(ElevationHelper.RunElevatedReload(
                 () => true,
-                () => new DeviceReloadResult(usbSucceeded: true, bluetoothSucceeded: false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut))))
-            .GetAwaiter().GetResult();
+                () => new DeviceReloadResult(usbSucceeded: true, bluetoothSucceeded: false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut))));
 
         AssertEqual(reloadOk.SettingsSaved, false, "Reload-only mode must not claim registry save");
         AssertEqual(reloadOk.Outcome, ApplyOutcome.PartialSuccess, "Reload-only partial failure outcome");
@@ -377,9 +338,8 @@ static class ElevationAndReloadTests
         Assert(partialFeedback.Detail != null && partialFeedback.Detail.Contains("Timed out"), "Reload-only preserves timeout detail");
 
         // 2. UAC cancellation during Retry reload preserves RetryReload action.
-        ApplyResult reloadCancelled = ElevationHelper.ReloadSettingsElevatedAsync(
-            () => throw new Win32Exception(1223, "The operation was canceled by the user."))
-            .GetAwaiter().GetResult();
+        ApplyResult reloadCancelled = await ElevationHelper.ReloadSettingsElevatedAsync(
+            () => throw new Win32Exception(1223, "The operation was canceled by the user."));
         AssertEqual(reloadCancelled.Outcome, ApplyOutcome.Cancelled, "Reload-only UAC cancel outcome");
         ApplyFeedback cancelFeedback = ElevationHelper.BuildApplyFeedback(
             reloadCancelled,
@@ -396,7 +356,8 @@ static class ElevationAndReloadTests
         AssertEqual(notElevated, ElevationHelper.ExitCodeNotElevated, "Non-admin reload returns ExitCodeNotElevated");
     }
 
-    private static void VerifyTransportReloadMappingAndBatteryAccessDenied()
+    [Fact]
+    public async Task VerifyTransportReloadMappingAndBatteryAccessDenied()
     {
         AssertEqual(TransportReloadResult.FromIpc(true, DeviceIpcFailureKind.None).Status, TransportReloadStatus.Succeeded, "FromIpc Succeeded");
         AssertEqual(TransportReloadResult.FromIpc(false, DeviceIpcFailureKind.Disconnected).Status, TransportReloadStatus.NotPresent, "FromIpc Disconnected");
@@ -409,7 +370,7 @@ static class ElevationAndReloadTests
         DeviceIpcClient deniedNoUsb = new DeviceIpcClient(
             new FakeUsbTransport(new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
             new FakeBluetoothTransport(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true)));
-        BatteryQueryResult deniedNoUsbRes = deniedNoUsb.GetBatteryAsync().GetAwaiter().GetResult();
+        BatteryQueryResult deniedNoUsbRes = await deniedNoUsb.GetBatteryAsync();
         AssertEqual(deniedNoUsbRes.Success, false, "BT denied + USB absent Success");
         AssertEqual(deniedNoUsbRes.BluetoothAccessDenied, true, "BT denied + USB absent BluetoothAccessDenied");
 
@@ -417,7 +378,7 @@ static class ElevationAndReloadTests
         DeviceIpcClient deniedWithUsb = new DeviceIpcClient(
             new FakeUsbTransport(new UsbPipeResult(true, 88u, string.Empty, DeviceIpcFailureKind.None)),
             new FakeBluetoothTransport(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true)));
-        BatteryQueryResult deniedWithUsbRes = deniedWithUsb.GetBatteryAsync().GetAwaiter().GetResult();
+        BatteryQueryResult deniedWithUsbRes = await deniedWithUsb.GetBatteryAsync();
         AssertEqual(deniedWithUsbRes.Success, true, "BT denied + USB ok Success");
         AssertEqual(deniedWithUsbRes.Source, DeviceBatterySource.Usb, "BT denied + USB ok Source");
         AssertEqual(deniedWithUsbRes.Level, 88u, "BT denied + USB ok Level");
@@ -427,13 +388,14 @@ static class ElevationAndReloadTests
         DeviceIpcClient btOk = new DeviceIpcClient(
             new FakeUsbTransport(new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
             new FakeBluetoothTransport(new IoctlResult(true, 75u, 0, false)));
-        BatteryQueryResult btOkRes = btOk.GetBatteryAsync().GetAwaiter().GetResult();
+        BatteryQueryResult btOkRes = await btOk.GetBatteryAsync();
         AssertEqual(btOkRes.Success, true, "BT ok Success");
         AssertEqual(btOkRes.Source, DeviceBatterySource.Bluetooth, "BT ok Source");
         AssertEqual(btOkRes.BluetoothAccessDenied, false, "BT ok BluetoothAccessDenied");
     }
 
-    private static void VerifySettingsRoundTripWithoutUac()
+    [Fact]
+    public async Task VerifySettingsRoundTripWithoutUac()
     {
         // 1. Validate ThreeFingerDrag and ThreeFingerDragReleaseDelayMs bounds.
         TrackpadSettings valid = CreateValidSettings();
@@ -513,7 +475,7 @@ static class ElevationAndReloadTests
             ThreeFingerDragReleaseDelayMs = 750
         };
 
-        ApplyResult elevatedRoundTrip = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult elevatedRoundTrip = await ElevationHelper.ApplySettingsElevatedAsync(
             expected,
             encodedPayload =>
             {
@@ -530,7 +492,7 @@ static class ElevationAndReloadTests
                         () => TransportReloadResult.Succeeded(),
                         () => TransportReloadResult.Succeeded()));
                 return Task.FromResult(exitCode);
-            }).GetAwaiter().GetResult();
+            });
 
         AssertEqual(elevatedRoundTrip.Outcome, ApplyOutcome.Succeeded, "Elevated round-trip without UAC outcome");
         AssertEqual(elevatedRoundTrip.SettingsSaved, true, "Elevated round-trip without UAC SettingsSaved");
@@ -565,14 +527,14 @@ static class ElevationAndReloadTests
         expected.ThreeFingerDrag = 0;
         expected.ThreeFingerDragReleaseDelayMs = 0;
 
-        ApplyResult inProcRoundTrip = ElevationHelper.ApplySettingsInProcessAsync(
+        ApplyResult inProcRoundTrip = await ElevationHelper.ApplySettingsInProcessAsync(
             expected,
             (toSave, _) =>
             {
                 SettingsService.WriteValues((k, v) => inProcStore[k] = v, toSave);
                 return Task.CompletedTask;
             },
-            _ => Task.FromResult(new DeviceReloadResult(true, true))).GetAwaiter().GetResult();
+            _ => Task.FromResult(new DeviceReloadResult(true, true)));
 
         AssertEqual(inProcRoundTrip.Outcome, ApplyOutcome.Succeeded, "In-process round-trip outcome");
         TrackpadSettings reloadedInProc = SettingsService.ReadValues(
@@ -582,7 +544,8 @@ static class ElevationAndReloadTests
         AssertEqual(reloadedInProc.ThreeFingerDragReleaseDelayMs, 0, "In-process ThreeFingerDragReleaseDelayMs");
     }
 
-    private static void VerifyElevatedHelperWithOneSidedReloadTimeouts()
+    [Fact]
+    public async Task VerifyElevatedHelperWithOneSidedReloadTimeouts()
     {
         TrackpadSettings settings = CreateValidSettings();
         DeviceIpcOptions shortTimeoutOptions = new DeviceIpcOptions
@@ -597,7 +560,7 @@ static class ElevationAndReloadTests
             new UsbPipeClient(shortTimeoutOptions, new FakeConnector(() => new HungReadStream())),
             new FakeBluetoothTransport(new IoctlResult(true, 0u, 0, false)));
 
-        ApplyResult usbTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult usbTimedOutResult = await ElevationHelper.ApplySettingsElevatedAsync(
             settings,
             encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
                 encodedPayload,
@@ -605,7 +568,7 @@ static class ElevationAndReloadTests
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
                     (_, _) => Task.CompletedTask,
-                    ct => usbHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult()))).GetAwaiter().GetResult();
+                    ct => usbHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult())));
 
         AssertEqual(usbTimedOutResult.SettingsSaved, true, "USB timeout still reports SettingsSaved");
         AssertEqual(usbTimedOutResult.Outcome, ApplyOutcome.PartialSuccess, "USB timeout reports PartialSuccess");
@@ -619,7 +582,7 @@ static class ElevationAndReloadTests
             new FakeUsbTransport(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None)),
             new BluetoothDeviceClient(shortTimeoutOptions, new HungBluetoothExecutor()));
 
-        ApplyResult btTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult btTimedOutResult = await ElevationHelper.ApplySettingsElevatedAsync(
             settings,
             encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
                 encodedPayload,
@@ -627,7 +590,7 @@ static class ElevationAndReloadTests
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
                     (_, _) => Task.CompletedTask,
-                    ct => btHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult()))).GetAwaiter().GetResult();
+                    ct => btHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult())));
 
         AssertEqual(btTimedOutResult.SettingsSaved, true, "BT timeout still reports SettingsSaved");
         AssertEqual(btTimedOutResult.Outcome, ApplyOutcome.PartialSuccess, "BT timeout reports PartialSuccess");
@@ -642,7 +605,7 @@ static class ElevationAndReloadTests
             new BluetoothDeviceClient(shortTimeoutOptions, new HungBluetoothExecutor()));
 
         Stopwatch sw = Stopwatch.StartNew();
-        ApplyResult bothTimedOutResult = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult bothTimedOutResult = await ElevationHelper.ApplySettingsElevatedAsync(
             settings,
             encodedPayload => Task.FromResult(ElevationHelper.RunElevatedApply(
                 encodedPayload,
@@ -650,7 +613,7 @@ static class ElevationAndReloadTests
                 s => ElevationHelper.ApplySettingsInProcessAsync(
                     s,
                     (_, _) => Task.CompletedTask,
-                    ct => bothHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult()))).GetAwaiter().GetResult();
+                    ct => bothHungClient.ReloadSettingsAsync(ct)).GetAwaiter().GetResult())));
         sw.Stop();
 
         AssertEqual(bothTimedOutResult.SettingsSaved, true, "Both timed out still reports SettingsSaved");
@@ -659,15 +622,16 @@ static class ElevationAndReloadTests
         Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"Both reload timeouts should complete promptly, took {sw.ElapsedMilliseconds}ms");
     }
 
-    private static void VerifyElevatedProcessOuterTimeout()
+    [Fact]
+    public async Task VerifyElevatedProcessOuterTimeout()
     {
         TaskCompletionSource<int> hungProcess = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         Stopwatch sw = Stopwatch.StartNew();
-        ApplyResult result = ElevationHelper.ApplySettingsElevatedAsync(
+        ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(
             CreateValidSettings(),
             _ => hungProcess.Task,
-            TimeSpan.FromMilliseconds(120)).GetAwaiter().GetResult();
+            TimeSpan.FromMilliseconds(120));
         sw.Stop();
 
         AssertEqual(result.Outcome, ApplyOutcome.Failed, "Outer process timeout outcome");
