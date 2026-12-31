@@ -1239,11 +1239,16 @@ NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE Device)
 NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
 VOID PtpFilterReadSettings(PDRIVER_CONTEXT c)
 {
-    PtpFilterPublishHapticSettings(
-        c,
-        __atomic_load_n(&gMock.RegistryFeedbackClick, __ATOMIC_SEQ_CST),
-        __atomic_load_n(&gMock.RegistryFeedbackRelease, __ATOMIC_SEQ_CST)
-    );
+    LONG readSequence = PtpFilterBeginSettingsRead(c);
+    PTP_SETTINGS_SNAPSHOT snapshot;
+    memset(&snapshot, 0, sizeof(snapshot));
+    snapshot.StopPressure = 0xffffffff;
+    snapshot.StopSize = 0xffffffff;
+    snapshot.IgnoreNearFingers = TRUE;
+    snapshot.FeedbackClick = __atomic_load_n(&gMock.RegistryFeedbackClick, __ATOMIC_SEQ_CST);
+    snapshot.FeedbackRelease = __atomic_load_n(&gMock.RegistryFeedbackRelease, __ATOMIC_SEQ_CST);
+    snapshot.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    (void)PtpFilterPublishSettingsSnapshot(c, readSequence, &snapshot);
 }
 ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
 {

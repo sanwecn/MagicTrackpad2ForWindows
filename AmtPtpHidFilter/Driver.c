@@ -154,42 +154,24 @@ PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext
 )
 {
-	BOOLEAN buttonDisabled;
-	ULONG stopPressure;
-	ULONG stopSize;
-	BOOLEAN ignoreButtonFinger;
-	BOOLEAN ignoreNearFingers;
-	BOOLEAN palmRejection;
-	BOOLEAN invertMovement;
-	ULONG feedbackClick;
-	ULONG feedbackRelease;
-	BOOLEAN threeFingerDrag;
-	ULONG threeFingerDragReleaseDelayMs;
+	LONG readSequence;
+	PTP_SETTINGS_SNAPSHOT snapshot;
 
-	buttonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-	stopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
-	stopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
-	ignoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	ignoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	palmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-	invertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-	feedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
-	feedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
-	threeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
-	threeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+	readSequence = PtpFilterBeginSettingsRead(DriverContext);
+
+	snapshot.ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
+	snapshot.StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
+	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
+	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
+	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
+	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
+	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+	snapshot.FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
+	snapshot.FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
+	snapshot.ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+	snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
 		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
 	);
 
-	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
-	DriverContext->ButtonDisabled = buttonDisabled;
-	DriverContext->StopPressure = stopPressure;
-	DriverContext->StopSize = stopSize;
-	DriverContext->IgnoreButtonFinger = ignoreButtonFinger;
-	DriverContext->IgnoreNearFingers = ignoreNearFingers;
-	DriverContext->PalmRejection = palmRejection;
-	DriverContext->InvertMovement = invertMovement;
-	PtpFilterPublishHapticSettings(DriverContext, feedbackClick, feedbackRelease);
-	DriverContext->ThreeFingerDrag = threeFingerDrag;
-	DriverContext->ThreeFingerDragReleaseDelayMs = threeFingerDragReleaseDelayMs;
-	WdfWaitLockRelease(DriverContext->HapticLock);
+	(void)PtpFilterPublishSettingsSnapshot(DriverContext, readSequence, &snapshot);
 }

@@ -45,12 +45,42 @@ typedef struct _DRIVER_CONTEXT {
 	volatile LONG64 HapticFeedbackSettings;
 	BOOLEAN ThreeFingerDrag;
 	ULONG ThreeFingerDragReleaseDelayMs;
+	// Monotonic read/publish sequence for PtpFilterReadSettings so an older
+	// concurrent registry read (e.g. from PtpFilterSelfManagedIoInit or
+	// PtpFilterConfigureMultiTouch) cannot overwrite a newer publication
+	// (e.g. from IOCTL_PTPFILTER_RELOAD_SETTINGS), without forcing recovery
+	// or initialization to block on ReloadLock / slow HID feature writes.
+	volatile LONG SettingsReadSequence;
+	LONG SettingsPublishedSequence; // guarded by HapticLock
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
+
+typedef struct _PTP_SETTINGS_SNAPSHOT {
+	BOOLEAN ButtonDisabled;
+	ULONG StopPressure;
+	ULONG StopSize;
+	BOOLEAN IgnoreButtonFinger;
+	BOOLEAN IgnoreNearFingers;
+	BOOLEAN PalmRejection;
+	BOOLEAN InvertMovement;
+	ULONG FeedbackClick;
+	ULONG FeedbackRelease;
+	BOOLEAN ThreeFingerDrag;
+	ULONG ThreeFingerDragReleaseDelayMs;
+} PTP_SETTINGS_SNAPSHOT, *PPTP_SETTINGS_SNAPSHOT;
 
 #define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
 #define PTP_DEFAULT_FEEDBACK_RELEASE 0x020218UL
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DRIVER_CONTEXT, PtpFilterDriverGetContext)
+
+FORCEINLINE
+LONG
+PtpFilterBeginSettingsRead(
+	_Inout_ PDRIVER_CONTEXT DriverContext
+)
+{
+	return InterlockedIncrement(&DriverContext->SettingsReadSequence);
+}
 
 FORCEINLINE
 VOID
@@ -62,6 +92,36 @@ PtpFilterPublishHapticSettings(
 {
 	LONG64 packed = (LONG64)(((ULONGLONG)FeedbackRelease << 32) | (ULONGLONG)FeedbackClick);
 	InterlockedExchange64(&DriverContext->HapticFeedbackSettings, packed);
+}
+
+FORCEINLINE
+BOOLEAN
+PtpFilterPublishSettingsSnapshot(
+	_Inout_ PDRIVER_CONTEXT DriverContext,
+	_In_ LONG ReadSequence,
+	_In_ const PTP_SETTINGS_SNAPSHOT* Snapshot
+)
+{
+	BOOLEAN published = FALSE;
+
+	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
+	if ((LONG)((ULONG)ReadSequence - (ULONG)DriverContext->SettingsPublishedSequence) > 0) {
+		DriverContext->ButtonDisabled = Snapshot->ButtonDisabled;
+		DriverContext->StopPressure = Snapshot->StopPressure;
+		DriverContext->StopSize = Snapshot->StopSize;
+		DriverContext->IgnoreButtonFinger = Snapshot->IgnoreButtonFinger;
+		DriverContext->IgnoreNearFingers = Snapshot->IgnoreNearFingers;
+		DriverContext->PalmRejection = Snapshot->PalmRejection;
+		DriverContext->InvertMovement = Snapshot->InvertMovement;
+		PtpFilterPublishHapticSettings(DriverContext, Snapshot->FeedbackClick, Snapshot->FeedbackRelease);
+		DriverContext->ThreeFingerDrag = Snapshot->ThreeFingerDrag;
+		DriverContext->ThreeFingerDragReleaseDelayMs = Snapshot->ThreeFingerDragReleaseDelayMs;
+		DriverContext->SettingsPublishedSequence = ReadSequence;
+		published = TRUE;
+	}
+	WdfWaitLockRelease(DriverContext->HapticLock);
+
+	return published;
 }
 
 FORCEINLINE

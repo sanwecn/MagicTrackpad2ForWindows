@@ -23,6 +23,9 @@
 //   9. New Apply while recovery is waiting (both succeeding and failing before recovery fires),
 //      followed by PtpFilterRecoveryTimerCallback + deferred PtpFilterHapticWorkItemCallback
 //      applying the new coherent pair and skipping redundant writes on a subsequent identical Apply
+//  10. Stale settings read rejection across all publishers (recovery PtpFilterConfigureMultiTouch
+//      and initialization PtpFilterSelfManagedIoInit) racing with a newer RELOAD_SETTINGS IOCTL,
+//      plus verification that transport recovery stays independent of slow feature writes
 
 #define _POSIX_C_SOURCE 200809L
 
@@ -140,6 +143,9 @@ static struct {
     BOOLEAN PauseAfterClickComplete;
     BOOLEAN ClickPausedWaitingForRelease;
     BOOLEAN AllowReleaseToProceed;
+    ULONG PauseSettingsReadGen;
+    BOOLEAN SettingsReadPaused;
+    BOOLEAN AllowSettingsReadPublish;
 
     /* Observed I/O & lifecycle telemetry */
     LONG FeatureSendsStarted;
@@ -159,6 +165,7 @@ static struct {
     LONG HapticWorkItemEnqueues;
     WDFWORKITEM PendingHapticWorkItem;
     LONG MultiTouchConfigSends;
+    LONG StaleSettingsReadsRejected;
     BOOLEAN ExpectNoHapticIo;
 
     /* Click/release pairing state on the wire */
@@ -198,6 +205,9 @@ static VOID ResetMockState(VOID)
     gMock.PauseAfterClickComplete = FALSE;
     gMock.ClickPausedWaitingForRelease = FALSE;
     gMock.AllowReleaseToProceed = FALSE;
+    gMock.PauseSettingsReadGen = 0;
+    gMock.SettingsReadPaused = FALSE;
+    gMock.AllowSettingsReadPublish = FALSE;
     gMock.FeatureSendsStarted = 0;
     gMock.FeatureSendsCompleted = 0;
     gMock.FeatureSendsCancelled = 0;
@@ -215,6 +225,7 @@ static VOID ResetMockState(VOID)
     gMock.HapticWorkItemEnqueues = 0;
     gMock.PendingHapticWorkItem = NULL;
     gMock.MultiTouchConfigSends = 0;
+    gMock.StaleSettingsReadsRejected = 0;
     gMock.ExpectNoHapticIo = FALSE;
     gMock.PendingClick = FALSE;
     gMock.PendingClickGen = 0;
@@ -1132,26 +1143,47 @@ ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
     return DefaultValue;
 }
 
-/* Matches AmtPtpHidFilter/Driver.c: reads outside HapticLock, publishes atomically under HapticLock */
+/* Matches AmtPtpHidFilter/Driver.c: stamps read sequence before querying registry,
+ * reads outside HapticLock, and publishes via PtpFilterPublishSettingsSnapshot
+ * so stale concurrent reads are rejected without blocking on ReloadLock. */
 VOID PtpFilterReadSettings(PDRIVER_CONTEXT DriverContext)
 {
-    ULONG click;
-    ULONG release;
-    BOOLEAN tfd;
-    ULONG tfdDelay;
+    LONG readSequence;
+    ULONG readGen;
+    PTP_SETTINGS_SNAPSHOT snapshot;
+
+    readSequence = PtpFilterBeginSettingsRead(DriverContext);
+    memset(&snapshot, 0, sizeof(snapshot));
+    snapshot.StopPressure = 0xffffffff;
+    snapshot.StopSize = 0xffffffff;
+    snapshot.IgnoreNearFingers = TRUE;
 
     pthread_mutex_lock(&gMock.StateLock);
-    click = gMock.RegClick;
-    release = gMock.RegRelease;
-    tfd = gMock.RegThreeFingerDrag;
-    tfdDelay = TfdClampReleaseDelay(gMock.RegThreeFingerDragReleaseDelayMs);
+    readGen = gMock.RegGen;
+    snapshot.FeedbackClick = gMock.RegClick;
+    snapshot.FeedbackRelease = gMock.RegRelease;
+    snapshot.ThreeFingerDrag = gMock.RegThreeFingerDrag;
+    snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(gMock.RegThreeFingerDragReleaseDelayMs);
     pthread_mutex_unlock(&gMock.StateLock);
 
-    WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
-    PtpFilterPublishHapticSettings(DriverContext, click, release);
-    DriverContext->ThreeFingerDrag = tfd;
-    DriverContext->ThreeFingerDragReleaseDelayMs = tfdDelay;
-    WdfWaitLockRelease(DriverContext->HapticLock);
+    /* Optional deterministic pause right after releasing StateLock and before acquiring HapticLock */
+    pthread_mutex_lock(&gMock.StateLock);
+    if (gMock.PauseSettingsReadGen != 0 && gMock.PauseSettingsReadGen == readGen) {
+        gMock.PauseSettingsReadGen = 0;
+        gMock.SettingsReadPaused = TRUE;
+        pthread_cond_broadcast(&gMock.StateCond);
+        while (!gMock.AllowSettingsReadPublish) {
+            pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+        }
+        gMock.SettingsReadPaused = FALSE;
+    }
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    if (!PtpFilterPublishSettingsSnapshot(DriverContext, readSequence, &snapshot)) {
+        pthread_mutex_lock(&gMock.StateLock);
+        gMock.StaleSettingsReadsRejected++;
+        pthread_mutex_unlock(&gMock.StateLock);
+    }
 }
 
 VOID PtpBatteryInitialize(WDFDEVICE Device)
@@ -2086,6 +2118,240 @@ static VOID TestNewApplyWhileRecoveryIsWaiting(VOID)
     printf("PASS: TestNewApplyWhileRecoveryIsWaiting\n");
 }
 
+typedef struct _RECOVERY_WORKER_ARG {
+    WDFTIMER Timer;
+} RECOVERY_WORKER_ARG;
+
+static void *RecoveryTimerWorker(void *arg)
+{
+    RECOVERY_WORKER_ARG *a = (RECOVERY_WORKER_ARG *)arg;
+    PtpFilterRecoveryTimerCallback(a->Timer);
+    return NULL;
+}
+
+typedef struct _INIT_WORKER_ARG {
+    WDFDEVICE Device;
+    NTSTATUS Status;
+} INIT_WORKER_ARG;
+
+static void *SelfManagedIoInitWorker(void *arg)
+{
+    INIT_WORKER_ARG *a = (INIT_WORKER_ARG *)arg;
+    a->Status = PtpFilterSelfManagedIoInit(a->Device);
+    return NULL;
+}
+
+typedef struct _SLOW_RELOAD_ARG {
+    NTSTATUS Status;
+} SLOW_RELOAD_ARG;
+
+static void *SlowReloadWorker(void *arg)
+{
+    SLOW_RELOAD_ARG *a = (SLOW_RELOAD_ARG *)arg;
+    a->Status = SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL);
+    return NULL;
+}
+
+/*
+ * Test 10: Stale settings read rejection across all publishers (recovery and
+ * initialization) plus independence of transport recovery from slow feature writes.
+ *
+ * - Subcase 10a (exact interleaving): PtpFilterConfigureMultiTouch (Device.c:1059)
+ *   reads gen 31 and pauses after releasing StateLock and before acquiring HapticLock
+ *   to publish. While paused, the registry moves to gen 32 (0x202020) with updated
+ *   ThreeFingerDrag settings and a real RELOAD_SETTINGS IOCTL completes so both click
+ *   and release reach gen 32. Resuming the recovery read and running the queued haptic
+ *   worker must reject the stale gen 31 read and keep both click/release and drag
+ *   settings at gen 32.
+ * - Subcase 10b (initialization publisher): PtpFilterSelfManagedIoInit (Device.c:523)
+ *   reads gen 31 and pauses before acquiring HapticLock while a real RELOAD_SETTINGS
+ *   publishes gen 32 and updated drag settings. Resuming init must reject the stale
+ *   gen 31 read and keep published/applied haptic and drag settings at gen 32.
+ * - Subcase 10c (recovery independence): While a slow RELOAD_SETTINGS IOCTL holds
+ *   ReloadLock during a slow 0xF2 feature write, PtpFilterRecoveryTimerCallback
+ *   completes 0xF1 promptly without blocking on ReloadLock or slow feature writes.
+ */
+static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    PDRIVER_CONTEXT dctx = PtpFilterDriverGetContext(drv);
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    /* --- Subcase 10a: PtpFilterConfigureMultiTouch stale read vs real RELOAD_SETTINGS --- */
+    SetMockRegistryGen(31);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = FALSE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 200;
+    gMock.PauseSettingsReadGen = 31;
+    gMock.SettingsReadPaused = FALSE;
+    gMock.AllowSettingsReadPublish = FALSE;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    RECOVERY_WORKER_ARG recArg = { ctx->HidTransportRecoveryTimer };
+    pthread_t recThread;
+    CHECK(pthread_create(&recThread, NULL, RecoveryTimerWorker, &recArg) == 0);
+
+    pthread_mutex_lock(&gMock.StateLock);
+    while (!gMock.SettingsReadPaused) {
+        pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+    }
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    /* Recovery has read gen 31 and paused before acquiring HapticLock.
+     * Move registry to gen 32 + updated drag settings and complete a real RELOAD_SETTINGS IOCTL. */
+    SetMockRegistryGen(32);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = TRUE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 350;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS);
+    CHECK(gMock.LastCompletedClickGen == 32);
+    CHECK(gMock.LastCompletedReleaseGen == 32);
+    CHECK(ctx->AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(dctx->ThreeFingerDrag == TRUE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
+
+    /* Resume recovery read and let PtpFilterRecoveryTimerCallback finish */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.AllowSettingsReadPublish = TRUE;
+    pthread_cond_broadcast(&gMock.StateCond);
+    pthread_mutex_unlock(&gMock.StateLock);
+    CHECK(pthread_join(recThread, NULL) == 0);
+
+    CHECK(gMock.StaleSettingsReadsRejected == 1);
+    CHECK(gMock.MultiTouchConfigSends == 1);
+    CHECK(gMock.HapticWorkItemEnqueues == 1);
+    CHECK(gMock.PendingHapticWorkItem == ctx->HapticFeedbackWorkItem);
+
+    /* Run the queued deferred haptic worker: must stay at gen 32 (never regress to 31) */
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+
+    ULONG pubClick = 0;
+    ULONG pubRelease = 0;
+    PtpFilterReadHapticSettings(dctx, &pubClick, &pubRelease);
+    CHECK(pubClick == 0x202020UL);
+    CHECK(pubRelease == 0x202020UL);
+    CHECK(gMock.LastCompletedClickGen == 32);
+    CHECK(gMock.LastCompletedReleaseGen == 32);
+    CHECK(ctx->AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(dctx->ThreeFingerDrag == TRUE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+
+    /* --- Subcase 10b: PtpFilterSelfManagedIoInit stale read vs real RELOAD_SETTINGS --- */
+    WDFDEVICE dev2 = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx2 = PtpFilterGetContext(dev2);
+
+    SetMockRegistryGen(31);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = FALSE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 200;
+    gMock.PauseSettingsReadGen = 31;
+    gMock.SettingsReadPaused = FALSE;
+    gMock.AllowSettingsReadPublish = FALSE;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    INIT_WORKER_ARG initArg = { dev2, STATUS_UNSUCCESSFUL };
+    pthread_t initThread;
+    CHECK(pthread_create(&initThread, NULL, SelfManagedIoInitWorker, &initArg) == 0);
+
+    pthread_mutex_lock(&gMock.StateLock);
+    while (!gMock.SettingsReadPaused) {
+        pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+    }
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    /* Init has read gen 31 and paused before HapticLock.
+     * Move registry to gen 32 + updated drag settings and run RELOAD_SETTINGS. */
+    SetMockRegistryGen(32);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = TRUE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 350;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
+
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.AllowSettingsReadPublish = TRUE;
+    pthread_cond_broadcast(&gMock.StateCond);
+    pthread_mutex_unlock(&gMock.StateLock);
+    CHECK(pthread_join(initThread, NULL) == 0);
+    CHECK(NT_SUCCESS(initArg.Status));
+
+    CHECK(gMock.StaleSettingsReadsRejected == 2);
+    PtpFilterReadHapticSettings(dctx, &pubClick, &pubRelease);
+    CHECK(pubClick == 0x202020UL);
+    CHECK(pubRelease == 0x202020UL);
+    CHECK(dctx->ThreeFingerDrag == TRUE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
+
+    /* Recovery + deferred haptic worker on dev2 must apply gen 32 */
+    PtpFilterRecoveryTimerCallback(ctx2->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx2->HapticFeedbackWorkItem);
+    CHECK(gMock.LastCompletedClickGen == 32);
+    CHECK(gMock.LastCompletedReleaseGen == 32);
+    CHECK(ctx2->AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx2->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(dctx->ThreeFingerDrag == TRUE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
+
+    /* --- Subcase 10c: Transport recovery stays independent of slow 0xF2 feature writes --- */
+    SetMockRegistryGen(33);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.RegThreeFingerDrag = FALSE;
+    gMock.RegThreeFingerDragReleaseDelayMs = 150;
+    gMock.HapticDelayMs = 150;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    SLOW_RELOAD_ARG slowArg = { STATUS_UNSUCCESSFUL };
+    pthread_t slowThread;
+    CHECK(pthread_create(&slowThread, NULL, SlowReloadWorker, &slowArg) == 0);
+
+    pthread_mutex_lock(&gMock.StateLock);
+    while (gMock.ActiveFeatureSends == 0) {
+        pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+    }
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    /* While RELOAD_SETTINGS holds ReloadLock inside a 150ms 0xF2 write, recovery must finish 0xF1 promptly */
+    ULONGLONG t0 = NowMs();
+    PtpFilterRecoveryTimerCallback(ctx2->HidTransportRecoveryTimer);
+    ULONGLONG recoveryMs = NowMs() - t0;
+    CHECK(recoveryMs < 100);
+
+    CHECK(pthread_join(slowThread, NULL) == 0);
+    CHECK(slowArg.Status == STATUS_SUCCESS);
+
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.HapticDelayMs = 0;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterHapticWorkItemCallback(ctx2->HapticFeedbackWorkItem);
+    CHECK(gMock.LastCompletedClickGen == 33);
+    CHECK(gMock.LastCompletedReleaseGen == 33);
+    CHECK(ctx2->AppliedFeedbackClick == 0x212121UL);
+    CHECK(ctx2->AppliedFeedbackRelease == 0x212121UL);
+    CHECK(dctx->ThreeFingerDrag == FALSE);
+    CHECK(dctx->ThreeFingerDragReleaseDelayMs == 150);
+    CHECK(gMock.CrossEpochWrites == 0);
+    CHECK(gMock.InterleavedWrites == 0);
+    CHECK(gMock.TornPairs == 0);
+
+    PtpFilterSelfManagedIoCleanup(dev2);
+    DestroyTestTrackpad(dev2);
+    DestroyTestDriver(drv);
+    printf("PASS: TestStaleRecoveryAndInitReadRejectedAcrossNewerReload (recovery_ms=%llu)\n",
+        (unsigned long long)recoveryMs);
+}
+
 int main(void)
 {
     TestSlowReloadDoesNotBlockBattery();
@@ -2097,6 +2363,7 @@ int main(void)
     TestAbortedReloadOnRejectedReleaseNotOverlap();
     TestRemovalAndReconnectDeletesAndRecreatesControlAndBatteryDevices();
     TestNewApplyWhileRecoveryIsWaiting();
+    TestStaleRecoveryAndInitReadRejectedAcrossNewerReload();
     printf("PASSED: %ld checks across all haptic reload, power-transition, removal/reconnect, and recovery scenarios.\n",
         (long)gChecksPassed);
     return 0;
