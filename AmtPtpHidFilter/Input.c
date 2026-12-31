@@ -81,6 +81,9 @@ PtpFilterHandleSpuriousTransportRead(
 		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 			"%!FUNC! %ld consecutive empty or unhandled transport reads; backing off to recovery timer",
 			consecutive);
+		// Release any active three-finger drag outside RecoveryLock when entering backoff
+		// so the synthetic left button never sticks down while transport reads are paused.
+		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
 	}
 }
 
