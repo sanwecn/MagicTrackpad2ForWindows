@@ -24,6 +24,16 @@ Host-side C comparison tests validating `common/include/` against both driver tr
   - Partial (`2/4`, `3/4`) and zero (`0/4`) pool allocation fallback
   - Multi-threaded concurrent issue/completion stress (compatible with ASan/UBSan and TSan)
   - Haptic target restart failure (`WdfIoTargetStart` failing only for `HapticIoTarget`): verifies `PtpFilterSelfManagedIoRestart` succeeds, stale battery samples return `STATUS_DEVICE_NOT_READY`, fresh battery samples return `STATUS_SUCCESS`, `IOCTL_PTPFILTER_ACTUATE` returns `STATUS_DEVICE_NOT_CONNECTED`, and a subsequent clean resume restores actuation (with burst rejection via `STATUS_DEVICE_BUSY`) and battery sampling
+- **Haptic settings reload, removal/reconnect & power-transition coordination (`haptic_reload_test`)**: Compiles `AmtPtpHidFilter/Device.c` and `AmtPtpHidFilter/ControlDevice.c` directly against `tests/wdf_shims/` and verifies:
+  - Slow settings reload does not block `IOCTL_PTPFILTER_GET_BATTERY`
+  - Two concurrent reloads serialize via `ReloadLock` with zero interleaved click/release writes or torn pairs
+  - Simultaneous reload + suspend (`PtpFilterSelfManagedIoSuspend`) cancels in-flight reload promptly, unpublishes `HapticTrackpad` (gating actuation as well as reload), and guarantees zero feature writes cross `PowerEpoch` boundaries
+  - Simultaneous reload + suspend/disconnect (`PtpFilterSelfManagedIoCleanup` + `PtpFilterEvtDeviceContextCleanup`) with zero UAF
+  - Failed init / failed restart (`WdfIoTargetStart` failure) cannot admit reload or actuation I/O while battery reads and `#46` three-finger drag reset remain independent, and subsequent successful restart recovers
+  - Deterministic rejected-release harness (`TestAbortedReloadOnRejectedReleaseNotOverlap`): click completes, suspend purges `HapticIoTarget`, release is rejected on the purged target as an aborted transaction, and post-resume reload succeeds cleanly
+  - Removal/reconnect lifecycle: verifies `PtpFilterEvtDeviceContextCleanup` tears down both `ControlDevice` and `BatteryDevice` (`#49`) via `PtpFilterDeleteControlDevice`, and reconnecting a second trackpad recreates both endpoints cleanly with working reload, battery reads, actuation, and `#46` three-finger drag settings/reset
+  - New Apply while recovery is waiting: verifies both failed and successful Apply calls before `PtpFilterRecoveryTimerCallback` fires, followed by deferred `PtpFilterHapticWorkItemCallback` applying the new coherent settings and skipping redundant writes on a subsequent identical Apply
+  - Multi-threaded stress across reloads, actuation, battery, suspend/resume, failed restart, and disconnect/reconnect (compatible with ASan/UBSan and TSan)
 
 ## Running
 

@@ -91,6 +91,7 @@ const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = {
 };
 
 extern EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL PtpFilterEvtIoDeviceControl;
+extern EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL PtpFilterEvtIoBatteryDeviceControl;
 
 #define MAX_INFLIGHT 65536
 
@@ -625,6 +626,13 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
 {
     UNREFERENCED_PARAMETER(req);
     UNREFERENCED_PARAMETER(queue);
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfRequestRequeue(WDFREQUEST req)
+{
+    UNREFERENCED_PARAMETER(req);
     InterlockedIncrement(&gMock.QueuedUpstreamReads);
     return STATUS_SUCCESS;
 }
@@ -1267,6 +1275,9 @@ static WDFDEVICE CreateTestDevice(VOID)
     ctx->HapticGeneration = 1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
+    TfdInit(&ctx->ThreeFingerDragState);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
+    ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
     gMock.InFlightHead = 0;
@@ -1309,6 +1320,11 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         pthread_mutex_destroy(&ctx->HapticFeedbackLock->SpinLock);
         free(ctx->HapticFeedbackLock);
     }
+    if (ctx->ThreeFingerDragLock) {
+        pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
+        free(ctx->ThreeFingerDragLock);
+    }
+    free(ctx->ThreeFingerDragTimer);
     if (drvCtx->HapticLock) {
         pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
         free(drvCtx->HapticLock);
@@ -1995,6 +2011,32 @@ static NTSTATUS SendControlIoctl(
     return req.Status;
 }
 
+static NTSTATUS SendBatteryDeviceIoctl(
+    WDFQUEUE batteryQueue,
+    ULONG ioctl,
+    PVOID inBuf,
+    SIZE_T inLen,
+    PVOID outBuf,
+    SIZE_T outLen,
+    SIZE_T *bytesReturned)
+{
+    MOCK_OBJECT req;
+    memset(&req, 0, sizeof(req));
+    req.Type = OBJ_REQUEST;
+    req.RefCount = 1;
+    req.InputBuffer = inBuf;
+    req.InputBufferLen = inLen;
+    req.OutputBuffer = outBuf;
+    req.OutputBufferLen = outLen;
+
+    PtpFilterEvtIoBatteryDeviceControl(batteryQueue, &req, outLen, inLen, ioctl);
+    CHECK(req.Completed);
+    if (bytesReturned != NULL) {
+        *bytesReturned = req.Information;
+    }
+    return req.Status;
+}
+
 static VOID SampleBatteryReport(PDEVICE_CONTEXT ctx, UCHAR level)
 {
     UCHAR report[3] = { 0x90, 0x00, level };
@@ -2017,6 +2059,8 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
 
     WDFDEVICE controlDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
     WDFQUEUE controlQueue = AllocObj(OBJ_QUEUE, controlDev, 0);
+    WDFDEVICE batteryDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE batteryQueue = AllocObj(OBJ_QUEUE, batteryDev, 0);
 
     /* Initial start: both battery and haptic targets initialize and publish. */
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
@@ -2027,13 +2071,25 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
     CHECK(drvCtx->BatteryTrackpad == dev);
     CHECK((ctx->Battery.Epoch & 1) == 1);
 
-    /* Baseline actuation and battery sample in epoch 1. */
+    /* Baseline actuation and battery sample in epoch 1 (both control and read-only battery devices). */
     ULONG batteryOut = 0;
     SIZE_T bytesReturned = 0;
     SampleBatteryReport(ctx, 80);
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
             &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
     CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 80);
+
+    batteryOut = 0;
+    bytesReturned = 0;
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 80);
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
+            NULL, 0, &bytesReturned) == STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(bytesReturned == 0);
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0,
+            NULL, 0, &bytesReturned) == STATUS_INVALID_DEVICE_REQUEST);
+    CHECK(bytesReturned == 0);
 
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
             NULL, 0, NULL) == STATUS_SUCCESS);
@@ -2048,6 +2104,8 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
     CHECK(!ctx->HapticIoTarget->TargetStarted);
     CHECK(!ctx->Battery.Target->TargetStarted);
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
             &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_CONNECTED);
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_ACTUATE, NULL, 0,
             NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
@@ -2066,12 +2124,20 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
     /* Stale battery sample from epoch 1 must not be served in the new epoch. */
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
             &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_READY);
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_DEVICE_NOT_READY);
 
-    /* Fresh battery sample in the new epoch is served while actuation stays rejected. */
+    /* Fresh battery sample in the new epoch is served via both battery paths while actuation stays rejected. */
     SampleBatteryReport(ctx, 67);
     batteryOut = 0;
     bytesReturned = 0;
     CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 67);
+
+    batteryOut = 0;
+    bytesReturned = 0;
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
             &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
     CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 67);
 
@@ -2105,7 +2171,7 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
             NULL, 0, NULL) == STATUS_DEVICE_BUSY);
     CHECK(gMock.HapticSendCalls == hapticSendsBefore + 1);
 
-    /* Battery sampling also continues working after full resume. */
+    /* Battery sampling also continues working after full resume via both battery paths. */
     SampleBatteryReport(ctx, 66);
     batteryOut = 0;
     bytesReturned = 0;
@@ -2113,10 +2179,18 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
             &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
     CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 66);
 
+    batteryOut = 0;
+    bytesReturned = 0;
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 66);
+
     PtpFilterSelfManagedIoCleanup(dev);
     CHECK(drvCtx->HapticTrackpad == NULL);
     CHECK(drvCtx->BatteryTrackpad == NULL);
 
+    free(batteryQueue);
+    free(batteryDev);
     free(controlQueue);
     free(controlDev);
     DestroyTestDevice(dev);

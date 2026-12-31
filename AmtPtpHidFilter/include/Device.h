@@ -3,6 +3,7 @@
 #pragma once
 
 #include <PtpProtocol.h>
+#include "../../common/ThreeFingerDrag.h"
 
 EXTERN_C_START
 
@@ -128,6 +129,11 @@ typedef struct _DEVICE_CONTEXT
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
+
+	// Three-finger drag state machine (non-paged, dispatch-safe)
+	TFD_STATE       ThreeFingerDragState;
+	WDFSPINLOCK     ThreeFingerDragLock;
+	WDFTIMER        ThreeFingerDragTimer;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 

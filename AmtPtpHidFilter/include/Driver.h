@@ -16,6 +16,7 @@ EXTERN_C_START
 // Driver context
 typedef struct _DRIVER_CONTEXT {
     WDFDEVICE ControlDevice;
+    WDFDEVICE BatteryDevice;
 	WDFDEVICE CDFirstDevice;
 
 	// \\.\AmtPtpHapticDeviceUm. Unlike the control device it is not deleted with the trackpad
@@ -42,6 +43,8 @@ typedef struct _DRIVER_CONTEXT {
 	// high 32 bits = FeedbackRelease. Published atomically by PtpFilterReadSettings
 	// and read under deviceContext->HapticFeedbackLock.
 	volatile LONG64 HapticFeedbackSettings;
+	BOOLEAN ThreeFingerDrag;
+	ULONG ThreeFingerDragReleaseDelayMs;
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
 
 #define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
