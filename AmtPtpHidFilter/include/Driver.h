@@ -22,11 +22,10 @@ typedef struct _DRIVER_CONTEXT {
 	// while an app holds it open: the app's handle keeps working across a reconnect, and the
 	// name stays free for the next trackpad. HapticLock guards the fields below.
 	WDFWAITLOCK HapticLock;
-	WDFWAITLOCK ReloadLock;       // serializes IOCTL_PTPFILTER_RELOAD_SETTINGS (acquired before HapticLock)
 	WDFDEVICE HapticDevice;
 	LONG HapticHandles;           // open file objects on HapticDevice
 	LONG Trackpads;               // trackpad devices that exist (created, not yet cleaned up)
-	WDFDEVICE HapticTrackpad;     // started trackpad used by control/haptic IOCTLs
+	WDFDEVICE HapticTrackpad;     // started trackpad that IOCTL_PTPFILTER_ACTUATE sends to
 	ULONGLONG LastActuateTime;    // KeQueryInterruptTime() of the last actuation
 	
 	BOOLEAN ButtonDisabled;

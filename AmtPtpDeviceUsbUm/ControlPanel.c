@@ -481,17 +481,21 @@ AmtPtpControlPanelPipeThread(
                 response[1] = 0;
             }
             else {
-                ULONG feedbackClick = ReadSettingValue(L"FeedbackClick", 0x08081E);
-                ULONG feedbackRelease = ReadSettingValue(L"FeedbackRelease", 0x020218);
+                PTP_SETTINGS settings;
                 NTSTATUS st;
 
-                // Always reload non-haptic settings on the next input report, even if
-                // haptic feedback is unsupported or the haptic transfer fails.
-                devCtx->PrevPtpReportAuxAndSettingsInited = FALSE;
+                st = AmtPtpLoadSettings(devCtx, FALSE);
+                if (NT_SUCCESS(st)) {
+                    AmtPtpGetSettings(devCtx, &settings);
+                    st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
+                    if (st == STATUS_NOT_SUPPORTED) {
+                        // Non-MT2 USB touchpads do not support haptics; non-haptic
+                        // settings were already reloaded via AmtPtpLoadSettings.
+                        st = STATUS_SUCCESS;
+                    }
+                }
 
-                st = AmtPtpSetHapticFeedback(devCtx, feedbackClick, feedbackRelease);
-
-                response[0] = (NT_SUCCESS(st) || st == STATUS_NOT_SUPPORTED)
+                response[0] = NT_SUCCESS(st)
                     ? CONTROLPANEL_STATUS_OK
                     : CONTROLPANEL_STATUS_FAIL;
                 response[1] = 0;
@@ -525,11 +529,18 @@ AmtPtpControlPanelPipeThread(
         case CONTROLPANEL_CMD_ACTUATE:
         {
             // One request at a time is served, so the gap needs no lock.
-            ULONG       feedback = (bytesRead == 4)
-                ? (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16)
-                : ReadSettingValue(L"FeedbackClick", 0x08081E);
+            ULONG       feedback;
             ULONGLONG   elapsed = AmtPtpMilliseconds() - lastActuate;
             NTSTATUS    st;
+
+            if (bytesRead == 4) {
+                feedback = (ULONG)request[1] | ((ULONG)request[2] << 8) | ((ULONG)request[3] << 16);
+            } else {
+                PTP_SETTINGS settings;
+
+                AmtPtpGetSettings(devCtx, &settings);
+                feedback = settings.FeedbackClick;
+            }
 
             if (elapsed < ACTUATE_MIN_GAP_MS) {
                 Sleep((DWORD)(ACTUATE_MIN_GAP_MS - elapsed));
