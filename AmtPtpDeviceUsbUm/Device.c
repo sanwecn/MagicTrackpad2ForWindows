@@ -174,6 +174,15 @@ AmtPtpCreateDevice(
 
 		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
 		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->WellspringModeLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (WellspringMode) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
 		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->ThreeFingerDragLock);
 		if (!NT_SUCCESS(status)) {
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
@@ -361,6 +370,7 @@ AmtPtpEvtDevicePrepareHardware(
 	// Set default settings
 	pDeviceContext->IsButtonReportOn = TRUE;
 	pDeviceContext->IsSurfaceReportOn = TRUE;
+	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
@@ -1156,15 +1166,7 @@ End:
 				WdfUsbTargetPipeGetIoTarget(pDeviceContext->InterruptPipe), 
 				WdfIoTargetCancelSentIo
 			);
-			if (pDeviceContext->EmergResetRetryTimer != NULL) {
-				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
-			}
-			if (pDeviceContext->EmergResetWorkItem != NULL) {
-				WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
-			}
-			if (pDeviceContext->EmergResetRetryTimer != NULL) {
-				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
-			}
+			AmtPtpCancelEmergResetRecovery(pDeviceContext, TRUE);
 		}
 	}
 
@@ -1217,17 +1219,7 @@ AmtPtpEvtDeviceD0Exit(
 	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
 	// then cancel/drain the timer and flush the work item before power-down.
 	InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
-	if (pDeviceContext->EmergResetRetryTimer != NULL) {
-		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
-	}
-	if (pDeviceContext->EmergResetWorkItem != NULL) {
-		WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
-	}
-	if (pDeviceContext->EmergResetRetryTimer != NULL) {
-		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
-	}
-	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
-	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+	AmtPtpCancelEmergResetRecovery(pDeviceContext, TRUE);
 	pDeviceContext->IsWellspringModeOn = FALSE;
 
 	// Cancel Wellspring mode.
@@ -1375,6 +1367,28 @@ DbgDevicePowerString(
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpCancelEmergResetRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN FlushWorkItem
+)
+{
+	InterlockedExchange(&DeviceContext->EmergResetRecoveryPending, 0);
+	InterlockedExchange(&DeviceContext->EmergResetRetryCount, 0);
+	if (DeviceContext->EmergResetRetryTimer != NULL) {
+		WdfTimerStop(DeviceContext->EmergResetRetryTimer, TRUE);
+	}
+	if (FlushWorkItem && DeviceContext->EmergResetWorkItem != NULL) {
+		WdfWorkItemFlush(DeviceContext->EmergResetWorkItem);
+		InterlockedExchange(&DeviceContext->EmergResetRecoveryPending, 0);
+		InterlockedExchange(&DeviceContext->EmergResetRetryCount, 0);
+		if (DeviceContext->EmergResetRetryTimer != NULL) {
+			WdfTimerStop(DeviceContext->EmergResetRetryTimer, TRUE);
+		}
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpEmergResetDevice(
 	_In_ PDEVICE_CONTEXT DeviceContext
@@ -1401,11 +1415,12 @@ AmtPtpEmergResetDevice(
 			status);
 	}
 
-	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0) {
+	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&DeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
-			"%!FUNC! Device is no longer active, skipping Wellspring mode re-enable");
+			"%!FUNC! Device is no longer active or Windows PTP mode is no longer requested, skipping Wellspring mode re-enable");
 		return STATUS_CANCELLED;
 	}
 
@@ -1446,6 +1461,7 @@ AmtPtpEvtEmergResetRetryTimer(
 	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
 
 	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
 		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0 &&
 		pDeviceContext->EmergResetWorkItem != NULL &&
 		InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
@@ -1478,13 +1494,17 @@ AmtPtpEvtEmergResetWorkItem(
 
 	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
 
-	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0) {
+	WdfWaitLockAcquire(pDeviceContext->WellspringModeLock, NULL);
+
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
-			"%!FUNC! Device is not active, skipping emergency reset"
+			"%!FUNC! Device is not active or Windows PTP mode is not requested, skipping emergency reset"
 		);
-		goto exit;
+		goto exit_unlock;
 	}
 
 	if (!pDeviceContext->IsWellspringModeOn &&
@@ -1494,7 +1514,7 @@ AmtPtpEvtEmergResetWorkItem(
 			TRACE_DRIVER,
 			"%!FUNC! Wellspring mode is disabled, skipping emergency reset"
 		);
-		goto exit;
+		goto exit_unlock;
 	}
 
 	status = AmtPtpEmergResetDevice(pDeviceContext);
@@ -1514,7 +1534,9 @@ AmtPtpEvtEmergResetWorkItem(
 			status
 		);
 
-		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0) {
+		if (status != STATUS_CANCELLED &&
+			InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS) {
 			retryCount = InterlockedIncrement(&pDeviceContext->EmergResetRetryCount);
 			if (retryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES) {
 				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
@@ -1533,12 +1555,14 @@ AmtPtpEvtEmergResetWorkItem(
 		}
 	}
 
-exit:
+exit_unlock:
+	WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
 	InterlockedExchange(&pDeviceContext->EmergResetInProgress, 0);
 
 	if (scheduleRetryTimer &&
 		pDeviceContext->EmergResetRetryTimer != NULL &&
 		InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
 		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
 		WdfTimerStart(
 			pDeviceContext->EmergResetRetryTimer,

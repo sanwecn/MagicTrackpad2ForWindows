@@ -86,12 +86,16 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
-usb_emerg_reset_test.o: usb_emerg_reset_test.c ../AmtPtpDeviceUsbUm/Hid.c \
-	mock_win32/driver.h mock_win32/Hid.tmh win_shims/win_compat.h win_shims/hidport.h \
-	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
+usb_emerg_reset_test.o: usb_emerg_reset_test.c ../AmtPtpDeviceUsbUm/Device.c \
+	../AmtPtpDeviceUsbUm/Hid.c ../AmtPtpDeviceUsbUm/InputInterrupt.c \
+	../AmtPtpDeviceUsbUm/include/Device.h ../AmtPtpDeviceUsbUm/include/Hid.h \
+	../AmtPtpDeviceUsbUm/include/AppleDefinition.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
+	mock_win32/driver.h mock_win32/device.tmh mock_win32/Hid.tmh mock_win32/InputInterrupt.tmh \
+	win_shims/win_compat.h win_shims/hidport.h \
 	../common/include/HidCommon.h ../common/include/WindowsHidCommon.h \
-	../common/include/MagicTrackpad2Descriptor.h ../common/include/PtpProtocol.h
-	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) $(USB_EMERG_INC) -pthread -c usb_emerg_reset_test.c -o $@
+	../common/include/MagicTrackpad2Descriptor.h ../common/include/PtpProtocol.h \
+	../common/include/Mt2Decoder.h ../common/ThreeFingerDrag.h
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-unused-parameter -Wno-unused-but-set-variable -Wno-unused-function $(USB_EMERG_INC) -I../common -pthread -c usb_emerg_reset_test.c -o $@
 
 $(USB_EMERG_TARGET): $(USB_EMERG_OBJS)
 	$(CC) $(CFLAGS) -pthread $(USB_EMERG_OBJS) -o $@
