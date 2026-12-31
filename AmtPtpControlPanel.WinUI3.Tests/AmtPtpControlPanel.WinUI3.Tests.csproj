@@ -5,11 +5,14 @@
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="TouchpadReader.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="DeviceInterop.cs" />
   </ItemGroup>
 
 </Project>
