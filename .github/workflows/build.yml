@@ -245,6 +245,23 @@ jobs:
         shell: cmd
         run: dotnet run --project tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release --no-build
 
+  test-shared-ipc:
+    name: Test Shared Device IPC (Windows)
+    runs-on: windows-2022
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run Shared Device IPC Tests (Modern)
+        shell: cmd
+        run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release -p:TestTarget=Modern
+
+      - name: Run Shared Device IPC Tests (Legacy)
+        shell: cmd
+        run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release -p:TestTarget=Legacy
+
   package-result:
     name: Package Result Archive
     needs: [build-drivers, build-control-panel]

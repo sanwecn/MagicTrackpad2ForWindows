@@ -55,7 +55,7 @@ gcc -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_contro
 ```
 
 ### Windows User-Mode Pipe Contract Tests (`tests/windows_pipe_test/`)
-Compiles the real `AmtPtpDeviceUsbUm/ControlPanel.c` against real Windows `kernel32.lib` and `advapi32.lib` (no Win32 mocks) and exercises both actual `TokenImpersonationLevel.Identification` clients (`AmtPtpControlPanel.WinUI3.UsbDevice` and `AmtPtpControlPanel.UsbDevice`), an `Anonymous` client (`haptic_test.py` contract), and stalled client recovery against real Windows named-pipe impersonation and `CheckTokenMembership`. No driver install or privilege change is required (the test adapts to whether the current process is elevated or standard-user).
+Compiles the real `AmtPtpDeviceUsbUm/ControlPanel.c` against real Windows `kernel32.lib` and `advapi32.lib` (no Win32 mocks) and exercises the actual shared `TokenImpersonationLevel.Identification` client (`AmtPtpControlPanel.Shared.UsbPipeClient`, used by both WinUI 3 and WinForms), an `Anonymous` client (`haptic_test.py` contract), and stalled client recovery against real Windows named-pipe impersonation and `CheckTokenMembership`. No driver install or privilege change is required (the test adapts to whether the current process is elevated or standard-user).
 
 Run from an x64 Native Tools Command Prompt for VS 2022 at the repository root:
 ```cmd
