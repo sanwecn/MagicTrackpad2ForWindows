@@ -397,7 +397,9 @@ typedef struct _MOCK_TIMER {
 	WDFOBJECT       Parent;
 	EVT_WDF_TIMER  *Callback;
 	pthread_mutex_t Lock;
+	pthread_cond_t  Cond;
 	int             Armed;
+	int             Running;
 	int             StartCount;
 	int             StopCount;
 } MOCK_TIMER;
@@ -464,6 +466,10 @@ typedef struct _MOCK_STATE {
 	/* Optional hook fired immediately after WdfWorkItemFlush returns */
 	POST_FLUSH_HOOK postFlushHook;
 	int             postFlushHookFired;
+
+	/* Optional one-shot hook fired just before acquiring WellspringModeLock */
+	POST_FLUSH_HOOK preWellspringLockHook;
+	int             preWellspringLockHookFired;
 } MOCK_STATE;
 
 static MOCK_STATE g_mock;
@@ -537,8 +543,23 @@ static NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES a, WDFWAITLOCK *l)
 }
 static NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK l, LONGLONG *timeout)
 {
+	POST_FLUSH_HOOK preHook = NULL;
 	UNREFERENCED_PARAMETER(timeout);
 	assert(l != NULL);
+
+	if (l == g_mock.ctx.WellspringModeLock) {
+		pthread_mutex_lock(&g_mock.hwLock);
+		if (g_mock.preWellspringLockHook != NULL) {
+			preHook = g_mock.preWellspringLockHook;
+			g_mock.preWellspringLockHook = NULL;
+			g_mock.preWellspringLockHookFired++;
+		}
+		pthread_mutex_unlock(&g_mock.hwLock);
+		if (preHook != NULL) {
+			preHook();
+		}
+	}
+
 	pthread_mutex_lock(&l->StateLock);
 	l->Waiting++;
 	pthread_cond_broadcast(&l->StateCond);
@@ -672,6 +693,7 @@ static NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WD
 	MOCK_TIMER *tm = &g_mock.timers[g_mock.timerCount++];
 	memset(tm, 0, sizeof(*tm));
 	pthread_mutex_init(&tm->Lock, NULL);
+	pthread_cond_init(&tm->Cond, NULL);
 	tm->Parent = a ? a->ParentObject : (WDFOBJECT)&g_mock.ctx;
 	tm->Callback = c->EvtTimerFunc;
 	*t = tm;
@@ -692,11 +714,15 @@ static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait)
 {
 	BOOLEAN wasArmed;
-	UNREFERENCED_PARAMETER(wait);
 	pthread_mutex_lock(&t->Lock);
 	wasArmed = t->Armed ? TRUE : FALSE;
 	t->Armed = 0;
 	t->StopCount++;
+	if (wait) {
+		while (t->Running) {
+			pthread_cond_wait(&t->Cond, &t->Lock);
+		}
+	}
 	pthread_mutex_unlock(&t->Lock);
 	return wasArmed;
 }
@@ -1010,6 +1036,7 @@ static void FixtureDestroy(void)
 	pthread_cond_destroy(&g_mock.workItem.Cond);
 	pthread_mutex_destroy(&g_mock.workItem.Lock);
 	for (int i = 0; i < g_mock.timerCount; i++) {
+		pthread_cond_destroy(&g_mock.timers[i].Cond);
 		pthread_mutex_destroy(&g_mock.timers[i].Lock);
 	}
 	for (int i = 0; i < g_mock.waitLockCount; i++) {
@@ -1061,14 +1088,47 @@ static void FireRetryTimerIfArmed(void)
 	pthread_mutex_lock(&tm->Lock);
 	if (tm->Armed) {
 		tm->Armed = 0;
+		tm->Running = 1;
 		shouldFire = 1;
 	}
 	pthread_mutex_unlock(&tm->Lock);
 
 	if (shouldFire) {
 		tm->Callback(tm);
+		pthread_mutex_lock(&tm->Lock);
+		tm->Running = 0;
+		pthread_cond_broadcast(&tm->Cond);
+		pthread_mutex_unlock(&tm->Lock);
 		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
 	}
+}
+
+static void *FireRetryTimerAsyncProc(void *Arg)
+{
+	int *fired = (int *)Arg;
+	MOCK_TIMER *tm = g_mock.ctx.EmergResetRetryTimer;
+	int shouldFire = 0;
+
+	pthread_mutex_lock(&tm->Lock);
+	if (tm->Armed) {
+		tm->Armed = 0;
+		tm->Running = 1;
+		shouldFire = 1;
+	}
+	pthread_mutex_unlock(&tm->Lock);
+
+	if (fired != NULL) {
+		*fired = shouldFire;
+	}
+
+	if (shouldFire) {
+		tm->Callback(tm);
+		pthread_mutex_lock(&tm->Lock);
+		tm->Running = 0;
+		pthread_cond_broadcast(&tm->Cond);
+		pthread_mutex_unlock(&tm->Lock);
+	}
+	return NULL;
 }
 
 static int IsRetryTimerArmed(void)
@@ -1698,6 +1758,257 @@ static void TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery(void)
 	printf("PASS: TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery\n");
 }
 
+static void FireRetryTimerBeforeWellspringLockAcquireHook(void)
+{
+	MOCK_TIMER *tm = g_mock.ctx.EmergResetRetryTimer;
+	int shouldFire = 0;
+
+	pthread_mutex_lock(&tm->Lock);
+	if (tm->Armed) {
+		tm->Armed = 0;
+		tm->Running = 1;
+		shouldFire = 1;
+	}
+	pthread_mutex_unlock(&tm->Lock);
+
+	CHECK(shouldFire == 1);
+	/* Timer observes provisional PTP_COLLECTION_MOUSE under WellspringModeLock,
+	 * consumes pending=0, and preserves EmergResetRetryCount == 1. */
+	tm->Callback(tm);
+
+	pthread_mutex_lock(&tm->Lock);
+	tm->Running = 0;
+	pthread_cond_broadcast(&tm->Cond);
+	pthread_mutex_unlock(&tm->Lock);
+
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+	CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+	CHECK(IsRetryTimerArmed() == 0);
+}
+
+/* TEST 11 (PR #77 review): Retry timer overlapping a failed Mouse switch in
+ * both orderings (timer finishing after rollback vs. timer finishing before
+ * rollback) preserves live recovery and retry budget, and a successful Mouse
+ * switch while the retry timer is blocked on WellspringModeLock cancels cleanly
+ * without deadlock. */
+static void TestRetryTimerOverlappingMouseSwitchBothOrderings(void)
+{
+	/* Ordering A: Timer fires while Mouse request A holds WellspringModeLock
+	 * (paused in AmtPtpGetWellspringMode with STATUS_IO_TIMEOUT); A rolls back
+	 * first, then the timer acquires WellspringModeLock and observes the newer
+	 * EmergResetGeneration without clearing the restored state. */
+	{
+		pthread_t threadA;
+		pthread_t timerThread;
+		SET_MODE_THREAD_ARGS argsA = { PTP_COLLECTION_MOUSE, STATUS_SUCCESS };
+		int timerFired = 0;
+
+		FixtureInit();
+		CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+		CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		SendMalformedInterrupt();
+		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+
+		int enqueuesBefore = GetWorkItemEnqueueCount();
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+		g_mock.pauseInRead = 1;
+		g_mock.pausedInRead = 0;
+		g_mock.releaseInRead = 0;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		CHECK(pthread_create(&threadA, NULL, SetModeThreadProc, &argsA) == 0);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		while (!g_mock.pausedInRead) {
+			pthread_cond_wait(&g_mock.hwCond, &g_mock.hwLock);
+		}
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		/* Fire the armed timer while Mouse request A is paused in mode query */
+		CHECK(pthread_create(&timerThread, NULL, FireRetryTimerAsyncProc, &timerFired) == 0);
+
+		/* Wait until the timer thread has captured the pre-rollback generation
+		 * and blocked on WellspringModeLock. */
+		MOCK_WAITLOCK *wsLock = g_mock.ctx.WellspringModeLock;
+		pthread_mutex_lock(&wsLock->StateLock);
+		while (wsLock->Waiting == 0) {
+			pthread_cond_wait(&wsLock->StateCond, &wsLock->StateLock);
+		}
+		pthread_mutex_unlock(&wsLock->StateLock);
+
+		/* Release A so its failed query rolls back to Windows, then timer resumes */
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.releaseInRead = 1;
+		pthread_cond_broadcast(&g_mock.hwCond);
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		pthread_join(threadA, NULL);
+		pthread_join(timerThread, NULL);
+		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+
+		CHECK(timerFired == 1);
+		CHECK(argsA.Status == STATUS_IO_TIMEOUT);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+		CHECK(GetWorkItemEnqueueCount() == enqueuesBefore);
+
+		/* Restoring USB success and firing the re-armed timer restores hardware */
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextReadStatus = STATUS_SUCCESS;
+		g_mock.nextWriteTrueStatus = STATUS_SUCCESS;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		FireRetryTimerIfArmed();
+		CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+		CHECK(g_mock.hwWellspringOn == TRUE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+		CHECK(IsRetryTimerArmed() == 0);
+
+		FixtureDestroy();
+	}
+
+	/* Ordering B: Timer fires and completes after Mouse request A publishes
+	 * provisional PTP_COLLECTION_MOUSE but before A acquires WellspringModeLock
+	 * and rolls back. Timer consumes pending=0 without resetting retry budget,
+	 * and rollback re-arms recovery with retry count preserved. */
+	{
+		FixtureInit();
+		CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+		CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		SendMalformedInterrupt();
+		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextReadStatus = STATUS_IO_TIMEOUT;
+		g_mock.preWellspringLockHook = FireRetryTimerBeforeWellspringLockAcquireHook;
+		g_mock.preWellspringLockHookFired = 0;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		CHECK(SendSetReportMode(PTP_COLLECTION_MOUSE) == STATUS_IO_TIMEOUT);
+		CHECK(g_mock.preWellspringLockHookFired == 1);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+
+		/* Restoring USB success and firing the re-armed timer restores hardware */
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextReadStatus = STATUS_SUCCESS;
+		g_mock.nextWriteTrueStatus = STATUS_SUCCESS;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		FireRetryTimerIfArmed();
+		CHECK(g_mock.ctx.IsWellspringModeOn == TRUE);
+		CHECK(g_mock.hwWellspringOn == TRUE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+		CHECK(IsRetryTimerArmed() == 0);
+
+		FixtureDestroy();
+	}
+
+	/* Ordering C: Successful Mouse switch while retry timer is blocked on
+	 * WellspringModeLock drains the timer via WdfTimerStop(..., TRUE) after
+	 * releasing WellspringModeLock without deadlock and leaves Mouse active. */
+	{
+		pthread_t threadA;
+		pthread_t timerThread;
+		SET_MODE_THREAD_ARGS argsA = { PTP_COLLECTION_MOUSE, STATUS_UNSUCCESSFUL };
+		int timerFired = 0;
+
+		FixtureInit();
+		CHECK(NT_SUCCESS(SendSetReportMode(PTP_COLLECTION_WINDOWS)));
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextWriteTrueStatus = STATUS_IO_TIMEOUT;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		SendMalformedInterrupt();
+		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 1);
+		CHECK(IsRetryTimerArmed() == 1);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.nextReadStatus = STATUS_SUCCESS;
+		g_mock.nextWriteTrueStatus = STATUS_SUCCESS;
+		g_mock.modeWriteTrueCalls = 0;
+		g_mock.pauseInRead = 1;
+		g_mock.pausedInRead = 0;
+		g_mock.releaseInRead = 0;
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		CHECK(pthread_create(&threadA, NULL, SetModeThreadProc, &argsA) == 0);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		while (!g_mock.pausedInRead) {
+			pthread_cond_wait(&g_mock.hwCond, &g_mock.hwLock);
+		}
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		CHECK(pthread_create(&timerThread, NULL, FireRetryTimerAsyncProc, &timerFired) == 0);
+
+		MOCK_WAITLOCK *wsLock = g_mock.ctx.WellspringModeLock;
+		pthread_mutex_lock(&wsLock->StateLock);
+		while (wsLock->Waiting == 0) {
+			pthread_cond_wait(&wsLock->StateCond, &wsLock->StateLock);
+		}
+		pthread_mutex_unlock(&wsLock->StateLock);
+
+		pthread_mutex_lock(&g_mock.hwLock);
+		g_mock.releaseInRead = 1;
+		pthread_cond_broadcast(&g_mock.hwCond);
+		pthread_mutex_unlock(&g_mock.hwLock);
+
+		pthread_join(threadA, NULL);
+		pthread_join(timerThread, NULL);
+		WdfWorkItemFlush(g_mock.ctx.EmergResetWorkItem);
+
+		CHECK(timerFired == 1);
+		CHECK(NT_SUCCESS(argsA.Status));
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.RequestedCollection, 0, 0) == PTP_COLLECTION_MOUSE);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRecoveryPending, 0, 0) == 0);
+		CHECK(InterlockedCompareExchange(&g_mock.ctx.EmergResetRetryCount, 0, 0) == 0);
+		CHECK(IsRetryTimerArmed() == 0);
+		CHECK(g_mock.ctx.IsWellspringModeOn == FALSE);
+		CHECK(g_mock.hwWellspringOn == FALSE);
+		CHECK(g_mock.modeWriteTrueCalls == 0);
+
+		FixtureDestroy();
+	}
+
+	printf("PASS: TestRetryTimerOverlappingMouseSwitchBothOrderings\n");
+}
+
 int main(void)
 {
 	TestMouseModeSwitchCancelsPendingEmergReset();
@@ -1710,6 +2021,7 @@ int main(void)
 	TestNormalEmergResetInWindowsModeUnchanged();
 	TestFailedMouseQueryWithArmedRetryRestoresBoundedRecovery();
 	TestConcurrentFailedMouseSwitchesPreserveWindowsRecovery();
+	TestRetryTimerOverlappingMouseSwitchBothOrderings();
 
 	printf("PASSED: %d checks across real-driver USB emergency-reset and mode-switch concurrency tests.\n", g_Checks);
 	return 0;

@@ -1458,10 +1458,14 @@ AmtPtpRestoreEmergResetRecovery(
 		return;
 	}
 
+	// Advance EmergResetGeneration under WellspringModeLock so any retry timer
+	// callback or cancelled work item from before rollback cannot clear the
+	// restored recovery state or enqueue a duplicate worker after we re-arm.
+	InterlockedIncrement(&DeviceContext->EmergResetGeneration);
 	InterlockedExchange(&DeviceContext->EmergResetRetryCount, PreviousRetryCount);
 	if (PreviousRetryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
-		InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0 &&
-		InterlockedCompareExchange(&DeviceContext->EmergResetRecoveryPending, 1, 0) == 0) {
+		InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0) {
+		InterlockedExchange(&DeviceContext->EmergResetRecoveryPending, 1);
 		if (DeviceContext->EmergResetRetryTimer != NULL) {
 			WdfTimerStart(
 				DeviceContext->EmergResetRetryTimer,
@@ -1576,6 +1580,7 @@ AmtPtpEvtEmergResetRetryTimer(
 {
 	PDEVICE_CONTEXT pDeviceContext;
 	LONG            generation;
+	BOOLEAN         shouldEnqueue = FALSE;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
@@ -1586,18 +1591,26 @@ AmtPtpEvtEmergResetRetryTimer(
 	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
 	generation = InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0);
 
+	WdfWaitLockAcquire(pDeviceContext->WellspringModeLock, NULL);
 	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
-		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0) == generation) {
 		if (InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+			// Clear pending so a failed Mouse switch rollback knows this timer firing
+			// was consumed, without resetting EmergResetRetryCount (preserving the
+			// bounded retry budget across rollbacks; terminal cancellation clears it).
 			InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
-			InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
-		} else if (InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0) == generation &&
-			pDeviceContext->EmergResetWorkItem != NULL &&
+		} else if (pDeviceContext->EmergResetWorkItem != NULL &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
 			InterlockedExchange(&pDeviceContext->EmergResetQueuedGeneration, generation);
 			InterlockedExchange(&pDeviceContext->EmergResetQueuedFromRetry, 1);
-			WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
+			shouldEnqueue = TRUE;
 		}
+	}
+	WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
+
+	if (shouldEnqueue) {
+		WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
 	}
 
 	TraceEvents(
@@ -1634,7 +1647,6 @@ AmtPtpEvtEmergResetWorkItem(
 	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0 ||
 		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
 		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
-		InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
 		WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
