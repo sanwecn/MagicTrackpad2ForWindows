@@ -607,13 +607,98 @@ namespace AmtPtpControlPanel.WinUI3
             return Task.Run(() => ExecuteIoctl(code, expectData, ioTimeout, cancellationToken), cancellationToken);
         }
 
+        internal delegate SafeFileHandle OpenDeviceDelegate(out int lastError);
+
+        internal delegate bool DeviceIoControlDelegate(
+            SafeFileHandle hDevice,
+            uint code,
+            IntPtr pOutBuffer,
+            uint outBufferSize,
+            out uint bytesReturned,
+            IntPtr pOverlapped,
+            out int lastError);
+
+        internal delegate bool GetOverlappedResultDelegate(
+            SafeFileHandle hDevice,
+            IntPtr pOverlapped,
+            out uint bytesTransferred,
+            bool bWait,
+            out int lastError);
+
         private static DeviceOperationResult ExecuteIoctl(
             uint code,
             bool expectData,
             TimeSpan ioTimeout,
             CancellationToken cancellationToken)
         {
+            return ExecuteIoctlCore(
+                code,
+                expectData,
+                ioTimeout,
+                cancellationToken,
+                openDevice: static (out int openError) =>
+                {
+                    SafeFileHandle handle = CreateFile(
+                        @"\\.\AmtPtpControlDeviceUm",
+                        GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        FILE_FLAG_OVERLAPPED,
+                        IntPtr.Zero);
+                    openError = handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+                    return handle;
+                },
+                deviceIoControl: static (
+                    SafeFileHandle hDevice,
+                    uint ioctlCode,
+                    IntPtr pOutBuffer,
+                    uint outBufferSize,
+                    out uint bytesReturned,
+                    IntPtr pOverlapped,
+                    out int lastError) =>
+                {
+                    bool ok = DeviceIoControl(
+                        hDevice,
+                        ioctlCode,
+                        IntPtr.Zero,
+                        0,
+                        pOutBuffer,
+                        outBufferSize,
+                        out bytesReturned,
+                        pOverlapped);
+                    lastError = ok ? 0 : Marshal.GetLastWin32Error();
+                    return ok;
+                },
+                cancelIoEx: static (hDevice, pOverlapped) => CancelIoEx(hDevice, pOverlapped),
+                getOverlappedResult: static (
+                    SafeFileHandle hDevice,
+                    IntPtr pOverlapped,
+                    out uint bytesTransferred,
+                    bool bWait,
+                    out int lastError) =>
+                {
+                    bool ok = GetOverlappedResult(hDevice, pOverlapped, out bytesTransferred, bWait);
+                    lastError = ok ? 0 : Marshal.GetLastWin32Error();
+                    return ok;
+                });
+        }
+
+        internal static DeviceOperationResult ExecuteIoctlCore(
+            uint code,
+            bool expectData,
+            TimeSpan ioTimeout,
+            CancellationToken cancellationToken,
+            OpenDeviceDelegate openDevice,
+            DeviceIoControlDelegate deviceIoControl,
+            Func<SafeFileHandle, IntPtr, bool> cancelIoEx,
+            GetOverlappedResultDelegate getOverlappedResult,
+            Func<ManualResetEvent>? createEvent = null,
+            Action<IntPtr, IntPtr, ManualResetEvent?, bool>? freeResources = null)
+        {
             cancellationToken.ThrowIfCancellationRequested();
+
+            Action<IntPtr, IntPtr, ManualResetEvent?, bool> cleanupAction = freeResources ?? FreeOverlappedResources;
 
             SafeFileHandle? hDevice = null;
             ManualResetEvent? ioEvent = null;
@@ -626,20 +711,10 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    IntPtr.Zero);
+                hDevice = openDevice(out int openError);
 
                 if (hDevice.IsInvalid)
-                {
-                    int openError = Marshal.GetLastWin32Error();
                     return CreateOpenDeviceFailureResult(openError);
-                }
 
                 uint outBufferSize = 0;
                 if (expectData)
@@ -648,7 +723,7 @@ namespace AmtPtpControlPanel.WinUI3
                     pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
                 }
 
-                ioEvent = new ManualResetEvent(false);
+                ioEvent = createEvent != null ? createEvent() : new ManualResetEvent(false);
                 ioEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
 
                 pOverlapped = Marshal.AllocHGlobal(Marshal.SizeOf<NativeOverlappedStruct>());
@@ -665,28 +740,20 @@ namespace AmtPtpControlPanel.WinUI3
 
                 pendingOwner = new PendingOverlappedOwner(
                     ownedEvent,
-                    () => FreeOverlappedResources(ownedOverlapped, ownedOutBuffer, ownedEvent, ownedEventRefAdded));
+                    () => cleanupAction(ownedOverlapped, ownedOutBuffer, ownedEvent, ownedEventRefAdded));
 
-                bool success = DeviceIoControl(
+                bool success = deviceIoControl(
                     hDevice,
                     code,
-                    IntPtr.Zero,
-                    0,
                     pOutBuffer,
                     outBufferSize,
-                    out _,
-                    pOverlapped);
+                    out uint bytesReturned,
+                    pOverlapped,
+                    out int ioctlError);
 
                 if (success)
-                {
-                    uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
-                    return new DeviceOperationResult(
-                        TransportName,
-                        DeviceOperationStatus.Succeeded,
-                        Value: value);
-                }
+                    return CreateCompletedIoctlResult(expectData, pOutBuffer, bytesReturned);
 
-                int ioctlError = Marshal.GetLastWin32Error();
                 if (ioctlError != ErrorIoPending)
                     return CreateIoctlFailureResult(ioctlError);
 
@@ -697,11 +764,11 @@ namespace AmtPtpControlPanel.WinUI3
                     ioEvent,
                     ioTimeout,
                     cancellationToken,
-                    onCancel: () => CancelIoEx(hDevice, pOverlapped),
+                    onCancel: () => cancelIoEx(hDevice, pOverlapped),
                     onDrainComplete: () =>
                     {
                         if (hDevice != null && !hDevice.IsClosed)
-                            GetOverlappedResult(hDevice, pOverlapped, out _, bWait: false);
+                            getOverlappedResult(hDevice, pOverlapped, out _, bWait: false, out _);
                         irpPending = false;
                     },
                     onForceClose: () =>
@@ -711,17 +778,18 @@ namespace AmtPtpControlPanel.WinUI3
                     },
                     onCompleted: () =>
                     {
-                        bool ovSuccess = GetOverlappedResult(hDevice, pOverlapped, out _, bWait: true);
+                        bool ovSuccess = getOverlappedResult(
+                            hDevice,
+                            pOverlapped,
+                            out uint bytesTransferred,
+                            bWait: true,
+                            out int ovError);
                         irpPending = false;
 
                         if (!ovSuccess)
-                            return CreateIoctlFailureResult(Marshal.GetLastWin32Error());
+                            return CreateIoctlFailureResult(ovError);
 
-                        uint? value = expectData ? (uint)Marshal.ReadInt32(pOutBuffer) : null;
-                        return new DeviceOperationResult(
-                            TransportName,
-                            DeviceOperationStatus.Succeeded,
-                            Value: value);
+                        return CreateCompletedIoctlResult(expectData, pOutBuffer, bytesTransferred);
                     },
                     onHandOffToCompletionOwner: () =>
                     {
@@ -757,11 +825,41 @@ namespace AmtPtpControlPanel.WinUI3
                 }
                 else
                 {
-                    FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
+                    cleanupAction(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
                 }
 
                 hDevice?.Dispose();
             }
+        }
+
+        internal static DeviceOperationResult CreateCompletedIoctlResult(
+            bool expectData,
+            IntPtr pOutBuffer,
+            uint bytesReturned)
+        {
+            if (!expectData)
+            {
+                return new DeviceOperationResult(
+                    TransportName,
+                    DeviceOperationStatus.Succeeded,
+                    Value: null);
+            }
+
+            if (pOutBuffer == IntPtr.Zero || bytesReturned < sizeof(uint))
+                return CreateShortResponseResult(bytesReturned, sizeof(uint));
+
+            return new DeviceOperationResult(
+                TransportName,
+                DeviceOperationStatus.Succeeded,
+                Value: (uint)Marshal.ReadInt32(pOutBuffer));
+        }
+
+        internal static DeviceOperationResult CreateShortResponseResult(uint bytesReturned, uint expectedBytes)
+        {
+            return new DeviceOperationResult(
+                TransportName,
+                DeviceOperationStatus.Failed,
+                ErrorMessage: $"DeviceIoControl returned short response ({bytesReturned} bytes; expected at least {expectedBytes}).");
         }
 
         internal static void FreeOverlappedResources(

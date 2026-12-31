@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.WinUI3;
+using Microsoft.Win32.SafeHandles;
 
 static class DeviceInteropTests
 {
@@ -28,6 +29,15 @@ static class DeviceInteropTests
 
         VerifyAlreadySignaledEventAtHandOffStillCleansUp();
         Pass("DeviceInterop.AlreadySignaledAtHandOff", ref passed);
+
+        VerifyBtImmediateShortResponseFailsAndCleansUpResources();
+        Pass("DeviceInterop.BtImmediateShortResponse", ref passed);
+
+        VerifyBtOverlappedShortResponseFailsAndCleansUpResources();
+        Pass("DeviceInterop.BtOverlappedShortResponse", ref passed);
+
+        VerifyBtValidImmediateAndOverlappedResponsesSucceedAndCleanUpResources();
+        Pass("DeviceInterop.BtValidResponsesAndCleanup", ref passed);
 
         VerifyUsbStalledReadTimesOutAndDisposesStream().GetAwaiter().GetResult();
         Pass("DeviceInterop.UsbStalledReadTimesOut", ref passed);
@@ -308,6 +318,293 @@ static class DeviceInteropTests
             "Hand-off of an already-signaled event must still fire cleanup promptly");
         AssertEqual(Volatile.Read(ref cleanupCount), 1, "Cleanup must run exactly once");
         AssertEqual(BtDevice.PendingOverlappedOwner.ActiveOwnerCount, 0, "Active owner count must return to 0");
+    }
+
+    private static void VerifyBtImmediateShortResponseFailsAndCleansUpResources()
+    {
+        uint[] shortLengths = { 0, 1, 2, 3 };
+        foreach (uint shortLength in shortLengths)
+        {
+            SafeFileHandle? openedHandle = null;
+            ManualResetEvent? createdEvent = null;
+            int freeCount = 0;
+            IntPtr freedOverlapped = IntPtr.Zero;
+            IntPtr freedOutBuffer = IntPtr.Zero;
+            bool freedEventRefAdded = false;
+            int cancelCalls = 0;
+            int getOverlappedCalls = 0;
+
+            DeviceOperationResult result = BtDevice.ExecuteIoctlCore(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                ioTimeout: TimeSpan.FromSeconds(1),
+                CancellationToken.None,
+                openDevice: (out int openError) =>
+                {
+                    openError = 0;
+                    openedHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+                    return openedHandle;
+                },
+                deviceIoControl: (
+                    SafeFileHandle _,
+                    uint _,
+                    IntPtr pOutBuffer,
+                    uint outBufferSize,
+                    out uint bytesReturned,
+                    IntPtr _,
+                    out int lastError) =>
+                {
+                    AssertEqual(outBufferSize, (uint)sizeof(uint), "Battery IOCTL must allocate sizeof(uint) output buffer");
+                    // Write sentinel bytes to confirm short responses never surface garbage battery values.
+                    Marshal.WriteInt32(pOutBuffer, unchecked((int)0x55AA0042));
+                    bytesReturned = shortLength;
+                    lastError = 0;
+                    return true;
+                },
+                cancelIoEx: (_, _) =>
+                {
+                    cancelCalls++;
+                    return true;
+                },
+                getOverlappedResult: (SafeFileHandle _, IntPtr _, out uint bytesTransferred, bool _, out int lastError) =>
+                {
+                    getOverlappedCalls++;
+                    bytesTransferred = 0;
+                    lastError = 0;
+                    return true;
+                },
+                createEvent: () =>
+                {
+                    createdEvent = new ManualResetEvent(false);
+                    return createdEvent;
+                },
+                freeResources: (pOverlapped, pOutBuffer, ioEvent, eventRefAdded) =>
+                {
+                    freeCount++;
+                    freedOverlapped = pOverlapped;
+                    freedOutBuffer = pOutBuffer;
+                    freedEventRefAdded = eventRefAdded;
+                    BtDevice.FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
+                });
+
+            AssertEqual(result.Status, DeviceOperationStatus.Failed, $"Immediate {shortLength}-byte response must fail");
+            Assert(!result.Value.HasValue, $"Immediate {shortLength}-byte response must not return a battery value");
+            Assert(
+                result.ErrorMessage != null && result.ErrorMessage.Contains($"{shortLength} bytes"),
+                $"Immediate {shortLength}-byte response should report actual byte count");
+            AssertEqual(cancelCalls, 0, "Immediate short response must not call CancelIoEx");
+            AssertEqual(getOverlappedCalls, 0, "Immediate short response must not call GetOverlappedResult");
+            AssertEqual(freeCount, 1, $"Immediate {shortLength}-byte response must free overlapped resources once");
+            Assert(freedOverlapped != IntPtr.Zero, "OVERLAPPED buffer must be freed");
+            Assert(freedOutBuffer != IntPtr.Zero, "Output buffer must be freed");
+            Assert(freedEventRefAdded, "Retained event reference must be released");
+            Assert(createdEvent != null && createdEvent.SafeWaitHandle.IsClosed, "Event handle must be closed");
+            Assert(openedHandle != null && openedHandle.IsClosed, "Device handle must be disposed");
+            AssertEqual(BtDevice.PendingOverlappedOwner.ActiveOwnerCount, 0, "No pending owners should remain");
+        }
+    }
+
+    private static void VerifyBtOverlappedShortResponseFailsAndCleansUpResources()
+    {
+        const int errorIoPending = 997;
+        uint[] shortLengths = { 0, 1, 2, 3 };
+
+        foreach (uint shortLength in shortLengths)
+        {
+            SafeFileHandle? openedHandle = null;
+            ManualResetEvent? createdEvent = null;
+            int freeCount = 0;
+            IntPtr freedOverlapped = IntPtr.Zero;
+            IntPtr freedOutBuffer = IntPtr.Zero;
+            bool freedEventRefAdded = false;
+            int cancelCalls = 0;
+            int getOverlappedCalls = 0;
+
+            DeviceOperationResult result = BtDevice.ExecuteIoctlCore(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                ioTimeout: TimeSpan.FromSeconds(1),
+                CancellationToken.None,
+                openDevice: (out int openError) =>
+                {
+                    openError = 0;
+                    openedHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+                    return openedHandle;
+                },
+                deviceIoControl: (
+                    SafeFileHandle _,
+                    uint _,
+                    IntPtr pOutBuffer,
+                    uint outBufferSize,
+                    out uint bytesReturned,
+                    IntPtr _,
+                    out int lastError) =>
+                {
+                    AssertEqual(outBufferSize, (uint)sizeof(uint), "Battery IOCTL must allocate sizeof(uint) output buffer");
+                    Marshal.WriteInt32(pOutBuffer, unchecked((int)0x55AA0042));
+                    bytesReturned = 0;
+                    lastError = errorIoPending;
+                    createdEvent!.Set();
+                    return false;
+                },
+                cancelIoEx: (_, _) =>
+                {
+                    cancelCalls++;
+                    return true;
+                },
+                getOverlappedResult: (SafeFileHandle _, IntPtr _, out uint bytesTransferred, bool bWait, out int lastError) =>
+                {
+                    getOverlappedCalls++;
+                    Assert(bWait, "Completed overlapped path must call GetOverlappedResult with bWait=true");
+                    bytesTransferred = shortLength;
+                    lastError = 0;
+                    return true;
+                },
+                createEvent: () =>
+                {
+                    createdEvent = new ManualResetEvent(false);
+                    return createdEvent;
+                },
+                freeResources: (pOverlapped, pOutBuffer, ioEvent, eventRefAdded) =>
+                {
+                    freeCount++;
+                    freedOverlapped = pOverlapped;
+                    freedOutBuffer = pOutBuffer;
+                    freedEventRefAdded = eventRefAdded;
+                    BtDevice.FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
+                });
+
+            AssertEqual(result.Status, DeviceOperationStatus.Failed, $"Overlapped {shortLength}-byte response must fail");
+            Assert(!result.Value.HasValue, $"Overlapped {shortLength}-byte response must not return a battery value");
+            Assert(
+                result.ErrorMessage != null && result.ErrorMessage.Contains($"{shortLength} bytes"),
+                $"Overlapped {shortLength}-byte response should report actual byte count");
+            AssertEqual(cancelCalls, 0, "Overlapped short response must not call CancelIoEx");
+            AssertEqual(getOverlappedCalls, 1, "Overlapped short response must call GetOverlappedResult once");
+            AssertEqual(freeCount, 1, $"Overlapped {shortLength}-byte response must free overlapped resources once");
+            Assert(freedOverlapped != IntPtr.Zero, "OVERLAPPED buffer must be freed");
+            Assert(freedOutBuffer != IntPtr.Zero, "Output buffer must be freed");
+            Assert(freedEventRefAdded, "Retained event reference must be released");
+            Assert(createdEvent != null && createdEvent.SafeWaitHandle.IsClosed, "Event handle must be closed");
+            Assert(openedHandle != null && openedHandle.IsClosed, "Device handle must be disposed");
+            AssertEqual(BtDevice.PendingOverlappedOwner.ActiveOwnerCount, 0, "No pending owners should remain");
+        }
+    }
+
+    private static void VerifyBtValidImmediateAndOverlappedResponsesSucceedAndCleanUpResources()
+    {
+        const int errorIoPending = 997;
+
+        // 1. Immediate completion with valid 4-byte battery payload.
+        {
+            SafeFileHandle? openedHandle = null;
+            ManualResetEvent? createdEvent = null;
+            int freeCount = 0;
+
+            DeviceOperationResult result = BtDevice.ExecuteIoctlCore(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                ioTimeout: TimeSpan.FromSeconds(1),
+                CancellationToken.None,
+                openDevice: (out int openError) =>
+                {
+                    openError = 0;
+                    openedHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+                    return openedHandle;
+                },
+                deviceIoControl: (SafeFileHandle _, uint _, IntPtr pOutBuffer, uint _, out uint bytesReturned, IntPtr _, out int lastError) =>
+                {
+                    Marshal.WriteInt32(pOutBuffer, 87);
+                    bytesReturned = sizeof(uint);
+                    lastError = 0;
+                    return true;
+                },
+                cancelIoEx: (_, _) => true,
+                getOverlappedResult: (SafeFileHandle _, IntPtr _, out uint bytesTransferred, bool _, out int lastError) =>
+                {
+                    bytesTransferred = 0;
+                    lastError = 0;
+                    return true;
+                },
+                createEvent: () =>
+                {
+                    createdEvent = new ManualResetEvent(false);
+                    return createdEvent;
+                },
+                freeResources: (pOverlapped, pOutBuffer, ioEvent, eventRefAdded) =>
+                {
+                    freeCount++;
+                    BtDevice.FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
+                });
+
+            AssertEqual(result.Status, DeviceOperationStatus.Succeeded, "Immediate 4-byte battery response must succeed");
+            AssertEqual(result.Value, (uint?)87, "Immediate 4-byte battery value must match payload");
+            AssertEqual(freeCount, 1, "Immediate valid response must free resources once");
+            Assert(createdEvent != null && createdEvent.SafeWaitHandle.IsClosed, "Event handle must be closed");
+            Assert(openedHandle != null && openedHandle.IsClosed, "Device handle must be disposed");
+        }
+
+        // 2. Overlapped completion with valid 4-byte battery payload.
+        {
+            SafeFileHandle? openedHandle = null;
+            ManualResetEvent? createdEvent = null;
+            int freeCount = 0;
+
+            DeviceOperationResult result = BtDevice.ExecuteIoctlCore(
+                BtDevice.IOCTL_GET_BATTERY,
+                expectData: true,
+                ioTimeout: TimeSpan.FromSeconds(1),
+                CancellationToken.None,
+                openDevice: (out int openError) =>
+                {
+                    openError = 0;
+                    openedHandle = new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+                    return openedHandle;
+                },
+                deviceIoControl: (SafeFileHandle _, uint _, IntPtr pOutBuffer, uint _, out uint bytesReturned, IntPtr _, out int lastError) =>
+                {
+                    Marshal.WriteInt32(pOutBuffer, 64);
+                    bytesReturned = 0;
+                    lastError = errorIoPending;
+                    createdEvent!.Set();
+                    return false;
+                },
+                cancelIoEx: (_, _) => true,
+                getOverlappedResult: (SafeFileHandle _, IntPtr _, out uint bytesTransferred, bool _, out int lastError) =>
+                {
+                    bytesTransferred = sizeof(uint);
+                    lastError = 0;
+                    return true;
+                },
+                createEvent: () =>
+                {
+                    createdEvent = new ManualResetEvent(false);
+                    return createdEvent;
+                },
+                freeResources: (pOverlapped, pOutBuffer, ioEvent, eventRefAdded) =>
+                {
+                    freeCount++;
+                    BtDevice.FreeOverlappedResources(pOverlapped, pOutBuffer, ioEvent, eventRefAdded);
+                });
+
+            AssertEqual(result.Status, DeviceOperationStatus.Succeeded, "Overlapped 4-byte battery response must succeed");
+            AssertEqual(result.Value, (uint?)64, "Overlapped 4-byte battery value must match payload");
+            AssertEqual(freeCount, 1, "Overlapped valid response must free resources once");
+            Assert(createdEvent != null && createdEvent.SafeWaitHandle.IsClosed, "Event handle must be closed");
+            Assert(openedHandle != null && openedHandle.IsClosed, "Device handle must be disposed");
+        }
+
+        // 3. No-data IOCTL (expectData: false) with 0 bytes returned must succeed on both paths.
+        {
+            DeviceOperationResult reloadImmediate = BtDevice.CreateCompletedIoctlResult(
+                expectData: false,
+                pOutBuffer: IntPtr.Zero,
+                bytesReturned: 0);
+            AssertEqual(reloadImmediate.Status, DeviceOperationStatus.Succeeded, "No-data IOCTL with 0 bytes must succeed");
+            Assert(!reloadImmediate.Value.HasValue, "No-data IOCTL must not return a Value");
+        }
+
+        AssertEqual(BtDevice.PendingOverlappedOwner.ActiveOwnerCount, 0, "No pending owners should remain");
     }
 
     private sealed class StallingReadStream : Stream
