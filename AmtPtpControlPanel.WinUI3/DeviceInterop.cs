@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -43,7 +44,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
-    public static class UsbDevice
+    public static partial class UsbDevice
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
         private const string BatteryPipeName = "AmtPtpBatteryUsbUmInterface";
@@ -59,6 +60,57 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorPathNotFound = 3;
         private const int ErrorAccessDenied = 5;
 
+        private const uint SE_KERNEL_OBJECT = 6;
+        private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        private const uint ERROR_SUCCESS = 0;
+
+        [LibraryImport("advapi32.dll", SetLastError = false)]
+        private static partial uint GetSecurityInfo(
+            SafeHandle handle,
+            uint ObjectType,
+            uint SecurityInfo,
+            out IntPtr ppsidOwner,
+            IntPtr ppsidGroup,
+            IntPtr ppDacl,
+            IntPtr ppSacl,
+            out IntPtr ppSecurityDescriptor);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
+
+        private static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
+        {
+            if (!OperatingSystem.IsWindows() || pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+                return false;
+
+            IntPtr pSecurityDescriptor = IntPtr.Zero;
+            try
+            {
+                uint err = GetSecurityInfo(
+                    pipeHandle,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    out IntPtr pSidOwner,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    out pSecurityDescriptor);
+
+                if (err != ERROR_SUCCESS || pSidOwner == IntPtr.Zero)
+                    return false;
+
+                SecurityIdentifier ownerSid = new SecurityIdentifier(pSidOwner);
+                return ownerSid.IsWellKnown(WellKnownSidType.LocalServiceSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            }
+            finally
+            {
+                if (pSecurityDescriptor != IntPtr.Zero)
+                    LocalFree(pSecurityDescriptor);
+            }
+        }
+
         public static bool ReloadSettings()
         {
             return ReloadSettingsWithResult().Status == TransportReloadStatus.Succeeded;
@@ -68,7 +120,15 @@ namespace AmtPtpControlPanel.WinUI3
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    PipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.None,
+                    TokenImpersonationLevel.Identification))
                 {
                     try
                     {
@@ -78,6 +138,9 @@ namespace AmtPtpControlPanel.WinUI3
                     {
                         return ClassifyConnectException(ex);
                     }
+
+                    if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                        return TransportReloadResult.Failed("Untrusted pipe server.");
 
                     // Send command byte.
                     pipe.WriteByte(CmdReloadSettings);
@@ -168,9 +231,20 @@ namespace AmtPtpControlPanel.WinUI3
         {
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut))
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    pipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.None,
+                    TokenImpersonationLevel.Identification))
                 {
                     pipe.Connect(250);
+
+                    if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                        return "Untrusted pipe server.";
 
                     // Send command byte.
                     pipe.WriteByte(cmd);
