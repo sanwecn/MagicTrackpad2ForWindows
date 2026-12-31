@@ -16,6 +16,8 @@
 //      and subsequent successful resume + actuation
 //  10. Deferred haptic work item paused before HapticFeedbackLock across a newer
 //      successful (and partially failed) reload in the same power epoch
+//  11. Bounded send depth during inline replacement and synthetic drag transitions
+//  12. Transient and sustained Bluetooth data errors across power transitions
 //
 // Every test case explicitly verifies OwnerMask across all pool slots and
 // OutstandingTransportReads after each transition and completion.
@@ -123,6 +125,12 @@ static struct {
     LONG FormatIoctlCalls;
     LONG RequestSendCalls;
     LONG TimerStartCalls;
+    LONGLONG LastDueTime;
+    LONG SendsDuringRelease;
+    LONG InlineDepth;
+    LONG MaxInlineDepth;
+    LONG ReplaceUpstream;
+    NTSTATUS InlineStatus;
     LONG WorkItemEnqueueCalls;
     LONG DeviceSetFailedCalls;
     LONG TargetPurgeCalls;
@@ -201,6 +209,10 @@ static VOID ResetMockCounters(VOID)
     gMock.FormatIoctlCalls = 0;
     gMock.RequestSendCalls = 0;
     gMock.TimerStartCalls = 0;
+    gMock.LastDueTime = 0;
+    gMock.SendsDuringRelease = 0;
+    gMock.InlineDepth = gMock.MaxInlineDepth = gMock.ReplaceUpstream = 0;
+    gMock.InlineStatus = STATUS_SUCCESS;
     gMock.WorkItemEnqueueCalls = 0;
     gMock.DeviceSetFailedCalls = 0;
     gMock.TargetPurgeCalls = 0;
@@ -559,7 +571,12 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
         UCHAR report[4] = { 0x31, 0x00, 0x00, 0x00 };
         PWORKER_REQUEST_CONTEXT rctx = WorkerRequestGetContext(req);
         PHID_READ_REQUEST_SLOT slot = rctx->PoolSlot;
-        CompleteTransportRequest(req, STATUS_SUCCESS, report, sizeof(report));
+        /* Fail deterministically before an unchecked recursive sender exhausts the stack. */
+        CHECK(++gMock.InlineDepth <= 4);
+        if (gMock.MaxInlineDepth < gMock.InlineDepth) gMock.MaxInlineDepth = gMock.InlineDepth;
+        CompleteTransportRequest(req, gMock.InlineStatus, report,
+            NT_SUCCESS(gMock.InlineStatus) ? sizeof(report) : 0);
+        gMock.InlineDepth--;
         if (slot != NULL) {
             LONG mask = __atomic_load_n(&slot->OwnerMask, __ATOMIC_SEQ_CST);
             if (mask == HID_READ_SLOT_SENDER_OWNED) {
@@ -604,6 +621,14 @@ VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
 {
     UNREFERENCED_PARAMETER(req);
     UNREFERENCED_PARAMETER(status);
+    if (gMock.ReplaceUpstream > 0) {
+        gMock.ReplaceUpstream--;
+        LONG before = gMock.RequestSendCalls;
+        PtpFilterInputProcessRequest(gMock.ActiveDevice, req);
+        if (TfdIsReleaseInProgress(&PtpFilterGetContext(gMock.ActiveDevice)->ThreeFingerDragState)) {
+            gMock.SendsDuringRelease += gMock.RequestSendCalls - before;
+        }
+    }
     if (gMock.ReenterOnUpstreamComplete) {
         gMock.ReenterOnUpstreamComplete = FALSE;
         gMock.SyncCompleteInSend = FALSE;
@@ -696,7 +721,7 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
     UNREFERENCED_PARAMETER(timer);
-    UNREFERENCED_PARAMETER(dueTime);
+    gMock.LastDueTime = dueTime;
     InterlockedIncrement(&gMock.TimerStartCalls);
     return TRUE;
 }
@@ -2489,8 +2514,141 @@ static VOID TestGuardedReloadTransactionBatteryAndSuspendCancellation(VOID)
     printf("PASS: TestGuardedReloadTransactionBatteryAndSuspendCancellation\n");
 }
 
+/* Simulate a backlog that completes inline and HIDCLASS replacing each
+ * completed read before WdfRequestSend returns to its caller. */
+static VOID TestBoundedReadStack(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    gMock.SyncCompleteInSend = TRUE;
+    gMock.ReplaceUpstream = 2048;
+    PtpFilterInputReplenishTransportRequests(dev);
+    for (int i = 0; gMock.QueuedUpstreamReads && i < 2050; ++i) {
+        CHECK(gMock.WorkItemEnqueueCalls > i);
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    }
+    CHECK(gMock.QueuedUpstreamReads == 0 && gMock.ReplaceUpstream == 0);
+    CHECK(gMock.MaxInlineDepth == 1 && gMock.RequestSendCalls == 2050);
+    CHECK(gMock.RequestCreateCalls == 0);
+    CheckPoolIdle(ctx);
+
+    /* Reproduce a report arriving while a synthetic down is completing. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    TfdBeginSyntheticDown(&ctx->ThreeFingerDragState);
+    gMock.SyncCompleteInSend = TRUE;
+    UCHAR report[4] = { 0x31, 0, 0, 0 };
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, report, sizeof(report));
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, report, sizeof(report));
+    CHECK(gMock.RequestSendCalls == 2);
+    CHECK(gMock.QueuedUpstreamReads == 2);
+    CheckPoolIdle(ctx);
+    TfdFinishSyntheticDown(&ctx->ThreeFingerDragState);
+    CHECK(gMock.WorkItemEnqueueCalls > 0);
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+    /* HIDCLASS replaces a read inside the synthetic button-up completion.
+     * The replacement must wait for release and must not lose its wakeup. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    ctx->ThreeFingerDragState.PendingRelease = TFD_TRUE;
+    ctx->ThreeFingerDragState.PendingReleaseScanTime = 120;
+    gMock.ReplaceUpstream = 1;
+    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDragTimer);
+    CHECK(!TfdHasPendingRelease(&ctx->ThreeFingerDragState));
+    CHECK(!TfdIsReleaseInProgress(&ctx->ThreeFingerDragState));
+    CHECK(gMock.SendsDuringRelease == 0 && gMock.RequestSendCalls == 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 1 && gMock.QueuedUpstreamReads == 1);
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(gMock.InFlightCount == 1);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, report, sizeof(report));
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+    DestroyTestDevice(dev);
+    printf("PASS: TestBoundedReadStack\n");
+}
+
+static VOID TestBluetoothDataErrorRecovery(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    ResetMockCounters();
+    LONG generation = ctx->HapticGeneration;
+    gMock.QueuedUpstreamReads = 1;
+    gMock.SyncCompleteInSend = TRUE;
+    gMock.InlineStatus = STATUS_DEVICE_DATA_ERROR;
+    /* Replay a short burst. A good report must restore the fast retry budget. */
+    for (int burst = 0; burst < 2; ++burst) {
+        for (int i = 0; i < 4; i++) {
+            LONG before = gMock.WorkItemEnqueueCalls;
+            PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+            CHECK(gMock.WorkItemEnqueueCalls == before + 1);
+            CHECK(ctx->DeviceConfigured && ctx->HapticGeneration == generation);
+            CHECK(gMock.TimerStartCalls == 0 && gMock.QueuedUpstreamReads == 1);
+            CheckPoolIdle(ctx);
+        }
+        gMock.InlineStatus = STATUS_SUCCESS;
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+        CHECK(gMock.QueuedUpstreamReads == 0);
+        gMock.QueuedUpstreamReads = 1;
+        gMock.InlineStatus = STATUS_DEVICE_DATA_ERROR;
+    }
+    for (int i = 0; i < 5; ++i) PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(!ctx->DeviceConfigured && gMock.TimerStartCalls == 1);
+    CHECK(gMock.LastDueTime == WDF_REL_TIMEOUT_IN_MS(100));
+    CHECK(gMock.MaxInlineDepth == 1);
+    LONG sends = gMock.RequestSendCalls;
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    CHECK(gMock.RequestSendCalls == sends);
+    /* A mode switch alone must not reset the budget on a broken link. */
+    ctx->DeviceConfigured = TRUE;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(!ctx->DeviceConfigured && gMock.TimerStartCalls == 2);
+    CHECK(gMock.LastDueTime == WDF_REL_TIMEOUT_IN_MS(200));
+    const int delays[] = { 400, 800, 1600, 3000, 3000 };
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); ++i) {
+        ctx->DeviceConfigured = TRUE;
+        PtpFilterInputReplenishTransportRequests(dev);
+        CHECK(!ctx->DeviceConfigured);
+        CHECK(gMock.LastDueTime == WDF_REL_TIMEOUT_IN_MS(delays[i]));
+    }
+    CheckPoolIdle(ctx);
+
+    /* USB and disconnects retain normal recovery. No wake on a stale error. */
+    ResetMockCounters();
+    ctx->VendorID = HID_VID_APPLE_USB;
+    ctx->BluetoothDataErrors = 0;
+    ctx->DeviceConfigured = TRUE;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_DEVICE_DATA_ERROR, NULL, 0);
+    CHECK(!ctx->DeviceConfigured && gMock.LastDueTime == WDF_REL_TIMEOUT_IN_SEC(3));
+    ctx->VendorID = HID_VID_APPLE_BT;
+    ctx->DeviceConfigured = TRUE;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_DEVICE_NOT_CONNECTED, NULL, 0);
+    CHECK(!ctx->DeviceConfigured && gMock.TimerStartCalls == 2);
+    ctx->DeviceConfigured = TRUE;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CompleteTransportRequest(DequeueInFlight(), STATUS_DEVICE_DATA_ERROR, NULL, 0);
+    CHECK(gMock.TimerStartCalls == 2 && gMock.WorkItemEnqueueCalls == 0);
+    CheckPoolIdle(ctx);
+    DestroyTestDevice(dev);
+    printf("PASS: TestBluetoothDataErrorRecovery\n");
+}
+
 int main(void)
 {
+    TestBoundedReadStack();
+    TestBluetoothDataErrorRecovery();
     TestDelayedCompletionSteadyState();
     TestCrossThreadHandoffWhileUnwinding();
     TestInlineCompletionAndImmediateReuse();

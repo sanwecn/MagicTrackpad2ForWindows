@@ -15,6 +15,7 @@ PtpFilterStartTransportRecovery(
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
     if ((DeviceContext->PowerEpoch & 1) == 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
+        DeviceContext->BluetoothDataErrors = 0;
     }
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);

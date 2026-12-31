@@ -97,6 +97,11 @@ typedef struct _DEVICE_CONTEXT
     // completes. Never reset: in-flight reads survive D0 transitions and decrement
     // on completion.
     volatile LONG OutstandingTransportReads;
+    // RecoveryLock protects the single active read submitter, its coalesced
+    // wakeup, and the retry budget for consecutive Bluetooth data errors.
+    BOOLEAN ReplenishActive;
+    LONG ReplenishPendingEpoch;
+    ULONG BluetoothDataErrors;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
@@ -134,6 +139,8 @@ typedef struct _DEVICE_CONTEXT
 	TFD_STATE       ThreeFingerDragState;
 	WDFSPINLOCK     ThreeFingerDragLock;
 	WDFTIMER        ThreeFingerDragTimer;
+	// Under ThreeFingerDragLock, nonzero if a synthetic completion owes a read wakeup.
+	LONG            DeferredReadEpoch;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 

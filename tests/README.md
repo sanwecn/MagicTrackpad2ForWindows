@@ -19,6 +19,8 @@ Host-side C comparison tests validating `common/include/` against both driver tr
   - Delayed completion at steady-state depth 2 (1,250 reports = 10s @ 125 Hz) with zero dynamic allocations/deletions
   - Cross-thread delayed completion racing with `WdfRequestSend` unwind
   - Inline (synchronous) completion, HIDCLASS re-entrancy, and immediate slot reuse
+  - Bounded send depth with continuous inline completions and read resumption after synthetic drag transitions
+  - Bluetooth data errors with immediate retries, capped backoff, reset on a valid report, and suppression after power-down
   - `WdfRequestSend` failure, `WdfIoTargetFormatRequestForInternalIoctl` failure, and `WdfRequestReuse` failure on both pooled and lookaside fallback paths
   - Cancellation during `PtpFilterDeviceD0Exit` / removal (pooled + overflow fallback + unwind race + recovery work-item no-op)
   - Partial (`2/4`, `3/4`) and zero (`0/4`) pool allocation fallback

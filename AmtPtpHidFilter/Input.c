@@ -28,12 +28,20 @@ PtpFilterArmRecoveryTimerForEpoch(
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
 
+// A bad Bluetooth packet need not mean that the pad has left multitouch mode.
+// Retry on a fresh stack, then back off if the transport keeps failing.
+#define BT_FAST_READ_RETRIES 4U
+#define BT_MAX_BACKOFF_STEP 5U
+
 static VOID
 PtpFilterScheduleTransportRecovery(
 	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ LONG ExpectedEpoch
+	_In_ LONG ExpectedEpoch,
+	_In_ NTSTATUS Status
 )
 {
+	ULONG delayMs = 3000;
+
 	if ((ExpectedEpoch & 1) == 0) {
 		return;
 	}
@@ -41,9 +49,23 @@ PtpFilterScheduleTransportRecovery(
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
 	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
 		DeviceContext->DeviceConfigured != FALSE) {
+		if (Status == STATUS_DEVICE_DATA_ERROR && DeviceContext->VendorID == HID_VID_APPLE_BT) {
+			ULONG failures = DeviceContext->BluetoothDataErrors;
+			if (failures < BT_FAST_READ_RETRIES + BT_MAX_BACKOFF_STEP) {
+				DeviceContext->BluetoothDataErrors++;
+			}
+			if (failures < BT_FAST_READ_RETRIES) {
+				WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+				WdfSpinLockRelease(DeviceContext->RecoveryLock);
+				return;
+			}
+			if (failures < BT_FAST_READ_RETRIES + BT_MAX_BACKOFF_STEP) {
+				delayMs = 100U << (failures - BT_FAST_READ_RETRIES);
+			}
+		}
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
-		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_MS(delayMs));
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
@@ -115,25 +137,25 @@ PtpFilterInputReplenishTransportRequests(
 
 	deviceContext = PtpFilterGetContext(Device);
 
-	// Only issue reads while in an active power epoch and DeviceConfigured is set:
-	// from device start, and again after the recovery timer has reconfigured the device
-	// following a transport failure.
-	powerEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
-	if ((powerEpoch & 1) == 0 ||
-		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
+	// WdfRequestSend can complete synchronously and HIDCLASS can submit another
+	// read from WdfRequestComplete. Never nest sends or hold a lock over either
+	// framework call. A racing caller asks for one more pass on a worker stack.
+	WdfSpinLockAcquire(deviceContext->RecoveryLock);
+	powerEpoch = deviceContext->PowerEpoch;
+	if ((powerEpoch & 1) == 0 || !deviceContext->DeviceConfigured) {
+		WdfSpinLockRelease(deviceContext->RecoveryLock);
 		return;
 	}
+	if (deviceContext->ReplenishActive) {
+		deviceContext->ReplenishPendingEpoch = powerEpoch;
+		WdfSpinLockRelease(deviceContext->RecoveryLock);
+		return;
+	}
+	deviceContext->ReplenishActive = TRUE;
+	WdfSpinLockRelease(deviceContext->RecoveryLock);
 
-	// Invariant: one transport read in flight per upstream IOCTL_HID_READ_REPORT
-	// waiting in HidReadQueue. Earlier recovery paths reissued exactly one read, so
-	// every lost pairing permanently reduced the read depth HIDCLASS keeps (normally 2).
-	//
-	// No lock here on purpose: a synchronous completion inside WdfRequestSend can
-	// complete the upstream request, which lets HIDCLASS send the next read back into
-	// FilterEvtIoIntDeviceControl on this same thread. The interlocked counter is
-	// enough: over-issue costs one dropped frame (that completion finds no queued
-	// request and does not reissue), under-issue is corrected by the next upstream
-	// request.
+	// Target one transport read per waiting HIDCLASS request. Only service the
+	// deficit seen on entry, even with a large inline backlog.
 	WdfIoQueueGetState(deviceContext->HidReadQueue, &queuedRequests, NULL);
 	outstandingReads = deviceContext->OutstandingTransportReads;
 	deficit = (LONG) queuedRequests - outstandingReads;
@@ -148,12 +170,31 @@ PtpFilterInputReplenishTransportRequests(
 			InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 			break;
 		}
-		// A failed issue has already armed the recovery timer or failed the device.
+		// A synthetic down/up is still being completed. Park until its owner
+		// finishes instead of draining and discarding reports in a worker loop.
+		WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
+		if (TfdIsReleaseInProgress(&deviceContext->ThreeFingerDragState) ||
+			TfdHasInFlightSyntheticDown(&deviceContext->ThreeFingerDragState)) {
+			deviceContext->DeferredReadEpoch = powerEpoch;
+			WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+			break;
+		}
+		WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+
 		if (!PtpFilterInputIssueTransportRequest(Device)) {
 			break;
 		}
 		deficit--;
 	}
+
+	WdfSpinLockAcquire(deviceContext->RecoveryLock);
+	deviceContext->ReplenishActive = FALSE;
+	if (deviceContext->ReplenishPendingEpoch == deviceContext->PowerEpoch &&
+		deviceContext->DeviceConfigured && (deviceContext->PowerEpoch & 1) != 0) {
+		WdfWorkItemEnqueue(deviceContext->HidTransportRecoveryWorkItem);
+	}
+	deviceContext->ReplenishPendingEpoch = 0;
+	WdfSpinLockRelease(deviceContext->RecoveryLock);
 }
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -214,7 +255,7 @@ PtpFilterInputIssueTransportRequest(
 			// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
 			// Typically this should not fail for USB transport.
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
-			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, status);
 			return FALSE;
 		}
 
@@ -295,10 +336,10 @@ PtpFilterInputIssueTransportRequest(
 		// Not sent, so the completion routine will not run for this request.
 		InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
-		// Retry after 3 seconds, in case this is a transportation issue (skip on cancellation).
+		// A cancelled request belongs to teardown, not transport recovery.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", sendStatus);
 		if (sendStatus != STATUS_CANCELLED) {
-			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, sendStatus);
 		}
 
 		if (poolSlot != NULL) {
@@ -360,6 +401,21 @@ PtpFilterCompleteButtonUpRequest(
 	return TRUE;
 }
 
+// Drop the drag lock before taking RecoveryLock. The waiter and the owner
+// exchange the epoch under the same lock so a wakeup cannot be lost.
+static VOID
+PtpFilterUnlockAfterSyntheticCompletion(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	LONG epoch = DeviceContext->DeferredReadEpoch;
+	DeviceContext->DeferredReadEpoch = 0;
+	WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+	if (epoch != 0) {
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, epoch);
+	}
+}
+
 // Returns TRUE if no pending release remains pending or in-progress (safe to
 // emit a new hardware report), or FALSE if a release is still waiting for a
 // queued read request or is currently being completed by another thread.
@@ -410,7 +466,7 @@ PtpFilterTryDeliverPendingRelease(
 			delivered ? TFD_TRUE : TFD_FALSE,
 			scanTime
 		);
-		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+		PtpFilterUnlockAfterSyntheticCompletion(DeviceContext);
 	}
 }
 
@@ -425,7 +481,7 @@ PtpFilterFinishSyntheticDown(
 	WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
 	TfdFinishSyntheticDown(&DeviceContext->ThreeFingerDragState);
 	hasPendingRelease = TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState) ? TRUE : FALSE;
-	WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+	PtpFilterUnlockAfterSyntheticCompletion(DeviceContext);
 
 	if (hasPendingRelease) {
 		PtpFilterTryDeliverPendingRelease(DeviceContext);
@@ -531,11 +587,19 @@ PtpFilterInputParseMT2Report(
 		return;
 	}
 
+	// Only a valid MT2 frame restores the retry budget. A successful SET_FEATURE
+	// alone does not establish that input has resumed.
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == PowerEpoch && DeviceContext->DeviceConfigured) {
+		DeviceContext->BluetoothDataErrors = 0;
+	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+
 	// Deliver any pending synthetic button-up before processing new contacts.
 	// If a release is still pending (queue empty) or currently being completed
 	// by another thread, do not allow this new report to overtake it.
 	if (!PtpFilterTryDeliverPendingRelease(DeviceContext)) {
-		PtpFilterInputReplenishTransportRequests(DeviceContext->Device);
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, PowerEpoch);
 		return;
 	}
 
@@ -655,7 +719,7 @@ PtpFilterInputParseMT2Report(
 				if (!NT_SUCCESS(status)) {
 					WdfRequestComplete(ptpRequest, status);
 				}
-				PtpFilterInputReplenishTransportRequests(DeviceContext->Device);
+				PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, PowerEpoch);
 				return;
 			} else if (deliverPendingNow) {
 				BOOLEAN delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, pendingScanTime);
@@ -665,7 +729,7 @@ PtpFilterInputParseMT2Report(
 					delivered ? TFD_TRUE : TFD_FALSE,
 					pendingScanTime
 				);
-				WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+				PtpFilterUnlockAfterSyntheticCompletion(DeviceContext);
 				if (!delivered) {
 					PtpFilterTryDeliverPendingRelease(DeviceContext);
 				}
@@ -820,7 +884,7 @@ PtpFilterInputRequestCompletionCallback(
 	responseLength = WdfRequestGetInformation(Request);
 	if (!NT_SUCCESS(ioStatus) || responseLength > REPORT_BUFFER_SIZE) {
 		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", ioStatus, responseLength);
-		PtpFilterScheduleTransportRecovery(deviceContext, requestEpoch);
+		PtpFilterScheduleTransportRecovery(deviceContext, requestEpoch, ioStatus);
 		goto cleanup;
 	}
 	responseBuffer = WdfMemoryGetBuffer(Params->Parameters.Ioctl.Output.Buffer, NULL);

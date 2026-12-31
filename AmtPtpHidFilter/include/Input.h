@@ -13,7 +13,7 @@ PtpFilterWorkItemCallback(
 );
 
 // Issues one IOCTL_HID_READ_REPORT to the HID transport. Returns TRUE when the read
-// was sent; on failure the recovery timer has been armed or the device failed.
+// was sent. Transient read errors schedule asynchronous recovery.
 _IRQL_requires_max_(DISPATCH_LEVEL)
 BOOLEAN
 PtpFilterInputIssueTransportRequest(
