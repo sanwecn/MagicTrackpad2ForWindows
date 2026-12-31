@@ -83,12 +83,14 @@ typedef struct _DEVICE_CONTEXT
     WDFIOTARGET HapticIoTarget;
     EX_RUNDOWN_REF HapticRundown;
     volatile LONG HapticStopped;
+    BOOLEAN     HapticStopping;
     BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
+    WDFWORKITEM HapticFeedbackWorkItem;
     // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
-    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem between power transitions
-    // and concurrent I/O completions or recovery callbacks.
+    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem / HapticFeedbackWorkItem
+    // between power transitions and concurrent I/O completions or recovery callbacks.
     WDFSPINLOCK RecoveryLock;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
     // right before WdfRequestSend, decremented when the send fails or the request
@@ -97,6 +99,23 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG OutstandingTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
+    // Set while HapticFeedbackWorkItem is queued or running.
+    volatile LONG HapticFeedbackInProgress;
+    // Serializes 0xF2 0x22/0x23 haptic configuration writes, AppliedFeedback* state,
+    // and the HapticFeedbackEnabled teardown guard on this device.
+    WDFWAITLOCK HapticFeedbackLock;
+    // TRUE between SelfManagedIoInit and SelfManagedIoCleanup while HidIoTarget may
+    // receive haptic configuration writes. Guarded by HapticFeedbackLock.
+    BOOLEAN HapticFeedbackEnabled;
+    // Incremented whenever the hardware may have lost its haptic configuration (prepare,
+    // D0 exit, self-managed I/O init/suspend/restart/cleanup, transport failure, or
+    // multitouch recovery). Never 0; 0 is reserved in AppliedFeedback*Generation to mean
+    // "not yet applied".
+    volatile LONG HapticGeneration;
+    LONG  AppliedFeedbackClickGeneration;
+    ULONG AppliedFeedbackClick;
+    LONG  AppliedFeedbackReleaseGeneration;
+    ULONG AppliedFeedbackRelease;
     // Power epoch: odd while active in D0 (between SelfManagedIoInit/Restart and
     // SelfManagedIoSuspend/D0Exit/SelfManagedIoCleanup), even while stopped/suspended/removing.
     volatile LONG PowerEpoch;
@@ -155,6 +174,32 @@ PtpFilterConfigureMultiTouch(
 VOID
 PtpFilterRecoveryTimerCallback(
     WDFTIMER Timer
+);
+
+EVT_WDF_WORKITEM PtpFilterHapticWorkItemCallback;
+
+FORCEINLINE
+LONG
+PtpFilterAdvanceHapticGeneration(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    LONG generation = InterlockedIncrement(&DeviceContext->HapticGeneration);
+    if (generation == 0) {
+        generation = InterlockedIncrement(&DeviceContext->HapticGeneration);
+    }
+    return generation;
+}
+
+NTSTATUS
+PtpFilterApplyHapticFeedbackOnTarget(
+    _In_ WDFDEVICE Device,
+    _In_ WDFIOTARGET IoTarget
+);
+
+NTSTATUS
+PtpFilterApplyHapticFeedback(
+    _In_ WDFDEVICE Device
 );
 
 NTSTATUS
