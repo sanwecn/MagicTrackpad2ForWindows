@@ -15,6 +15,14 @@ Host-side C comparison tests validating `common/include/` against both driver tr
   - Contact ID reuse after both missing-slot release and explicit lift (verifying no stale locked coordinates)
   - More than 5 raw fingers (`raw_n > 5`: clamping `ContactCount` to 5, summing `MechanicalForce` over the first 5 contacts, and preserving pointer-lock state for slots present at index `>= 5`)
   - Exhaustive 16-combination settings matrix across USB (`TRACKPAD_COMBINED_REPORT_TYPE5`) and Bluetooth (`0x31` / `0x02` mouse-stripped) framing
+- **HID read request pool (`hid_read_pool_test`)**: Compiles `AmtPtpHidFilter/Device.c` and `AmtPtpHidFilter/Input.c` directly against `tests/wdf_shims/` and checks `OwnerMask` across all slots and `OutstandingTransportReads` after each case:
+  - Delayed completion at steady-state depth 2 (1,250 reports = 10s @ 125 Hz) with zero dynamic allocations/deletions
+  - Cross-thread delayed completion racing with `WdfRequestSend` unwind
+  - Inline (synchronous) completion, HIDCLASS re-entrancy, and immediate slot reuse
+  - `WdfRequestSend` failure, `WdfIoTargetFormatRequestForInternalIoctl` failure, and `WdfRequestReuse` failure on both pooled and lookaside fallback paths
+  - Cancellation during `PtpFilterDeviceD0Exit` / removal (pooled + overflow fallback + unwind race + recovery work-item no-op)
+  - Partial (`2/4`, `3/4`) and zero (`0/4`) pool allocation fallback
+  - Multi-threaded concurrent issue/completion stress (compatible with ASan/UBSan and TSan)
 
 ## Running
 
@@ -22,6 +30,8 @@ Host-side C comparison tests validating `common/include/` against both driver tr
 ```bash
 make -C tests test
 make -C tests clean && make -C tests CC=clang test
+make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined" test
+make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread" test
 ```
 
 ### Windows (MSVC Developer Command Prompt)

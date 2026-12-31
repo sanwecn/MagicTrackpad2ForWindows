@@ -4,6 +4,61 @@
 #include <Mt2Decoder.h>
 #include "Input.tmh"
 
+static VOID
+PtpFilterArmRecoveryTimerForEpoch(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG ExpectedEpoch,
+	_In_ LONGLONG Timeout
+)
+{
+	if ((ExpectedEpoch & 1) == 0) {
+		return;
+	}
+
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch) {
+		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
+	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+}
+
+static VOID
+PtpFilterScheduleTransportRecovery(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG ExpectedEpoch
+)
+{
+	if ((ExpectedEpoch & 1) == 0) {
+		return;
+	}
+
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+		DeviceContext->DeviceConfigured != FALSE) {
+		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+}
+
+static VOID
+PtpFilterEnqueueRecoveryWorkItemForEpoch(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG ExpectedEpoch
+)
+{
+	if ((ExpectedEpoch & 1) == 0) {
+		return;
+	}
+
+	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+		DeviceContext->DeviceConfigured != FALSE) {
+		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+	}
+	WdfSpinLockRelease(DeviceContext->RecoveryLock);
+}
+
 VOID
 PtpFilterInputProcessRequest(
 	_In_ WDFDEVICE Device,
@@ -45,12 +100,16 @@ PtpFilterInputReplenishTransportRequests(
 	ULONG queuedRequests = 0;
 	LONG outstandingReads;
 	LONG deficit;
+	LONG powerEpoch;
 
 	deviceContext = PtpFilterGetContext(Device);
 
-	// Only issue reads while DeviceConfigured is set: from device start, and again after
-	// the recovery timer has reconfigured the device following a transport failure.
-	if (deviceContext->DeviceConfigured != TRUE) {
+	// Only issue reads while in an active power epoch and DeviceConfigured is set:
+	// from device start, and again after the recovery timer has reconfigured the device
+	// following a transport failure.
+	powerEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+	if ((powerEpoch & 1) == 0 ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 		return;
 	}
 
@@ -74,6 +133,10 @@ PtpFilterInputReplenishTransportRequests(
 	}
 
 	while (deficit > 0) {
+		if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
+			InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
+			break;
+		}
 		// A failed issue has already armed the recovery timer or failed the device.
 		if (!PtpFilterInputIssueTransportRequest(Device)) {
 			break;
@@ -92,32 +155,66 @@ PtpFilterInputIssueTransportRequest(
 	PDEVICE_CONTEXT deviceContext;
 
 	WDF_OBJECT_ATTRIBUTES attributes;
-	WDFREQUEST hidReadRequest;
-	WDFMEMORY hidReadOutputMemory;
+	WDF_REQUEST_REUSE_PARAMS reuseParams;
+	WDFREQUEST hidReadRequest = NULL;
+	WDFMEMORY hidReadOutputMemory = NULL;
+	PHID_READ_REQUEST_SLOT poolSlot = NULL;
 	PWORKER_REQUEST_CONTEXT requestContext;
 	BOOLEAN requestStatus = FALSE;
+	LONG powerEpoch;
 
 	deviceContext = PtpFilterGetContext(Device);
 
-	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WORKER_REQUEST_CONTEXT);
-	attributes.ParentObject = Device;
-	status = WdfRequestCreate(&attributes, deviceContext->HidIoTarget, &hidReadRequest);
-	if (!NT_SUCCESS(status)) {
-		// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
-		// Typically this should not fail for USB transport.
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
-		deviceContext->DeviceConfigured = FALSE;
-		WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+	powerEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+	if ((powerEpoch & 1) == 0 ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 		return FALSE;
 	}
 
-	status = WdfMemoryCreateFromLookaside(deviceContext->HidReadBufferLookaside, &hidReadOutputMemory);
-	if (!NT_SUCCESS(status)) {
-		// tbh if you fail here, something seriously went wrong...request a restart.
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfMemoryCreateFromLookaside fails, status = %!STATUS!", status);
-		WdfObjectDelete(hidReadRequest);
-		WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
-		return FALSE;
+	// Try to claim a preallocated request/memory slot lock-free.
+	for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
+		PHID_READ_REQUEST_SLOT candidate = &deviceContext->HidReadRequestPool[i];
+		if (candidate->Request != NULL && candidate->Memory != NULL &&
+			InterlockedCompareExchange(&candidate->OwnerMask, HID_READ_SLOT_SENDER_OWNED, HID_READ_SLOT_FREE) == HID_READ_SLOT_FREE) {
+			WDF_REQUEST_REUSE_PARAMS_INIT(
+				&reuseParams,
+				WDF_REQUEST_REUSE_NO_FLAGS,
+				STATUS_SUCCESS
+			);
+			status = WdfRequestReuse(candidate->Request, &reuseParams);
+			if (NT_SUCCESS(status)) {
+				poolSlot = candidate;
+				hidReadRequest = candidate->Request;
+				hidReadOutputMemory = candidate->Memory;
+				break;
+			}
+
+			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
+				"%!FUNC! WdfRequestReuse failed for pool slot %lu, status = %!STATUS!", i, status);
+			InterlockedExchange(&candidate->OwnerMask, HID_READ_SLOT_FREE);
+		}
+	}
+
+	if (poolSlot == NULL) {
+		WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WORKER_REQUEST_CONTEXT);
+		attributes.ParentObject = Device;
+		status = WdfRequestCreate(&attributes, deviceContext->HidIoTarget, &hidReadRequest);
+		if (!NT_SUCCESS(status)) {
+			// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
+			// Typically this should not fail for USB transport.
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			return FALSE;
+		}
+
+		status = WdfMemoryCreateFromLookaside(deviceContext->HidReadBufferLookaside, &hidReadOutputMemory);
+		if (!NT_SUCCESS(status)) {
+			// tbh if you fail here, something seriously went wrong...request a restart.
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfMemoryCreateFromLookaside fails, status = %!STATUS!", status);
+			WdfObjectDelete(hidReadRequest);
+			WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
+			return FALSE;
+		}
 	}
 
 	// Assign context information
@@ -125,18 +222,25 @@ PtpFilterInputIssueTransportRequest(
 	requestContext = WorkerRequestGetContext(hidReadRequest);
 	requestContext->DeviceContext = deviceContext;
 	requestContext->RequestMemory = hidReadOutputMemory;
+	requestContext->PoolSlot = poolSlot;
+	requestContext->PowerEpoch = powerEpoch;
 	status = WdfIoTargetFormatRequestForInternalIoctl(deviceContext->HidIoTarget, hidReadRequest,
 		IOCTL_HID_READ_REPORT, NULL, 0, hidReadOutputMemory, 0);
 	if (!NT_SUCCESS(status)) {
 		// tbh if you fail here, something seriously went wrong...request a restart.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfIoTargetFormatRequestForInternalIoctl fails, status = %!STATUS!", status);
 
-		if (hidReadOutputMemory != NULL) {
-			WdfObjectDelete(hidReadOutputMemory);
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
 
-		if (hidReadRequest != NULL) {
-			WdfObjectDelete(hidReadRequest);
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
 		}
 
 		WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
@@ -146,28 +250,67 @@ PtpFilterInputIssueTransportRequest(
 	// Set callback
 	WdfRequestSetCompletionRoutine(hidReadRequest, PtpFilterInputRequestCompletionCallback, requestContext);
 
+	// Re-check epoch and configured state right before sending so we don't dispatch
+	// a read after suspend/D0 exit started.
+	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
+		}
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
+		}
+		return FALSE;
+	}
+
+	// Grant completion-callback ownership before WdfRequestSend while retaining
+	// sender ownership until WdfRequestSend has fully unwound.
+	if (poolSlot != NULL) {
+		InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_SENDER_OWNED | HID_READ_SLOT_COMPLETION_OWNED);
+	}
+
 	// Count before sending: the completion routine, which decrements, can run before
 	// WdfRequestSend returns.
 	InterlockedIncrement(&deviceContext->OutstandingTransportReads);
 	requestStatus = WdfRequestSend(hidReadRequest, deviceContext->HidIoTarget, NULL);
 	if (!requestStatus) {
+		NTSTATUS sendStatus = WdfRequestGetStatus(hidReadRequest);
+
 		// Not sent, so the completion routine will not run for this request.
 		InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
-		// Retry after 3 seconds, in case this is a transportation issue.
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", WdfRequestGetStatus(hidReadRequest));
-		deviceContext->DeviceConfigured = FALSE;
-		WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
-
-		if (hidReadOutputMemory != NULL) {
-			WdfObjectDelete(hidReadOutputMemory);
+		// Retry after 3 seconds, in case this is a transportation issue (skip on cancellation).
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", sendStatus);
+		if (sendStatus != STATUS_CANCELLED) {
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
 		}
 
-		if (hidReadRequest != NULL) {
-			WdfObjectDelete(hidReadRequest);
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
+		}
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
+
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
 		}
 
 		return FALSE;
+	}
+
+	// WdfRequestSend has unwound; release sender ownership. If the completion
+	// callback already finished on another thread or inline, this returns the
+	// slot to HID_READ_SLOT_FREE.
+	if (poolSlot != NULL) {
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_SENDER_OWNED);
 	}
 
 	return TRUE;
@@ -178,7 +321,8 @@ VOID
 PtpFilterInputParseMT2Report(
 	_In_ PUCHAR Buffer,
 	_In_ SIZE_T BufferLength,
-	_In_ PDEVICE_CONTEXT DeviceContext
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG PowerEpoch
 )
 {
 	NTSTATUS status;
@@ -212,7 +356,7 @@ PtpFilterInputParseMT2Report(
 		(BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) % sizeof(TRACKPAD_FINGER_TYPE5) != 0)
 	{
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Malformed input received. Length = %llu. Attempt to reconfigure the device.", BufferLength);
-		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+		PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
 		return;
 	}
 
@@ -299,7 +443,8 @@ VOID
 PtpFilterInputParseReport(
 	_In_ PUCHAR Buffer,
 	_In_ SIZE_T BufferLength,
-	_In_ PDEVICE_CONTEXT DeviceContext
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ LONG PowerEpoch
 )
 {
 	UCHAR reportId = Buffer[0];
@@ -311,18 +456,18 @@ PtpFilterInputParseReport(
 		{
 			Buffer += sizeof(MOUSE_REPORT);
 			BufferLength -= sizeof(MOUSE_REPORT);
-			PtpFilterInputParseReport(Buffer, BufferLength, DeviceContext);
+			PtpFilterInputParseReport(Buffer, BufferLength, DeviceContext, PowerEpoch);
 		}
 		else
 		{
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 				"%!FUNC! Mouse Packet - Setting Wellspring mode");
-			WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+			PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
 		}
 		break;
 
 	case 0x31: // MT2 report
-		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext);
+		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext, PowerEpoch);
 		break;
 
 	case 0xF7: // Two packets in one (0xF7, pkt 1 len, <pkt 1>, <pkt 2>)
@@ -332,7 +477,7 @@ PtpFilterInputParseReport(
 	default:
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
 			"%!FUNC! Unhandled packet (Report ID: 0x%x)", reportId);
-		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(DeviceContext, PowerEpoch);
 		break;
 	}
 }
@@ -347,25 +492,47 @@ PtpFilterInputRequestCompletionCallback(
 {
 	PWORKER_REQUEST_CONTEXT requestContext;
 	PDEVICE_CONTEXT deviceContext;
+	PHID_READ_REQUEST_SLOT poolSlot;
 
 	size_t responseLength;
 	PUCHAR responseBuffer;
+	LONG requestEpoch;
+	LONG currentEpoch;
+	NTSTATUS ioStatus;
 
 	UNREFERENCED_PARAMETER(Target);
 	
 	requestContext = (PWORKER_REQUEST_CONTEXT)Context;
 	deviceContext = requestContext->DeviceContext;
 	WDFMEMORY finishedMemory = requestContext->RequestMemory;
+	poolSlot = requestContext->PoolSlot;
+	requestEpoch = requestContext->PowerEpoch;
+	ioStatus = Params->IoStatus.Status;
 
 	// This read is no longer in flight. Decrement first so a replenish triggered from
 	// this routine (recovery work item) sees the right count.
 	InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
+	// Ignore completions from a prior power epoch or while the device is no longer active.
+	currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+	if ((currentEpoch & 1) == 0 || currentEpoch != requestEpoch) {
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "Ignoring stale transport read: %!STATUS! (epoch %ld != %ld)",
+			ioStatus, requestEpoch, currentEpoch);
+		goto cleanup;
+	}
+
+	// Cancelled reads (e.g. D0 exit, target stop/purge, or teardown) must not schedule recovery.
+	if (ioStatus == STATUS_CANCELLED) {
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "Transport read cancelled");
+		goto cleanup;
+	}
+
 	responseLength = WdfRequestGetInformation(Request);
-    if (!NT_SUCCESS(Params->IoStatus.Status) || responseLength > REPORT_BUFFER_SIZE) {
-        TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", Params->IoStatus.Status, responseLength);
-        responseLength = 0;
-    }
+	if (!NT_SUCCESS(ioStatus) || responseLength > REPORT_BUFFER_SIZE) {
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", ioStatus, responseLength);
+		PtpFilterScheduleTransportRecovery(deviceContext, requestEpoch);
+		goto cleanup;
+	}
 	responseBuffer = WdfMemoryGetBuffer(Params->Parameters.Ioctl.Output.Buffer, NULL);
 
 	// Pre-flight check 0: Right now we only have Magic Trackpad 2 (BT and USB)
@@ -377,16 +544,21 @@ PtpFilterInputRequestCompletionCallback(
 
 	// Pre-flight check 1: if size is 0, this is not something we need. Ignore the read, and issue next request.
 	if (responseLength <= 0) {
-		WdfWorkItemEnqueue(requestContext->DeviceContext->HidTransportRecoveryWorkItem);
+		PtpFilterEnqueueRecoveryWorkItemForEpoch(deviceContext, requestEpoch);
 		goto cleanup;
 	}
 
-	PtpFilterInputParseReport(responseBuffer, responseLength, deviceContext);
+	PtpFilterInputParseReport(responseBuffer, responseLength, deviceContext, requestEpoch);
 
 cleanup:
-	WdfObjectDelete(Request);
-	if (finishedMemory != NULL) {
-		WdfObjectDelete(finishedMemory);
+	if (poolSlot != NULL) {
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_COMPLETION_OWNED);
+	}
+	else {
+		WdfObjectDelete(Request);
+		if (finishedMemory != NULL) {
+			WdfObjectDelete(finishedMemory);
+		}
 	}
 
 	// We don't issue new request here (unless it's a spurious request - which is handled earlier) to
