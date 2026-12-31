@@ -269,7 +269,9 @@ static struct {
     DWORD        lastDrainTimeoutMs;
 
     int          loadSettingsCount;
+    NTSTATUS     loadSettingsStatus;
     int          setHapticFeedbackCount;
+    NTSTATUS     setHapticFeedbackStatus;
     ULONG        lastFeedbackClick;
     ULONG        lastFeedbackRelease;
     int          actuateCount;
@@ -356,10 +358,13 @@ static ULONG ReadSettingValue(LPCWSTR name, ULONG defaultValue)
 
 static NTSTATUS AmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpenFailure)
 {
-    (void)useDefaultsOnOpenFailure;
     /* Must NEVER be called while impersonating a pipe client! */
     assert(!g_mock.impersonating);
     g_mock.loadSettingsCount++;
+    if (!NT_SUCCESS(g_mock.loadSettingsStatus)) {
+        assert(!useDefaultsOnOpenFailure);
+        return g_mock.loadSettingsStatus;
+    }
     ctx->Settings.FeedbackClick = g_mock.feedbackClickSetting;
     ctx->Settings.FeedbackRelease = g_mock.feedbackReleaseSetting;
     ctx->Settings.Generation++;
@@ -380,7 +385,7 @@ static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG 
     g_mock.setHapticFeedbackCount++;
     g_mock.lastFeedbackClick = click;
     g_mock.lastFeedbackRelease = release;
-    return STATUS_SUCCESS;
+    return g_mock.setHapticFeedbackStatus;
 }
 
 static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
@@ -1236,14 +1241,102 @@ static void test_orderly_stop(void)
     printf("PASS: test_orderly_stop\n");
 }
 
+static void test_reload_haptic_and_load_outcomes(void)
+{
+    DEVICE_CONTEXT ctx;
+
+    /* Subcase A: Non-MT2 USB touchpad (STATUS_NOT_SUPPORTED from haptics) returns OK
+     * and still advances Settings.Generation for non-haptic settings. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = FALSE;
+    ctx.Settings.Generation = 1;
+    g_mock.feedbackClickSetting = 0x050516;
+    g_mock.feedbackReleaseSetting = 0x010112;
+    g_mock.setHapticFeedbackStatus = STATUS_NOT_SUPPORTED;
+    g_mock.sessions[0].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 1;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+    assert(g_mock.loadSettingsCount == 1);
+    assert(g_mock.setHapticFeedbackCount == 1);
+    assert(ctx.Settings.Generation == 2);
+
+    /* Subcase B: MT2 USB touchpad haptic transfer failure returns FAIL,
+     * while still advancing Settings.Generation so non-haptic settings reload. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+    ctx.Settings.Generation = 1;
+    g_mock.feedbackClickSetting = 0x070719;
+    g_mock.feedbackReleaseSetting = 0x020214;
+    g_mock.setHapticFeedbackStatus = STATUS_DEVICE_DATA_ERROR;
+    g_mock.sessions[0].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 1;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
+    assert(g_mock.loadSettingsCount == 1);
+    assert(g_mock.setHapticFeedbackCount == 1);
+    assert(ctx.Settings.Generation == 2);
+
+    /* Subcase C: AmtPtpLoadSettings failure returns FAIL, preserves previous
+     * settings and generation, and skips AmtPtpSetHapticFeedback. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+    ctx.Settings.FeedbackClick = 0x030311;
+    ctx.Settings.FeedbackRelease = 0x010109;
+    ctx.Settings.Generation = 4;
+    g_mock.loadSettingsStatus = STATUS_DEVICE_DATA_ERROR;
+    g_mock.sessions[0].identity = MOCK_ID_ADMIN;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 1;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
+    assert(g_mock.loadSettingsCount == 1);
+    assert(g_mock.setHapticFeedbackCount == 0);
+    assert(ctx.Settings.Generation == 4);
+    assert(ctx.Settings.FeedbackClick == 0x030311);
+    assert(ctx.Settings.FeedbackRelease == 0x010109);
+
+    printf("PASS: test_reload_haptic_and_load_outcomes\n");
+}
+
 int main(void)
 {
     test_elevated_reload();
+    test_reload_haptic_and_load_outcomes();
     test_ordinary_haptic_access();
     test_denied_reload();
     test_revert_to_self_failure_fails_closed();
     test_stalled_clients();
     test_orderly_stop();
-    printf("ALL 6 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
+    printf("ALL 7 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
     return 0;
 }
