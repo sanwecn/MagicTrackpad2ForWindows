@@ -26,17 +26,8 @@ namespace AmtPtpControlPanel.WinUI3
             new DeviceStatusSnapshot(DeviceConnectionState.Disconnected, DeviceBatterySource.None, null, null);
     }
 
-    public enum ApplyOutcomeKind
-    {
-        AppliedBluetooth = 0,
-        AppliedUsb = 1,
-        AppliedBoth = 2,
-        SavedRegistryOnly = 3,
-        SavedReloadFailed = 4
-    }
-
     /// <summary>
-    /// Pure resolution rules for device status, polling cadence, and Apply feedback
+    /// Pure resolution rules for device status and polling cadence
     /// built on top of <see cref="AmtPtpControlPanel.Shared"/> IPC results.
     /// </summary>
     public static class DeviceStatusResolver
@@ -109,32 +100,6 @@ namespace AmtPtpControlPanel.WinUI3
             return state == DeviceConnectionState.WarmingUp
                 ? WarmUpPollInterval
                 : NormalPollInterval;
-        }
-
-        public static ApplyOutcomeKind ResolveApplyOutcome(DeviceReloadResult reloadResult)
-        {
-            if (reloadResult.UsbSucceeded && reloadResult.BluetoothSucceeded)
-                return ApplyOutcomeKind.AppliedBoth;
-
-            if (reloadResult.BluetoothSucceeded)
-                return ApplyOutcomeKind.AppliedBluetooth;
-
-            if (reloadResult.UsbSucceeded)
-                return ApplyOutcomeKind.AppliedUsb;
-
-            bool hadUnexpectedFailure =
-                IsUnexpectedReloadFailure(reloadResult.UsbFailureKind) ||
-                IsUnexpectedReloadFailure(reloadResult.BluetoothFailureKind);
-
-            return hadUnexpectedFailure
-                ? ApplyOutcomeKind.SavedReloadFailed
-                : ApplyOutcomeKind.SavedRegistryOnly;
-        }
-
-        private static bool IsUnexpectedReloadFailure(DeviceIpcFailureKind failureKind)
-        {
-            return failureKind == DeviceIpcFailureKind.TimedOut ||
-                   failureKind == DeviceIpcFailureKind.DeviceError;
         }
     }
 

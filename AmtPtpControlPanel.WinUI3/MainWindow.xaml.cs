@@ -34,7 +34,7 @@ namespace AmtPtpControlPanel.WinUI3
         private int _appliedAllowNonAdminAccess;
         private bool _isWindowVisible = true;
         private DeviceStatusSnapshot _deviceStatus = DeviceStatusSnapshot.Checking;
-        private ApplyOutcomeKind? _lastApplyOutcome;
+        private DeviceReloadResult? _lastApplyReloadResult;
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _deviceChangeDebounceTimer;
         private readonly DeviceChangeWatcher _deviceChangeWatcher = new DeviceChangeWatcher();
@@ -1139,7 +1139,7 @@ namespace AmtPtpControlPanel.WinUI3
                     if (!_isClosed && !ct.IsCancellationRequested)
                     {
                         UpdateLiveViewStopWarning(pointerStopEnabled);
-                        _lastApplyOutcome = DeviceStatusResolver.ResolveApplyOutcome(reloadResult);
+                        _lastApplyReloadResult = reloadResult;
                         RenderApplyStatusInfoBar(open: true);
 
                         if (SettingsUiLogic.ShouldShowReconnectNotice(_appliedAllowNonAdminAccess, newAllowNonAdminAccess))
@@ -1169,45 +1169,33 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void RenderApplyStatusInfoBar(bool open)
         {
-            if (_lastApplyOutcome is not ApplyOutcomeKind outcome)
+            if (_lastApplyReloadResult is not DeviceReloadResult reloadResult)
                 return;
 
-            string btName = GetTransportDisplayName(DeviceBatterySource.Bluetooth);
-            string usbName = GetTransportDisplayName(DeviceBatterySource.Usb);
+            ApplyFeedback feedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+                reloadResult,
+                allowNonAdminChanged: false,
+                T);
 
-            switch (outcome)
+            ApplyStatusInfoBar.Severity = feedback.Severity switch
             {
-                case ApplyOutcomeKind.AppliedBluetooth:
-                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
-                    ApplyStatusInfoBar.Message = string.Format(
-                        T("Apply.AppliedTransport", "Settings saved and applied to {0} trackpad."),
-                        btName);
-                    break;
-                case ApplyOutcomeKind.AppliedUsb:
-                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
-                    ApplyStatusInfoBar.Message = string.Format(
-                        T("Apply.AppliedTransport", "Settings saved and applied to {0} trackpad."),
-                        usbName);
-                    break;
-                case ApplyOutcomeKind.AppliedBoth:
-                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Success;
-                    ApplyStatusInfoBar.Message = string.Format(
-                        T("Apply.AppliedBoth", "Settings saved and applied to {0} and {1} trackpads."),
-                        usbName,
-                        btName);
-                    break;
-                case ApplyOutcomeKind.SavedReloadFailed:
-                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Warning;
-                    ApplyStatusInfoBar.Message = T(
-                        "Apply.SavedReloadFailed",
-                        "Settings saved to the registry, but the driver could not reload them right now.");
-                    break;
-                default:
-                    ApplyStatusInfoBar.Severity = InfoBarSeverity.Informational;
-                    ApplyStatusInfoBar.Message = T(
-                        "Apply.SavedRegistryOnly",
-                        "Settings saved to the registry. Changes will apply when a trackpad reconnects.");
-                    break;
+                ApplyStatusSeverity.Success => InfoBarSeverity.Success,
+                ApplyStatusSeverity.Warning => InfoBarSeverity.Warning,
+                ApplyStatusSeverity.Error => InfoBarSeverity.Error,
+                _ => InfoBarSeverity.Informational
+            };
+
+            ApplyStatusInfoBar.Message = feedback.Message;
+
+            if (!string.IsNullOrWhiteSpace(feedback.Detail))
+            {
+                ApplyStatusInfoBarDetailText.Text = feedback.Detail;
+                ApplyStatusInfoBarDetailText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                ApplyStatusInfoBarDetailText.Text = "";
+                ApplyStatusInfoBarDetailText.Visibility = Visibility.Collapsed;
             }
 
             if (open)

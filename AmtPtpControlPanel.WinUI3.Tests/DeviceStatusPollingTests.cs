@@ -124,59 +124,164 @@ static class DeviceStatusPollingTests
 
     private static void VerifyApplyOutcomeResolution()
     {
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        static string Fallback(string _, string fallback) => fallback;
+
+        ApplyFeedback bothOk = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: true,
                 bluetoothSucceeded: true,
                 usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.None)),
-            ApplyOutcomeKind.AppliedBoth,
-            "Both transports applied");
+                bluetoothFailureKind: DeviceIpcFailureKind.None),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(bothOk.Severity, ApplyStatusSeverity.Success, "Both transports applied severity");
+        AssertEqual(bothOk.RetryAction, ApplyRetryAction.None, "Both transports applied retry action");
+        AssertEqual(bothOk.Detail, (string?)null, "Both transports applied has no error detail");
 
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        ApplyFeedback btOnlyDisconnectedUsb = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: false,
                 bluetoothSucceeded: true,
                 usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.None)),
-            ApplyOutcomeKind.AppliedBluetooth,
-            "Bluetooth applied");
+                bluetoothFailureKind: DeviceIpcFailureKind.None),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(btOnlyDisconnectedUsb.Severity, ApplyStatusSeverity.Success, "BT succeeded + USB disconnected -> Success");
+        AssertEqual(btOnlyDisconnectedUsb.RetryAction, ApplyRetryAction.None, "BT succeeded + USB disconnected retry action");
+        AssertEqual(btOnlyDisconnectedUsb.Detail, (string?)null, "BT succeeded + USB disconnected omits detail");
+        Assert(btOnlyDisconnectedUsb.Message.Contains("Bluetooth"), "BT-only message mentions Bluetooth");
 
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        ApplyFeedback usbOnlyDisconnectedBt = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: true,
                 bluetoothSucceeded: false,
                 usbFailureKind: DeviceIpcFailureKind.None,
-                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut)),
-            ApplyOutcomeKind.AppliedUsb,
-            "USB applied even if Bluetooth timed out");
+                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(usbOnlyDisconnectedBt.Severity, ApplyStatusSeverity.Success, "USB succeeded + BT disconnected -> Success");
+        AssertEqual(usbOnlyDisconnectedBt.RetryAction, ApplyRetryAction.None, "USB succeeded + BT disconnected retry action");
+        AssertEqual(usbOnlyDisconnectedBt.Detail, (string?)null, "USB succeeded + BT disconnected omits detail");
+        Assert(usbOnlyDisconnectedBt.Message.Contains("USB"), "USB-only message mentions USB");
 
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        // Partial direction 1: USB timed out while Bluetooth succeeded must NOT report pure success.
+        ApplyFeedback btOkUsbTimeout = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: true,
+                usbFailureKind: DeviceIpcFailureKind.TimedOut,
+                bluetoothFailureKind: DeviceIpcFailureKind.None),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(btOkUsbTimeout.Severity, ApplyStatusSeverity.Error, "BT succeeded + USB TimedOut -> Error");
+        AssertEqual(btOkUsbTimeout.RetryAction, ApplyRetryAction.RetryReload, "BT succeeded + USB TimedOut retry action");
+        Assert(
+            btOkUsbTimeout.Message.Contains("Bluetooth") && btOkUsbTimeout.Message.Contains("USB"),
+            "BT succeeded + USB TimedOut summary mentions both transports");
+        Assert(
+            btOkUsbTimeout.Detail != null && btOkUsbTimeout.Detail.Contains("USB: Timed out"),
+            "BT succeeded + USB TimedOut detail reports USB timeout");
+
+        // Partial direction 2: Bluetooth timed out while USB succeeded must NOT report pure success.
+        ApplyFeedback usbOkBtTimeout = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
+                usbSucceeded: true,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.None,
+                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(usbOkBtTimeout.Severity, ApplyStatusSeverity.Error, "USB succeeded + BT TimedOut -> Error");
+        AssertEqual(usbOkBtTimeout.RetryAction, ApplyRetryAction.RetryReload, "USB succeeded + BT TimedOut retry action");
+        Assert(
+            usbOkBtTimeout.Message.Contains("USB") && usbOkBtTimeout.Message.Contains("Bluetooth"),
+            "USB succeeded + BT TimedOut summary mentions both transports");
+        Assert(
+            usbOkBtTimeout.Detail != null && usbOkBtTimeout.Detail.Contains("Bluetooth: Timed out"),
+            "USB succeeded + BT TimedOut detail reports Bluetooth timeout");
+
+        // Partial direction with DeviceError on either transport.
+        ApplyFeedback btOkUsbError = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: true,
+                usbFailureKind: DeviceIpcFailureKind.DeviceError,
+                bluetoothFailureKind: DeviceIpcFailureKind.None),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(btOkUsbError.Severity, ApplyStatusSeverity.Error, "BT succeeded + USB DeviceError -> Error");
+        Assert(
+            btOkUsbError.Detail != null && btOkUsbError.Detail.Contains("USB: Driver error"),
+            "BT succeeded + USB DeviceError detail reports USB driver error");
+
+        ApplyFeedback usbOkBtError = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
+                usbSucceeded: true,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.None,
+                bluetoothFailureKind: DeviceIpcFailureKind.DeviceError),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(usbOkBtError.Severity, ApplyStatusSeverity.Error, "USB succeeded + BT DeviceError -> Error");
+        Assert(
+            usbOkBtError.Detail != null && usbOkBtError.Detail.Contains("Bluetooth: Driver error"),
+            "USB succeeded + BT DeviceError detail reports Bluetooth driver error");
+
+        ApplyFeedback bothDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: false,
                 bluetoothSucceeded: false,
                 usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected)),
-            ApplyOutcomeKind.SavedRegistryOnly,
-            "Both disconnected -> SavedRegistryOnly");
+                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(bothDisconnected.Severity, ApplyStatusSeverity.Informational, "Both disconnected -> Informational");
+        AssertEqual(bothDisconnected.Detail, (string?)null, "Both disconnected has no error detail");
 
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        ApplyFeedback btTimeoutUsbDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: false,
                 bluetoothSucceeded: false,
                 usbFailureKind: DeviceIpcFailureKind.Disconnected,
-                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut)),
-            ApplyOutcomeKind.SavedReloadFailed,
-            "Bluetooth timeout -> SavedReloadFailed");
+                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(btTimeoutUsbDisconnected.Severity, ApplyStatusSeverity.Error, "USB disconnected + BT timeout -> Error");
+        Assert(
+            btTimeoutUsbDisconnected.Detail != null
+            && btTimeoutUsbDisconnected.Detail.Contains("Bluetooth: Timed out")
+            && !btTimeoutUsbDisconnected.Detail.Contains("USB:"),
+            "Disconnected USB is omitted from error detail");
 
-        AssertEqual(
-            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+        ApplyFeedback usbErrorBtDisconnected = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
                 usbSucceeded: false,
                 bluetoothSucceeded: false,
                 usbFailureKind: DeviceIpcFailureKind.DeviceError,
-                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected)),
-            ApplyOutcomeKind.SavedReloadFailed,
-            "USB device error -> SavedReloadFailed");
+                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(usbErrorBtDisconnected.Severity, ApplyStatusSeverity.Error, "USB device error + BT disconnected -> Error");
+        Assert(
+            usbErrorBtDisconnected.Detail != null
+            && usbErrorBtDisconnected.Detail.Contains("USB: Driver error")
+            && !usbErrorBtDisconnected.Detail.Contains("Bluetooth:"),
+            "Disconnected Bluetooth is omitted from error detail");
+
+        ApplyFeedback bothFailed = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
+            new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.TimedOut,
+                bluetoothFailureKind: DeviceIpcFailureKind.DeviceError),
+            allowNonAdminChanged: false,
+            Fallback);
+        AssertEqual(bothFailed.Severity, ApplyStatusSeverity.Error, "Both failed -> Error");
+        Assert(
+            bothFailed.Detail != null
+            && bothFailed.Detail.Contains("USB: Timed out")
+            && bothFailed.Detail.Contains("Bluetooth: Driver error"),
+            "Both failed detail includes both transports");
     }
 
     private static async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()

@@ -681,7 +681,17 @@
                             IsClosable="True"
                             IsOpen="False"
                             Visibility="Collapsed"
-                            Closed="ApplyStatusInfoBar_Closed" />
+                            Closed="ApplyStatusInfoBar_Closed">
+                            <InfoBar.Content>
+                                <TextBlock
+                                    x:Name="ApplyStatusInfoBarDetailText"
+                                    Margin="0,0,0,12"
+                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                    Style="{StaticResource CaptionTextBlockStyle}"
+                                    TextWrapping="Wrap"
+                                    Visibility="Collapsed" />
+                            </InfoBar.Content>
+                        </InfoBar>
 
                         <!-- Footer actions -->
                         <Grid Grid.Row="3" Padding="32,8,32,24" ColumnSpacing="12">
