@@ -71,7 +71,7 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 | `App.xaml` / `App.xaml.cs` | WinUI 3 application entry point |
 | `MainWindow.xaml` / `MainWindow.xaml.cs` | Main settings window and UI logic |
 | `SettingsService.cs` | Reads/writes the UMDF + HID filter registry parameters |
-| `DeviceInterop.cs` | Named-pipe (USB) and `DeviceIoControl` (Bluetooth) calls |
+| `../AmtPtpControlPanel.Shared/DeviceIpcClient.cs` | Shared async named-pipe (USB) and `DeviceIoControl` (Bluetooth) IPC client |
 | `ElevationHelper.cs` | Detects admin status and runs on-demand elevated Apply via CLI payload |
 | `LocalizationManager.cs` | Loads embedded translations and persists the UI language in the registry |
 | `app.manifest` | `asInvoker` execution level and DPI settings |

@@ -31,6 +31,9 @@ static class ElevationAndReloadTests
         VerifyTransportReloadMappingAndBatteryAccessDenied();
         Pass("Reload.TransportMappingAndBatteryAccessDenied", ref passed);
 
+        VerifyReadOnlyBatteryEndpointsAndFallback();
+        Pass("Reload.ReadOnlyBatteryEndpointsAndFallback", ref passed);
+
         VerifyElevatedHelperWithOneSidedReloadTimeouts();
         Pass("Elevation.ElevatedHelperWithOneSidedReloadTimeouts", ref passed);
 
@@ -292,6 +295,94 @@ static class ElevationAndReloadTests
         AssertEqual(btOkRes.BluetoothAccessDenied, false, "BT ok BluetoothAccessDenied");
     }
 
+    private static void VerifyReadOnlyBatteryEndpointsAndFallback()
+    {
+        // 1. USB GetBatteryAsync prefers the read-only battery pipe when available.
+        List<string> usbPrimaryPipes = new List<string>();
+        UsbPipeClient usbPrimaryClient = new UsbPipeClient(
+            new DeviceIpcOptions(),
+            new RecordingConnector((pipeName, _, _) =>
+            {
+                usbPrimaryPipes.Add(pipeName);
+                return Task.FromResult<Stream>(new ResponseStream(UsbPipeClient.StatusOk, 91));
+            }));
+        UsbPipeResult usbPrimary = usbPrimaryClient.GetBatteryAsync().GetAwaiter().GetResult();
+        AssertEqual(usbPrimary.Success, true, "USB read-only battery success");
+        AssertEqual(usbPrimary.Payload, 91u, "USB read-only battery level");
+        AssertEqual(usbPrimaryPipes.Count, 1, "USB read-only battery single attempt");
+        AssertEqual(usbPrimaryPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB read-only battery pipe name");
+
+        // 2. USB GetBatteryAsync falls back to the control pipe on older drivers without the read-only pipe,
+        // while ReloadSettingsAsync always targets the control pipe directly.
+        List<string> usbFallbackPipes = new List<string>();
+        UsbPipeClient usbFallbackClient = new UsbPipeClient(
+            new DeviceIpcOptions(),
+            new RecordingConnector((pipeName, _, _) =>
+            {
+                usbFallbackPipes.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    throw new FileNotFoundException("Read-only battery pipe absent");
+                return Task.FromResult<Stream>(new ResponseStream(UsbPipeClient.StatusOk, 73));
+            }));
+        UsbPipeResult usbFallback = usbFallbackClient.GetBatteryAsync().GetAwaiter().GetResult();
+        AssertEqual(usbFallback.Success, true, "USB fallback battery success");
+        AssertEqual(usbFallback.Payload, 73u, "USB fallback battery level");
+        AssertEqual(usbFallbackPipes.Count, 2, "USB fallback battery attempts");
+        AssertEqual(usbFallbackPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB fallback first pipe");
+        AssertEqual(usbFallbackPipes[1], DeviceIpcOptions.DefaultPipeName, "USB fallback second pipe");
+
+        usbFallbackPipes.Clear();
+        UsbPipeResult usbReload = usbFallbackClient.ReloadSettingsAsync().GetAwaiter().GetResult();
+        AssertEqual(usbReload.Success, true, "USB reload success");
+        AssertEqual(usbFallbackPipes.Count, 1, "USB reload single attempt");
+        AssertEqual(usbFallbackPipes[0], DeviceIpcOptions.DefaultPipeName, "USB reload uses control pipe");
+
+        // 3. Bluetooth GetBatteryAsync prefers the read-only battery device when available.
+        List<string> btPrimaryPaths = new List<string>();
+        BluetoothDeviceClient btPrimaryClient = new BluetoothDeviceClient(
+            new DeviceIpcOptions(),
+            new RecordingBluetoothExecutor((path, code, _, _) =>
+            {
+                btPrimaryPaths.Add(path);
+                AssertEqual(code, BluetoothDeviceClient.IOCTL_GET_BATTERY, "BT read-only battery IOCTL");
+                return Task.FromResult(new IoctlResult(true, 84u, 0, false));
+            }));
+        IoctlResult btPrimary = btPrimaryClient.GetBatteryAsync().GetAwaiter().GetResult();
+        AssertEqual(btPrimary.Success, true, "BT read-only battery success");
+        AssertEqual(btPrimary.Value, 84u, "BT read-only battery level");
+        AssertEqual(btPrimaryPaths.Count, 1, "BT read-only battery single attempt");
+        AssertEqual(btPrimaryPaths[0], DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT read-only battery path");
+
+        // 4. Bluetooth GetBatteryAsync falls back to the admin control device on older drivers,
+        // propagating ERROR_ACCESS_DENIED into BatteryQueryResult.BluetoothAccessDenied,
+        // while ReloadSettingsAsync always targets the admin control device directly.
+        List<string> btFallbackPaths = new List<string>();
+        BluetoothDeviceClient btFallbackClient = new BluetoothDeviceClient(
+            new DeviceIpcOptions(),
+            new RecordingBluetoothExecutor((path, _, _, _) =>
+            {
+                btFallbackPaths.Add(path);
+                if (string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true));
+                return Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true));
+            }));
+        DeviceIpcClient combinedFallback = new DeviceIpcClient(
+            new FakeUsbTransport(new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
+            btFallbackClient);
+        BatteryQueryResult combinedRes = combinedFallback.GetBatteryAsync().GetAwaiter().GetResult();
+        AssertEqual(combinedRes.Success, false, "BT fallback denied overall Success");
+        AssertEqual(combinedRes.BluetoothAccessDenied, true, "BT fallback denied propagates BluetoothAccessDenied");
+        AssertEqual(btFallbackPaths.Count, 2, "BT fallback attempts");
+        AssertEqual(btFallbackPaths[0], DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT fallback first path");
+        AssertEqual(btFallbackPaths[1], DeviceIpcOptions.DefaultBluetoothDevicePath, "BT fallback second path");
+
+        btFallbackPaths.Clear();
+        IoctlResult btReload = btFallbackClient.ReloadSettingsAsync().GetAwaiter().GetResult();
+        AssertEqual(btReload.Success, false, "BT reload denied returns failure");
+        AssertEqual(btFallbackPaths.Count, 1, "BT reload single attempt");
+        AssertEqual(btFallbackPaths[0], DeviceIpcOptions.DefaultBluetoothDevicePath, "BT reload uses control device");
+    }
+
     private static void VerifyElevatedHelperWithOneSidedReloadTimeouts()
     {
         TrackpadSettings settings = CreateValidSettings();
@@ -411,6 +502,51 @@ static class ElevationAndReloadTests
         public FakeConnector(Func<Stream> factory) => _factory = factory;
         public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
             => Task.FromResult(_factory());
+    }
+
+    private sealed class RecordingConnector : IUsbPipeConnector
+    {
+        private readonly Func<string, TimeSpan, CancellationToken, Task<Stream>> _connect;
+        public RecordingConnector(Func<string, TimeSpan, CancellationToken, Task<Stream>> connect) => _connect = connect;
+        public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
+            => _connect(pipeName, connectTimeout, cancellationToken);
+    }
+
+    private sealed class RecordingBluetoothExecutor : IBluetoothIoctlExecutor
+    {
+        private readonly Func<string, uint, bool, CancellationToken, Task<IoctlResult>> _execute;
+        public RecordingBluetoothExecutor(Func<string, uint, bool, CancellationToken, Task<IoctlResult>> execute) => _execute = execute;
+        public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
+            => _execute(devicePath, controlCode, expectData, cancellationToken);
+    }
+
+    private sealed class ResponseStream : Stream
+    {
+        private readonly byte[] _response;
+        private int _offset;
+        public ResponseStream(byte status, byte payload) => _response = new[] { status, payload };
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _response.Length;
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        public override void Write(byte[] buffer, int offset, int count) { }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Task.CompletedTask;
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int toCopy = Math.Min(count, _response.Length - _offset);
+            if (toCopy <= 0)
+                return 0;
+            Array.Copy(_response, _offset, buffer, offset, toCopy);
+            _offset += toCopy;
+            return toCopy;
+        }
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => Task.FromResult(Read(buffer, offset, count));
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class HungBluetoothExecutor : IBluetoothIoctlExecutor
