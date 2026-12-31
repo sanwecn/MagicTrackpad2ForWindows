@@ -33,3 +33,22 @@ cl /nologo /W4 /WX /std:c11 /I..\common\include /Iwin_shims /c mt2_protocol_test
 link /nologo /OUT:mt2_protocol_test.exe usb_descriptor_tu.obj bt_descriptor_tu.obj mt2_protocol_test.obj
 mt2_protocol_test.exe
 ```
+
+## Control Panel Named-Pipe Tests
+
+### Host-Side Mock C Unit Tests (`tests/test_control_panel_pipe.c`)
+Exercises `AmtPtpDeviceUsbUm/ControlPanel.c` against deterministic Win32/WDF mocks (elevated reload/battery, anonymous/unprivileged `ACTUATE`, denied privileged commands, fail-closed `RevertToSelf()` failure, stalled client timeouts + recovery, and orderly stop):
+
+```bash
+gcc -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_control_panel_pipe.c -o /tmp/test_control_panel_pipe && /tmp/test_control_panel_pipe
+```
+
+### Windows User-Mode Pipe Contract Tests (`tests/windows_pipe_test/`)
+Compiles the real `AmtPtpDeviceUsbUm/ControlPanel.c` against real Windows `kernel32.lib` and `advapi32.lib` (no Win32 mocks) and exercises both actual `TokenImpersonationLevel.Identification` clients (`AmtPtpControlPanel.WinUI3.UsbDevice` and `AmtPtpControlPanel.UsbDevice`), an `Anonymous` client (`haptic_test.py` contract), and stalled client recovery against real Windows named-pipe impersonation and `CheckTokenMembership`. No driver install or privilege change is required (the test adapts to whether the current process is elevated or standard-user).
+
+Run from an x64 Native Tools Command Prompt for VS 2022 at the repository root:
+```cmd
+dotnet build tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release
+cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib
+dotnet run --project tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release --no-build
+```

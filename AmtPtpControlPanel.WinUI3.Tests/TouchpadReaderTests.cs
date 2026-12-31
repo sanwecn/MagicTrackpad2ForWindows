@@ -458,6 +458,7 @@ static class TouchpadReaderTests
             VerifyFrameReuseAndZeroAllocations();
             VerifyOutOfBoundsDataIndexIgnored();
             AmtPtpControlPanel.WinUI3.Tests.SubclassLifecycleTests.RunAll(Pass);
+            AmtPtpControlPanel.WinUI3.Tests.WindowMinSizeSubclassTests.RunAll(Pass);
 
             _passed += SettingsUiLogicTests.RunAll();
             _passed += HapticPreviewTests.RunAll();

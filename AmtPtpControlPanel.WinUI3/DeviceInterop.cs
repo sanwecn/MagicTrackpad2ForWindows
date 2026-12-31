@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -19,7 +20,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
-    public static class UsbDevice
+    public static partial class UsbDevice
     {
         private const string PipeName = "AmtPtpControlPanelUsbUmInterface";
 
@@ -37,6 +38,57 @@ namespace AmtPtpControlPanel.WinUI3
 
         internal const int ConnectTimeoutMs = 250;
         internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromMilliseconds(1000);
+
+        private const uint SE_KERNEL_OBJECT = 6;
+        private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        private const uint ERROR_SUCCESS = 0;
+
+        [LibraryImport("advapi32.dll", SetLastError = false)]
+        private static partial uint GetSecurityInfo(
+            SafeHandle handle,
+            uint ObjectType,
+            uint SecurityInfo,
+            out IntPtr ppsidOwner,
+            IntPtr ppsidGroup,
+            IntPtr ppDacl,
+            IntPtr ppSacl,
+            out IntPtr ppSecurityDescriptor);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
+
+        private static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
+        {
+            if (!OperatingSystem.IsWindows() || pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+                return false;
+
+            IntPtr pSecurityDescriptor = IntPtr.Zero;
+            try
+            {
+                uint err = GetSecurityInfo(
+                    pipeHandle,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    out IntPtr pSidOwner,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    out pSecurityDescriptor);
+
+                if (err != ERROR_SUCCESS || pSidOwner == IntPtr.Zero)
+                    return false;
+
+                SecurityIdentifier ownerSid = new SecurityIdentifier(pSidOwner);
+                return ownerSid.IsWellKnown(WellKnownSidType.LocalServiceSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            }
+            finally
+            {
+                if (pSecurityDescriptor != IntPtr.Zero)
+                    LocalFree(pSecurityDescriptor);
+            }
+        }
 
         public static bool ReloadSettings()
         {
@@ -117,13 +169,20 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
                 using NamedPipeClientStream pipe = new NamedPipeClientStream(
                     ".",
                     PipeName,
                     PipeDirection.InOut,
-                    PipeOptions.Asynchronous);
+                    PipeOptions.Asynchronous,
+                    TokenImpersonationLevel.Identification);
 
                 await pipe.ConnectAsync(ConnectTimeoutMs, cancellationToken).ConfigureAwait(false);
+
+                if (!IsTrustedPipeServer(pipe.SafePipeHandle))
+                    return (HapticActuationStatus.Failed, null);
 
                 using CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 ioCts.CancelAfter(ioTimeout ?? DefaultIoTimeout);
