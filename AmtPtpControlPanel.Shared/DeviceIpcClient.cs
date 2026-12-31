@@ -1101,7 +1101,22 @@ namespace AmtPtpControlPanel.Shared
                         true);
                 }
 
-                _cancelRegistration = _cancellationToken.Register(OnCancelled);
+                if (_cancellationToken.IsCancellationRequested)
+                {
+                    OnCancelled();
+                }
+                else
+                {
+                    try
+                    {
+                        _cancelRegistration = _cancellationToken.Register(OnCancelled);
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                        if (_cancellationToken.IsCancellationRequested)
+                            OnCancelled();
+                    }
+                }
             }
 
             public Task<IoctlResult> Task { get { return _tcs.Task; } }
