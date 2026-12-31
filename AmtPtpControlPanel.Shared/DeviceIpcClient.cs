@@ -364,9 +364,26 @@ namespace AmtPtpControlPanel.Shared
         public const byte StatusFail = 0xFF;
         public const byte StatusUnknown = 0xFE;
 
-        private sealed class NamedPipeConnector : IUsbPipeConnector
+        internal sealed class NamedPipeConnector : IUsbPipeConnector
         {
             public static readonly NamedPipeConnector Instance = new NamedPipeConnector();
+
+            private readonly Func<SafePipeHandle, bool> _isTrustedPipeServer;
+            private readonly bool _enforceTrustPolicy;
+
+            private NamedPipeConnector()
+                : this(IsTrustedPipeServer, Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+            }
+
+            internal NamedPipeConnector(Func<SafePipeHandle, bool> isTrustedPipeServer, bool enforceTrustPolicy)
+            {
+                if (isTrustedPipeServer == null)
+                    throw new ArgumentNullException(nameof(isTrustedPipeServer));
+
+                _isTrustedPipeServer = isTrustedPipeServer;
+                _enforceTrustPolicy = enforceTrustPolicy;
+            }
 
             private const uint SE_KERNEL_OBJECT = 6;
             private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
@@ -445,7 +462,7 @@ namespace AmtPtpControlPanel.Shared
                 {
                     await pipe.ConnectAsync(connectTimeoutMs, cancellationToken).ConfigureAwait(false);
 
-                    if (Environment.OSVersion.Platform == PlatformID.Win32NT && !IsTrustedPipeServer(pipe.SafePipeHandle))
+                    if (_enforceTrustPolicy && !_isTrustedPipeServer(pipe.SafePipeHandle))
                         throw new UnauthorizedAccessException("Untrusted pipe server.");
 
                     return pipe;

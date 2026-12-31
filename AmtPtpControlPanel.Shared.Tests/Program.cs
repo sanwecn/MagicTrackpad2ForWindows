@@ -34,7 +34,8 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
                 ("USB: caller cancellation aborts delayed stream before read deadline", TestUsbCallerCancellationAsync),
                 ("USB: distinguishes disconnect, timeout, device error, and chunked success", TestUsbFailureClassificationAsync),
-                ("USB: real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
+                ("USB: trusted real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
+                ("USB: rejects untrusted pipe server owner before sending commands", TestUsbUntrustedPipeOwnerRejectedAsync),
                 ("Combined ReloadSettings: stalled Bluetooth times out while USB succeeds", TestCombinedReloadWithStalledBluetoothAsync),
                 ("Combined GetBattery: stalled Bluetooth falls back to USB within deadline", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
                 ("Combined GetBattery: distinguishes Bluetooth timeout from disconnect", TestCombinedBatteryTimeoutVsDisconnectAsync),
@@ -568,6 +569,11 @@ namespace AmtPtpControlPanel.Shared.Tests
 
         private static async Task TestUsbRealNamedPipeAsync()
         {
+            // Use a real NamedPipeClientStream with a trusted-owner test fixture so the
+            // real wire protocol and read-stall timeout paths execute under ordinary
+            // Windows credentials while production code retains the #9 trust policy.
+            var trustedConnector = new UsbPipeClient.NamedPipeConnector(_ => true, enforceTrustPolicy: true);
+
             string okPipe = "AmtPtpTestOk_" + Guid.NewGuid().ToString("N");
             using (var server = new NamedPipeServerStream(okPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
             {
@@ -588,11 +594,11 @@ namespace AmtPtpControlPanel.Shared.Tests
                     PipeName = okPipe,
                     ConnectTimeout = TimeSpan.FromMilliseconds(500),
                     ReadTimeout = TimeSpan.FromMilliseconds(500)
-                });
+                }, trustedConnector);
 
                 UsbPipeResult res = await client.GetBatteryAsync();
                 await serverTask;
-                Assert(res.Success && res.Payload == 66u, $"Expected real pipe battery 66, got Success={res.Success}, Payload={res.Payload}");
+                Assert(res.Success && res.Payload == 66u, $"Expected real pipe battery 66, got Success={res.Success}, Payload={res.Payload}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
             }
 
             string stallPipe = "AmtPtpTestStall_" + Guid.NewGuid().ToString("N");
@@ -616,7 +622,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                     PipeName = stallPipe,
                     ConnectTimeout = TimeSpan.FromMilliseconds(500),
                     ReadTimeout = TimeSpan.FromMilliseconds(150)
-                });
+                }, trustedConnector);
 
                 var sw = Stopwatch.StartNew();
                 UsbPipeResult res = await client.GetBatteryAsync();
@@ -639,6 +645,96 @@ namespace AmtPtpControlPanel.Shared.Tests
             UsbPipeResult absent = await absentClient.GetBatteryAsync();
             Assert(!absent.Success && absent.IsDisconnected && !absent.TimedOut,
                 $"Expected absent pipe Disconnected, got Kind={absent.FailureKind}, Msg={absent.ErrorMessage}");
+        }
+
+        private static async Task TestUsbUntrustedPipeOwnerRejectedAsync()
+        {
+            // 1. Deterministic untrusted-owner check (runs on all OSes and privilege levels):
+            //    verify NamedPipeConnector rejects an untrusted pipe handle and closes it
+            //    before any command byte is sent to the server.
+            string untrustedPipe = "AmtPtpTestUntrusted_" + Guid.NewGuid().ToString("N");
+            using (var server = new NamedPipeServerStream(untrustedPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            {
+                bool serverReceivedCommand = false;
+                Task serverTask = Task.Run(async () =>
+                {
+                    await server.WaitForConnectionAsync();
+                    byte[] cmd = new byte[1];
+                    int n = await server.ReadAsync(cmd, 0, 1);
+                    if (n > 0)
+                    {
+                        serverReceivedCommand = true;
+                        await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                        await server.FlushAsync();
+                    }
+                });
+
+                var untrustedConnector = new UsbPipeClient.NamedPipeConnector(_ => false, enforceTrustPolicy: true);
+                var client = new UsbPipeClient(new DeviceIpcOptions
+                {
+                    PipeName = untrustedPipe,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(500),
+                    ReadTimeout = TimeSpan.FromMilliseconds(500)
+                }, untrustedConnector);
+
+                UsbPipeResult res = await client.GetBatteryAsync();
+                await serverTask;
+
+                Assert(!res.Success && !res.TimedOut && !res.IsDisconnected && res.FailureKind == DeviceIpcFailureKind.DeviceError,
+                    $"Expected DeviceError for untrusted pipe owner, got Success={res.Success}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+                Assert(res.ErrorMessage.IndexOf("Untrusted", StringComparison.OrdinalIgnoreCase) >= 0,
+                    $"Expected untrusted-pipe error message, got '{res.ErrorMessage}'");
+                Assert(!serverReceivedCommand, "Client must reject untrusted pipe owner before sending any command bytes");
+            }
+
+            // 2. On Windows, also verify the real default #9 trust policy (GetSecurityInfo /
+            //    IsWellKnownSid) against a real pipe owned by the current process user.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                string defaultPolicyPipe = "AmtPtpTestWinPolicy_" + Guid.NewGuid().ToString("N");
+                using (var server = new NamedPipeServerStream(defaultPolicyPipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+                {
+                    bool serverOwnerIsTrusted = UsbPipeClient.NamedPipeConnector.IsTrustedPipeServer(server.SafePipeHandle);
+                    bool serverReceivedCommand = false;
+
+                    Task serverTask = Task.Run(async () =>
+                    {
+                        await server.WaitForConnectionAsync();
+                        byte[] cmd = new byte[1];
+                        int n = await server.ReadAsync(cmd, 0, 1);
+                        if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
+                        {
+                            serverReceivedCommand = true;
+                            await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
+                            await server.FlushAsync();
+                        }
+                    });
+
+                    var defaultClient = new UsbPipeClient(new DeviceIpcOptions
+                    {
+                        PipeName = defaultPolicyPipe,
+                        ConnectTimeout = TimeSpan.FromMilliseconds(500),
+                        ReadTimeout = TimeSpan.FromMilliseconds(500)
+                    });
+
+                    UsbPipeResult res = await defaultClient.GetBatteryAsync();
+                    await serverTask;
+
+                    if (serverOwnerIsTrusted)
+                    {
+                        Assert(res.Success && res.Payload == 66u && serverReceivedCommand,
+                            $"Expected trusted Windows pipe owner to succeed with 66, got Success={res.Success}, Payload={res.Payload}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+                    }
+                    else
+                    {
+                        Assert(!res.Success && !res.TimedOut && !res.IsDisconnected && res.FailureKind == DeviceIpcFailureKind.DeviceError,
+                            $"Expected default #9 policy to reject ordinary user-owned pipe with DeviceError, got Success={res.Success}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+                        Assert(res.ErrorMessage.IndexOf("Untrusted", StringComparison.OrdinalIgnoreCase) >= 0,
+                            $"Expected untrusted-pipe error message, got '{res.ErrorMessage}'");
+                        Assert(!serverReceivedCommand, "Default #9 policy must reject ordinary user-owned pipe before sending any command bytes");
+                    }
+                }
+            }
         }
 
         private static async Task TestCombinedReloadWithStalledBluetoothAsync()
