@@ -19,7 +19,7 @@ CI builds run on `windows-2022` (`.github/workflows/build.yml`). To build locall
 2. **Visual Studio 2022** with:
    - *Desktop development with C++* workload (including MSVC x64 and ARM64 build tools and Spectre-mitigated libraries).
    - *.NET desktop development* workload and the *Windows Driver Kit* individual component (for local signing/catalog tooling such as `inf2cat.exe` and `signtool.exe`).
-   - **MSBuild** (`msbuild.exe`) available on `PATH` (for example, via *x64 Native Tools Command Prompt for VS 2022* or *Developer PowerShell for VS 2022*).
+   - **64-bit MSBuild** (`msbuild.exe` from `MSBuild\Current\Bin\amd64`, e.g. via *x64 Native Tools Command Prompt for VS 2022*) available on `PATH`. Running 32-bit MSBuild under WOW64 sets `PROCESSOR_ARCHITECTURE=x86`, causing WDK `10.0.26100.6584` `ApiValidator` to look for a non-existent `bin\10.0.26100.0\x86\ApiValidator.exe`.
    - Windows Driver Kit (WDK) / Windows SDK C++ NuGet packages (`10.0.26100.6584`) are restored into `.\packages` by `nuget restore`.
 3. **NuGet CLI** (`nuget`) available on `PATH`.
 4. **.NET 8 SDK** (`dotnet`) with Windows App SDK / WinUI 3 support targeting `net8.0-windows10.0.19041.0`.
@@ -41,11 +41,13 @@ Pass `-SkipRestore` if NuGet packages are already restored in `packages\`.
 
 ### 2. CI-Parity Build (Unsigned + CAB Archives)
 
-Matches `.github/workflows/build.yml`: builds drivers with API Validator disabled via MSBuild property (`/p:ApiValidator_Enable=false`, leaving `.vcxproj` files unmodified), publishes both WinUI 3 executables, and creates `result/drivers_x64.cab` and `result/drivers_arm64.cab`:
+Matches `.github/workflows/build.yml`: builds all four driver targets (`AmtPtpDeviceUsbUm` and `AmtPtpHidFilter` for `x64` and `ARM64`) with WDK `ApiValidator` enabled, publishes both WinUI 3 executables, and creates `result/drivers_x64.cab` and `result/drivers_arm64.cab`:
 
 ```powershell
-.\build\build.ps1 -CreateCabs -DisableApiValidator
+.\build\build.ps1 -CreateCabs
 ```
+
+`ApiValidator_Enable` **must remain enabled** (its default state in both `.vcxproj` files) during both local and CI driver builds. Do not disable `ApiValidator_Enable` via MSBuild properties, `-DisableApiValidator`, or `.vcxproj` edits; if ApiValidator reports a Universal DDI violation, replace the non-Universal API call or library dependency with a Universal-compliant equivalent so local and CI builds remain consistent.
 
 ### 3. Local Signed Windows 11 Release
 
@@ -123,7 +125,7 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 
 - **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
 - **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
-- **Compilation**: Runs `.\build\build.ps1 -DisableApiValidator` on every trigger to restore NuGet packages, build x64/ARM64 drivers, and publish `win-x64`/`win-arm64` WinUI 3 executables.
+- **Compilation**: Configures 64-bit MSBuild (`msbuild-architecture: x64`) and runs `.\build\build.ps1` on every trigger to restore NuGet packages, build x64/ARM64 drivers with WDK `ApiValidator` enabled across all four driver targets, and publish `win-x64`/`win-arm64` WinUI 3 executables.
 - **Packaging & Artifact Uploads**: Source tarball creation/upload (`source-code-<sha>`), driver CAB packaging (`-CreateCabs`), and build artifact upload (`result`) run only on `push` to `master` and `workflow_dispatch`.
 
 `.github/workflows/lint.yml` (`Lint`):
@@ -136,5 +138,5 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 - Keep `build/build.ps1` compatible with both Windows PowerShell 5.1 and PowerShell 7+.
 - Never hardcode certificate thumbprints, signing secrets, or dated local folder names in scripts.
 - Never reference or package the legacy WinForms `AmtPtpControlPanel.exe`; always publish and stage `AmtPtpControlPanel.WinUI3`.
-- Keep `-DisableApiValidator` opt-in via MSBuild properties so `.vcxproj` files stay clean in local working trees.
+- Keep WDK `ApiValidator` enabled (`ApiValidator_Enable` default) in both local and CI driver builds using 64-bit MSBuild (`MSBuild\Current\Bin\amd64`); do not disable it in CI or modify `.vcxproj` files on disk.
 - Never recursively delete `-OutputDir` in `build/build.ps1`; always reject unsafe destinations (filesystem roots, repository root/ancestors, protected repo directories, overlapping inputs) and stage into a fresh owned temporary directory before publishing artifacts.

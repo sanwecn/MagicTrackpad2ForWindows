@@ -13,17 +13,17 @@
     Optional switches:
       -Sign                 Sign Control Panel executables, driver binaries, and CAT files.
       -CreateCabs           Generate drivers_x64.cab and drivers_arm64.cab for CI upload.
-      -DisableApiValidator  Pass /p:ApiValidator_Enable=false to MSBuild (for CI runners).
+      -DisableApiValidator  Optional override passing /p:ApiValidator_Enable=false to MSBuild (not used in CI; keep enabled for standard builds).
       -SkipRestore          Skip NuGet package restore before building drivers.
       -Win10                Repackage a Windows 10 AMD64 release from explicit source folders.
 
 .EXAMPLE
     .\build\build.ps1
-    Builds unsigned drivers and WinUI 3 Control Panel into .\result.
+    Builds unsigned drivers (with WDK ApiValidator enabled) and WinUI 3 Control Panel into .\result.
 
 .EXAMPLE
-    .\build\build.ps1 -CreateCabs -DisableApiValidator
-    Runs the CI-parity unsigned build and generates CAB archives in .\result.
+    .\build\build.ps1 -CreateCabs
+    Runs the CI-parity unsigned build (with WDK ApiValidator enabled) and generates CAB archives in .\result.
 
 .EXAMPLE
     .\build\build.ps1 -Sign -ControlPanelCertThumbprint <THUMBPRINT> -DriverCertThumbprint <THUMBPRINT>
@@ -393,11 +393,14 @@ function Assert-SafeOutputDirectory {
         '.github',
         'AmtPtpControlPanel',
         'AmtPtpControlPanel.WinUI3',
+        'AmtPtpControlPanel.WinUI3.Tests',
         'AmtPtpDeviceUsbUm',
         'AmtPtpHidFilter',
         'assets',
         'build',
+        'common',
         'packages',
+        'tests',
         'tools'
     )
 

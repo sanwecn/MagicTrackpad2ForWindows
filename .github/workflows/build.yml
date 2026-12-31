@@ -45,13 +45,15 @@ jobs:
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
+        with:
+          msbuild-architecture: x64
 
       - name: Build
         shell: pwsh
         env:
           CREATE_CABS: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
         run: |
-          $buildArgs = @{ DisableApiValidator = $true }
+          $buildArgs = @{}
           if ($env:CREATE_CABS -eq 'true') {
             $buildArgs.CreateCabs = $true
           }
