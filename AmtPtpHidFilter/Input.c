@@ -22,7 +22,7 @@ PtpFilterArmRecoveryTimerForEpoch(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch) {
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch) {
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
@@ -42,9 +42,9 @@ PtpFilterScheduleTransportRecovery(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch &&
 		InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0) == ExpectedGeneration &&
-		DeviceContext->DeviceConfigured != FALSE) {
+		InterlockedCompareExchange(&DeviceContext->DeviceConfigured, 0, 0) != FALSE) {
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
 		InterlockedIncrement(&DeviceContext->TransportFailureGeneration);
 		DeviceContext->ActiveEpochTransportReads = 0;
@@ -72,8 +72,8 @@ PtpFilterEnqueueRecoveryWorkItemForEpoch(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
-		DeviceContext->DeviceConfigured != FALSE) {
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch &&
+		InterlockedCompareExchange(&DeviceContext->DeviceConfigured, 0, 0) != FALSE) {
 		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
@@ -149,8 +149,8 @@ PtpFilterInputReplenishTransportRequests(
 	// request.
 	WdfIoQueueGetState(deviceContext->HidReadQueue, &queuedRequests, NULL);
 	WdfSpinLockAcquire(deviceContext->RecoveryLock);
-	if (deviceContext->PowerEpoch != powerEpoch ||
-		deviceContext->DeviceConfigured == FALSE) {
+	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 		WdfSpinLockRelease(deviceContext->RecoveryLock);
 		return;
 	}
@@ -289,8 +289,8 @@ PtpFilterInputIssueTransportRequest(
 	// committing to send, so ActiveEpochTransportReads is only incremented for
 	// requests belonging to the current active epoch.
 	WdfSpinLockAcquire(deviceContext->RecoveryLock);
-	if (deviceContext->PowerEpoch != powerEpoch ||
-		deviceContext->DeviceConfigured == FALSE) {
+	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 		WdfSpinLockRelease(deviceContext->RecoveryLock);
 		if (poolSlot != NULL) {
 			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
@@ -327,7 +327,7 @@ PtpFilterInputIssueTransportRequest(
 		// Not sent, so the completion routine will not run for this request.
 		InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 		WdfSpinLockAcquire(deviceContext->RecoveryLock);
-		if (deviceContext->PowerEpoch == powerEpoch &&
+		if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) == powerEpoch &&
 			InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0) == transportGeneration &&
 			deviceContext->ActiveEpochTransportReads > 0) {
 			deviceContext->ActiveEpochTransportReads--;
@@ -560,6 +560,7 @@ PtpFilterInputParseMT2Report(
 	AMT_MT2_AXIS_BOUNDS bounds;
 	AMT_MT2_DECODER_SETTINGS settings;
 	AMT_MT2_RELEASED_SLOTS releasedSlots;
+	PTP_SETTINGS_SNAPSHOT settingsSnapshot;
 	size_t k;
 	BOOLEAN syntheticDownInFlight = FALSE;
 	
@@ -610,7 +611,9 @@ PtpFilterInputParseMT2Report(
 	ptpOutputReport.IsButtonClicked = (UCHAR) mt_report->Button;
 	ptpOutputReport.ScanTime = (USHORT) timestamp * 10;
 
-	if (driverContext->ButtonDisabled)
+	PtpFilterReadSettingsSnapshot(driverContext, &settingsSnapshot);
+
+	if (settingsSnapshot.ButtonDisabled)
 		ptpOutputReport.IsButtonClicked = 0;
 
 	// Report required content
@@ -622,13 +625,14 @@ PtpFilterInputParseMT2Report(
 	bounds.YMin = DeviceContext->Y.min;
 	bounds.YMax = DeviceContext->Y.max;
 
-	settings.StopPressure = driverContext->StopPressure;
-	settings.StopSize = driverContext->StopSize;
-	settings.IgnoreButtonFinger = driverContext->IgnoreButtonFinger;
-	settings.IgnoreNearFingers = driverContext->IgnoreNearFingers;
-	settings.PalmRejection = driverContext->PalmRejection;
-	settings.InvertMovement = driverContext->InvertMovement;
+	settings.StopPressure = settingsSnapshot.StopPressure;
+	settings.StopSize = settingsSnapshot.StopSize;
+	settings.IgnoreButtonFinger = settingsSnapshot.IgnoreButtonFinger;
+	settings.IgnoreNearFingers = settingsSnapshot.IgnoreNearFingers;
+	settings.PalmRejection = settingsSnapshot.PalmRejection;
+	settings.InvertMovement = settingsSnapshot.InvertMovement;
 
+	WdfSpinLockAcquire(DeviceContext->InputStateLock);
 	AmtPtpMt2DecodeContacts(
 		mt_report->Fingers,
 		raw_n,
@@ -641,13 +645,14 @@ PtpFilterInputParseMT2Report(
 		&releasedSlots
 	);
 
+	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
+	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
+	WdfSpinLockRelease(DeviceContext->InputStateLock);
+
 	for (k = 0; k < releasedSlots.Count; k++) {
 		UINT32 releasedId = releasedSlots.ReleasedIds[k];
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
 	}
-	
-	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
-	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 
 	// Run shared three-finger drag state machine (dispatch-safe, no allocations).
 	{
@@ -656,8 +661,8 @@ PtpFilterInputParseMT2Report(
 		TFD_ACTION tfdAction;
 		UCHAR c;
 
-		tfdConfig.Enabled = driverContext->ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
-		tfdConfig.ReleaseDelayMs = driverContext->ThreeFingerDragReleaseDelayMs;
+		tfdConfig.Enabled = settingsSnapshot.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.ReleaseDelayMs = settingsSnapshot.ThreeFingerDragReleaseDelayMs;
 		tfdConfig.MaxX = (TFD_U16)(DeviceContext->X.max - DeviceContext->X.min);
 		tfdConfig.MaxY = (TFD_U16)(DeviceContext->Y.max - DeviceContext->Y.min);
 
@@ -884,7 +889,7 @@ PtpFilterInputRequestCompletionCallback(
 	// If a prior-epoch or pre-outage read drains while the device is active and configured,
 	// enqueue the recovery work item to replenish asynchronously without recursing inline.
 	WdfSpinLockAcquire(deviceContext->RecoveryLock);
-	currentEpoch = deviceContext->PowerEpoch;
+	currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
 	currentGeneration = InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
 	isStale = ((currentEpoch & 1) == 0 ||
 		currentEpoch != requestEpoch ||
@@ -895,7 +900,7 @@ PtpFilterInputRequestCompletionCallback(
 		}
 	}
 	else if ((currentEpoch & 1) != 0 &&
-		deviceContext->DeviceConfigured != FALSE &&
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) != FALSE &&
 		deviceContext->HidTransportRecoveryWorkItem != NULL) {
 		WdfWorkItemEnqueue(deviceContext->HidTransportRecoveryWorkItem);
 	}

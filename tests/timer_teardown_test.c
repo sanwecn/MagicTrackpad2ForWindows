@@ -845,6 +845,7 @@ static WDFDEVICE CreateTestDevice(VOID)
     PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(drv);
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &drvCtx->HapticLock)));
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &drvCtx->ReloadLock)));
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &drvCtx->SettingsLock)));
     drvCtx->ThreeFingerDrag = TRUE;
     drvCtx->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
 
@@ -861,6 +862,9 @@ static WDFDEVICE CreateTestDevice(VOID)
     ctx->HapticGeneration = 1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
+    ctx->PrevPtpReportAux1.Id = (UINT32)-1;
+    ctx->PrevPtpReportAux2.Id = (UINT32)-1;
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
     TfdInit(&ctx->ThreeFingerDragState);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
     {
@@ -909,11 +913,19 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         pthread_mutex_destroy(&ctx->HapticFeedbackLock->SpinLock);
         free(ctx->HapticFeedbackLock);
     }
+    if (ctx->InputStateLock) {
+        pthread_mutex_destroy(&ctx->InputStateLock->SpinLock);
+        free(ctx->InputStateLock);
+    }
     if (ctx->ThreeFingerDragLock) {
         pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
         free(ctx->ThreeFingerDragLock);
     }
     FreeTimerObj(ctx->ThreeFingerDragTimer);
+    if (drvCtx->SettingsLock) {
+        pthread_mutex_destroy(&drvCtx->SettingsLock->SpinLock);
+        free(drvCtx->SettingsLock);
+    }
     if (drvCtx->HapticLock) {
         pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
         free(drvCtx->HapticLock);

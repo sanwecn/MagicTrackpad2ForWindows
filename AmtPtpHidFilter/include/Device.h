@@ -140,7 +140,8 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG TransportFailureGeneration;
     LONG RecoveryDragResetGeneration;
 
-	// for locking the pointer
+	// for locking the pointer (guarded by InputStateLock)
+	WDFSPINLOCK     InputStateLock;
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
 
