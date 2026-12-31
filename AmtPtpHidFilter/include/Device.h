@@ -137,6 +137,17 @@ typedef struct _DEVICE_CONTEXT
     // exit/suspend and on a transport failure until the recovery timer has reconfigured the
     // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
+    // Incremented under RecoveryLock by PtpFilterScheduleTransportRecovery or
+    // PtpFilterHandleSpuriousTransportRead when a transport read failure or
+    // spurious-read backoff clears DeviceConfigured in an active power epoch.
+    // Compared against RecoveryDragResetGeneration so PtpFilterRecoveryTimerCallback
+    // only resets three-finger drag (before publishing DeviceConfigured=TRUE) when
+    // recovering from a failed/backed-off transport generation, never on the normal
+    // initial/resume configuration timer, and stamped on each WORKER_REQUEST_CONTEXT
+    // so delayed same-epoch completions from a pre-outage generation are discarded
+    // before parsing.
+    volatile LONG TransportFailureGeneration;
+    LONG RecoveryDragResetGeneration;
 
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
@@ -157,6 +168,7 @@ typedef struct _WORKER_REQUEST_CONTEXT {
     WDFMEMORY RequestMemory;
     PHID_READ_REQUEST_SLOT PoolSlot;
     LONG PowerEpoch;
+    LONG TransportFailureGeneration;
 } WORKER_REQUEST_CONTEXT, * PWORKER_REQUEST_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(WORKER_REQUEST_CONTEXT, WorkerRequestGetContext)
