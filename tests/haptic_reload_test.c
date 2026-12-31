@@ -117,11 +117,16 @@ static struct {
     ULONG HapticDelayMs;
     BOOLEAN FailTargetOpen;
     BOOLEAN FailTargetStart;
+    BOOLEAN PauseAfterClickComplete;
+    BOOLEAN ClickPausedWaitingForRelease;
+    BOOLEAN AllowReleaseToProceed;
 
     /* Observed I/O telemetry */
     LONG FeatureSendsStarted;
     LONG FeatureSendsCompleted;
     LONG FeatureSendsCancelled;
+    LONG ActiveFeatureSends;
+    LONG AbortedReloadTransactions;
     LONG ActuateSendsStarted;
     LONG ActuateSendsCompleted;
     LONG CrossEpochWrites;
@@ -133,6 +138,8 @@ static struct {
     /* Click/release pairing state on the wire */
     BOOLEAN PendingClick;
     ULONG PendingClickGen;
+    pthread_t PendingClickOwner;
+    WDFIOTARGET PendingClickTarget;
     ULONG LastCompletedClickGen;
     ULONG LastCompletedReleaseGen;
 } gMock;
@@ -159,9 +166,14 @@ static VOID ResetMockState(VOID)
     gMock.HapticDelayMs = 0;
     gMock.FailTargetOpen = FALSE;
     gMock.FailTargetStart = FALSE;
+    gMock.PauseAfterClickComplete = FALSE;
+    gMock.ClickPausedWaitingForRelease = FALSE;
+    gMock.AllowReleaseToProceed = FALSE;
     gMock.FeatureSendsStarted = 0;
     gMock.FeatureSendsCompleted = 0;
     gMock.FeatureSendsCancelled = 0;
+    gMock.ActiveFeatureSends = 0;
+    gMock.AbortedReloadTransactions = 0;
     gMock.ActuateSendsStarted = 0;
     gMock.ActuateSendsCompleted = 0;
     gMock.CrossEpochWrites = 0;
@@ -171,6 +183,7 @@ static VOID ResetMockState(VOID)
     gMock.ExpectNoHapticIo = FALSE;
     gMock.PendingClick = FALSE;
     gMock.PendingClickGen = 0;
+    gMock.PendingClickTarget = NULL;
     gMock.LastCompletedClickGen = 0;
     gMock.LastCompletedReleaseGen = 0;
     pthread_mutex_unlock(&gMock.StateLock);
@@ -556,6 +569,29 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
         if (isClick || isRelease) {
             pthread_mutex_lock(&gMock.StateLock);
             gMock.FeatureSendsCancelled++;
+            if (isClick) {
+                if (gMock.ActiveFeatureSends > 0 || gMock.PendingClick) {
+                    gMock.InterleavedWrites++;
+                }
+            } else if (isRelease) {
+                if (gMock.ActiveFeatureSends > 0) {
+                    gMock.InterleavedWrites++;
+                }
+                if (gMock.PendingClick &&
+                    gMock.PendingClickGen == gen &&
+                    gMock.PendingClickTarget == target &&
+                    pthread_equal(gMock.PendingClickOwner, pthread_self())) {
+                    /* Click completed before purge and release was rejected by purge:
+                     * this is an aborted transaction, not concurrent overlap. */
+                    gMock.PendingClick = FALSE;
+                    gMock.PendingClickGen = 0;
+                    gMock.PendingClickTarget = NULL;
+                    gMock.AbortedReloadTransactions++;
+                } else {
+                    gMock.TornPairs++;
+                }
+            }
+            pthread_cond_broadcast(&gMock.StateCond);
             pthread_mutex_unlock(&gMock.StateLock);
         }
         return FALSE;
@@ -573,16 +609,28 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
     if (isClick || isRelease) {
         gMock.FeatureSendsStarted++;
         if (isClick) {
-            if (gMock.PendingClick) {
+            if (gMock.ActiveFeatureSends > 0 || gMock.PendingClick) {
                 gMock.InterleavedWrites++;
             }
+            gMock.ActiveFeatureSends++;
             gMock.PendingClick = TRUE;
             gMock.PendingClickGen = gen;
+            gMock.PendingClickOwner = pthread_self();
+            gMock.PendingClickTarget = target;
         } else if (isRelease) {
-            if (!gMock.PendingClick || gMock.PendingClickGen != gen) {
+            if (gMock.ActiveFeatureSends > 0) {
+                gMock.InterleavedWrites++;
+            }
+            gMock.ActiveFeatureSends++;
+            if (!gMock.PendingClick ||
+                gMock.PendingClickGen != gen ||
+                gMock.PendingClickTarget != target ||
+                !pthread_equal(gMock.PendingClickOwner, pthread_self())) {
                 gMock.TornPairs++;
             }
             gMock.PendingClick = FALSE;
+            gMock.PendingClickGen = 0;
+            gMock.PendingClickTarget = NULL;
         }
         pthread_cond_broadcast(&gMock.StateCond);
     } else if (isActuate) {
@@ -625,9 +673,22 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
             gMock.CrossEpochWrites++;
         }
     }
+    if (isClick || isRelease) {
+        gMock.ActiveFeatureSends--;
+    }
     if (cancelled) {
         if (isClick) {
-            gMock.PendingClick = FALSE;
+            if (gMock.PendingClick &&
+                gMock.PendingClickGen == gen &&
+                gMock.PendingClickTarget == target &&
+                pthread_equal(gMock.PendingClickOwner, pthread_self())) {
+                gMock.PendingClick = FALSE;
+                gMock.PendingClickGen = 0;
+                gMock.PendingClickTarget = NULL;
+            }
+            gMock.AbortedReloadTransactions++;
+        } else if (isRelease) {
+            gMock.AbortedReloadTransactions++;
         }
         if (isClick || isRelease) {
             gMock.FeatureSendsCancelled++;
@@ -646,6 +707,13 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
         req->Status = STATUS_SUCCESS;
     }
     pthread_cond_broadcast(&gMock.StateCond);
+    if (!cancelled && isClick && gMock.PauseAfterClickComplete) {
+        gMock.ClickPausedWaitingForRelease = TRUE;
+        pthread_cond_broadcast(&gMock.StateCond);
+        while (!gMock.AllowReleaseToProceed) {
+            pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+        }
+    }
     pthread_mutex_unlock(&gMock.StateLock);
 
     return cancelled ? FALSE : TRUE;
@@ -1144,6 +1212,8 @@ static VOID TestSlowReloadDoesNotBlockBattery(VOID)
     CHECK(gMock.CrossEpochWrites == 0);
     CHECK(gMock.InterleavedWrites == 0);
     CHECK(gMock.TornPairs == 0);
+    CHECK(!gMock.PendingClick);
+    CHECK(gMock.ActiveFeatureSends == 0);
 
     PtpFilterSelfManagedIoCleanup(dev);
     DestroyTestTrackpad(dev);
@@ -1186,6 +1256,8 @@ static VOID TestConcurrentReloadsSerializedByReloadLock(VOID)
     CHECK(gMock.InterleavedWrites == 0);
     CHECK(gMock.TornPairs == 0);
     CHECK(gMock.CrossEpochWrites == 0);
+    CHECK(!gMock.PendingClick);
+    CHECK(gMock.ActiveFeatureSends == 0);
     CHECK(gMock.LastCompletedClickGen == 20);
     CHECK(gMock.LastCompletedReleaseGen == 20);
 
@@ -1531,13 +1603,117 @@ static VOID TestMultithreadedPowerAndDisconnectStress(VOID)
     CHECK(gMock.CrossEpochWrites == 0);
     CHECK(gMock.InterleavedWrites == 0);
     CHECK(gMock.TornPairs == 0);
+    CHECK(!gMock.PendingClick);
+    CHECK(gMock.ActiveFeatureSends == 0);
     CHECK(gMock.AdmittedWhileRestartFailed == 0);
     CHECK(s.ReloadCalls > 0);
     CHECK(s.BatteryOk > 0);
 
     DestroyTestDriver(drv);
-    printf("PASS: TestMultithreadedPowerAndDisconnectStress (reloads=%ld, actuates=%ld, battery_ok=%ld)\n",
-        (long)s.ReloadCalls, (long)s.ActuateCalls, (long)s.BatteryOk);
+    printf("PASS: TestMultithreadedPowerAndDisconnectStress (reloads=%ld, actuates=%ld, battery_ok=%ld, aborted=%ld)\n",
+        (long)s.ReloadCalls, (long)s.ActuateCalls, (long)s.BatteryOk, (long)gMock.AbortedReloadTransactions);
+}
+
+typedef struct _SUSPEND_WORKER_ARG {
+    WDFDEVICE Dev;
+    NTSTATUS Status;
+} SUSPEND_WORKER_ARG;
+
+static void *SuspendWorkerFn(void *arg)
+{
+    SUSPEND_WORKER_ARG *a = (SUSPEND_WORKER_ARG *)arg;
+    a->Status = PtpFilterSelfManagedIoSuspend(a->Dev);
+    return NULL;
+}
+
+/*
+ * Test 7: Deterministic test for an aborted reload transaction where transfer #1 (click)
+ * completes normally, suspend purges HapticIoTarget before transfer #2 (release) is sent,
+ * and release is rejected on the purged target. Verify this is classified as an aborted
+ * transaction rather than concurrent overlap, and a post-resume reload succeeds cleanly.
+ */
+static VOID TestAbortedReloadOnRejectedReleaseNotOverlap(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.PauseAfterClickComplete = TRUE;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    RELOAD_WORKER_ARG reloadA = { .RegGen = 11, .SetGenBeforeCall = TRUE };
+    pthread_t thReload;
+    CHECK(pthread_create(&thReload, NULL, ReloadWorkerFn, &reloadA) == 0);
+
+    /* Wait until transfer #1 (click) has completed and is paused before release */
+    pthread_mutex_lock(&gMock.StateLock);
+    while (!gMock.ClickPausedWaitingForRelease) {
+        pthread_cond_wait(&gMock.StateCond, &gMock.StateLock);
+    }
+    CHECK(gMock.FeatureSendsCompleted == 1);
+    CHECK(gMock.PendingClick == TRUE);
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    /* Start suspend on a separate thread; it purges HapticIoTarget then waits on HapticRundown */
+    SUSPEND_WORKER_ARG susp = { .Dev = dev, .Status = STATUS_UNSUCCESSFUL };
+    pthread_t thSuspend;
+    CHECK(pthread_create(&thSuspend, NULL, SuspendWorkerFn, &susp) == 0);
+
+    /* Wait until HapticIoTarget has been purged by suspend */
+    WDFIOTARGET target = ctx->HapticIoTarget;
+    for (;;) {
+        pthread_mutex_lock(&target->Lock);
+        BOOLEAN purged = target->TargetPurged;
+        pthread_mutex_unlock(&target->Lock);
+        if (purged) {
+            break;
+        }
+        SleepMs(1);
+    }
+
+    /* Let Reload A proceed to send transfer #2 (release) into the purged target */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.AllowReleaseToProceed = TRUE;
+    pthread_cond_broadcast(&gMock.StateCond);
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(pthread_join(thReload, NULL) == 0);
+    CHECK(pthread_join(thSuspend, NULL) == 0);
+    CHECK(NT_SUCCESS(susp.Status));
+    CHECK(reloadA.Status == STATUS_CANCELLED);
+    CHECK(gMock.FeatureSendsCompleted == 1);
+    CHECK(gMock.FeatureSendsCancelled == 1);
+    CHECK(gMock.AbortedReloadTransactions == 1);
+    CHECK(!gMock.PendingClick);
+    CHECK(gMock.ActiveFeatureSends == 0);
+    CHECK(gMock.InterleavedWrites == 0);
+    CHECK(gMock.TornPairs == 0);
+    CHECK(gMock.CrossEpochWrites == 0);
+
+    /* Resume and verify a subsequent reload succeeds without false overlap */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.PauseAfterClickComplete = FALSE;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    SetMockRegistryGen(12);
+    CHECK(NT_SUCCESS(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL)));
+    CHECK(gMock.FeatureSendsCompleted == 3);
+    CHECK(gMock.InterleavedWrites == 0);
+    CHECK(gMock.TornPairs == 0);
+    CHECK(gMock.CrossEpochWrites == 0);
+    CHECK(!gMock.PendingClick);
+    CHECK(gMock.ActiveFeatureSends == 0);
+    CHECK(gMock.LastCompletedClickGen == 12);
+    CHECK(gMock.LastCompletedReleaseGen == 12);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestAbortedReloadOnRejectedReleaseNotOverlap\n");
 }
 
 int main(void)
@@ -1548,6 +1724,7 @@ int main(void)
     TestSimultaneousReloadAndSuspendDisconnect();
     TestFailedRestartCannotAdmitIoAndBatteryIndependent();
     TestMultithreadedPowerAndDisconnectStress();
+    TestAbortedReloadOnRejectedReleaseNotOverlap();
     printf("PASSED: %ld checks across all haptic reload, power-transition, and disconnect scenarios.\n",
         (long)gChecksPassed);
     return 0;
