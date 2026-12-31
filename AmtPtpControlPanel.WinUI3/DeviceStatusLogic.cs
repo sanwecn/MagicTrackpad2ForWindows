@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 
 namespace AmtPtpControlPanel.WinUI3
 {
@@ -14,15 +15,15 @@ namespace AmtPtpControlPanel.WinUI3
 
     public readonly record struct DeviceStatusSnapshot(
         DeviceConnectionState State,
-        DeviceTransport Transport,
+        DeviceBatterySource Transport,
         uint? BatteryLevel,
         DateTime? LastChecked)
     {
         public static DeviceStatusSnapshot Checking =>
-            new DeviceStatusSnapshot(DeviceConnectionState.Checking, DeviceTransport.None, null, null);
+            new DeviceStatusSnapshot(DeviceConnectionState.Checking, DeviceBatterySource.None, null, null);
 
         public static DeviceStatusSnapshot Disconnected =>
-            new DeviceStatusSnapshot(DeviceConnectionState.Disconnected, DeviceTransport.None, null, null);
+            new DeviceStatusSnapshot(DeviceConnectionState.Disconnected, DeviceBatterySource.None, null, null);
     }
 
     public enum ApplyOutcomeKind
@@ -35,43 +36,69 @@ namespace AmtPtpControlPanel.WinUI3
     }
 
     /// <summary>
-    /// Pure resolution rules for device status, polling cadence, and Apply feedback.
+    /// Pure resolution rules for device status, polling cadence, and Apply feedback
+    /// built on top of <see cref="AmtPtpControlPanel.Shared"/> IPC results.
     /// </summary>
     public static class DeviceStatusResolver
     {
         public static readonly TimeSpan WarmUpPollInterval = TimeSpan.FromSeconds(1);
         public static readonly TimeSpan NormalPollInterval = TimeSpan.FromSeconds(10);
 
+        public static bool IsBluetoothWarmingUp(IoctlResult btResult)
+        {
+            return !btResult.Success &&
+                   !btResult.OpenFailed &&
+                   btResult.Win32Error == IoctlResult.ErrorNotReady;
+        }
+
         public static DeviceStatusSnapshot Resolve(
-            DeviceQueryResult btResult,
-            DeviceQueryResult usbResult,
+            IoctlResult btResult,
+            UsbPipeResult usbResult,
             DateTime now)
         {
-            if (btResult.IsSuccess && btResult.Value <= 100)
+            if (btResult.Success && btResult.Value <= 100)
             {
                 return new DeviceStatusSnapshot(
                     DeviceConnectionState.Connected,
-                    DeviceTransport.Bluetooth,
+                    DeviceBatterySource.Bluetooth,
                     btResult.Value,
                     now);
             }
 
-            if (usbResult.IsSuccess && usbResult.Value <= 100)
+            if (usbResult.Success && usbResult.Payload <= 100)
             {
                 return new DeviceStatusSnapshot(
                     DeviceConnectionState.Connected,
-                    DeviceTransport.Usb,
-                    usbResult.Value,
+                    DeviceBatterySource.Usb,
+                    usbResult.Payload,
                     now);
             }
 
-            if (btResult.Status == DeviceQueryStatus.WarmingUp)
+            if (IsBluetoothWarmingUp(btResult))
             {
                 return new DeviceStatusSnapshot(
                     DeviceConnectionState.WarmingUp,
-                    DeviceTransport.Bluetooth,
+                    DeviceBatterySource.Bluetooth,
                     null,
                     null);
+            }
+
+            return DeviceStatusSnapshot.Disconnected;
+        }
+
+        public static DeviceStatusSnapshot Resolve(
+            BatteryQueryResult result,
+            DateTime now)
+        {
+            if (result.Success &&
+                result.Source != DeviceBatterySource.None &&
+                result.Level <= 100)
+            {
+                return new DeviceStatusSnapshot(
+                    DeviceConnectionState.Connected,
+                    result.Source,
+                    result.Level,
+                    now);
             }
 
             return DeviceStatusSnapshot.Disconnected;
@@ -84,49 +111,43 @@ namespace AmtPtpControlPanel.WinUI3
                 : NormalPollInterval;
         }
 
-        public static ApplyOutcomeKind ResolveApplyOutcome(
-            DeviceQueryResult usbResult,
-            DeviceQueryResult btResult)
+        public static ApplyOutcomeKind ResolveApplyOutcome(DeviceReloadResult reloadResult)
         {
-            bool usbOk = usbResult.IsSuccess;
-            bool btOk = btResult.IsSuccess;
-
-            if (usbOk && btOk)
+            if (reloadResult.UsbSucceeded && reloadResult.BluetoothSucceeded)
                 return ApplyOutcomeKind.AppliedBoth;
 
-            if (btOk)
+            if (reloadResult.BluetoothSucceeded)
                 return ApplyOutcomeKind.AppliedBluetooth;
 
-            if (usbOk)
+            if (reloadResult.UsbSucceeded)
                 return ApplyOutcomeKind.AppliedUsb;
 
             bool hadUnexpectedFailure =
-                usbResult.Status == DeviceQueryStatus.AccessDenied ||
-                usbResult.Status == DeviceQueryStatus.Error ||
-                usbResult.Status == DeviceQueryStatus.TimedOut ||
-                btResult.Status == DeviceQueryStatus.AccessDenied ||
-                btResult.Status == DeviceQueryStatus.Error ||
-                btResult.Status == DeviceQueryStatus.TimedOut;
+                IsUnexpectedReloadFailure(reloadResult.UsbFailureKind) ||
+                IsUnexpectedReloadFailure(reloadResult.BluetoothFailureKind);
 
             return hadUnexpectedFailure
                 ? ApplyOutcomeKind.SavedReloadFailed
                 : ApplyOutcomeKind.SavedRegistryOnly;
         }
+
+        private static bool IsUnexpectedReloadFailure(DeviceIpcFailureKind failureKind)
+        {
+            return failureKind == DeviceIpcFailureKind.TimedOut ||
+                   failureKind == DeviceIpcFailureKind.DeviceError;
+        }
     }
 
     /// <summary>
-    /// Coordinates coalesced, independent per-transport device status refreshes with
-    /// a bounded response deadline and cancellation support on window close.
+    /// Coordinates coalesced, bounded device status refreshes over the shared
+    /// <see cref="AmtPtpControlPanel.Shared"/> async transports with cancellation on window close.
     /// </summary>
     public sealed class DeviceStatusPoller : IDisposable
     {
-        public static readonly TimeSpan DefaultQueryDeadline = TimeSpan.FromMilliseconds(1000);
+        public static readonly TimeSpan DefaultQueryDeadline = TimeSpan.FromMilliseconds(1500);
 
-        private readonly Func<CancellationToken, Task<DeviceQueryResult>> _queryBluetoothAsync;
-        private readonly Func<CancellationToken, Task<DeviceQueryResult>> _queryUsbAsync;
+        private readonly Func<CancellationToken, Task<DeviceStatusSnapshot>> _pollOnceAsync;
         private readonly Action<DeviceStatusSnapshot> _onStatusUpdated;
-        private readonly TimeSpan _queryDeadline;
-        private readonly Func<DateTime> _clock;
         private readonly object _sync = new object();
         private readonly CancellationTokenSource _shutdownCts = new CancellationTokenSource();
 
@@ -136,17 +157,82 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _ctsDisposed;
 
         public DeviceStatusPoller(
-            Func<CancellationToken, Task<DeviceQueryResult>> queryBluetoothAsync,
-            Func<CancellationToken, Task<DeviceQueryResult>> queryUsbAsync,
+            IBluetoothDeviceTransport bluetooth,
+            IUsbDeviceTransport usb,
             Action<DeviceStatusSnapshot> onStatusUpdated,
             TimeSpan? queryDeadline = null,
             Func<DateTime>? clock = null)
         {
-            _queryBluetoothAsync = queryBluetoothAsync ?? throw new ArgumentNullException(nameof(queryBluetoothAsync));
-            _queryUsbAsync = queryUsbAsync ?? throw new ArgumentNullException(nameof(queryUsbAsync));
+            if (bluetooth == null)
+                throw new ArgumentNullException(nameof(bluetooth));
+            if (usb == null)
+                throw new ArgumentNullException(nameof(usb));
+
             _onStatusUpdated = onStatusUpdated ?? throw new ArgumentNullException(nameof(onStatusUpdated));
-            _queryDeadline = queryDeadline ?? DefaultQueryDeadline;
-            _clock = clock ?? (() => DateTime.Now);
+            TimeSpan deadline = queryDeadline ?? DefaultQueryDeadline;
+            Func<DateTime> resolvedClock = clock ?? (() => DateTime.Now);
+
+            _pollOnceAsync = async shutdownToken =>
+            {
+                Task<IoctlResult> btTask = QueryTransportAsync(
+                    ct => bluetooth.GetBatteryAsync(ct),
+                    IoctlResult.CreateTimeout,
+                    ex => new IoctlResult(false, 0u, 0, false, DeviceIpcFailureKind.DeviceError),
+                    deadline,
+                    shutdownToken);
+
+                Task<UsbPipeResult> usbTask = QueryTransportAsync(
+                    ct => usb.GetBatteryAsync(ct),
+                    () => new UsbPipeResult(false, 0u, "Device query timed out.", DeviceIpcFailureKind.TimedOut),
+                    ex => new UsbPipeResult(false, 0u, ex.Message, DeviceIpcFailureKind.DeviceError),
+                    deadline,
+                    shutdownToken);
+
+                await Task.WhenAll(btTask, usbTask).ConfigureAwait(false);
+
+                return DeviceStatusResolver.Resolve(
+                    await btTask.ConfigureAwait(false),
+                    await usbTask.ConfigureAwait(false),
+                    resolvedClock());
+            };
+        }
+
+        public DeviceStatusPoller(
+            DeviceIpcClient ipcClient,
+            Action<DeviceStatusSnapshot> onStatusUpdated,
+            TimeSpan? queryDeadline = null,
+            Func<DateTime>? clock = null)
+        {
+            if (ipcClient == null)
+                throw new ArgumentNullException(nameof(ipcClient));
+
+            _onStatusUpdated = onStatusUpdated ?? throw new ArgumentNullException(nameof(onStatusUpdated));
+            TimeSpan deadline = queryDeadline ?? DefaultQueryDeadline;
+            Func<DateTime> resolvedClock = clock ?? (() => DateTime.Now);
+
+            _pollOnceAsync = async shutdownToken =>
+            {
+                BatteryQueryResult result = await QueryTransportAsync(
+                    ct => ipcClient.GetBatteryAsync(ct),
+                    () => new BatteryQueryResult(
+                        false,
+                        DeviceBatterySource.None,
+                        0u,
+                        DeviceIpcFailureKind.TimedOut,
+                        DeviceIpcFailureKind.TimedOut,
+                        DeviceIpcFailureKind.TimedOut),
+                    _ => new BatteryQueryResult(
+                        false,
+                        DeviceBatterySource.None,
+                        0u,
+                        DeviceIpcFailureKind.DeviceError,
+                        DeviceIpcFailureKind.DeviceError,
+                        DeviceIpcFailureKind.DeviceError),
+                    deadline,
+                    shutdownToken).ConfigureAwait(false);
+
+                return DeviceStatusResolver.Resolve(result, resolvedClock());
+            };
         }
 
         public bool IsRefreshing
@@ -189,20 +275,10 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 while (true)
                 {
-                    (DeviceQueryResult btResult, DeviceQueryResult usbResult) =
-                        await QueryPairAsync(
-                            _queryBluetoothAsync,
-                            _queryUsbAsync,
-                            _queryDeadline,
-                            shutdownToken);
+                    DeviceStatusSnapshot snapshot = await _pollOnceAsync(shutdownToken);
 
                     if (IsShutdownRequested(shutdownToken))
                         return;
-
-                    DeviceStatusSnapshot snapshot = DeviceStatusResolver.Resolve(
-                        btResult,
-                        usbResult,
-                        _clock());
 
                     _onStatusUpdated(snapshot);
 
@@ -235,23 +311,10 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        public static async Task<(DeviceQueryResult First, DeviceQueryResult Second)> QueryPairAsync(
-            Func<CancellationToken, Task<DeviceQueryResult>> queryFirstAsync,
-            Func<CancellationToken, Task<DeviceQueryResult>> querySecondAsync,
-            TimeSpan deadline,
-            CancellationToken shutdownToken)
-        {
-            shutdownToken.ThrowIfCancellationRequested();
-
-            Task<DeviceQueryResult> firstTask = QueryTransportAsync(queryFirstAsync, deadline, shutdownToken);
-            Task<DeviceQueryResult> secondTask = QueryTransportAsync(querySecondAsync, deadline, shutdownToken);
-
-            await Task.WhenAll(firstTask, secondTask).ConfigureAwait(false);
-            return (await firstTask.ConfigureAwait(false), await secondTask.ConfigureAwait(false));
-        }
-
-        public static async Task<DeviceQueryResult> QueryTransportAsync(
-            Func<CancellationToken, Task<DeviceQueryResult>> queryAsync,
+        private static async Task<TResult> QueryTransportAsync<TResult>(
+            Func<CancellationToken, Task<TResult>> queryAsync,
+            Func<TResult> onTimeout,
+            Func<Exception, TResult> onError,
             TimeSpan deadline,
             CancellationToken shutdownToken)
         {
@@ -271,7 +334,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 deadlineCts.CancelAfter(deadline);
 
-                Task<DeviceQueryResult> queryTask;
+                Task<TResult> queryTask;
                 try
                 {
                     queryTask = queryAsync(deadlineCts.Token);
@@ -282,15 +345,11 @@ namespace AmtPtpControlPanel.WinUI3
                 }
                 catch (OperationCanceledException)
                 {
-                    return new DeviceQueryResult(
-                        DeviceQueryStatus.TimedOut,
-                        ErrorMessage: "Device query timed out.");
+                    return onTimeout();
                 }
                 catch (Exception ex)
                 {
-                    return new DeviceQueryResult(
-                        DeviceQueryStatus.Error,
-                        ErrorMessage: ex.Message);
+                    return onError(ex);
                 }
 
                 try
@@ -305,15 +364,11 @@ namespace AmtPtpControlPanel.WinUI3
                 catch (OperationCanceledException)
                 {
                     ObserveFaults(queryTask);
-                    return new DeviceQueryResult(
-                        DeviceQueryStatus.TimedOut,
-                        ErrorMessage: "Device query timed out.");
+                    return onTimeout();
                 }
                 catch (Exception ex)
                 {
-                    return new DeviceQueryResult(
-                        DeviceQueryStatus.Error,
-                        ErrorMessage: ex.Message);
+                    return onError(ex);
                 }
             }
         }

@@ -1,12 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.IO.Pipes;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
-using Microsoft.Win32.SafeHandles;
 
 static class DeviceStatusPollingTests
 {
@@ -14,41 +14,26 @@ static class DeviceStatusPollingTests
     {
         int passed = 0;
 
-        VerifyWin32ErrorMapping();
-        Pass("DeviceStatus.Win32ErrorMapping", ref passed);
-
         VerifyDeviceStatusResolutionAndIntervals();
         Pass("DeviceStatus.ResolutionAndIntervals", ref passed);
 
         VerifyApplyOutcomeResolution();
         Pass("DeviceStatus.ApplyOutcomeResolution", ref passed);
 
-        VerifyBtOverlappedSyncAndAsyncSuccess().GetAwaiter().GetResult();
-        Pass("BtIoctl.OverlappedSyncAndAsyncSuccess", ref passed);
+        VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.SharedTransportsSurviveTimeoutsAndRecover", ref passed);
 
-        VerifyBtImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes().GetAwaiter().GetResult();
-        Pass("BtIoctl.ImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes", ref passed);
+        VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.SharedClientSurvivesTimeoutsCoalescesAndRecovers", ref passed);
 
-        VerifyBtPendingSuccessRejectsShortRepliesAndAcceptsFourBytes().GetAwaiter().GetResult();
-        Pass("BtIoctl.PendingSuccessRejectsShortRepliesAndAcceptsFourBytes", ref passed);
+        VerifyPollerWindowCloseCancelsInFlightSharedTransportsPromptly().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.WindowCloseCancelsSharedTransportsPromptly", ref passed);
 
-        VerifyBtCancelBeforeStartDoesNotLeaveRequestRunning().GetAwaiter().GetResult();
-        Pass("BtIoctl.CancelBeforeStartDoesNotLeaveRequestRunning", ref passed);
+        VerifyPollerWindowCloseCancelsInFlightSharedClientPromptly().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.WindowCloseCancelsSharedClientPromptly", ref passed);
 
-        VerifyBtCancelableTimeoutDrainsAndRecovers().GetAwaiter().GetResult();
-        Pass("BtIoctl.CancelableTimeoutDrainsAndRecovers", ref passed);
-
-        VerifyBtRepeatedTimeoutsPreventNewNativeRequestAndRecover().GetAwaiter().GetResult();
-        Pass("BtIoctl.RepeatedTimeoutsPreventNewNativeRequestAndRecover", ref passed);
-
-        VerifyBtCloseCancellationReturnsPromptlyAndCleansUp().GetAwaiter().GetResult();
-        Pass("BtIoctl.CloseCancellationReturnsPromptlyAndCleansUp", ref passed);
-
-        VerifyPollerRepeatedTimeoutsRecoveryAndClose().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.RepeatedTimeoutsRecoveryAndClose", ref passed);
-
-        VerifyUsbPipeStalledReadTimeoutAndRecovery().GetAwaiter().GetResult();
-        Pass("UsbDevice.StalledReadTimeoutAndRecovery", ref passed);
+        VerifyPollerWithRealNamedPipeTimeoutAndRecovery().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.RealNamedPipeTimeoutAndRecovery", ref passed);
 
         return passed;
     }
@@ -71,51 +56,66 @@ static class DeviceStatusPollingTests
         Console.WriteLine($"[PASS] {name}");
     }
 
-    private static void VerifyWin32ErrorMapping()
-    {
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_NOT_READY, false), DeviceQueryStatus.WarmingUp, "ERROR_NOT_READY -> WarmingUp");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_OPERATION_ABORTED, false), DeviceQueryStatus.TimedOut, "ERROR_OPERATION_ABORTED -> TimedOut");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_DEVICE_NOT_CONNECTED, false), DeviceQueryStatus.NotConnected, "ERROR_DEVICE_NOT_CONNECTED -> NotConnected");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_BAD_COMMAND, false), DeviceQueryStatus.NotConnected, "ERROR_BAD_COMMAND -> NotConnected");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_FILE_NOT_FOUND, true), DeviceQueryStatus.DriverUnavailable, "CreateFile FILE_NOT_FOUND -> DriverUnavailable");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_FILE_NOT_FOUND, false), DeviceQueryStatus.NotConnected, "IOCTL FILE_NOT_FOUND -> NotConnected");
-        AssertEqual(BtDevice.MapWin32Error(BtDevice.ERROR_ACCESS_DENIED, true), DeviceQueryStatus.AccessDenied, "ERROR_ACCESS_DENIED -> AccessDenied");
-        AssertEqual(BtDevice.MapWin32Error(99999, false), DeviceQueryStatus.Error, "Unknown error -> Error");
-    }
-
     private static void VerifyDeviceStatusResolutionAndIntervals()
     {
         DateTime now = new DateTime(2026, 12, 30, 12, 0, 0);
 
         DeviceStatusSnapshot btOk = DeviceStatusResolver.Resolve(
-            new DeviceQueryResult(DeviceQueryStatus.Ok, Value: 82),
-            new DeviceQueryResult(DeviceQueryStatus.NotConnected),
+            new IoctlResult(true, 82u, 0, false),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
             now);
         AssertEqual(btOk.State, DeviceConnectionState.Connected, "BT connected state");
-        AssertEqual(btOk.Transport, DeviceTransport.Bluetooth, "BT transport");
+        AssertEqual(btOk.Transport, DeviceBatterySource.Bluetooth, "BT transport");
         AssertEqual(btOk.BatteryLevel, (uint?)82, "BT battery level");
+        AssertEqual(btOk.LastChecked, (DateTime?)now, "BT last checked");
 
         DeviceStatusSnapshot usbOk = DeviceStatusResolver.Resolve(
-            new DeviceQueryResult(DeviceQueryStatus.TimedOut),
-            new DeviceQueryResult(DeviceQueryStatus.Ok, Value: 64),
+            IoctlResult.CreateTimeout(),
+            new UsbPipeResult(true, 64u, string.Empty, DeviceIpcFailureKind.None),
             now);
         AssertEqual(usbOk.State, DeviceConnectionState.Connected, "USB connected when BT timed out");
-        AssertEqual(usbOk.Transport, DeviceTransport.Usb, "USB transport");
+        AssertEqual(usbOk.Transport, DeviceBatterySource.Usb, "USB transport");
         AssertEqual(usbOk.BatteryLevel, (uint?)64, "USB battery level");
 
         DeviceStatusSnapshot warming = DeviceStatusResolver.Resolve(
-            new DeviceQueryResult(DeviceQueryStatus.WarmingUp),
-            new DeviceQueryResult(DeviceQueryStatus.NotConnected),
+            new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
             now);
-        AssertEqual(warming.State, DeviceConnectionState.WarmingUp, "WarmingUp state");
+        AssertEqual(warming.State, DeviceConnectionState.WarmingUp, "BT ERROR_NOT_READY -> WarmingUp");
+        AssertEqual(warming.Transport, DeviceBatterySource.Bluetooth, "WarmingUp transport is Bluetooth");
         AssertEqual(warming.BatteryLevel, (uint?)null, "WarmingUp clears battery level");
 
-        DeviceStatusSnapshot disconnected = DeviceStatusResolver.Resolve(
-            new DeviceQueryResult(DeviceQueryStatus.Ok, Value: 255),
-            new DeviceQueryResult(DeviceQueryStatus.NotConnected),
+        DeviceStatusSnapshot openFailedNotReady = DeviceStatusResolver.Resolve(
+            new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: true),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
             now);
-        AssertEqual(disconnected.State, DeviceConnectionState.Disconnected, "Out-of-range battery treated as disconnected");
-        AssertEqual(disconnected.BatteryLevel, (uint?)null, "Disconnected clears battery level");
+        AssertEqual(openFailedNotReady.State, DeviceConnectionState.Disconnected, "OpenFailed ERROR_NOT_READY is Disconnected");
+
+        DeviceStatusSnapshot outOfRange = DeviceStatusResolver.Resolve(
+            new IoctlResult(true, 255u, 0, false),
+            new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(outOfRange.State, DeviceConnectionState.Disconnected, "Out-of-range battery treated as Disconnected");
+        AssertEqual(outOfRange.BatteryLevel, (uint?)null, "Disconnected clears battery level");
+
+        DeviceStatusSnapshot fromClientOk = DeviceStatusResolver.Resolve(
+            new BatteryQueryResult(true, DeviceBatterySource.Usb, 71u),
+            now);
+        AssertEqual(fromClientOk.State, DeviceConnectionState.Connected, "BatteryQueryResult connected");
+        AssertEqual(fromClientOk.Transport, DeviceBatterySource.Usb, "BatteryQueryResult USB transport");
+        AssertEqual(fromClientOk.BatteryLevel, (uint?)71, "BatteryQueryResult battery level");
+
+        DeviceStatusSnapshot fromClientTimeout = DeviceStatusResolver.Resolve(
+            new BatteryQueryResult(
+                false,
+                DeviceBatterySource.None,
+                0u,
+                DeviceIpcFailureKind.TimedOut,
+                DeviceIpcFailureKind.TimedOut,
+                DeviceIpcFailureKind.Disconnected),
+            now);
+        AssertEqual(fromClientTimeout.State, DeviceConnectionState.Disconnected, "BatteryQueryResult timeout -> Disconnected");
+        AssertEqual(fromClientTimeout.BatteryLevel, (uint?)null, "BatteryQueryResult timeout clears battery");
 
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.WarmingUp), TimeSpan.FromSeconds(1), "Warm-up poll interval");
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Connected), TimeSpan.FromSeconds(10), "Normal poll interval");
@@ -124,447 +124,309 @@ static class DeviceStatusPollingTests
 
     private static void VerifyApplyOutcomeResolution()
     {
-        DeviceQueryResult ok = new DeviceQueryResult(DeviceQueryStatus.Ok);
-        DeviceQueryResult notConnected = new DeviceQueryResult(DeviceQueryStatus.NotConnected);
-        DeviceQueryResult timedOut = new DeviceQueryResult(DeviceQueryStatus.TimedOut);
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: true,
+                bluetoothSucceeded: true,
+                usbFailureKind: DeviceIpcFailureKind.None,
+                bluetoothFailureKind: DeviceIpcFailureKind.None)),
+            ApplyOutcomeKind.AppliedBoth,
+            "Both transports applied");
 
-        AssertEqual(DeviceStatusResolver.ResolveApplyOutcome(ok, ok), ApplyOutcomeKind.AppliedBoth, "Both applied");
-        AssertEqual(DeviceStatusResolver.ResolveApplyOutcome(notConnected, ok), ApplyOutcomeKind.AppliedBluetooth, "BT applied");
-        AssertEqual(DeviceStatusResolver.ResolveApplyOutcome(ok, notConnected), ApplyOutcomeKind.AppliedUsb, "USB applied");
-        AssertEqual(DeviceStatusResolver.ResolveApplyOutcome(notConnected, notConnected), ApplyOutcomeKind.SavedRegistryOnly, "Registry only");
-        AssertEqual(DeviceStatusResolver.ResolveApplyOutcome(notConnected, timedOut), ApplyOutcomeKind.SavedReloadFailed, "Timeout -> reload failed");
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: true,
+                usbFailureKind: DeviceIpcFailureKind.Disconnected,
+                bluetoothFailureKind: DeviceIpcFailureKind.None)),
+            ApplyOutcomeKind.AppliedBluetooth,
+            "Bluetooth applied");
+
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: true,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.None,
+                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut)),
+            ApplyOutcomeKind.AppliedUsb,
+            "USB applied even if Bluetooth timed out");
+
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.Disconnected,
+                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected)),
+            ApplyOutcomeKind.SavedRegistryOnly,
+            "Both disconnected -> SavedRegistryOnly");
+
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.Disconnected,
+                bluetoothFailureKind: DeviceIpcFailureKind.TimedOut)),
+            ApplyOutcomeKind.SavedReloadFailed,
+            "Bluetooth timeout -> SavedReloadFailed");
+
+        AssertEqual(
+            DeviceStatusResolver.ResolveApplyOutcome(new DeviceReloadResult(
+                usbSucceeded: false,
+                bluetoothSucceeded: false,
+                usbFailureKind: DeviceIpcFailureKind.DeviceError,
+                bluetoothFailureKind: DeviceIpcFailureKind.Disconnected)),
+            ApplyOutcomeKind.SavedReloadFailed,
+            "USB device error -> SavedReloadFailed");
     }
 
-    private static async Task VerifyBtOverlappedSyncAndAsyncSuccess()
+    private static async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()
     {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(20));
-
-        // 1. Synchronous immediate completion.
-        factory.Enqueue(new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Completed, Value: 91)));
-
-        DeviceQueryResult syncRes = await coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(syncRes.Status, DeviceQueryStatus.Ok, "Sync completion status");
-        AssertEqual(syncRes.Value, 91u, "Sync completion value");
-        Assert(!coordinator.HasOutstandingRequest, "Slot released after sync completion");
-        Assert(factory.CreatedOperations[0].Disposed, "Sync operation disposed");
-
-        // 2. Async ERROR_IO_PENDING completion before deadline.
-        FakeBtNativeOperation pendingOp = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending));
-        factory.Enqueue(pendingOp);
-
-        Task<DeviceQueryResult> pendingTask = coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        await pendingOp.WaitUntilStartedAsync(TimeSpan.FromSeconds(1));
-        Assert(coordinator.HasOutstandingRequest, "Slot occupied while overlapped IOCTL is pending");
-        Assert(!pendingOp.Disposed, "Pending operation must not be disposed before completion");
-
-        pendingOp.Complete(new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Completed, Value: 77));
-        DeviceQueryResult asyncRes = await pendingTask;
-
-        AssertEqual(asyncRes.Status, DeviceQueryStatus.Ok, "Async pending completion status");
-        AssertEqual(asyncRes.Value, 77u, "Async pending completion value");
-        Assert(!coordinator.HasOutstandingRequest, "Slot released after async completion");
-        Assert(pendingOp.Disposed, "Async operation disposed after completion");
-    }
-
-    private static async Task VerifyBtImmediateSuccessRejectsShortRepliesAndAcceptsFourBytes()
-    {
-        uint[] shortLengths = new uint[] { 0, 1, 3 };
-        foreach (uint bytesReturned in shortLengths)
-        {
-            FakeBtWin32Api api = new FakeBtWin32Api(
-                immediateSuccess: true,
-                bytesToReturn: bytesReturned,
-                payloadValue: 82);
-            BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(
-                new BtDevice.Win32BtNativeIoctlFactory(api),
-                TimeSpan.FromMilliseconds(20));
-
-            DeviceQueryResult res = await coordinator.SendIoctlAsync(
-                BtDevice.IOCTL_GET_BATTERY,
-                expectData: true,
-                TimeSpan.FromMilliseconds(500),
-                CancellationToken.None);
-
-            AssertEqual(res.Status, DeviceQueryStatus.Error, $"Immediate {bytesReturned}-byte battery reply must fail");
-            Assert(!res.IsSuccess, $"Immediate {bytesReturned}-byte battery reply must not succeed");
-            AssertEqual(res.Value, 0u, $"Immediate {bytesReturned}-byte battery reply must not expose value");
-            Assert(!coordinator.HasOutstandingRequest, $"Slot released after immediate {bytesReturned}-byte reply");
-        }
-
-        // Valid 4-byte immediate reply succeeds.
-        FakeBtWin32Api okApi = new FakeBtWin32Api(
-            immediateSuccess: true,
-            bytesToReturn: 4,
-            payloadValue: 82);
-        BtDevice.BtIoctlCoordinator okCoordinator = new BtDevice.BtIoctlCoordinator(
-            new BtDevice.Win32BtNativeIoctlFactory(okApi),
-            TimeSpan.FromMilliseconds(20));
-
-        DeviceQueryResult okRes = await okCoordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(okRes.Status, DeviceQueryStatus.Ok, "Immediate 4-byte battery reply succeeds");
-        AssertEqual(okRes.Value, 82u, "Immediate 4-byte battery value");
-        Assert(!okCoordinator.HasOutstandingRequest, "Slot released after immediate 4-byte reply");
-
-        // Reload settings (expectData: false) still succeeds with 0 bytes returned.
-        FakeBtWin32Api reloadApi = new FakeBtWin32Api(
-            immediateSuccess: true,
-            bytesToReturn: 0,
-            payloadValue: 0);
-        BtDevice.BtIoctlCoordinator reloadCoordinator = new BtDevice.BtIoctlCoordinator(
-            new BtDevice.Win32BtNativeIoctlFactory(reloadApi),
-            TimeSpan.FromMilliseconds(20));
-
-        DeviceQueryResult reloadRes = await reloadCoordinator.SendIoctlAsync(
-            BtDevice.IOCTL_RELOAD_SETTINGS,
-            expectData: false,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(reloadRes.Status, DeviceQueryStatus.Ok, "Immediate 0-byte reload reply succeeds");
-        AssertEqual(reloadRes.Value, 0u, "Immediate reload value");
-    }
-
-    private static async Task VerifyBtPendingSuccessRejectsShortRepliesAndAcceptsFourBytes()
-    {
-        uint[] shortLengths = new uint[] { 0, 1, 3 };
-        foreach (uint bytesReturned in shortLengths)
-        {
-            FakeBtWin32Api api = new FakeBtWin32Api(
-                immediateSuccess: false,
-                bytesToReturn: bytesReturned,
-                payloadValue: 67);
-            BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(
-                new BtDevice.Win32BtNativeIoctlFactory(api),
-                TimeSpan.FromMilliseconds(20));
-
-            DeviceQueryResult res = await coordinator.SendIoctlAsync(
-                BtDevice.IOCTL_GET_BATTERY,
-                expectData: true,
-                TimeSpan.FromMilliseconds(500),
-                CancellationToken.None);
-
-            AssertEqual(res.Status, DeviceQueryStatus.Error, $"Pending {bytesReturned}-byte battery reply must fail");
-            Assert(!res.IsSuccess, $"Pending {bytesReturned}-byte battery reply must not succeed");
-            AssertEqual(res.Value, 0u, $"Pending {bytesReturned}-byte battery reply must not expose value");
-            Assert(!coordinator.HasOutstandingRequest, $"Slot released after pending {bytesReturned}-byte reply");
-        }
-
-        // Valid 4-byte pending overlapped reply succeeds.
-        FakeBtWin32Api okApi = new FakeBtWin32Api(
-            immediateSuccess: false,
-            bytesToReturn: 4,
-            payloadValue: 67);
-        BtDevice.BtIoctlCoordinator okCoordinator = new BtDevice.BtIoctlCoordinator(
-            new BtDevice.Win32BtNativeIoctlFactory(okApi),
-            TimeSpan.FromMilliseconds(20));
-
-        DeviceQueryResult okRes = await okCoordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(okRes.Status, DeviceQueryStatus.Ok, "Pending 4-byte battery reply succeeds");
-        AssertEqual(okRes.Value, 67u, "Pending 4-byte battery value");
-        Assert(!okCoordinator.HasOutstandingRequest, "Slot released after pending 4-byte reply");
-
-        // Reload settings (expectData: false) still succeeds with 0 bytes transferred on pending path.
-        FakeBtWin32Api reloadApi = new FakeBtWin32Api(
-            immediateSuccess: false,
-            bytesToReturn: 0,
-            payloadValue: 0);
-        BtDevice.BtIoctlCoordinator reloadCoordinator = new BtDevice.BtIoctlCoordinator(
-            new BtDevice.Win32BtNativeIoctlFactory(reloadApi),
-            TimeSpan.FromMilliseconds(20));
-
-        DeviceQueryResult reloadRes = await reloadCoordinator.SendIoctlAsync(
-            BtDevice.IOCTL_RELOAD_SETTINGS,
-            expectData: false,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(reloadRes.Status, DeviceQueryStatus.Ok, "Pending 0-byte reload reply succeeds");
-        AssertEqual(reloadRes.Value, 0u, "Pending reload value");
-    }
-
-    private static async Task VerifyBtCancelBeforeStartDoesNotLeaveRequestRunning()
-    {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(30));
-
-        // Simulate cancellation firing before Start issues the native IOCTL.
-        ManualResetEventSlim allowStart = new ManualResetEventSlim(false);
-        FakeBtNativeOperation racedOp = new FakeBtNativeOperation(
-            onStart: (_, _) =>
-            {
-                allowStart.Wait(TimeSpan.FromSeconds(1));
-                return new BtDevice.NativeIoctlStartResult(
-                    BtDevice.NativeIoctlStartStatus.Failed,
-                    Win32Error: BtDevice.ERROR_OPERATION_ABORTED);
-            });
-        factory.Enqueue(racedOp);
-
-        Task<DeviceQueryResult> task = coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(30),
-            CancellationToken.None);
-
-        // Wait until Cancel() has fired while Start is still blocked before issuing IOCTL.
-        await racedOp.WaitUntilCancelledAsync(TimeSpan.FromSeconds(1));
-        allowStart.Set();
-
-        DeviceQueryResult result = await task;
-        AssertEqual(result.Status, DeviceQueryStatus.TimedOut, "Pre-IOCTL cancellation returns TimedOut");
-
-        await WaitForConditionAsync(() => !coordinator.HasOutstandingRequest && racedOp.Disposed, TimeSpan.FromSeconds(1));
-        Assert(!coordinator.HasOutstandingRequest, "Slot must be released after pre-IOCTL cancellation");
-        Assert(racedOp.Disposed, "Operation must be disposed after pre-IOCTL cancellation");
-    }
-
-    private static async Task VerifyBtCancelableTimeoutDrainsAndRecovers()
-    {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(100));
-
-        FakeBtNativeOperation cancelableOp = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending),
-            completeOnCancel: true);
-        factory.Enqueue(cancelableOp);
-
-        DeviceQueryResult timedOut = await coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(40),
-            CancellationToken.None);
-
-        AssertEqual(timedOut.Status, DeviceQueryStatus.TimedOut, "Cancelable timeout returns TimedOut");
-        Assert(cancelableOp.CancelCalls >= 1, "CancelIoEx called on timeout");
-        Assert(!coordinator.HasOutstandingRequest, "Cancelable driver drains slot before returning");
-        Assert(cancelableOp.Disposed, "Cancelable operation disposed after drain");
-
-        // Immediate follow-up succeeds.
-        factory.Enqueue(new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Completed, Value: 68)));
-
-        DeviceQueryResult next = await coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(next.Status, DeviceQueryStatus.Ok, "Immediate follow-up succeeds");
-        AssertEqual(next.Value, 68u, "Follow-up value");
-    }
-
-    private static async Task VerifyBtRepeatedTimeoutsPreventNewNativeRequestAndRecover()
-    {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(20));
-
-        // Non-cancelable hung overlapped operation (driver ignores CancelIoEx until later).
-        FakeBtNativeOperation hungOp = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending),
-            completeOnCancel: false);
-        factory.Enqueue(hungOp);
-
-        // Poll 1: issues native request #1 and times out.
-        DeviceQueryResult first = await coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(40),
-            CancellationToken.None);
-
-        AssertEqual(first.Status, DeviceQueryStatus.TimedOut, "First timeout returns TimedOut");
-        Assert(hungOp.CancelCalls >= 1, "Cancel invoked on first timeout");
-        Assert(coordinator.HasOutstandingRequest, "Slot stays occupied while native request is hung");
-        Assert(!hungOp.Disposed, "Native buffers must remain alive while kernel IRP is outstanding");
-        AssertEqual(factory.CreatedCount, 1, "Only 1 native operation created");
-
-        // Polls 2, 3, 4: repeated timeouts must NOT issue any new native requests.
-        for (int i = 0; i < 3; i++)
-        {
-            DeviceQueryResult repeated = await coordinator.SendIoctlAsync(
-                BtDevice.IOCTL_GET_BATTERY,
-                expectData: true,
-                TimeSpan.FromMilliseconds(40),
-                CancellationToken.None);
-
-            AssertEqual(repeated.Status, DeviceQueryStatus.TimedOut, $"Repeated poll {i + 2} returns TimedOut");
-            AssertEqual(factory.CreatedCount, 1, $"Repeated poll {i + 2} must not create a new native operation");
-            Assert(coordinator.HasOutstandingRequest, $"Slot still occupied on poll {i + 2}");
-            Assert(!hungOp.Disposed, $"Native buffers still alive on poll {i + 2}");
-        }
-
-        // Recovery: hung native operation finally completes.
-        hungOp.Complete(new BtDevice.NativeIoctlStartResult(
-            BtDevice.NativeIoctlStartStatus.Failed,
-            Win32Error: BtDevice.ERROR_OPERATION_ABORTED));
-
-        await WaitForConditionAsync(() => !coordinator.HasOutstandingRequest && hungOp.Disposed, TimeSpan.FromSeconds(1));
-        Assert(!coordinator.HasOutstandingRequest, "Slot released after hung operation completes");
-        Assert(hungOp.Disposed, "Hung operation disposed after completion");
-
-        // Next poll issues a fresh native request and succeeds.
-        factory.Enqueue(new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Completed, Value: 87)));
-
-        DeviceQueryResult recovered = await coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None);
-
-        AssertEqual(recovered.Status, DeviceQueryStatus.Ok, "Recovery poll succeeds");
-        AssertEqual(recovered.Value, 87u, "Recovery battery value");
-        AssertEqual(factory.CreatedCount, 2, "Fresh native operation issued after recovery");
-        Assert(!coordinator.HasOutstandingRequest, "Slot released after recovery");
-    }
-
-    private static async Task VerifyBtCloseCancellationReturnsPromptlyAndCleansUp()
-    {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(500));
-
-        FakeBtNativeOperation hungOp = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending),
-            completeOnCancel: false);
-        factory.Enqueue(hungOp);
-
-        using CancellationTokenSource closeCts = new CancellationTokenSource();
-        Task<DeviceQueryResult> inFlight = coordinator.SendIoctlAsync(
-            BtDevice.IOCTL_GET_BATTERY,
-            expectData: true,
-            TimeSpan.FromSeconds(10),
-            closeCts.Token);
-
-        await hungOp.WaitUntilStartedAsync(TimeSpan.FromSeconds(1));
-
-        Stopwatch sw = Stopwatch.StartNew();
-        closeCts.Cancel();
-
-        bool threwCancelled = false;
-        try
-        {
-            await inFlight;
-        }
-        catch (OperationCanceledException)
-        {
-            threwCancelled = true;
-        }
-        sw.Stop();
-
-        Assert(threwCancelled, "Window close must cancel SendIoctlAsync with OperationCanceledException");
-        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(300), $"Window close cancellation must be prompt (took {sw.ElapsedMilliseconds} ms)");
-        Assert(hungOp.CancelCalls >= 1, "CancelIoEx called on window close");
-        Assert(!hungOp.Disposed, "Operation stays alive until native completion");
-
-        // When native IRP eventually finishes, resources are cleaned up.
-        hungOp.Complete(new BtDevice.NativeIoctlStartResult(
-            BtDevice.NativeIoctlStartStatus.Failed,
-            Win32Error: BtDevice.ERROR_OPERATION_ABORTED));
-
-        await WaitForConditionAsync(() => !coordinator.HasOutstandingRequest && hungOp.Disposed, TimeSpan.FromSeconds(1));
-        Assert(!coordinator.HasOutstandingRequest, "Slot released when late IRP completes after close");
-        Assert(hungOp.Disposed, "Operation disposed when late IRP completes after close");
-    }
-
-    private static async Task VerifyPollerRepeatedTimeoutsRecoveryAndClose()
-    {
-        FakeBtNativeFactory factory = new FakeBtNativeFactory();
-        BtDevice.BtIoctlCoordinator coordinator = new BtDevice.BtIoctlCoordinator(factory, TimeSpan.FromMilliseconds(15));
-
-        FakeBtNativeOperation hungBt = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending),
-            completeOnCancel: false);
-        factory.Enqueue(hungBt);
-
-        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        int btMode = 0; // 0 = stall/timeout, 1 = warming up, 2 = connected 88%
         bool usbConnected = true;
 
+        FakeBluetoothExecutor btExecutor = new FakeBluetoothExecutor(async (_, _, _, ct) =>
+        {
+            int mode = Volatile.Read(ref btMode);
+            if (mode == 0)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 99u, 0, false);
+            }
+
+            if (mode == 1)
+                return new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false);
+
+            return new IoctlResult(true, 88u, 0, false);
+        });
+
+        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Volatile.Read(ref usbConnected))
+                throw new FileNotFoundException("USB pipe absent.");
+
+            return Task.FromResult<Stream>(new FakePipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 55 }));
+        });
+
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(50),
+            ReadTimeout = TimeSpan.FromMilliseconds(80),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        BluetoothDeviceClient btClient = new BluetoothDeviceClient(options, btExecutor);
+        UsbPipeClient usbClient = new UsbPipeClient(options, usbConnector);
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+
         using DeviceStatusPoller poller = new DeviceStatusPoller(
-            ct => coordinator.SendIoctlAsync(BtDevice.IOCTL_GET_BATTERY, true, TimeSpan.FromMilliseconds(40), ct),
-            _ => Task.FromResult(usbConnected
-                ? new DeviceQueryResult(DeviceQueryStatus.Ok, Value: 55)
-                : new DeviceQueryResult(DeviceQueryStatus.NotConnected)),
+            btClient,
+            usbClient,
             snapshot => updates.Add(snapshot),
-            queryDeadline: TimeSpan.FromMilliseconds(100));
+            queryDeadline: TimeSpan.FromMilliseconds(200));
 
-        // Repeated polls while BT is hung: USB keeps succeeding and BT never issues a second native request.
+        // Repeated polls while BT stalls: USB keeps succeeding and poller never sticks.
         await poller.RefreshAsync();
         await poller.RefreshAsync();
+        Assert(!poller.IsRefreshing, "Poller cleared refreshing state after BT timeouts");
+        AssertEqual(updates.Count, 2, "Both polls emitted updates");
+        AssertEqual(updates[1].State, DeviceConnectionState.Connected, "USB remains connected despite BT timeout");
+        AssertEqual(updates[1].Transport, DeviceBatterySource.Usb, "USB transport reported");
+        AssertEqual(updates[1].BatteryLevel, (uint?)55, "USB battery level");
+
+        // Disconnect USB while BT is still stalled -> transitions to Disconnected and clears cached level.
+        Volatile.Write(ref usbConnected, false);
         await poller.RefreshAsync();
+        AssertEqual(updates[2].State, DeviceConnectionState.Disconnected, "Disconnected when both fail");
+        AssertEqual(updates[2].BatteryLevel, (uint?)null, "Stale battery level cleared");
 
-        AssertEqual(updates.Count, 3, "All 3 polls completed despite hung BT");
-        AssertEqual(factory.CreatedCount, 1, "Only 1 native BT request issued across 3 polls");
-        AssertEqual(updates[2].State, DeviceConnectionState.Connected, "USB still reports connected");
-        AssertEqual(updates[2].Transport, DeviceTransport.Usb, "USB transport reported while BT hung");
-        AssertEqual(updates[2].BatteryLevel, (uint?)55, "USB battery reported");
-
-        // Recover BT and disconnect USB.
-        usbConnected = false;
-        hungBt.Complete(new BtDevice.NativeIoctlStartResult(
-            BtDevice.NativeIoctlStartStatus.Failed,
-            Win32Error: BtDevice.ERROR_OPERATION_ABORTED));
-        await WaitForConditionAsync(() => !coordinator.HasOutstandingRequest, TimeSpan.FromSeconds(1));
-
-        factory.Enqueue(new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Completed, Value: 93)));
-
+        // BT transitions to ERROR_NOT_READY warm-up -> WarmingUp (1s cadence).
+        Volatile.Write(ref btMode, 1);
         await poller.RefreshAsync();
-        AssertEqual(updates.Count, 4, "Recovery poll produced update");
-        AssertEqual(updates[3].State, DeviceConnectionState.Connected, "BT recovered to Connected");
-        AssertEqual(updates[3].Transport, DeviceTransport.Bluetooth, "BT transport after recovery");
-        AssertEqual(updates[3].BatteryLevel, (uint?)93, "BT battery after recovery");
+        AssertEqual(updates[3].State, DeviceConnectionState.WarmingUp, "BT warm-up detected via shared IoctlResult");
+        AssertEqual(updates[3].Transport, DeviceBatterySource.Bluetooth, "WarmingUp transport");
+        AssertEqual(DeviceStatusResolver.GetPollInterval(updates[3].State), TimeSpan.FromSeconds(1), "Warm-up uses 1s interval");
 
-        // Start a hung poll and dispose poller (window close): must cancel promptly without updating UI.
-        FakeBtNativeOperation hungAtClose = new FakeBtNativeOperation(
-            onStart: (_, _) => new BtDevice.NativeIoctlStartResult(BtDevice.NativeIoctlStartStatus.Pending),
-            completeOnCancel: false);
-        factory.Enqueue(hungAtClose);
+        // BT recovers with 88% battery -> Connected (10s cadence).
+        Volatile.Write(ref btMode, 2);
+        await poller.RefreshAsync();
+        AssertEqual(updates[4].State, DeviceConnectionState.Connected, "BT recovered to Connected");
+        AssertEqual(updates[4].Transport, DeviceBatterySource.Bluetooth, "BT transport after recovery");
+        AssertEqual(updates[4].BatteryLevel, (uint?)88, "BT battery after recovery");
+        AssertEqual(DeviceStatusResolver.GetPollInterval(updates[4].State), TimeSpan.FromSeconds(10), "Connected uses 10s interval");
+    }
 
-        int updatesBeforeClose = updates.Count;
-        Task closeRefreshTask = poller.RefreshAsync();
-        await hungAtClose.WaitUntilStartedAsync(TimeSpan.FromSeconds(1));
+    private static async Task VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers()
+    {
+        int pollAttempt = 0;
+        TaskCompletionSource<bool> firstPollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> releaseFirstPoll = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        FakeBluetoothExecutor btExecutor = new FakeBluetoothExecutor(async (_, _, _, ct) =>
+        {
+            int attempt = Interlocked.Increment(ref pollAttempt);
+            if (attempt == 1)
+            {
+                firstPollStarted.TrySetResult(true);
+                await releaseFirstPoll.Task.WaitAsync(ct).ConfigureAwait(false);
+                // Simulate timeout on first poll; DeviceIpcClient will fall back to USB.
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            }
+
+            if (attempt == 2)
+                return new IoctlResult(true, 92u, 0, false);
+
+            return new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, openFailed: false);
+        });
+
+        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, ct) =>
+        {
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult<Stream>(new FakePipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 61 }));
+        });
+
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(50),
+            ReadTimeout = TimeSpan.FromMilliseconds(80),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(80)
+        };
+
+        DeviceIpcClient ipcClient = new DeviceIpcClient(
+            new UsbPipeClient(options, usbConnector),
+            new BluetoothDeviceClient(options, btExecutor));
+
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        using DeviceStatusPoller poller = new DeviceStatusPoller(
+            ipcClient,
+            snapshot => updates.Add(snapshot),
+            queryDeadline: TimeSpan.FromMilliseconds(350));
+
+        // Start poll #1 and queue overlapping refreshes while it is in flight.
+        Task firstRefresh = poller.RefreshAsync();
+        await firstPollStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+
+        // Overlapping calls coalesce into a single queued follow-up refresh.
+        await poller.RefreshAsync();
+        await poller.RefreshAsync();
+        Assert(poller.IsRefreshQueued, "Overlapping refresh should be coalesced");
+
+        releaseFirstPoll.TrySetResult(true);
+        await firstRefresh;
+
+        Assert(!poller.IsRefreshing, "Poller not stuck after coalesced refresh");
+        Assert(!poller.IsRefreshQueued, "Queued flag cleared");
+        AssertEqual(updates.Count, 2, "Initial poll + single coalesced follow-up emitted");
+        AssertEqual(updates[0].Transport, DeviceBatterySource.Usb, "First poll fell back to USB after BT timeout");
+        AssertEqual(updates[0].BatteryLevel, (uint?)61, "First poll USB battery");
+        AssertEqual(updates[1].Transport, DeviceBatterySource.Bluetooth, "Coalesced follow-up recovered on BT");
+        AssertEqual(updates[1].BatteryLevel, (uint?)92, "Coalesced follow-up BT battery");
+    }
+
+    private static async Task VerifyPollerWindowCloseCancelsInFlightSharedTransportsPromptly()
+    {
+        TaskCompletionSource<bool> btStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> usbStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        FakeBluetoothExecutor btExecutor = new FakeBluetoothExecutor(async (_, _, _, ct) =>
+        {
+            btStarted.TrySetResult(true);
+            await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            return new IoctlResult(true, 99u, 0, false);
+        });
+
+        FakePipeStream? stalledPipe = null;
+        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, ct) =>
+        {
+            usbStarted.TrySetResult(true);
+            stalledPipe = new FakePipeStream(TimeSpan.FromSeconds(10), new byte[] { UsbPipeClient.StatusOk, 50 });
+            return Task.FromResult<Stream>(stalledPipe);
+        });
+
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+            ReadTimeout = TimeSpan.FromSeconds(10),
+            BluetoothTimeout = TimeSpan.FromSeconds(10)
+        };
+
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        using DeviceStatusPoller poller = new DeviceStatusPoller(
+            new BluetoothDeviceClient(options, btExecutor),
+            new UsbPipeClient(options, usbConnector),
+            snapshot => updates.Add(snapshot),
+            queryDeadline: TimeSpan.FromSeconds(10));
+
+        Task inFlight = poller.RefreshAsync();
+        await Task.WhenAll(
+            btStarted.Task.WaitAsync(TimeSpan.FromSeconds(1)),
+            usbStarted.Task.WaitAsync(TimeSpan.FromSeconds(1)));
 
         Stopwatch sw = Stopwatch.StartNew();
         poller.Dispose();
-        await closeRefreshTask;
+        await inFlight;
         sw.Stop();
 
-        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(300), $"Poller dispose should cancel refresh promptly (took {sw.ElapsedMilliseconds} ms)");
-        AssertEqual(updates.Count, updatesBeforeClose, "No status callback after poller Dispose");
-
-        hungAtClose.Complete(new BtDevice.NativeIoctlStartResult(
-            BtDevice.NativeIoctlStartStatus.Failed,
-            Win32Error: BtDevice.ERROR_OPERATION_ABORTED));
-        await WaitForConditionAsync(() => !coordinator.HasOutstandingRequest && hungAtClose.Disposed, TimeSpan.FromSeconds(1));
+        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(350), $"Window close must cancel shared transports promptly (took {sw.ElapsedMilliseconds} ms)");
+        AssertEqual(updates.Count, 0, "No UI callback after Dispose");
+        Assert(!poller.IsRefreshing, "IsRefreshing reset on Dispose");
+        await btExecutor.WaitForCancellationAsync(TimeSpan.FromMilliseconds(500));
+        Assert(btExecutor.LastTokenWasCancelled, "Bluetooth transport received cancellation");
+        Assert(stalledPipe != null && stalledPipe.WasDisposed, "USB pipe stream disposed on window close");
     }
 
-    private static async Task VerifyUsbPipeStalledReadTimeoutAndRecovery()
+    private static async Task VerifyPollerWindowCloseCancelsInFlightSharedClientPromptly()
     {
-        string pipeName = $"AmtPtpTestPipe_{Guid.NewGuid():N}";
+        TaskCompletionSource<bool> btStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        FakeBluetoothExecutor btExecutor = new FakeBluetoothExecutor(async (_, _, _, ct) =>
+        {
+            btStarted.TrySetResult(true);
+            await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            return new IoctlResult(true, 99u, 0, false);
+        });
+
+        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, _) =>
+            throw new FileNotFoundException("USB pipe absent."));
+
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(5),
+            ReadTimeout = TimeSpan.FromSeconds(10),
+            BluetoothTimeout = TimeSpan.FromSeconds(10)
+        };
+
+        DeviceIpcClient ipcClient = new DeviceIpcClient(
+            new UsbPipeClient(options, usbConnector),
+            new BluetoothDeviceClient(options, btExecutor));
+
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        using DeviceStatusPoller poller = new DeviceStatusPoller(
+            ipcClient,
+            snapshot => updates.Add(snapshot),
+            queryDeadline: TimeSpan.FromSeconds(10));
+
+        Task inFlight = poller.RefreshAsync();
+        await btStarted.Task.WaitAsync(TimeSpan.FromSeconds(1));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        poller.Dispose();
+        await inFlight;
+        sw.Stop();
+
+        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(350), $"Window close must cancel shared DeviceIpcClient promptly (took {sw.ElapsedMilliseconds} ms)");
+        AssertEqual(updates.Count, 0, "No UI callback after Dispose");
+        Assert(!poller.IsRefreshing, "IsRefreshing reset on Dispose");
+        await btExecutor.WaitForCancellationAsync(TimeSpan.FromMilliseconds(500));
+        Assert(btExecutor.LastTokenWasCancelled, "Shared client propagated cancellation to Bluetooth transport");
+    }
+
+    private static async Task VerifyPollerWithRealNamedPipeTimeoutAndRecovery()
+    {
+        string pipeName = $"AmtPtpPollerPipe_{Guid.NewGuid():N}";
         using CancellationTokenSource serverCts = new CancellationTokenSource();
 
-        // First server connection accepts the command byte but stalls without replying.
+        // First server accepts command byte then stalls without replying.
         Task stalledServer = Task.Run(async () =>
         {
             using NamedPipeServerStream server = new NamedPipeServerStream(
@@ -574,26 +436,46 @@ static class DeviceStatusPollingTests
                 PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous);
 
-            await server.WaitForConnectionAsync(serverCts.Token);
+            await server.WaitForConnectionAsync(serverCts.Token).ConfigureAwait(false);
             byte[] buf = new byte[1];
-            _ = await server.ReadAsync(buf, serverCts.Token);
+            _ = await server.ReadAsync(buf, serverCts.Token).ConfigureAwait(false);
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), serverCts.Token);
+                await Task.Delay(TimeSpan.FromSeconds(5), serverCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
         });
 
-        DeviceQueryResult stalledResult = await UsbDevice.GetBatteryWithStatusAsync(
-            TimeSpan.FromMilliseconds(120),
-            CancellationToken.None,
-            pipeName,
-            verifyServerIdentity: false);
+        FakeBluetoothExecutor disconnectedBt = new FakeBluetoothExecutor((_, _, _, _) =>
+            Task.FromResult(IoctlResult.CreateDisconnected(IoctlResult.ErrorFileNotFound, openFailed: true)));
 
-        AssertEqual(stalledResult.Status, DeviceQueryStatus.TimedOut, "Stalled USB pipe read must return TimedOut");
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            PipeName = pipeName,
+            ConnectTimeout = TimeSpan.FromMilliseconds(200),
+            ReadTimeout = TimeSpan.FromMilliseconds(120),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(120)
+        };
+
+        UsbPipeClient usbClient = new UsbPipeClient(
+            options,
+            new UsbPipeClient.NamedPipeConnector(_ => true, enforceTrustPolicy: false));
+        BluetoothDeviceClient btClient = new BluetoothDeviceClient(options, disconnectedBt);
+
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        using DeviceStatusPoller poller = new DeviceStatusPoller(
+            btClient,
+            usbClient,
+            snapshot => updates.Add(snapshot),
+            queryDeadline: TimeSpan.FromMilliseconds(400));
+
+        await poller.RefreshAsync();
+        AssertEqual(updates.Count, 1, "Stalled real pipe poll completed");
+        AssertEqual(updates[0].State, DeviceConnectionState.Disconnected, "Stalled USB pipe resolves to Disconnected");
+        Assert(!poller.IsRefreshing, "Poller not stuck after real pipe timeout");
 
         serverCts.Cancel();
         await stalledServer;
@@ -608,212 +490,140 @@ static class DeviceStatusPollingTests
                 PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous);
 
-            await server.WaitForConnectionAsync();
+            await server.WaitForConnectionAsync().ConfigureAwait(false);
             byte[] buf = new byte[1];
-            int n = await server.ReadAsync(buf);
+            int n = await server.ReadAsync(buf).ConfigureAwait(false);
             if (n == 1)
             {
-                await server.WriteAsync(new byte[] { 0x00, 76 });
-                await server.FlushAsync();
+                await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 76 }).ConfigureAwait(false);
+                await server.FlushAsync().ConfigureAwait(false);
             }
         });
 
-        DeviceQueryResult recovered = await UsbDevice.GetBatteryWithStatusAsync(
-            TimeSpan.FromMilliseconds(500),
-            CancellationToken.None,
-            pipeName,
-            verifyServerIdentity: false);
-
+        await poller.RefreshAsync();
         await healthyServer;
 
-        AssertEqual(recovered.Status, DeviceQueryStatus.Ok, "USB pipe recovers after stalled read");
-        AssertEqual(recovered.Value, 76u, "Recovered USB battery value");
+        AssertEqual(updates.Count, 2, "Recovery poll emitted update");
+        AssertEqual(updates[1].State, DeviceConnectionState.Connected, "Real pipe recovered to Connected");
+        AssertEqual(updates[1].Transport, DeviceBatterySource.Usb, "Recovered USB transport");
+        AssertEqual(updates[1].BatteryLevel, (uint?)76, "Recovered USB battery level");
     }
 
-    private static async Task WaitForConditionAsync(Func<bool> predicate, TimeSpan timeout)
+    private sealed class FakeBluetoothExecutor : IBluetoothIoctlExecutor
     {
-        Stopwatch sw = Stopwatch.StartNew();
-        while (!predicate())
-        {
-            if (sw.Elapsed >= timeout)
-                return;
-
-            await Task.Delay(5);
-        }
-    }
-
-    private sealed class FakeBtNativeFactory : BtDevice.IBtNativeIoctlFactory
-    {
-        private readonly Queue<FakeBtNativeOperation> _queue = new Queue<FakeBtNativeOperation>();
-        public List<FakeBtNativeOperation> CreatedOperations { get; } = new List<FakeBtNativeOperation>();
-        public int CreatedCount => CreatedOperations.Count;
-
-        public void Enqueue(FakeBtNativeOperation op) => _queue.Enqueue(op);
-
-        public BtDevice.IBtNativeIoctlOperation CreateOperation()
-        {
-            FakeBtNativeOperation op = _queue.Dequeue();
-            CreatedOperations.Add(op);
-            return op;
-        }
-    }
-
-    private sealed class FakeBtNativeOperation : BtDevice.IBtNativeIoctlOperation
-    {
-        private readonly Func<uint, bool, BtDevice.NativeIoctlStartResult> _onStart;
-        private readonly bool _completeOnCancel;
-        private readonly TaskCompletionSource<bool> _startedTcs =
-            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly Func<string, uint, bool, CancellationToken, Task<IoctlResult>> _handler;
         private readonly TaskCompletionSource<bool> _cancelledTcs =
             new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource<BtDevice.NativeIoctlStartResult> _completionTcs =
-            new TaskCompletionSource<BtDevice.NativeIoctlStartResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private int _cancelCalls;
-        private bool _disposed;
+        public bool LastTokenWasCancelled { get; private set; }
 
-        public FakeBtNativeOperation(
-            Func<uint, bool, BtDevice.NativeIoctlStartResult> onStart,
-            bool completeOnCancel = false)
+        public FakeBluetoothExecutor(Func<string, uint, bool, CancellationToken, Task<IoctlResult>> handler)
         {
-            _onStart = onStart;
-            _completeOnCancel = completeOnCancel;
+            _handler = handler;
         }
 
-        public int CancelCalls => Volatile.Read(ref _cancelCalls);
-        public bool Disposed => Volatile.Read(ref _disposed);
+        public Task WaitForCancellationAsync(TimeSpan timeout) => _cancelledTcs.Task.WaitAsync(timeout);
 
-        public BtDevice.NativeIoctlStartResult Start(uint code, bool expectData)
+        public async Task<IoctlResult> ExecuteAsync(
+            string devicePath,
+            uint controlCode,
+            bool expectData,
+            CancellationToken cancellationToken)
         {
-            _startedTcs.TrySetResult(true);
-            return _onStart(code, expectData);
-        }
-
-        public void Cancel()
-        {
-            Interlocked.Increment(ref _cancelCalls);
-            _cancelledTcs.TrySetResult(true);
-
-            if (_completeOnCancel)
+            using (cancellationToken.Register(() =>
             {
-                _completionTcs.TrySetResult(new BtDevice.NativeIoctlStartResult(
-                    BtDevice.NativeIoctlStartStatus.Failed,
-                    Win32Error: BtDevice.ERROR_OPERATION_ABORTED));
+                LastTokenWasCancelled = true;
+                _cancelledTcs.TrySetResult(true);
+            }))
+            {
+                try
+                {
+                    return await _handler(devicePath, controlCode, expectData, cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        LastTokenWasCancelled = true;
+                        _cancelledTcs.TrySetResult(true);
+                    }
+                }
             }
-        }
-
-        public void Complete(BtDevice.NativeIoctlStartResult result)
-        {
-            _completionTcs.TrySetResult(result);
-        }
-
-        public Task<BtDevice.NativeIoctlStartResult> WaitForCompletionAsync() => _completionTcs.Task;
-
-        public Task WaitUntilStartedAsync(TimeSpan timeout) => _startedTcs.Task.WaitAsync(timeout);
-
-        public Task WaitUntilCancelledAsync(TimeSpan timeout) => _cancelledTcs.Task.WaitAsync(timeout);
-
-        public void Dispose()
-        {
-            Volatile.Write(ref _disposed, true);
         }
     }
 
-    private sealed class FakeBtWin32Api : BtDevice.IBtWin32Api
+    private sealed class FakeUsbPipeConnector : IUsbPipeConnector
     {
-        private readonly bool _immediateSuccess;
-        private readonly uint _bytesToReturn;
-        private readonly uint _payloadValue;
-        private IntPtr _pendingOutBuffer;
-        private uint _pendingOutBufferSize;
+        private readonly Func<string, TimeSpan, CancellationToken, Task<Stream>> _handler;
 
-        public FakeBtWin32Api(bool immediateSuccess, uint bytesToReturn, uint payloadValue)
+        public FakeUsbPipeConnector(Func<string, TimeSpan, CancellationToken, Task<Stream>> handler)
         {
-            _immediateSuccess = immediateSuccess;
-            _bytesToReturn = bytesToReturn;
-            _payloadValue = payloadValue;
+            _handler = handler;
         }
 
-        public SafeFileHandle CreateFile(
-            string lpFileName,
-            uint dwDesiredAccess,
-            uint dwShareMode,
-            IntPtr lpSecurityAttributes,
-            uint dwCreationDisposition,
-            uint dwFlagsAndAttributes,
-            IntPtr hTemplateFile,
-            out int lastError)
+        public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
         {
-            lastError = 0;
-            return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+            return _handler(pipeName, connectTimeout, cancellationToken);
+        }
+    }
+
+    private sealed class FakePipeStream : Stream
+    {
+        private readonly TimeSpan _readDelay;
+        private readonly byte[] _responseBytes;
+        private int _offset;
+
+        public bool WasDisposed { get; private set; }
+
+        public FakePipeStream(TimeSpan readDelay, byte[] responseBytes)
+        {
+            _readDelay = readDelay;
+            _responseBytes = responseBytes;
         }
 
-        public bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            IntPtr lpInBuffer,
-            uint nInBufferSize,
-            IntPtr lpOutBuffer,
-            uint nOutBufferSize,
-            out uint lpBytesReturned,
-            IntPtr lpOverlapped,
-            ManualResetEvent waitEvent,
-            out int lastError)
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+
+        public override void Flush() { }
+
+        public override Task FlushAsync(CancellationToken cancellationToken)
         {
-            if (_immediateSuccess)
-            {
-                WriteReplyBytes(lpOutBuffer, nOutBufferSize, _bytesToReturn, _payloadValue);
-                lpBytesReturned = _bytesToReturn;
-                lastError = 0;
-                return true;
-            }
-
-            _pendingOutBuffer = lpOutBuffer;
-            _pendingOutBufferSize = nOutBufferSize;
-            lpBytesReturned = 0;
-            lastError = BtDevice.ERROR_IO_PENDING;
-
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(10).ConfigureAwait(false);
-                try
-                {
-                    waitEvent.Set();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
-            });
-
-            return false;
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
 
-        public bool GetOverlappedResult(
-            SafeFileHandle hFile,
-            IntPtr lpOverlapped,
-            out uint lpNumberOfBytesTransferred,
-            bool bWait,
-            out int lastError)
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            WriteReplyBytes(_pendingOutBuffer, _pendingOutBufferSize, _bytesToReturn, _payloadValue);
-            lpNumberOfBytesTransferred = _bytesToReturn;
-            lastError = 0;
-            return true;
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
         }
 
-        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped) => true;
-
-        private static void WriteReplyBytes(IntPtr buffer, uint bufferSize, uint bytesToWrite, uint value)
+        public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         {
-            if (buffer == IntPtr.Zero || bufferSize == 0 || bytesToWrite == 0)
-                return;
+            if (_readDelay > TimeSpan.Zero)
+                await Task.Delay(_readDelay, cancellationToken).ConfigureAwait(false);
 
-            byte[] raw = BitConverter.GetBytes(value);
-            uint count = Math.Min(Math.Min(bytesToWrite, bufferSize), (uint)raw.Length);
-            for (int i = 0; i < count; i++)
-            {
-                Marshal.WriteByte(buffer, i, raw[i]);
-            }
+            if (_offset >= _responseBytes.Length)
+                return 0;
+
+            int toCopy = Math.Min(count, _responseBytes.Length - _offset);
+            Array.Copy(_responseBytes, _offset, buffer, offset, toCopy);
+            _offset += toCopy;
+            return toCopy;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            WasDisposed = true;
+            base.Dispose(disposing);
         }
     }
 }

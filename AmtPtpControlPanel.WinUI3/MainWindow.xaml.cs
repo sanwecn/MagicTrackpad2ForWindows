@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -20,6 +21,10 @@ namespace AmtPtpControlPanel.WinUI3
         private const double MainPaneNarrowThresholdDip = 680;
         private const double LiveViewToolbarStackThresholdDip = 920;
 
+        private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
+        private bool _isClosed;
+        private bool _startupStarted;
+        private bool _isApplying;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
@@ -33,10 +38,11 @@ namespace AmtPtpControlPanel.WinUI3
         private readonly DispatcherTimer _pollTimer;
         private readonly DispatcherTimer _deviceChangeDebounceTimer;
         private readonly DeviceChangeWatcher _deviceChangeWatcher = new DeviceChangeWatcher();
+        private readonly IBluetoothDeviceTransport _bluetoothTransport = new BluetoothDeviceClient();
+        private readonly IUsbDeviceTransport _usbTransport = new UsbPipeClient();
+        private readonly DeviceIpcClient _deviceIpcClient;
         private readonly DeviceStatusPoller _statusPoller;
-        private readonly CancellationTokenSource _windowCloseCts = new CancellationTokenSource();
         private bool _isWindowMinimized;
-        private bool _isClosed;
         private readonly UpdateService _updateService = new UpdateService();
         private string? _installedDriverVersion;
         private string? _latestUpdateTag;
@@ -109,9 +115,10 @@ namespace AmtPtpControlPanel.WinUI3
             _deviceChangeDebounceTimer.Tick += DeviceChangeDebounceTimer_Tick;
 
             _deviceChangeWatcher.DeviceChanged += DeviceChangeWatcher_DeviceChanged;
+            _deviceIpcClient = new DeviceIpcClient(_usbTransport, _bluetoothTransport);
             _statusPoller = new DeviceStatusPoller(
-                BtDevice.GetBatteryWithStatusAsync,
-                UsbDevice.GetBatteryWithStatusAsync,
+                _bluetoothTransport,
+                _usbTransport,
                 OnDeviceStatusUpdated,
                 DeviceStatusPoller.DefaultQueryDeadline);
             AppWindow.Changed += AppWindow_Changed;
@@ -202,6 +209,11 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
         {
+            if (_startupStarted || _isClosed)
+                return;
+
+            _startupStarted = true;
+
             UpdateTitleBarButtonColors();
             LoadAboutAndUpdateInfo();
             UpdateMainPaneLayout(MainPane.ActualWidth);
@@ -210,29 +222,34 @@ namespace AmtPtpControlPanel.WinUI3
             PopulateLanguageCombo();
             LoadLiveViewOptions();
 
-            // Installing or updating the driver empties the USB driver's settings, so it
-            // falls back to its defaults while Bluetooth keeps the user's settings. Copy
-            // anything missing across and let the drivers pick it up.
-            if (SettingsService.SyncMissingValues())
+            CancellationToken ct = _closeCts.Token;
+
+            ApplyButton.IsEnabled = false;
+            try
             {
-                try
+                // Installing or updating the driver empties the USB driver's settings, so it
+                // falls back to its defaults while Bluetooth keeps the user's settings. Copy
+                // anything missing across and let the drivers pick it up.
+                if (await SettingsService.SyncMissingValuesAsync(ct))
                 {
-                    await DeviceStatusPoller.QueryPairAsync(
-                        UsbDevice.ReloadSettingsWithStatusAsync,
-                        BtDevice.ReloadSettingsWithStatusAsync,
-                        DeviceStatusPoller.DefaultQueryDeadline,
-                        _windowCloseCts.Token);
+                    await _deviceIpcClient.ReloadSettingsAsync(ct);
                 }
-                catch (OperationCanceledException) when (_isClosed)
-                {
+
+                TrackpadSettings settings = await SettingsService.LoadAsync(ct);
+                if (_isClosed || ct.IsCancellationRequested)
                     return;
-                }
+
+                ApplySettingsToControls(settings);
             }
-
-            if (_isClosed)
+            catch (OperationCanceledException)
+            {
                 return;
-
-            LoadSettings();
+            }
+            finally
+            {
+                if (!_isClosed)
+                    ApplyButton.IsEnabled = true;
+            }
 
             _deviceChangeWatcher.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
             UpdateMinimizedState();
@@ -258,8 +275,8 @@ namespace AmtPtpControlPanel.WinUI3
             _deviceChangeDebounceTimer.Stop();
             _deviceChangeWatcher.Dispose();
             _statusPoller.Dispose();
-            _windowCloseCts.Cancel();
-            _windowCloseCts.Dispose();
+            _closeCts.Cancel();
+            _closeCts.Dispose();
             UninstallMinSizeSubclass();
             LiveView.Shutdown();
         }
@@ -601,9 +618,8 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateAllSummaries();
         }
 
-        private void LoadSettings()
+        private void ApplySettingsToControls(TrackpadSettings s)
         {
-            TrackpadSettings s = SettingsService.Load();
             _appliedAllowNonAdminAccess = s.AllowNonAdminAccess != 0 ? 1 : 0;
             ApplySettingsToUi(s);
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
@@ -670,7 +686,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 UpdateCheckResult result = await _updateService.CheckForUpdatesAsync(
                     isStartupCheck,
-                    _windowCloseCts.Token);
+                    _closeCts.Token);
 
                 if (_isClosed)
                     return;
@@ -1106,39 +1122,41 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ApplyButton_Click(object sender, RoutedEventArgs e)
         {
+            if (_isApplying || _isClosed)
+                return;
+
+            _isApplying = true;
             ApplyButton.IsEnabled = false;
+            CancellationToken ct = _closeCts.Token;
+
             try
             {
+                bool pointerStopEnabled = StopDoNothing.IsChecked != true;
                 int newAllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
-                if (await SaveSettingsAsync())
+                if (await SaveSettingsAsync(ct))
                 {
-                    (DeviceQueryResult usbResult, DeviceQueryResult btResult) =
-                        await DeviceStatusPoller.QueryPairAsync(
-                            UsbDevice.ReloadSettingsWithStatusAsync,
-                            BtDevice.ReloadSettingsWithStatusAsync,
-                            DeviceStatusPoller.DefaultQueryDeadline,
-                            _windowCloseCts.Token);
-
-                    if (_isClosed)
-                        return;
-
-                    UpdateLiveViewStopWarning(StopDoNothing.IsChecked != true);
-                    _lastApplyOutcome = DeviceStatusResolver.ResolveApplyOutcome(usbResult, btResult);
-                    RenderApplyStatusInfoBar(open: true);
-
-                    if (SettingsUiLogic.ShouldShowReconnectNotice(_appliedAllowNonAdminAccess, newAllowNonAdminAccess))
+                    DeviceReloadResult reloadResult = await _deviceIpcClient.ReloadSettingsAsync(ct);
+                    if (!_isClosed && !ct.IsCancellationRequested)
                     {
-                        _appliedAllowNonAdminAccess = newAllowNonAdminAccess;
-                        ReconnectInfoBar.IsOpen = true;
+                        UpdateLiveViewStopWarning(pointerStopEnabled);
+                        _lastApplyOutcome = DeviceStatusResolver.ResolveApplyOutcome(reloadResult);
+                        RenderApplyStatusInfoBar(open: true);
+
+                        if (SettingsUiLogic.ShouldShowReconnectNotice(_appliedAllowNonAdminAccess, newAllowNonAdminAccess))
+                        {
+                            _appliedAllowNonAdminAccess = newAllowNonAdminAccess;
+                            ReconnectInfoBar.IsOpen = true;
+                        }
                     }
                 }
             }
-            catch (OperationCanceledException) when (_isClosed)
+            catch (OperationCanceledException)
             {
-                // Window closed while reloading driver settings.
+                // Window closed while saving or reloading driver settings.
             }
             finally
             {
+                _isApplying = false;
                 if (!_isClosed)
                     ApplyButton.IsEnabled = true;
             }
@@ -1154,8 +1172,8 @@ namespace AmtPtpControlPanel.WinUI3
             if (_lastApplyOutcome is not ApplyOutcomeKind outcome)
                 return;
 
-            string btName = GetTransportDisplayName(DeviceTransport.Bluetooth);
-            string usbName = GetTransportDisplayName(DeviceTransport.Usb);
+            string btName = GetTransportDisplayName(DeviceBatterySource.Bluetooth);
+            string usbName = GetTransportDisplayName(DeviceBatterySource.Usb);
 
             switch (outcome)
             {
@@ -1249,12 +1267,12 @@ namespace AmtPtpControlPanel.WinUI3
                 _pollTimer.Interval = nextInterval;
         }
 
-        private string GetTransportDisplayName(DeviceTransport transport)
+        private string GetTransportDisplayName(DeviceBatterySource transport)
         {
             return transport switch
             {
-                DeviceTransport.Bluetooth => T("Transport.Bluetooth", "Bluetooth"),
-                DeviceTransport.Usb => T("Transport.USB", "USB"),
+                DeviceBatterySource.Bluetooth => T("Transport.Bluetooth", "Bluetooth"),
+                DeviceBatterySource.Usb => T("Transport.USB", "USB"),
                 _ => ""
             };
         }
@@ -1280,7 +1298,7 @@ namespace AmtPtpControlPanel.WinUI3
                         BatteryProgressBar.Value = level;
 
                         int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
-                        int glyphCode = _deviceStatus.Transport == DeviceTransport.Usb
+                        int glyphCode = _deviceStatus.Transport == DeviceBatterySource.Usb
                             ? 0xF5FD + bucket
                             : 0xF5F2 + bucket;
                         BatteryIcon.Glyph = ((char)glyphCode).ToString();
@@ -1357,7 +1375,7 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private async Task<bool> SaveSettingsAsync()
+        private async Task<bool> SaveSettingsAsync(CancellationToken cancellationToken)
         {
             TrackpadSettings s = new TrackpadSettings();
 
@@ -1427,14 +1445,21 @@ namespace AmtPtpControlPanel.WinUI3
 
             try
             {
-                SettingsService.Save(s);
+                await SettingsService.SaveAsync(s, cancellationToken);
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
             }
             catch (Exception ex)
             {
-                await ShowErrorAsync(
-                    T("Message.Error", "Error"),
-                    string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                if (!_isClosed && !cancellationToken.IsCancellationRequested)
+                {
+                    await ShowErrorAsync(
+                        T("Message.Error", "Error"),
+                        string.Format(T("Message.RegistryWriteError", "Error writing to the registry: {0}"), ex.Message));
+                }
                 return false;
             }
         }
@@ -1453,6 +1478,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task ShowErrorAsync(string title, string message)
         {
+            if (_isClosed || RootGrid.XamlRoot == null)
+                return;
+
             ContentDialog dialog = new ContentDialog
             {
                 XamlRoot = RootGrid.XamlRoot,
