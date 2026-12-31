@@ -97,6 +97,23 @@
     <String id="LiveView.NoDevice">No trackpad connected.</String>
     <String id="LiveView.LegendHover">Hover</String>
     <String id="LiveView.LegendClick">Click</String>
+    <String id="Section.About">About and updates</String>
+    <String id="About.AppVersion">Control Panel version</String>
+    <String id="About.DriverVersion">Driver version</String>
+    <String id="About.DriverNotInstalled">Not installed</String>
+    <String id="About.UpdateChannel">Update channel</String>
+    <String id="About.CheckUpdates">Check for updates</String>
+    <String id="About.CheckOnStartup">Check for updates on startup</String>
+    <String id="About.Checking">Checking for updates...</String>
+    <String id="About.UpToDate">You're up to date.</String>
+    <String id="About.UpdateAvailable">Update available: {0}</String>
+    <String id="About.UpdateBannerTitle">Update available</String>
+    <String id="About.UpdateBannerMessage">Version {0} is available on {1}.</String>
+    <String id="About.DownloadUpdate">Download update</String>
+    <String id="About.ErrorOffline">Could not check for updates. Check your internet connection.</String>
+    <String id="About.ErrorRateLimited">GitHub rate limit reached. Please try again later.</String>
+    <String id="About.UnknownCurrentVersion">Could not determine the current version.</String>
+    <String id="About.NoPublishedRelease">No published releases are available on {0} yet.</String>
   </Language>
 
   <Language id="it">
@@ -196,6 +213,23 @@
     <String id="LiveView.NoDevice">Nessun trackpad connesso.</String>
     <String id="LiveView.LegendHover">Sospeso</String>
     <String id="LiveView.LegendClick">Clic</String>
+    <String id="Section.About">Informazioni e aggiornamenti</String>
+    <String id="About.AppVersion">Versione pannello di controllo</String>
+    <String id="About.DriverVersion">Versione driver</String>
+    <String id="About.DriverNotInstalled">Non installato</String>
+    <String id="About.UpdateChannel">Canale di aggiornamento</String>
+    <String id="About.CheckUpdates">Controlla aggiornamenti</String>
+    <String id="About.CheckOnStartup">Controlla aggiornamenti all'avvio</String>
+    <String id="About.Checking">Controllo aggiornamenti in corso...</String>
+    <String id="About.UpToDate">L'app è aggiornata.</String>
+    <String id="About.UpdateAvailable">Aggiornamento disponibile: {0}</String>
+    <String id="About.UpdateBannerTitle">Aggiornamento disponibile</String>
+    <String id="About.UpdateBannerMessage">La versione {0} è disponibile su {1}.</String>
+    <String id="About.DownloadUpdate">Scarica aggiornamento</String>
+    <String id="About.ErrorOffline">Impossibile controllare gli aggiornamenti. Verifica la connessione a Internet.</String>
+    <String id="About.ErrorRateLimited">Limite di richieste GitHub raggiunto. Riprova più tardi.</String>
+    <String id="About.UnknownCurrentVersion">Impossibile determinare la versione corrente.</String>
+    <String id="About.NoPublishedRelease">Non ci sono ancora versioni pubblicate su {0}.</String>
   </Language>
 
   <Language id="es">
@@ -295,6 +329,23 @@
     <String id="LiveView.NoDevice">No hay ningún trackpad conectado.</String>
     <String id="LiveView.LegendHover">Flotando</String>
     <String id="LiveView.LegendClick">Clic</String>
+    <String id="Section.About">Acerca de y actualizaciones</String>
+    <String id="About.AppVersion">Versión del panel de control</String>
+    <String id="About.DriverVersion">Versión del controlador</String>
+    <String id="About.DriverNotInstalled">No instalado</String>
+    <String id="About.UpdateChannel">Canal de actualizaciones</String>
+    <String id="About.CheckUpdates">Buscar actualizaciones</String>
+    <String id="About.CheckOnStartup">Buscar actualizaciones al iniciar</String>
+    <String id="About.Checking">Buscando actualizaciones...</String>
+    <String id="About.UpToDate">Está actualizado.</String>
+    <String id="About.UpdateAvailable">Actualización disponible: {0}</String>
+    <String id="About.UpdateBannerTitle">Actualización disponible</String>
+    <String id="About.UpdateBannerMessage">La versión {0} está disponible en {1}.</String>
+    <String id="About.DownloadUpdate">Descargar actualización</String>
+    <String id="About.ErrorOffline">No se pudieron buscar actualizaciones. Comprueba tu conexión a Internet.</String>
+    <String id="About.ErrorRateLimited">Se alcanzó el límite de solicitudes de GitHub. Inténtalo de nuevo más tarde.</String>
+    <String id="About.UnknownCurrentVersion">No se pudo determinar la versión actual.</String>
+    <String id="About.NoPublishedRelease">Todavía no hay versiones publicadas en {0}.</String>
   </Language>
 
   <Language id="fr">
@@ -394,6 +445,23 @@
     <String id="LiveView.NoDevice">Aucun trackpad connecté.</String>
     <String id="LiveView.LegendHover">Survol</String>
     <String id="LiveView.LegendClick">Clic</String>
+    <String id="Section.About">À propos et mises à jour</String>
+    <String id="About.AppVersion">Version du panneau de configuration</String>
+    <String id="About.DriverVersion">Version du pilote</String>
+    <String id="About.DriverNotInstalled">Non installé</String>
+    <String id="About.UpdateChannel">Canal de mise à jour</String>
+    <String id="About.CheckUpdates">Rechercher des mises à jour</String>
+    <String id="About.CheckOnStartup">Rechercher des mises à jour au démarrage</String>
+    <String id="About.Checking">Recherche de mises à jour...</String>
+    <String id="About.UpToDate">Vous utilisez la dernière version.</String>
+    <String id="About.UpdateAvailable">Mise à jour disponible : {0}</String>
+    <String id="About.UpdateBannerTitle">Mise à jour disponible</String>
+    <String id="About.UpdateBannerMessage">La version {0} est disponible sur {1}.</String>
+    <String id="About.DownloadUpdate">Télécharger la mise à jour</String>
+    <String id="About.ErrorOffline">Impossible de rechercher les mises à jour. Vérifiez votre connexion Internet.</String>
+    <String id="About.ErrorRateLimited">Limite de requêtes GitHub atteinte. Veuillez réessayer plus tard.</String>
+    <String id="About.UnknownCurrentVersion">Impossible de déterminer la version actuelle.</String>
+    <String id="About.NoPublishedRelease">Aucune version publiée n'est encore disponible sur {0}.</String>
   </Language>
 
   <Language id="de">
@@ -493,6 +561,23 @@
     <String id="LiveView.NoDevice">Kein Trackpad verbunden.</String>
     <String id="LiveView.LegendHover">Schwebend</String>
     <String id="LiveView.LegendClick">Klick</String>
+    <String id="Section.About">Info und Updates</String>
+    <String id="About.AppVersion">Version der Systemsteuerung</String>
+    <String id="About.DriverVersion">Treiberversion</String>
+    <String id="About.DriverNotInstalled">Nicht installiert</String>
+    <String id="About.UpdateChannel">Update-Kanal</String>
+    <String id="About.CheckUpdates">Nach Updates suchen</String>
+    <String id="About.CheckOnStartup">Beim Start nach Updates suchen</String>
+    <String id="About.Checking">Suche nach Updates...</String>
+    <String id="About.UpToDate">Sie sind auf dem neuesten Stand.</String>
+    <String id="About.UpdateAvailable">Update verfügbar: {0}</String>
+    <String id="About.UpdateBannerTitle">Update verfügbar</String>
+    <String id="About.UpdateBannerMessage">Version {0} ist auf {1} verfügbar.</String>
+    <String id="About.DownloadUpdate">Update herunterladen</String>
+    <String id="About.ErrorOffline">Suche nach Updates fehlgeschlagen. Prüfen Sie Ihre Internetverbindung.</String>
+    <String id="About.ErrorRateLimited">GitHub-Anfragelimit erreicht. Bitte versuchen Sie es später erneut.</String>
+    <String id="About.UnknownCurrentVersion">Die aktuelle Version konnte nicht ermittelt werden.</String>
+    <String id="About.NoPublishedRelease">Auf {0} sind noch keine veröffentlichten Versionen verfügbar.</String>
   </Language>
 
   <Language id="pt">
@@ -592,6 +677,23 @@
     <String id="LiveView.NoDevice">Nenhum trackpad conectado.</String>
     <String id="LiveView.LegendHover">Pairando</String>
     <String id="LiveView.LegendClick">Clique</String>
+    <String id="Section.About">Sobre e atualizações</String>
+    <String id="About.AppVersion">Versão do painel de controle</String>
+    <String id="About.DriverVersion">Versão do driver</String>
+    <String id="About.DriverNotInstalled">Não instalado</String>
+    <String id="About.UpdateChannel">Canal de atualização</String>
+    <String id="About.CheckUpdates">Verificar atualizações</String>
+    <String id="About.CheckOnStartup">Verificar atualizações ao iniciar</String>
+    <String id="About.Checking">Verificando atualizações...</String>
+    <String id="About.UpToDate">Você está atualizado.</String>
+    <String id="About.UpdateAvailable">Atualização disponível: {0}</String>
+    <String id="About.UpdateBannerTitle">Atualização disponível</String>
+    <String id="About.UpdateBannerMessage">A versão {0} está disponível em {1}.</String>
+    <String id="About.DownloadUpdate">Baixar atualização</String>
+    <String id="About.ErrorOffline">Não foi possível verificar atualizações. Verifique sua conexão com a Internet.</String>
+    <String id="About.ErrorRateLimited">Limite de solicitações do GitHub atingido. Tente novamente mais tarde.</String>
+    <String id="About.UnknownCurrentVersion">Não foi possível determinar a versão atual.</String>
+    <String id="About.NoPublishedRelease">Ainda não há versões publicadas em {0}.</String>
   </Language>
 
   <Language id="ru">
@@ -691,6 +793,23 @@
     <String id="LiveView.NoDevice">Трекпад не подключён.</String>
     <String id="LiveView.LegendHover">Наведение</String>
     <String id="LiveView.LegendClick">Нажатие</String>
+    <String id="Section.About">О программе и обновлениях</String>
+    <String id="About.AppVersion">Версия панели управления</String>
+    <String id="About.DriverVersion">Версия драйвера</String>
+    <String id="About.DriverNotInstalled">Не установлен</String>
+    <String id="About.UpdateChannel">Канал обновлений</String>
+    <String id="About.CheckUpdates">Проверить обновления</String>
+    <String id="About.CheckOnStartup">Проверять обновления при запуске</String>
+    <String id="About.Checking">Проверка обновлений...</String>
+    <String id="About.UpToDate">Установлена последняя версия.</String>
+    <String id="About.UpdateAvailable">Доступно обновление: {0}</String>
+    <String id="About.UpdateBannerTitle">Доступно обновление</String>
+    <String id="About.UpdateBannerMessage">Версия {0} доступна в {1}.</String>
+    <String id="About.DownloadUpdate">Скачать обновление</String>
+    <String id="About.ErrorOffline">Не удалось проверить обновления. Проверьте подключение к Интернету.</String>
+    <String id="About.ErrorRateLimited">Превышен лимит запросов GitHub. Попробуйте позже.</String>
+    <String id="About.UnknownCurrentVersion">Не удалось определить текущую версию.</String>
+    <String id="About.NoPublishedRelease">На {0} пока нет опубликованных выпусков.</String>
   </Language>
 
   <Language id="zh">
@@ -790,6 +909,23 @@
     <String id="LiveView.NoDevice">未连接触控板。</String>
     <String id="LiveView.LegendHover">悬停</String>
     <String id="LiveView.LegendClick">点按</String>
+    <String id="Section.About">关于与更新</String>
+    <String id="About.AppVersion">控制面板版本</String>
+    <String id="About.DriverVersion">驱动程序版本</String>
+    <String id="About.DriverNotInstalled">未安装</String>
+    <String id="About.UpdateChannel">更新频道</String>
+    <String id="About.CheckUpdates">检查更新</String>
+    <String id="About.CheckOnStartup">启动时检查更新</String>
+    <String id="About.Checking">正在检查更新...</String>
+    <String id="About.UpToDate">已是最新版本。</String>
+    <String id="About.UpdateAvailable">发现可用更新：{0}</String>
+    <String id="About.UpdateBannerTitle">发现可用更新</String>
+    <String id="About.UpdateBannerMessage">{1} 上已发布版本 {0}。</String>
+    <String id="About.DownloadUpdate">下载更新</String>
+    <String id="About.ErrorOffline">无法检查更新。请检查您的网络连接。</String>
+    <String id="About.ErrorRateLimited">已达到 GitHub 请求速率限制，请稍后再试。</String>
+    <String id="About.UnknownCurrentVersion">无法确定当前版本。</String>
+    <String id="About.NoPublishedRelease">{0} 尚未发布任何版本。</String>
   </Language>
 
   <Language id="ja">
@@ -889,6 +1025,23 @@
     <String id="LiveView.NoDevice">トラックパッドが接続されていません。</String>
     <String id="LiveView.LegendHover">ホバー</String>
     <String id="LiveView.LegendClick">クリック</String>
+    <String id="Section.About">バージョン情報と更新</String>
+    <String id="About.AppVersion">コントロールパネルのバージョン</String>
+    <String id="About.DriverVersion">ドライバーのバージョン</String>
+    <String id="About.DriverNotInstalled">未インストール</String>
+    <String id="About.UpdateChannel">更新チャネル</String>
+    <String id="About.CheckUpdates">更新を確認</String>
+    <String id="About.CheckOnStartup">起動時に更新を確認する</String>
+    <String id="About.Checking">更新を確認しています...</String>
+    <String id="About.UpToDate">最新バージョンです。</String>
+    <String id="About.UpdateAvailable">更新が利用可能です: {0}</String>
+    <String id="About.UpdateBannerTitle">更新が利用可能です</String>
+    <String id="About.UpdateBannerMessage">バージョン {0} が {1} で公開されています。</String>
+    <String id="About.DownloadUpdate">更新をダウンロード</String>
+    <String id="About.ErrorOffline">更新を確認できませんでした。インターネット接続を確認してください。</String>
+    <String id="About.ErrorRateLimited">GitHub のレート制限に達しました。しばらくしてから再試行してください。</String>
+    <String id="About.UnknownCurrentVersion">現在のバージョンを判別できませんでした。</String>
+    <String id="About.NoPublishedRelease">{0} にはまだ公開リリースがありません。</String>
   </Language>
 
   <Language id="ko">
@@ -988,5 +1141,22 @@
     <String id="LiveView.NoDevice">연결된 트랙패드가 없습니다.</String>
     <String id="LiveView.LegendHover">호버</String>
     <String id="LiveView.LegendClick">클릭</String>
+    <String id="Section.About">정보 및 업데이트</String>
+    <String id="About.AppVersion">제어판 버전</String>
+    <String id="About.DriverVersion">드라이버 버전</String>
+    <String id="About.DriverNotInstalled">설치되지 않음</String>
+    <String id="About.UpdateChannel">업데이트 채널</String>
+    <String id="About.CheckUpdates">업데이트 확인</String>
+    <String id="About.CheckOnStartup">시작 시 업데이트 확인</String>
+    <String id="About.Checking">업데이트 확인 중...</String>
+    <String id="About.UpToDate">최신 버전입니다.</String>
+    <String id="About.UpdateAvailable">업데이트 사용 가능: {0}</String>
+    <String id="About.UpdateBannerTitle">업데이트 사용 가능</String>
+    <String id="About.UpdateBannerMessage">{1}에서 버전 {0}을(를) 사용할 수 있습니다.</String>
+    <String id="About.DownloadUpdate">업데이트 다운로드</String>
+    <String id="About.ErrorOffline">업데이트를 확인할 수 없습니다. 인터넷 연결을 확인하세요.</String>
+    <String id="About.ErrorRateLimited">GitHub 요청 한도에 도달했습니다. 나중에 다시 시도하세요.</String>
+    <String id="About.UnknownCurrentVersion">현재 버전을 확인할 수 없습니다.</String>
+    <String id="About.NoPublishedRelease">{0}에 아직 게시된 릴리스가 없습니다.</String>
   </Language>
 </Localization>
