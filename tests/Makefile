@@ -2,6 +2,7 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 WDK_HDR_FLAGS := -Wno-unknown-pragmas -Wno-missing-braces
 POOL_WDK_FLAGS := $(WDK_HDR_FLAGS) -Wno-multichar -Wno-unused-variable
+HID_WDK_FLAGS := $(POOL_WDK_FLAGS) -Wno-unused-but-set-variable -Wno-incompatible-pointer-types
 
 COMMON_INC := -I../common/include -Iwin_shims
 USB_INC    := -I../AmtPtpDeviceUsbUm/include $(COMMON_INC)
@@ -18,9 +19,12 @@ POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 RELOAD_TARGET := haptic_reload_test
 RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 
+HID_FEATURE_TARGET := hid_feature_test
+HID_FEATURE_OBJS   := hid_feature_hid.o hid_feature_test.o
+
 .PHONY: all test clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(HID_FEATURE_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -76,10 +80,22 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+hid_feature_hid.o: ../AmtPtpHidFilter/Hid.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/HidMiniport.h ../common/include/PtpProtocol.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(HID_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Hid.c -o $@
+
+hid_feature_test.o: hid_feature_test.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/HidMiniport.h ../common/include/PtpProtocol.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c hid_feature_test.c -o $@
+
+$(HID_FEATURE_TARGET): $(HID_FEATURE_OBJS)
+	$(CC) $(CFLAGS) $(HID_FEATURE_OBJS) -o $@
+
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(HID_FEATURE_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
+	./$(HID_FEATURE_TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(HID_FEATURE_OBJS) $(HID_FEATURE_TARGET) $(HID_FEATURE_TARGET).exe *.obj
