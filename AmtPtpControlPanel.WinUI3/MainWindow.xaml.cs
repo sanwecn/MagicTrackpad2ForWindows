@@ -235,14 +235,17 @@ namespace AmtPtpControlPanel.WinUI3
             LoadLiveViewOptions();
 
             CancellationToken ct = _closeCts.Token;
+            bool syncedMissingValues = false;
+            DeviceReloadResult reloadResult = default;
             try
             {
                 // Installing or updating the driver empties the USB driver's settings, so it
                 // falls back to its defaults while Bluetooth keeps the user's settings. Copy
                 // anything missing across and let the drivers pick it up off the UI thread.
-                if (await SettingsService.SyncMissingValuesAsync(ct))
+                syncedMissingValues = await SettingsService.SyncMissingValuesAsync(ct);
+                if (syncedMissingValues)
                 {
-                    await TrackpadDeviceProbe.ReloadDriversAsync(ct);
+                    reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
                 }
 
                 TrackpadSettings settings = await SettingsService.LoadAsync(ct);
@@ -250,6 +253,15 @@ namespace AmtPtpControlPanel.WinUI3
                     return;
 
                 ApplySettingsToControls(settings);
+
+                if (syncedMissingValues && reloadResult.BluetoothFailed && !_isClosed && !ct.IsCancellationRequested)
+                {
+                    _lastApplyContext = new LastApplyContext(
+                        reloadResult,
+                        AllowNonAdminChanged: false,
+                        RegistryError: null);
+                    RenderApplyFeedback(_lastApplyContext);
+                }
 
                 await UpdateBatteryAsync(showErrorOnFailure: false);
 

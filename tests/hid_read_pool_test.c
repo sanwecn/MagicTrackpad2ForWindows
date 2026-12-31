@@ -11,8 +11,11 @@
 //   5. Cancellation during device removal (pooled + overflow fallback + unwind race)
 //   6. Partial (2/4, 3/4) and zero (0/4) pool allocation fallback
 //   7. Multi-threaded concurrent issue + completion stress
-//   8. Haptic target restart failure with fresh battery sample, rejected actuation,
+//   8. Haptic feedback failure-after-click retry and suspend-during-write epoch races
+//   9. Haptic target restart failure with fresh battery sample, rejected actuation,
 //      and subsequent successful resume + actuation
+//  10. Deferred haptic work item paused before HapticFeedbackLock across a newer
+//      successful (and partially failed) reload in the same power epoch
 //
 // Every test case explicitly verifies OwnerMask across all pool slots and
 // OutstandingTransportReads after each transition and completion.
@@ -47,11 +50,11 @@ typedef enum _MOCK_OBJ_TYPE {
 typedef struct _MOCK_OBJECT {
     MOCK_OBJ_TYPE Type;
     struct _MOCK_OBJECT *Parent;
+    struct _MOCK_OBJECT *ChildMemory;
     PVOID Context;
     PUCHAR Buffer;
     SIZE_T BufferSize;
     BOOLEAN OwnsBuffer;
-    struct _MOCK_OBJECT *ChildMemory;
     volatile LONG RefCount;
     BOOLEAN Deleted;
     BOOLEAN Formatted;
@@ -102,6 +105,15 @@ typedef struct _HANDOFF_RACE_STATE {
     BOOLEAN AllowSendReturn;
 } HANDOFF_RACE_STATE;
 
+typedef struct _LOCK_PAUSE_STATE {
+    WDFWAITLOCK TargetLock;
+    BOOLEAN Armed;
+    BOOLEAN Paused;
+    BOOLEAN AllowProceed;
+    pthread_mutex_t Lock;
+    pthread_cond_t Cond;
+} LOCK_PAUSE_STATE;
+
 static struct {
     LONG RequestCreateCalls;
     LONG MemoryCreateCalls;
@@ -151,6 +163,16 @@ static struct {
     BOOLEAN SawOwnerMaskNonZeroAfterInlineCompletion;
     WDFREQUEST LastReusedRequest;
     HANDOFF_RACE_STATE Race;
+
+    LONG ClickFeatureReportCalls;
+    LONG ReleaseFeatureReportCalls;
+    ULONG LastClickSent;
+    ULONG LastReleaseSent;
+    WDFIOTARGET LastFeatureReportTarget;
+    ULONG RegistryFeedbackClick;
+    ULONG RegistryFeedbackRelease;
+    NTSTATUS (*OnSyncFeatureReport)(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd);
+    LOCK_PAUSE_STATE LockPause;
 } gMock;
 
 static VOID InitMockOnce(VOID)
@@ -162,6 +184,8 @@ static VOID InitMockOnce(VOID)
         pthread_cond_init(&gMock.RundownCond, NULL);
         pthread_mutex_init(&gMock.Race.Lock, NULL);
         pthread_cond_init(&gMock.Race.Cond, NULL);
+        pthread_mutex_init(&gMock.LockPause.Lock, NULL);
+        pthread_cond_init(&gMock.LockPause.Cond, NULL);
         initialized = TRUE;
     }
 }
@@ -201,6 +225,16 @@ static VOID ResetMockCounters(VOID)
     gMock.Race.PendingReq = NULL;
     gMock.Race.CompletionDone = FALSE;
     gMock.Race.AllowSendReturn = FALSE;
+    gMock.ClickFeatureReportCalls = 0;
+    gMock.ReleaseFeatureReportCalls = 0;
+    __atomic_store_n(&gMock.LastFeatureReportTarget, NULL, __ATOMIC_SEQ_CST);
+    gMock.OnSyncFeatureReport = NULL;
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    gMock.LockPause.TargetLock = NULL;
+    gMock.LockPause.Armed = FALSE;
+    gMock.LockPause.Paused = FALSE;
+    gMock.LockPause.AllowProceed = FALSE;
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
 }
 
 static VOID CheckPoolIdle(PDEVICE_CONTEXT ctx)
@@ -324,6 +358,9 @@ NTSTATUS WdfMemoryCreate(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     MOCK_OBJECT *o = AllocObj(OBJ_MEMORY, attrs ? attrs->ParentObject : NULL, 0);
+    if (o->Parent && o->Parent->Type == OBJ_REQUEST) {
+        o->Parent->ChildMemory = o;
+    }
     o->Buffer = (PUCHAR)calloc(1, size);
     CHECK(o->Buffer != NULL);
     o->BufferSize = size;
@@ -446,7 +483,39 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
         if (req->Ioctl == IOCTL_HID_WRITE_REPORT) {
             InterlockedIncrement(&gMock.HapticSendCalls);
         }
-        req->Status = STATUS_SUCCESS;
+        NTSTATUS syncStatus = STATUS_SUCCESS;
+        if (req->Ioctl == IOCTL_HID_SET_FEATURE) {
+            PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)req->Irp.UserBuffer;
+            UCHAR reportId = pkt ? pkt->reportId : 0;
+            UCHAR subCmd = (pkt && pkt->reportBuffer && pkt->reportBufferLen > 1)
+                ? pkt->reportBuffer[1]
+                : 0;
+
+            if (reportId == 0xF2 && subCmd == 0x22) {
+                __atomic_store_n(&gMock.LastFeatureReportTarget, target, __ATOMIC_SEQ_CST);
+                InterlockedIncrement(&gMock.ClickFeatureReportCalls);
+                if (pkt->reportBufferLen >= 12) {
+                    ULONG val = (ULONG)pkt->reportBuffer[3] |
+                                ((ULONG)pkt->reportBuffer[6] << 8) |
+                                ((ULONG)pkt->reportBuffer[11] << 16);
+                    __atomic_store_n(&gMock.LastClickSent, val, __ATOMIC_SEQ_CST);
+                }
+            } else if (reportId == 0xF2 && subCmd == 0x23) {
+                __atomic_store_n(&gMock.LastFeatureReportTarget, target, __ATOMIC_SEQ_CST);
+                InterlockedIncrement(&gMock.ReleaseFeatureReportCalls);
+                if (pkt->reportBufferLen >= 12) {
+                    ULONG val = (ULONG)pkt->reportBuffer[3] |
+                                ((ULONG)pkt->reportBuffer[6] << 8) |
+                                ((ULONG)pkt->reportBuffer[11] << 16);
+                    __atomic_store_n(&gMock.LastReleaseSent, val, __ATOMIC_SEQ_CST);
+                }
+            }
+
+            if (gMock.OnSyncFeatureReport != NULL) {
+                syncStatus = gMock.OnSyncFeatureReport(gMock.ActiveDevice, reportId, subCmd);
+            }
+        }
+        req->Status = syncStatus;
         InterlockedExchange(&req->InWdfRequestSend, 0);
         return TRUE;
     }
@@ -600,9 +669,11 @@ VOID WdfObjectDelete(WDFOBJECT obj)
     if (obj->Type == OBJ_REQUEST && obj->ChildMemory != NULL) {
         WDFMEMORY child = obj->ChildMemory;
         obj->ChildMemory = NULL;
-        WdfObjectDelete(child);
+        if (!child->Deleted) {
+            WdfObjectDelete(child);
+        }
     }
-    if (obj->Type == OBJ_MEMORY && obj->Parent && obj->Parent->ChildMemory == obj) {
+    if (obj->Type == OBJ_MEMORY && obj->Parent != NULL && obj->Parent->ChildMemory == obj) {
         obj->Parent->ChildMemory = NULL;
     }
     obj->Deleted = TRUE;
@@ -932,6 +1003,16 @@ NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK Lock, LARGE_INTEGER *Timeout)
 {
     UNREFERENCED_PARAMETER(Timeout);
     CHECK(Lock != NULL);
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    if (gMock.LockPause.Armed && gMock.LockPause.TargetLock == Lock) {
+        gMock.LockPause.Armed = FALSE;
+        gMock.LockPause.Paused = TRUE;
+        pthread_cond_broadcast(&gMock.LockPause.Cond);
+        while (!gMock.LockPause.AllowProceed) {
+            pthread_cond_wait(&gMock.LockPause.Cond, &gMock.LockPause.Lock);
+        }
+    }
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
     CHECK(pthread_mutex_lock(&Lock->SpinLock) == 0);
     return STATUS_SUCCESS;
 }
@@ -1156,7 +1237,19 @@ NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE Device)
 }
 
 NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
-VOID PtpFilterReadSettings(PDRIVER_CONTEXT c) { UNREFERENCED_PARAMETER(c); }
+VOID PtpFilterReadSettings(PDRIVER_CONTEXT c)
+{
+    LONG readSequence = PtpFilterBeginSettingsRead(c);
+    PTP_SETTINGS_SNAPSHOT snapshot;
+    memset(&snapshot, 0, sizeof(snapshot));
+    snapshot.StopPressure = 0xffffffff;
+    snapshot.StopSize = 0xffffffff;
+    snapshot.IgnoreNearFingers = TRUE;
+    snapshot.FeedbackClick = __atomic_load_n(&gMock.RegistryFeedbackClick, __ATOMIC_SEQ_CST);
+    snapshot.FeedbackRelease = __atomic_load_n(&gMock.RegistryFeedbackRelease, __ATOMIC_SEQ_CST);
+    snapshot.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    (void)PtpFilterPublishSettingsSnapshot(c, readSequence, &snapshot);
+}
 ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
 {
     UNREFERENCED_PARAMETER(SettingName);
@@ -1169,7 +1262,10 @@ static WDFDEVICE CreateTestDevice(VOID)
     WDFDRIVER drv = AllocObj(OBJ_DRIVER, NULL, sizeof(DRIVER_CONTEXT));
     PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(drv);
     CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &drvCtx->HapticLock)));
-    drvCtx->FeedbackClick = 0x060617;
+    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &drvCtx->ReloadLock)));
+    __atomic_store_n(&gMock.RegistryFeedbackClick, 0x060617UL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RegistryFeedbackRelease, PTP_DEFAULT_FEEDBACK_RELEASE, __ATOMIC_SEQ_CST);
+    PtpFilterPublishHapticSettings(drvCtx, 0x060617UL, PTP_DEFAULT_FEEDBACK_RELEASE);
 
     WDFDEVICE dev = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
@@ -1180,7 +1276,10 @@ static WDFDEVICE CreateTestDevice(VOID)
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->HapticGeneration = 1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
+    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
     TfdInit(&ctx->ThreeFingerDragState);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
     ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
@@ -1217,9 +1316,14 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     free(ctx->HidReadBufferLookaside);
     free(ctx->HidTransportRecoveryTimer);
     free(ctx->HidTransportRecoveryWorkItem);
+    free(ctx->HapticFeedbackWorkItem);
     if (ctx->RecoveryLock) {
         pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
         free(ctx->RecoveryLock);
+    }
+    if (ctx->HapticFeedbackLock) {
+        pthread_mutex_destroy(&ctx->HapticFeedbackLock->SpinLock);
+        free(ctx->HapticFeedbackLock);
     }
     if (ctx->ThreeFingerDragLock) {
         pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
@@ -1229,6 +1333,10 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     if (drvCtx->HapticLock) {
         pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
         free(drvCtx->HapticLock);
+    }
+    if (drvCtx->ReloadLock) {
+        pthread_mutex_destroy(&drvCtx->ReloadLock->SpinLock);
+        free(drvCtx->ReloadLock);
     }
     CHECK(dev->RefCount == 1);
     free(dev->Context);
@@ -1761,7 +1869,126 @@ static VOID TestMultithreadedIssueAndCompletionStress(VOID)
     printf("PASS: TestMultithreadedIssueAndCompletionStress\n");
 }
 
-/* Test 8: Haptic target restart failure serves fresh battery sample, rejects
+/* Test 8: Haptic feedback failure-after-click retry and suspend-during-write epoch races */
+static NTSTATUS FailReleaseReportHook(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd)
+{
+    UNREFERENCED_PARAMETER(dev);
+    if (reportId == 0xF2 && subCmd == 0x23) {
+        return STATUS_IO_TIMEOUT;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SuspendDuringReleaseWriteHook(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd)
+{
+    if (reportId == 0xF2 && subCmd == 0x23) {
+        CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SuspendDuringClickWriteHook(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd)
+{
+    if (reportId == 0xF2 && subCmd == 0x22) {
+        CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID TestHapticFeedbackFailureAfterClickAndSuspendRaces(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK((ctx->PowerEpoch & 1) == 1);
+    CHECK(ctx->HapticFeedbackEnabled == TRUE);
+
+    /* Case A: Failure after click in the same epoch -> retry skips click and sends only release */
+    ResetMockCounters();
+    gMock.OnSyncFeatureReport = FailReleaseReportHook;
+    LONG genBefore = ctx->HapticGeneration;
+    NTSTATUS status = PtpFilterSetHapticFeedback(dev, 0x060617, 0x010105);
+    CHECK(status == STATUS_IO_TIMEOUT);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(ctx->AppliedFeedbackClick == 0x060617);
+    CHECK(ctx->AppliedFeedbackClickGeneration == genBefore);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration != genBefore);
+
+    ResetMockCounters();
+    status = PtpFilterSetHapticFeedback(dev, 0x060617, 0x010105);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(gMock.ClickFeatureReportCalls == 0);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(ctx->AppliedFeedbackRelease == 0x010105);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration == genBefore);
+
+    ResetMockCounters();
+    status = PtpFilterSetHapticFeedback(dev, 0x060617, 0x010105);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(gMock.ClickFeatureReportCalls == 0);
+    CHECK(gMock.ReleaseFeatureReportCalls == 0);
+
+    /* Case B: Suspend during release write (transport returns STATUS_SUCCESS) must NOT return STATUS_SUCCESS */
+    ResetMockCounters();
+    gMock.OnSyncFeatureReport = SuspendDuringReleaseWriteHook;
+    LONG prevEpoch = ctx->PowerEpoch;
+    status = PtpFilterSetHapticFeedback(dev, 0x080820, 0x020208);
+    CHECK(status == STATUS_DEVICE_NOT_READY);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(ctx->PowerEpoch != prevEpoch);
+    CHECK((ctx->PowerEpoch & 1) == 0);
+
+    /* After resume into a new epoch, both click and release must be re-applied */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK((ctx->PowerEpoch & 1) == 1);
+    ResetMockCounters();
+    status = PtpFilterSetHapticFeedback(dev, 0x080820, 0x020208);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+
+    /* Case C: Suspend during click write (transport returns STATUS_SUCCESS) must abort before release */
+    ResetMockCounters();
+    gMock.OnSyncFeatureReport = SuspendDuringClickWriteHook;
+    status = PtpFilterSetHapticFeedback(dev, 0x090925, 0x030309);
+    CHECK(status == STATUS_DEVICE_NOT_READY);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 0);
+    CHECK((ctx->PowerEpoch & 1) == 0);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    ResetMockCounters();
+    status = PtpFilterSetHapticFeedback(dev, 0x090925, 0x030309);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+
+    /* Case D: Failure after click followed by suspend/resume re-applies both click and release */
+    ResetMockCounters();
+    gMock.OnSyncFeatureReport = FailReleaseReportHook;
+    status = PtpFilterSetHapticFeedback(dev, 0x0A0A30, 0x04040A);
+    CHECK(status == STATUS_IO_TIMEOUT);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    ResetMockCounters();
+    status = PtpFilterSetHapticFeedback(dev, 0x0A0A30, 0x04040A);
+    CHECK(status == STATUS_SUCCESS);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestHapticFeedbackFailureAfterClickAndSuspendRaces\n");
+}
+
+/* Test 9: Haptic target restart failure serves fresh battery sample, rejects
  * actuation, and then resumes successfully on subsequent restart. */
 static NTSTATUS SendControlIoctl(
     WDFQUEUE controlQueue,
@@ -1924,6 +2151,12 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
             NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
     CHECK(gMock.HapticSendCalls == hapticSendsBefore);
 
+    /* Settings reload must also be rejected without touching any I/O target. */
+    LONG clicksBefore = gMock.ClickFeatureReportCalls;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0,
+            NULL, 0, NULL) == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(gMock.ClickFeatureReportCalls == clicksBefore);
+
     /* Clear the injected haptic target failure and resume cleanly. */
     gMock.FailTargetStartTarget = NULL;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
@@ -1970,6 +2203,292 @@ static VOID TestHapticTargetRestartFailureBatteryAndRecovery(VOID)
     printf("PASS: TestHapticTargetRestartFailureBatteryAndRecovery\n");
 }
 
+/* Test 10: Deferred recovery haptic worker paused before HapticFeedbackLock
+ * across a newer successful reload in the same power epoch -> newer pair wins. */
+static void *DeferredHapticWorkerThread(void *arg)
+{
+    WDFWORKITEM workItem = (WDFWORKITEM)arg;
+    PtpFilterHapticWorkItemCallback(workItem);
+    return NULL;
+}
+
+static VOID TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload(VOID)
+{
+    const ULONG oldClick = 0x040415UL;
+    const ULONG oldRelease = 0x010105UL;
+    const ULONG newClick = 0x08081EUL;
+    const ULONG newRelease = 0x020218UL;
+    const ULONG newerClick = 0x090925UL;
+    const ULONG newerRelease = 0x030309UL;
+
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    WDFDEVICE controlDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE controlQueue = AllocObj(OBJ_QUEUE, controlDev, 0);
+
+    __atomic_store_n(&gMock.RegistryFeedbackClick, oldClick, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RegistryFeedbackRelease, oldRelease, __ATOMIC_SEQ_CST);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->VendorID == HID_VID_APPLE_BT);
+    CHECK(ctx->ProductID == HID_PID_MAGIC_TRACKPAD_2);
+    CHECK(drvCtx->HapticTrackpad == dev);
+    LONG epochBefore = ctx->PowerEpoch;
+    CHECK((epochBefore & 1) == 1);
+
+    /* Recovery completes with old settings and enqueues HapticFeedbackWorkItem. */
+    ResetMockCounters();
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.WorkItemEnqueueCalls == 1);
+    CHECK(__atomic_load_n(&ctx->HapticFeedbackInProgress, __ATOMIC_SEQ_CST) == 1);
+    CHECK(ctx->PowerEpoch == epochBefore);
+    LONG genAfterRecovery = ctx->HapticGeneration;
+
+    /* Pause the deferred worker right before acquiring HapticFeedbackLock. */
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    gMock.LockPause.TargetLock = ctx->HapticFeedbackLock;
+    gMock.LockPause.Armed = TRUE;
+    gMock.LockPause.Paused = FALSE;
+    gMock.LockPause.AllowProceed = FALSE;
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+
+    pthread_t workerThread;
+    CHECK(pthread_create(&workerThread, NULL, DeferredHapticWorkerThread, ctx->HapticFeedbackWorkItem) == 0);
+
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    while (!gMock.LockPause.Paused) {
+        pthread_cond_wait(&gMock.LockPause.Cond, &gMock.LockPause.Lock);
+    }
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+    CHECK(__atomic_load_n(&ctx->HapticFeedbackInProgress, __ATOMIC_SEQ_CST) == 0);
+
+    /* While the worker is paused before the write lock, a newer Apply succeeds in the same epoch. */
+    __atomic_store_n(&gMock.RegistryFeedbackClick, newClick, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RegistryFeedbackRelease, newRelease, __ATOMIC_SEQ_CST);
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0,
+            NULL, 0, NULL) == STATUS_SUCCESS);
+    CHECK(ctx->PowerEpoch == epochBefore);
+    CHECK(ctx->HapticGeneration == genAfterRecovery);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(__atomic_load_n(&gMock.LastClickSent, __ATOMIC_SEQ_CST) == newClick);
+    CHECK(__atomic_load_n(&gMock.LastReleaseSent, __ATOMIC_SEQ_CST) == newRelease);
+    CHECK(ctx->AppliedFeedbackClick == newClick);
+    CHECK(ctx->AppliedFeedbackRelease == newRelease);
+
+    /* Release the paused worker: it must read the newer coherent pair under the lock,
+     * send zero overwriting reports, and leave the newer pair intact. */
+    gMock.ClickFeatureReportCalls = 0;
+    gMock.ReleaseFeatureReportCalls = 0;
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    gMock.LockPause.AllowProceed = TRUE;
+    pthread_cond_broadcast(&gMock.LockPause.Cond);
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+    CHECK(pthread_join(workerThread, NULL) == 0);
+
+    CHECK(ctx->PowerEpoch == epochBefore);
+    CHECK(gMock.ClickFeatureReportCalls == 0);
+    CHECK(gMock.ReleaseFeatureReportCalls == 0);
+    CHECK(__atomic_load_n(&gMock.LastClickSent, __ATOMIC_SEQ_CST) == newClick);
+    CHECK(__atomic_load_n(&gMock.LastReleaseSent, __ATOMIC_SEQ_CST) == newRelease);
+    CHECK(ctx->AppliedFeedbackClick == newClick);
+    CHECK(ctx->AppliedFeedbackRelease == newRelease);
+
+    /* Sub-case: worker paused before write lock across a newer partial failure (click ok, release fails).
+     * When the worker resumes, it must apply ONLY the newer release and never revert to the old pair. */
+    ResetMockCounters();
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    gMock.LockPause.TargetLock = ctx->HapticFeedbackLock;
+    gMock.LockPause.Armed = TRUE;
+    gMock.LockPause.Paused = FALSE;
+    gMock.LockPause.AllowProceed = FALSE;
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+
+    CHECK(pthread_create(&workerThread, NULL, DeferredHapticWorkerThread, ctx->HapticFeedbackWorkItem) == 0);
+
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    while (!gMock.LockPause.Paused) {
+        pthread_cond_wait(&gMock.LockPause.Cond, &gMock.LockPause.Lock);
+    }
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+
+    __atomic_store_n(&gMock.RegistryFeedbackClick, newerClick, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RegistryFeedbackRelease, newerRelease, __ATOMIC_SEQ_CST);
+    gMock.OnSyncFeatureReport = FailReleaseReportHook;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0,
+            NULL, 0, NULL) == STATUS_IO_TIMEOUT);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(ctx->AppliedFeedbackClick == newerClick);
+    CHECK(ctx->AppliedFeedbackRelease == newRelease);
+
+    gMock.OnSyncFeatureReport = NULL;
+    gMock.ClickFeatureReportCalls = 0;
+    gMock.ReleaseFeatureReportCalls = 0;
+    pthread_mutex_lock(&gMock.LockPause.Lock);
+    gMock.LockPause.AllowProceed = TRUE;
+    pthread_cond_broadcast(&gMock.LockPause.Cond);
+    pthread_mutex_unlock(&gMock.LockPause.Lock);
+    CHECK(pthread_join(workerThread, NULL) == 0);
+
+    CHECK(gMock.ClickFeatureReportCalls == 0);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+    CHECK(__atomic_load_n(&gMock.LastClickSent, __ATOMIC_SEQ_CST) == newerClick);
+    CHECK(__atomic_load_n(&gMock.LastReleaseSent, __ATOMIC_SEQ_CST) == newerRelease);
+    CHECK(ctx->AppliedFeedbackClick == newerClick);
+    CHECK(ctx->AppliedFeedbackRelease == newerRelease);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    free(controlQueue);
+    free(controlDev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload\n");
+}
+
+/* Test 11: Single guarded reload transaction (ReloadLock + HapticLock + HapticRundown
+ * + HapticIoTarget): concurrent battery reads succeed during in-flight reload, and
+ * suspend purges HapticIoTarget and waits for rundown without cross-epoch writes. */
+typedef struct _RELOAD_THREAD_ARGS {
+    WDFQUEUE ControlQueue;
+    NTSTATUS Status;
+} RELOAD_THREAD_ARGS;
+
+static struct {
+    pthread_mutex_t Lock;
+    pthread_cond_t Cond;
+    BOOLEAN InClickWrite;
+    BOOLEAN ReleaseWrite;
+    BOOLEAN CancelOnRelease;
+} gReloadSync;
+
+static NTSTATUS BlockingClickFeatureHook(WDFDEVICE dev, UCHAR reportId, UCHAR subCmd)
+{
+    UNREFERENCED_PARAMETER(dev);
+    if (reportId == 0xF2 && subCmd == 0x22) {
+        pthread_mutex_lock(&gReloadSync.Lock);
+        gReloadSync.InClickWrite = TRUE;
+        pthread_cond_broadcast(&gReloadSync.Cond);
+        while (!gReloadSync.ReleaseWrite) {
+            pthread_cond_wait(&gReloadSync.Cond, &gReloadSync.Lock);
+        }
+        BOOLEAN cancelled = gReloadSync.CancelOnRelease;
+        pthread_mutex_unlock(&gReloadSync.Lock);
+        return cancelled ? STATUS_CANCELLED : STATUS_SUCCESS;
+    }
+    return STATUS_SUCCESS;
+}
+
+static void *ReloadIoctlThread(void *arg)
+{
+    RELOAD_THREAD_ARGS *args = (RELOAD_THREAD_ARGS *)arg;
+    args->Status = SendControlIoctl(args->ControlQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS,
+        NULL, 0, NULL, 0, NULL);
+    return NULL;
+}
+
+static void *SuspendThread(void *arg)
+{
+    WDFDEVICE dev = (WDFDEVICE)arg;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    return NULL;
+}
+
+static VOID TestGuardedReloadTransactionBatteryAndSuspendCancellation(VOID)
+{
+    pthread_mutex_init(&gReloadSync.Lock, NULL);
+    pthread_cond_init(&gReloadSync.Cond, NULL);
+    gReloadSync.InClickWrite = FALSE;
+    gReloadSync.ReleaseWrite = FALSE;
+    gReloadSync.CancelOnRelease = FALSE;
+
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    WDFDEVICE controlDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE controlQueue = AllocObj(OBJ_QUEUE, controlDev, 0);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(drvCtx->HapticTrackpad == dev);
+    CHECK(ctx->HapticIoTarget != NULL && ctx->HapticIoTarget->TargetStarted);
+    SampleBatteryReport(ctx, 73);
+
+    /* Start a reload that blocks inside the click 0xF2 write on HapticIoTarget. */
+    __atomic_store_n(&gMock.RegistryFeedbackClick, 0x07071AUL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RegistryFeedbackRelease, 0x020212UL, __ATOMIC_SEQ_CST);
+    gMock.OnSyncFeatureReport = BlockingClickFeatureHook;
+
+    RELOAD_THREAD_ARGS reloadArgs = { controlQueue, STATUS_UNSUCCESSFUL };
+    pthread_t reloadThread;
+    CHECK(pthread_create(&reloadThread, NULL, ReloadIoctlThread, &reloadArgs) == 0);
+
+    pthread_mutex_lock(&gReloadSync.Lock);
+    while (!gReloadSync.InClickWrite) {
+        pthread_cond_wait(&gReloadSync.Cond, &gReloadSync.Lock);
+    }
+    pthread_mutex_unlock(&gReloadSync.Lock);
+
+    /* Verify reload used the dedicated HapticIoTarget and did NOT hold HapticLock. */
+    CHECK(__atomic_load_n(&gMock.LastFeatureReportTarget, __ATOMIC_SEQ_CST) == ctx->HapticIoTarget);
+    ULONG batteryOut = 0;
+    SIZE_T bytesReturned = 0;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &batteryOut, sizeof(batteryOut), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && batteryOut == 73);
+
+    /* Launch suspend while reload is in flight: it unpublishes HapticTrackpad, purges
+     * HapticIoTarget, and waits on HapticRundown before closing PowerEpoch. */
+    LONG epochBeforeSuspend = ctx->PowerEpoch;
+    pthread_t suspendThread;
+    CHECK(pthread_create(&suspendThread, NULL, SuspendThread, dev) == 0);
+
+    /* Wait until suspend has purged HapticIoTarget. */
+    while (__atomic_load_n(&gMock.TargetPurgeCalls, __ATOMIC_SEQ_CST) == 0) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    CHECK(!ctx->HapticIoTarget->TargetStarted);
+    /* PowerEpoch is still odd while HapticRundown is held by the in-flight reload. */
+    CHECK(__atomic_load_n(&ctx->PowerEpoch, __ATOMIC_SEQ_CST) == epochBeforeSuspend);
+
+    /* Complete the purged request as STATUS_CANCELLED so reload releases rundown. */
+    pthread_mutex_lock(&gReloadSync.Lock);
+    gReloadSync.CancelOnRelease = TRUE;
+    gReloadSync.ReleaseWrite = TRUE;
+    pthread_cond_broadcast(&gReloadSync.Cond);
+    pthread_mutex_unlock(&gReloadSync.Lock);
+
+    CHECK(pthread_join(reloadThread, NULL) == 0);
+    CHECK(pthread_join(suspendThread, NULL) == 0);
+    CHECK(reloadArgs.Status == STATUS_CANCELLED);
+    CHECK(gMock.ReleaseFeatureReportCalls == 0);
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+
+    /* After resume, reload succeeds on HapticIoTarget and applies both reports. */
+    gMock.OnSyncFeatureReport = NULL;
+    ResetMockCounters();
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0,
+            NULL, 0, NULL) == STATUS_SUCCESS);
+    CHECK(__atomic_load_n(&gMock.LastFeatureReportTarget, __ATOMIC_SEQ_CST) == ctx->HapticIoTarget);
+    CHECK(gMock.ClickFeatureReportCalls == 1);
+    CHECK(gMock.ReleaseFeatureReportCalls == 1);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    free(controlQueue);
+    free(controlDev);
+    DestroyTestDevice(dev);
+    pthread_cond_destroy(&gReloadSync.Cond);
+    pthread_mutex_destroy(&gReloadSync.Lock);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestGuardedReloadTransactionBatteryAndSuspendCancellation\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -1979,8 +2498,11 @@ int main(void)
     TestCancellationDuringRemoval();
     TestPartialPoolAllocation();
     TestMultithreadedIssueAndCompletionStress();
+    TestHapticFeedbackFailureAfterClickAndSuspendRaces();
     TestHapticTargetRestartFailureBatteryAndRecovery();
-    printf("PASSED: %ld checks across all HID read pool and lifecycle scenarios.\n",
+    TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
+    TestGuardedReloadTransactionBatteryAndSuspendCancellation();
+    printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
 }

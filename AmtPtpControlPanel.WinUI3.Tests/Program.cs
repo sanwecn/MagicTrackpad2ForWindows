@@ -1008,7 +1008,16 @@ internal static class Program
                     ThreeFingerDragReleaseDelayMs = 450
                 }
             },
-            SystemEventsExcerpt = $@"Kernel-PnP (AmtPtp): BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000 from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip",
+            SystemEventsExcerpt = string.Join("\r\n", new[]
+            {
+                "Event[0]:",
+                "  Source: Microsoft-Windows-Kernel-PnP",
+                "  Date: 2026-12-30T12:00:00.0000000Z",
+                "  Event ID: 410",
+                "  Level: Information",
+                "  Description:",
+                $@"Device USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} started from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip (BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000)."
+            }),
             SetupApiExcerpt = setupApiExcerpt,
             RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} (installer: C:\Users\{otherParenProfile}\Downloads\driver.zip)"
         };
@@ -1075,7 +1084,8 @@ internal static class Program
 
             AssertTrue(entryContents["summary.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP summary.txt must contain redacted path for non-current punctuated profile.");
             AssertTrue(entryContents["summary.txt"].Contains("ThreeFingerDrag=1, ThreeFingerDragReleaseDelayMs=450", StringComparison.Ordinal), "ZIP summary.txt must include both #46 three-finger drag effective settings.");
-            AssertTrue(entryContents["system-events.txt"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP system-events.txt must contain redacted path for non-current punctuated profiles.");
+            AssertTrue(entryContents["system-events.txt"].Contains(@"Device: USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "ZIP system-events.txt must project the redacted Apple trackpad device ID.");
+            AssertFalse(entryContents["system-events.txt"].Contains("Description:", StringComparison.Ordinal), "ZIP system-events.txt must omit arbitrary free-text descriptions.");
             AssertTrue(entryContents["setupapi-excerpt.log"].Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "ZIP setupapi-excerpt.log must contain redacted path for non-current punctuated profiles.");
 
             using (JsonDocument settingsDoc = JsonDocument.Parse(entryContents["settings.json"]))
@@ -1096,6 +1106,7 @@ internal static class Program
     {
         string mixedEvents = string.Join("\r\n", new[]
         {
+            // 1. Positive Kernel-PnP target record with structured fields + profile path/SID in free text
             "Event[0]:",
             "  Log Name: System",
             "  Source: Microsoft-Windows-Kernel-PnP",
@@ -1111,8 +1122,27 @@ internal static class Program
             "  Description:",
             @"Device USB\VID_05AC&PID_0265&MI_01\DEMO123456 was started.",
             @"Package staged from C:\Users\O'Connor\Downloads\driver.zip by S-1-5-21-1234567890-123456789-987654321-1001.",
+            "Driver Name: oem12.inf",
+            "Service: WUDFRd",
+            "Problem: 0x0",
+            "Problem Status: 0x0",
             "",
+            // 2. Real target ID followed by free-text account name ("failed to start for DEMODOMAIN\OtherProfile.")
             "Event[1]:",
+            "  Log Name: System",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T01:00:30.0000000Z",
+            "  Event ID: 411",
+            "  Level: Error",
+            @"  User: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
+            @"Device USB\VID_05AC&PID_0324&MI_01\DEMO654321 failed to start for DEMODOMAIN\OtherProfile.",
+            "Problem: 0x1C",
+            "Problem Status: 0xC00000E5",
+            "",
+            // 3. Unrelated printer with colliding PID_0324 but non-Apple vendor (VID_1234) -> MUST be excluded
+            "Event[2]:",
             "  Log Name: System",
             "  Source: Microsoft-Windows-Kernel-PnP",
             "  Date: 2026-12-31T01:01:00.0000000Z",
@@ -1122,9 +1152,22 @@ internal static class Program
             @"  User: DEMODOMAIN\OtherProfile",
             "  Computer: WORKSTATION-99",
             "  Description:",
+            @"Device USB\VID_1234&PID_0324\PRINTER9999 was started.",
+            "",
+            // 4. Unrelated printer with USBPRINT -> MUST be excluded
+            "Event[3]:",
+            "  Log Name: System",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T01:01:30.0000000Z",
+            "  Event ID: 410",
+            "  Level: Information",
+            @"  User: DEMODOMAIN\OtherProfile",
+            "  Computer: WORKSTATION-99",
+            "  Description:",
             @"Device USBPRINT\HP_LaserJet_Pro\PRN99999 was started.",
             "",
-            "Event[2]:",
+            // 5. Unrelated Power-Troubleshooter -> MUST be excluded
+            "Event[4]:",
             "  Log Name: System",
             "  Source: Microsoft-Windows-Power-Troubleshooter",
             "  Date: 2026-12-31T01:02:00.0000000Z",
@@ -1135,7 +1178,8 @@ internal static class Program
             "  Description:",
             "The system has returned from a low power state.",
             "",
-            "Event[3]:",
+            // 6. Positive dedicated driver provider record -> MUST be preserved (structured fields only)
+            "Event[5]:",
             "  Log Name: System",
             "  Source: AmtPtpHidFilter",
             "  Date: 2026-12-31T01:03:00.0000000Z",
@@ -1144,7 +1188,7 @@ internal static class Program
             @"  User: DEMODOMAIN\OtherProfile",
             "  Computer: WORKSTATION-99",
             "  Description:",
-            "Bluetooth filter reinitialized after link reset."
+            @"Bluetooth filter reinitialized for DEMODOMAIN\OtherProfile after link reset."
         });
 
         var bundle = new DiagnosticsBundle
@@ -1171,36 +1215,52 @@ internal static class Program
             using (StreamReader reader = new StreamReader(eventsEntry!.Open()))
                 exportedEvents = reader.ReadToEnd();
 
-            // Relevant trackpad records are preserved with necessary fields only.
-            AssertTrue(exportedEvents.Contains("Event[0]:", StringComparison.Ordinal), "Relevant Kernel-PnP trackpad event must be exported as Event[0].");
+            // Positive target records are preserved via structured diagnostic fields only.
+            AssertTrue(exportedEvents.Contains("Event[0]:", StringComparison.Ordinal), "First relevant Kernel-PnP trackpad event must be exported as Event[0].");
             AssertTrue(exportedEvents.Contains("Source: Microsoft-Windows-Kernel-PnP", StringComparison.Ordinal), "Relevant event Source must be preserved.");
             AssertTrue(exportedEvents.Contains("Date: 2026-12-31T01:00:00.0000000Z", StringComparison.Ordinal), "Relevant event Date must be preserved.");
             AssertTrue(exportedEvents.Contains("Event ID: 410", StringComparison.Ordinal), "Relevant event ID must be preserved.");
             AssertTrue(exportedEvents.Contains("Level: Information", StringComparison.Ordinal), "Relevant event Level must be preserved.");
-            AssertTrue(exportedEvents.Contains(@"USB\VID_05AC&PID_0265&MI_01\<REDACTED>", StringComparison.Ordinal), "Trackpad device ID must be preserved with redacted suffix.");
-            AssertTrue(exportedEvents.Contains(@"C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "Apostrophe profile path must be redacted.");
-            AssertTrue(exportedEvents.Contains("Event[1]:", StringComparison.Ordinal), "Relevant AmtPtpHidFilter event must be exported as Event[1].");
-            AssertTrue(exportedEvents.Contains("Source: AmtPtpHidFilter", StringComparison.Ordinal), "AmtPtpHidFilter provider event must be preserved.");
-            AssertTrue(exportedEvents.Contains("Bluetooth filter reinitialized after link reset.", StringComparison.Ordinal), "AmtPtpHidFilter description must be preserved.");
-            AssertFalse(exportedEvents.Contains("Event[2]:", StringComparison.Ordinal), "Only the 2 relevant records should be exported.");
+            AssertTrue(exportedEvents.Contains(@"Device: USB\VID_05AC&PID_0265&MI_01\<REDACTED>", StringComparison.Ordinal), "Positive USB 0265 target device ID must be projected with redacted suffix.");
+            AssertTrue(exportedEvents.Contains("Driver Name: oem12.inf", StringComparison.Ordinal), "Safe Driver Name structured field must be projected.");
+            AssertTrue(exportedEvents.Contains("Service: WUDFRd", StringComparison.Ordinal), "Safe Service structured field must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem: 0x0", StringComparison.Ordinal), "Numeric/hex Problem field must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem Status: 0x0", StringComparison.Ordinal), "Numeric/hex Problem Status field must be projected.");
 
-            // Unrelated system records must be dropped.
+            AssertTrue(exportedEvents.Contains("Event[1]:", StringComparison.Ordinal), "Second relevant Kernel-PnP target event (0324) must be exported as Event[1].");
+            AssertTrue(exportedEvents.Contains("Event ID: 411", StringComparison.Ordinal), "Second relevant event ID must be preserved.");
+            AssertTrue(exportedEvents.Contains(@"Device: USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "Positive USB 0324 target device ID must be projected with redacted suffix.");
+            AssertTrue(exportedEvents.Contains("Problem: 0x1C", StringComparison.Ordinal), "Error event Problem code must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem Status: 0xC00000E5", StringComparison.Ordinal), "Error event Problem Status code must be projected.");
+
+            AssertTrue(exportedEvents.Contains("Event[2]:", StringComparison.Ordinal), "Dedicated AmtPtpHidFilter provider event must be exported as Event[2].");
+            AssertTrue(exportedEvents.Contains("Source: AmtPtpHidFilter", StringComparison.Ordinal), "AmtPtpHidFilter provider event must be preserved.");
+            AssertTrue(exportedEvents.Contains("Event ID: 100", StringComparison.Ordinal), "AmtPtpHidFilter Event ID must be preserved.");
+            AssertTrue(exportedEvents.Contains("Level: Warning", StringComparison.Ordinal), "AmtPtpHidFilter Level must be preserved.");
+            AssertFalse(exportedEvents.Contains("Event[3]:", StringComparison.Ordinal), "Only the 3 relevant records should be exported.");
+
+            // Unrelated printer with colliding PID_0324 (non-Apple VID_1234) and other unrelated records must be dropped.
+            AssertFalse(exportedEvents.Contains("VID_1234", StringComparison.OrdinalIgnoreCase), "Non-Apple VID_1234 device sharing PID_0324 must not be exported.");
+            AssertFalse(exportedEvents.Contains("PRINTER9999", StringComparison.OrdinalIgnoreCase), "Colliding-PID printer serial must not be exported.");
             AssertFalse(exportedEvents.Contains("USBPRINT", StringComparison.OrdinalIgnoreCase), "Unrelated printer record must not be exported.");
             AssertFalse(exportedEvents.Contains("HP_LaserJet_Pro", StringComparison.OrdinalIgnoreCase), "Unrelated printer model must not be exported.");
             AssertFalse(exportedEvents.Contains("PRN99999", StringComparison.OrdinalIgnoreCase), "Unrelated printer serial must not be exported.");
             AssertFalse(exportedEvents.Contains("Power-Troubleshooter", StringComparison.OrdinalIgnoreCase), "Unrelated Power-Troubleshooter record must not be exported.");
             AssertFalse(exportedEvents.Contains("low power state", StringComparison.OrdinalIgnoreCase), "Unrelated Power-Troubleshooter description must not be exported.");
 
-            // Account, profile, host, SID, and non-essential fields must be excluded or masked.
-            AssertFalse(exportedEvents.Contains("DEMODOMAIN", StringComparison.OrdinalIgnoreCase), "Account domain must not be exported.");
-            AssertFalse(exportedEvents.Contains("OtherProfile", StringComparison.OrdinalIgnoreCase), "Account name must not be exported.");
+            // Arbitrary free-text descriptions, account names (in headers or free text), profiles, hosts, SIDs, and suffixes must not appear.
+            AssertFalse(exportedEvents.Contains("Description:", StringComparison.OrdinalIgnoreCase), "Arbitrary Description section must be omitted.");
+            AssertFalse(exportedEvents.Contains("failed to start", StringComparison.OrdinalIgnoreCase), "Arbitrary free-text description prose must be omitted.");
+            AssertFalse(exportedEvents.Contains("DEMODOMAIN", StringComparison.OrdinalIgnoreCase), "Account domain in header or free text must not be exported.");
+            AssertFalse(exportedEvents.Contains("OtherProfile", StringComparison.OrdinalIgnoreCase), "Account name in header or free text must not be exported.");
             AssertFalse(exportedEvents.Contains("User:", StringComparison.OrdinalIgnoreCase), "User field header must be excluded.");
             AssertFalse(exportedEvents.Contains("User Name:", StringComparison.OrdinalIgnoreCase), "User Name field header must be excluded.");
             AssertFalse(exportedEvents.Contains("Computer:", StringComparison.OrdinalIgnoreCase), "Computer field header must be excluded.");
             AssertFalse(exportedEvents.Contains("WORKSTATION-99", StringComparison.OrdinalIgnoreCase), "Machine name must be excluded.");
             AssertFalse(exportedEvents.Contains("O'Connor", StringComparison.OrdinalIgnoreCase), "Apostrophe profile name must not leak.");
-            AssertFalse(exportedEvents.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "Device serial suffix must not leak.");
-            AssertFalse(exportedEvents.Contains("S-1-5-21-", StringComparison.OrdinalIgnoreCase), "Windows SID must be redacted.");
+            AssertFalse(exportedEvents.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "USB 0265 device serial suffix must not leak.");
+            AssertFalse(exportedEvents.Contains("DEMO654321", StringComparison.OrdinalIgnoreCase), "USB 0324 device serial suffix must not leak.");
+            AssertFalse(exportedEvents.Contains("S-1-5-21-", StringComparison.OrdinalIgnoreCase), "Windows SID must not leak.");
             AssertFalse(exportedEvents.Contains("Log Name:", StringComparison.OrdinalIgnoreCase), "Unnecessary Log Name header should be omitted.");
 
             // Sanitizer must be idempotent.

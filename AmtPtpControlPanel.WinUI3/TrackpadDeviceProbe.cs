@@ -56,9 +56,9 @@ namespace AmtPtpControlPanel.WinUI3
             bool usbFailed = !reload.UsbSucceeded
                 && reload.UsbFailureKind != DeviceIpcFailureKind.None
                 && reload.UsbFailureKind != DeviceIpcFailureKind.Disconnected;
-            bool btFailed = !reload.BluetoothSucceeded
+            bool btFailed = reload.BluetoothFailed || (!reload.BluetoothSucceeded
                 && reload.BluetoothFailureKind != DeviceIpcFailureKind.None
-                && reload.BluetoothFailureKind != DeviceIpcFailureKind.Disconnected;
+                && reload.BluetoothFailureKind != DeviceIpcFailureKind.Disconnected);
             bool anyReloaded = reload.UsbSucceeded || reload.BluetoothSucceeded;
 
             return !anyReloaded || usbFailed || btFailed;

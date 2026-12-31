@@ -233,8 +233,9 @@ namespace AmtPtpControlPanel.WinUI3
 
     /// <summary>
     /// Filters Windows System event log text to Magic Trackpad 2 / AmtPtp records only
-    /// and exports an allowlisted set of diagnostic fields, excluding unrelated system
-    /// records and account/machine identifiers.
+    /// (matching full supported Apple vendor/product pairs or dedicated driver providers)
+    /// and projects only validated structured diagnostic fields, omitting arbitrary free-text
+    /// descriptions, unrelated system records, and account/machine identifiers.
     /// </summary>
     public static class SystemEventLogSanitizer
     {
@@ -249,14 +250,16 @@ namespace AmtPtpControlPanel.WinUI3
             "AmtPtpDeviceUsbUm"
         };
 
-        private static readonly string[] TrackpadRelevanceTokens =
+        private static readonly HashSet<string> AllowedDiagnosticServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            "AmtPtp",
-            "Magic Trackpad",
-            "PID_0265",
-            "PID&0265",
-            "PID_0324",
-            "PID&0324"
+            "AmtPtpHidFilter",
+            "AmtPtpDeviceUsbUm",
+            "WUDFRd",
+            "HidUsb",
+            "HidBth",
+            "mshidkmdf",
+            "mouhid",
+            "usbccgp"
         };
 
         private static readonly string[] StatusMessagePrefixes =
@@ -270,12 +273,47 @@ namespace AmtPtpControlPanel.WinUI3
             "Event log query returned no entries:"
         };
 
+        // Matches full supported Apple Magic Trackpad 2 vendor/product pairs only:
+        // - USB: VID_05AC with PID_0265 (Lightning) or PID_0324 (USB-C)
+        // - Bluetooth: VID&0001004C / VID&0002004C / VID_004C with PID 0265 or 0324
+        private static readonly Regex SupportedAppleVidPidRegex = new Regex(
+            @"(?:VID_05AC&PID_(?:0265|0324)|VID&000[12]004C_PID&(?:0265|0324)|VID_004C&PID_(?:0265|0324))(?![0-9A-Fa-f])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SupportedAppleDeviceTokenRegex = new Regex(
+            @"\b(?:USB|HID|BTHENUM|BTH|BTHLE|BTHLEDEVICE)(?:\\|#)[^\s""'\[\]()<>,;]*(?:VID_05AC&PID_(?:0265|0324)|VID&000[12]004C_PID&(?:0265|0324)|VID_004C&PID_(?:0265|0324))(?![0-9A-Fa-f])(?:[^\s""'\[\]()<>,;]+|<REDACTED>)*",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DedicatedProviderWordRegex = new Regex(
+            @"\b(?:AmtPtpHidFilter|AmtPtpDeviceUsbUm)\b",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private static readonly Regex EventHeaderRegex = new Regex(
             @"^\s*Event\[\d+\]\s*:",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-        private static readonly Regex ExcludedFieldLineRegex = new Regex(
-            @"^\s*(?:User(?:\s+Name)?|UserId|Account(?:\s+Name|\s+Domain)?|Security\s+ID|Logon\s+(?:ID|Account)|SID|Computer)\s*:",
+        private static readonly Regex SafeSourceRegex = new Regex(
+            @"^[A-Za-z0-9._ -]{1,128}$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SafeDateRegex = new Regex(
+            @"^[0-9T:\-\.Z\+ /]{4,64}$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SafeEventIdRegex = new Regex(
+            @"^\d{1,10}$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SafeLevelRegex = new Regex(
+            @"^[A-Za-z0-9 ]{1,32}$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SafeCodeRegex = new Regex(
+            @"^(?:0x[0-9A-Fa-f]{1,16}|\d{1,10})$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex SafeDriverNameRegex = new Regex(
+            @"^(?:oem\d+\.inf|AmtPtpDevice(?:_AMD64|_ARM64)?\.inf|input\.inf|hidbth\.inf)$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private sealed class ParsedEventRecord
@@ -284,7 +322,13 @@ namespace AmtPtpControlPanel.WinUI3
             public string Date { get; set; } = "";
             public string EventId { get; set; } = "";
             public string Level { get; set; } = "";
-            public List<string> DescriptionLines { get; } = new List<string>();
+            public string DriverName { get; set; } = "";
+            public string Service { get; set; } = "";
+            public string Problem { get; set; } = "";
+            public string ProblemStatus { get; set; } = "";
+            public string Status { get; set; } = "";
+            public bool MentionsDedicatedProvider { get; set; }
+            public List<string> Devices { get; } = new List<string>();
         }
 
         public static string Sanitize(string? rawEvents)
@@ -302,23 +346,35 @@ namespace AmtPtpControlPanel.WinUI3
                 return FormatRelevantRecords(records);
             }
 
-            // Fallback for unstructured text: retain only Magic Trackpad 2 relevant lines
-            // and exclude any account/user/computer identifier lines.
-            List<string> relevantLines = new List<string>();
+            // Fallback for unstructured text: never echo arbitrary free-text lines.
+            // Project only matched Apple Magic Trackpad 2 device tokens (redacted) or dedicated driver providers.
+            List<string> projected = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string rawLine in lines)
             {
                 string line = rawLine.Trim();
-                if (string.IsNullOrEmpty(line) || ExcludedFieldLineRegex.IsMatch(line))
+                if (string.IsNullOrEmpty(line))
                     continue;
 
-                if (ContainsTrackpadToken(line))
-                    relevantLines.Add(DiagnosticRedactor.Redact(line));
+                foreach (string device in ExtractSupportedAppleDevices(line))
+                {
+                    string projectedLine = $"Device: {device}";
+                    if (seen.Add(projectedLine))
+                        projected.Add(projectedLine);
+                }
+
+                foreach (Match providerMatch in DedicatedProviderWordRegex.Matches(line))
+                {
+                    string projectedLine = $"Provider: {providerMatch.Value}";
+                    if (seen.Add(projectedLine))
+                        projected.Add(projectedLine);
+                }
             }
 
-            if (relevantLines.Count == 0)
+            if (projected.Count == 0)
                 return NoMatchingEventsMessage;
 
-            return string.Join(Environment.NewLine, relevantLines);
+            return string.Join(Environment.NewLine, projected);
         }
 
         private static bool IsKnownStatusMessage(string text)
@@ -392,39 +448,49 @@ namespace AmtPtpControlPanel.WinUI3
                     if (TryMatchField(rawLine, "Source", out string source) ||
                         TryMatchField(rawLine, "Provider", out source))
                     {
-                        current.Source = source;
+                        if (SafeSourceRegex.IsMatch(source))
+                            current.Source = source;
                         continue;
                     }
 
                     if (TryMatchField(rawLine, "Date", out string date) ||
                         TryMatchField(rawLine, "TimeCreated", out date))
                     {
-                        current.Date = date;
+                        if (SafeDateRegex.IsMatch(date))
+                            current.Date = date;
                         continue;
                     }
 
                     if (TryMatchField(rawLine, "Event ID", out string eventId) ||
                         TryMatchField(rawLine, "Id", out eventId))
                     {
-                        current.EventId = eventId;
+                        if (SafeEventIdRegex.IsMatch(eventId))
+                            current.EventId = eventId;
                         continue;
                     }
 
                     if (TryMatchField(rawLine, "Level", out string level))
                     {
-                        current.Level = level;
+                        if (SafeLevelRegex.IsMatch(level))
+                            current.Level = level;
                         continue;
                     }
+
+                    if (TryMatchField(rawLine, "Device", out string device))
+                    {
+                        CollectStructuredSignals(current, device);
+                        continue;
+                    }
+
+                    if (TryCaptureSafeDiagnosticField(current, rawLine))
+                        continue;
 
                     if (TryMatchField(rawLine, "Description", out string inlineDescription) ||
                         TryMatchField(rawLine, "Message", out inlineDescription))
                     {
                         inDescription = true;
-                        if (!string.IsNullOrWhiteSpace(inlineDescription) &&
-                            !ExcludedFieldLineRegex.IsMatch(inlineDescription))
-                        {
-                            current.DescriptionLines.Add(inlineDescription);
-                        }
+                        if (!string.IsNullOrWhiteSpace(inlineDescription))
+                            CollectStructuredSignals(current, inlineDescription);
                         continue;
                     }
 
@@ -433,16 +499,94 @@ namespace AmtPtpControlPanel.WinUI3
                     continue;
                 }
 
-                if (!ExcludedFieldLineRegex.IsMatch(trimmed))
-                {
-                    current.DescriptionLines.Add(trimmed);
-                }
+                // Inside Description: extract only structured diagnostic signals (supported Apple
+                // device IDs, dedicated driver provider references, and safe allowlisted status/driver fields).
+                // Arbitrary free-text description prose is intentionally never retained.
+                TryCaptureSafeDiagnosticField(current, trimmed);
+                CollectStructuredSignals(current, trimmed);
             }
 
             if (current != null)
                 records.Add(current);
 
             return records.Count > 0;
+        }
+
+        private static bool TryCaptureSafeDiagnosticField(ParsedEventRecord record, string line)
+        {
+            if (TryMatchField(line, "Driver Name", out string driverName))
+            {
+                if (string.IsNullOrEmpty(record.DriverName) && SafeDriverNameRegex.IsMatch(driverName))
+                    record.DriverName = driverName;
+                return true;
+            }
+
+            if (TryMatchField(line, "Service", out string service))
+            {
+                if (string.IsNullOrEmpty(record.Service) && AllowedDiagnosticServices.Contains(service))
+                    record.Service = service;
+                return true;
+            }
+
+            if (TryMatchField(line, "Problem Status", out string problemStatus))
+            {
+                if (string.IsNullOrEmpty(record.ProblemStatus) && SafeCodeRegex.IsMatch(problemStatus))
+                    record.ProblemStatus = problemStatus;
+                return true;
+            }
+
+            if (TryMatchField(line, "Problem", out string problem))
+            {
+                if (string.IsNullOrEmpty(record.Problem) && SafeCodeRegex.IsMatch(problem))
+                    record.Problem = problem;
+                return true;
+            }
+
+            if (TryMatchField(line, "Status", out string status))
+            {
+                if (string.IsNullOrEmpty(record.Status) && SafeCodeRegex.IsMatch(status))
+                    record.Status = status;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void CollectStructuredSignals(ParsedEventRecord record, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return;
+
+            foreach (string device in ExtractSupportedAppleDevices(text))
+            {
+                if (!record.Devices.Contains(device, StringComparer.OrdinalIgnoreCase))
+                    record.Devices.Add(device);
+            }
+
+            if (DedicatedProviderWordRegex.IsMatch(text))
+                record.MentionsDedicatedProvider = true;
+        }
+
+        private static IEnumerable<string> ExtractSupportedAppleDevices(string text)
+        {
+            bool foundFullToken = false;
+            foreach (Match match in SupportedAppleDeviceTokenRegex.Matches(text))
+            {
+                string token = match.Value.TrimEnd('.', ':', ';', ',');
+                if (string.IsNullOrEmpty(token))
+                    continue;
+
+                foundFullToken = true;
+                yield return DiagnosticRedactor.Redact(token);
+            }
+
+            if (!foundFullToken)
+            {
+                foreach (Match match in SupportedAppleVidPidRegex.Matches(text))
+                {
+                    yield return match.Value;
+                }
+            }
         }
 
         private static string FormatRelevantRecords(List<ParsedEventRecord> records)
@@ -468,17 +612,18 @@ namespace AmtPtpControlPanel.WinUI3
                     entry.AppendLine($"  Event ID: {record.EventId}");
                 if (!string.IsNullOrWhiteSpace(record.Level))
                     entry.AppendLine($"  Level: {record.Level}");
-
-                if (record.DescriptionLines.Count > 0)
-                {
-                    entry.AppendLine("  Description:");
-                    foreach (string descLine in record.DescriptionLines)
-                    {
-                        string redactedLine = DiagnosticRedactor.Redact(descLine);
-                        if (!string.IsNullOrWhiteSpace(redactedLine))
-                            entry.AppendLine($"    {redactedLine}");
-                    }
-                }
+                foreach (string device in record.Devices)
+                    entry.AppendLine($"  Device: {device}");
+                if (!string.IsNullOrWhiteSpace(record.DriverName))
+                    entry.AppendLine($"  Driver Name: {record.DriverName}");
+                if (!string.IsNullOrWhiteSpace(record.Service))
+                    entry.AppendLine($"  Service: {record.Service}");
+                if (!string.IsNullOrWhiteSpace(record.Problem))
+                    entry.AppendLine($"  Problem: {record.Problem}");
+                if (!string.IsNullOrWhiteSpace(record.ProblemStatus))
+                    entry.AppendLine($"  Problem Status: {record.ProblemStatus}");
+                if (!string.IsNullOrWhiteSpace(record.Status))
+                    entry.AppendLine($"  Status: {record.Status}");
 
                 if (output.Length + entry.Length > MaxTotalChars)
                     break;
@@ -496,32 +641,26 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static bool IsRelevantRecord(ParsedEventRecord record)
         {
-            if (!string.IsNullOrWhiteSpace(record.Source))
-            {
-                foreach (string provider in DedicatedTrackpadProviders)
-                {
-                    if (string.Equals(record.Source, provider, StringComparison.OrdinalIgnoreCase))
-                        return true;
-                }
+            if (IsDedicatedTrackpadProvider(record.Source))
+                return true;
 
-                if (ContainsTrackpadToken(record.Source))
-                    return true;
-            }
+            if (IsDedicatedTrackpadProvider(record.Service))
+                return true;
 
-            foreach (string line in record.DescriptionLines)
-            {
-                if (ContainsTrackpadToken(line))
-                    return true;
-            }
+            if (record.MentionsDedicatedProvider)
+                return true;
 
-            return false;
+            return record.Devices.Count > 0;
         }
 
-        private static bool ContainsTrackpadToken(string text)
+        private static bool IsDedicatedTrackpadProvider(string? name)
         {
-            foreach (string token in TrackpadRelevanceTokens)
+            if (string.IsNullOrWhiteSpace(name))
+                return false;
+
+            foreach (string provider in DedicatedTrackpadProviders)
             {
-                if (text.Contains(token, StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(name, provider, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
 
