@@ -95,14 +95,14 @@ DriverTraceInit(
 
 VOID
 DriverTraceCleanup(
-	_In_ WDFOBJECT DriverObject
+	_In_opt_ PVOID DriverObject
 )
 {
 	UNREFERENCED_PARAMETER(DriverObject);
 
 	TraceLoggingUnregister(g_hAmtPtpDeviceTraceProvider);
 	// This actually directly calls WppCleanupUm() in UMDF drivers
-	WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER) Driver));
+	WPP_CLEANUP(DriverObject);
 }
 
 NTSTATUS

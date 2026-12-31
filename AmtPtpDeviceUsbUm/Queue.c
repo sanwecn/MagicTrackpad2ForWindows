@@ -130,7 +130,7 @@ AmtPtpDeviceEvtIoDeviceControl(
 	BOOLEAN requestPending = FALSE;
 
 	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
+		TRACE_LEVEL_VERBOSE,
 		TRACE_QUEUE,
 		"%!FUNC!: Queue 0x%p, Request 0x%p OutputBufferLength %d InputBufferLength %d IoControlCode %d",
 		Queue, 
@@ -281,7 +281,7 @@ AmtPtpDispatchReadReportRequests(
 		return status;
 	} else {
 		TraceEvents(
-			TRACE_LEVEL_INFORMATION, 
+			TRACE_LEVEL_VERBOSE, 
 			TRACE_DRIVER,
 			"%!FUNC! A report has been forwarded to input queue"
 		);

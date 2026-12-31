@@ -1,6 +1,7 @@
 // Input.c: Input handler routines
 
 #include <Driver.h>
+#include <Mt2Decoder.h>
 #include "Input.tmh"
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
@@ -182,49 +183,6 @@ PtpFilterInputIssueTransportRequest(
 	return TRUE;
 }
 
-// Axis-aligned bounding box (PTP Width/Height, in X/Y logical units) of the Apple touch
-// ellipse. TouchMajor/TouchMinor are the ellipse axes; << 2 maps them to X/Y units as Linux
-// hid-magicmouse does. Orientation is 3-bit: 4 = major axis along Y, one step = 22.5 deg
-// (measured on an MT2). The box is symmetric in the rotation sign, so only |k| matters.
-static ULONG
-AmtPtpIsqrt(
-	_In_ ULONG v
-)
-{
-	ULONG r = 0, bit = 1UL << 30;
-	while (bit > v) bit >>= 2;
-	while (bit) {
-		if (v >= r + bit) { v -= r + bit; r = (r >> 1) + bit; }
-		else r >>= 1;
-		bit >>= 2;
-	}
-	return r;
-}
-
-static VOID
-AmtPtpMt2ContactBox(
-	_In_ UCHAR TouchMajor,
-	_In_ UCHAR TouchMinor,
-	_In_ UCHAR Orientation,
-	_Out_ USHORT* Width,
-	_Out_ USHORT* Height
-)
-{
-	// cos and sin of k * 22.5 degrees, scaled by 1024, for k = 0..4
-	static const USHORT cosK[5] = { 1024, 946, 724, 392, 0 };
-	static const USHORT sinK[5] = { 0, 392, 724, 946, 1024 };
-	INT k = (INT)(Orientation & 7) - 4;
-	ULONG a = (ULONG)(TouchMajor ? TouchMajor : 1) << 2;
-	ULONG b = (ULONG)(TouchMinor ? TouchMinor : 1) << 2;
-	ULONG ac, as, bc, bs, w, h;
-	if (k < 0) k = -k;
-	ac = (a * cosK[k] + 512) >> 10; as = (a * sinK[k] + 512) >> 10;
-	bc = (b * cosK[k] + 512) >> 10; bs = (b * sinK[k] + 512) >> 10;
-	w = AmtPtpIsqrt(as * as + bc * bc);  // X extent: major axis tilted away from Y
-	h = AmtPtpIsqrt(ac * ac + bs * bs);  // Y extent
-	*Width = (USHORT)(w ? w : 1);        // never zero while touching (spec)
-	*Height = (USHORT)(h ? h : 1);
-}
 static BOOLEAN
 PtpFilterCompleteButtonUpRequest(
 	_In_ WDFREQUEST PtpRequest,
@@ -377,7 +335,6 @@ PtpFilterResetThreeFingerDrag(
 		}
 	}
 }
-
 static
 VOID
 PtpFilterInputParseMT2Report(
@@ -395,10 +352,12 @@ PtpFilterInputParseMT2Report(
 	WDFDRIVER driver;
 
 	const TRACKPAD_REPORT_TYPE5* mt_report;
-	const TRACKPAD_FINGER_TYPE5* f;
 	SIZE_T raw_n;
-	INT x, y = 0;
 	UINT32 timestamp;
+	AMT_MT2_AXIS_BOUNDS bounds;
+	AMT_MT2_DECODER_SETTINGS settings;
+	AMT_MT2_RELEASED_SLOTS releasedSlots;
+	size_t k;
 	
 	driver = WdfGetDriver();
 	if (driver == NULL)
@@ -449,141 +408,33 @@ PtpFilterInputParseMT2Report(
 	// Touch
 	raw_n = (BufferLength - sizeof(TRACKPAD_REPORT_TYPE5)) / sizeof(TRACKPAD_FINGER_TYPE5);
 
-	// Release pointer-lock state for slots that are not in this frame. A locked slot
-	// (Id with the MSB set) is normally released by a later frame that still carries
-	// the slot with TipSwitch clear. If the contact simply disappears (Bluetooth packet
-	// loss, or the pad dropping the slot) the entry would stay locked forever and the
-	// next finger reusing that slot id would be reported at the stale X/Y until lifted.
-	// A frame with no contacts therefore releases both entries.
-	{
-		USHORT presentSlots = 0;
-		size_t k;
+	bounds.XMin = DeviceContext->X.min;
+	bounds.XMax = DeviceContext->X.max;
+	bounds.YMin = DeviceContext->Y.min;
+	bounds.YMax = DeviceContext->Y.max;
 
-		for (k = 0; k < raw_n; k++) {
-			presentSlots |= (USHORT)(1u << mt_report->Fingers[k].Id);
-		}
+	settings.StopPressure = driverContext->StopPressure;
+	settings.StopSize = driverContext->StopSize;
+	settings.IgnoreButtonFinger = driverContext->IgnoreButtonFinger;
+	settings.IgnoreNearFingers = driverContext->IgnoreNearFingers;
+	settings.PalmRejection = driverContext->PalmRejection;
+	settings.InvertMovement = driverContext->InvertMovement;
 
-		for (k = 0; k < 2; k++) {
-			PPTP_REPORT_AUX aux = !k ? &DeviceContext->PrevPtpReportAux1 : &DeviceContext->PrevPtpReportAux2;
+	AmtPtpMt2DecodeContacts(
+		mt_report->Fingers,
+		raw_n,
+		&bounds,
+		&settings,
+		&DeviceContext->PrevPtpReportAux1,
+		&DeviceContext->PrevPtpReportAux2,
+		DeviceContext->PrevIsButtonClicked,
+		&ptpOutputReport,
+		&releasedSlots
+	);
 
-			if (aux->Id != (UINT32)-1 && (presentSlots & (USHORT)(1u << (aux->Id & 0xF))) == 0) {
-				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(aux->Id & 0xF), (ULONG)aux->Id);
-				aux->Id = (UINT32)-1;
-				aux->TipSwitch = 0;
-			}
-		}
-	}
-
-	if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
-	ptpOutputReport.ContactCount = (UCHAR) raw_n;
-	for (size_t i = 0; i < raw_n; i++) {
-		f = &mt_report->Fingers[i];
-
-		// Sign extend
-		x = (SHORT)(f->AbsoluteX << 3) >> 3;
-		y = -(SHORT)(f->AbsoluteY << 3) >> 3;
-		x = (x - DeviceContext->X.min) > 0 ? (x - DeviceContext->X.min) : 0;
-		y = (y - DeviceContext->Y.min) > 0 ? (y - DeviceContext->Y.min) : 0;
-
-		// Optional movement inversion: when the trackpad is used upside-down (USB-C port
-		// facing the opposite way), mirror X and Y so the reported movement follows the finger.
-		if (driverContext->InvertMovement) {
-			x = (DeviceContext->X.max - DeviceContext->X.min) - x;
-			y = (DeviceContext->Y.max - DeviceContext->Y.min) - y;
-			if (x < 0) x = 0;
-			if (y < 0) y = 0;
-		}
-
-		ptpOutputReport.Contacts[i].ContactID = f->Id;
-
-		// 0x1 = Transition between states
-		// 0x2 = Floating finger
-		// 0x4 = Contact/Valid
-		// I've gotten 0x6 if I press on the trackpad and then keep my finger close
-		// Note: These values come from my MBP9,2. These also are valid on my MT2
-		ptpOutputReport.Contacts[i].TipSwitch = driverContext->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5);
-
-		// The Microsoft spec says reject any input larger than 25mm. This is not ideal
-		// for Magic Trackpad 2 - so we raised the threshold a bit higher.
-		// Or maybe I used the wrong unit? IDK
-		//CHAR valid_size = ((SHORT)(f->TouchMinor) << 1) < 345 && ((SHORT)(f->TouchMinor) << 1) < 345;
-
-		// 1 = thumb, 2 = index, etc etc
-		// 6 = palm on MT2, 7 = palm on my MBP9,2 (why are these different?)
-		//CHAR valid_finger = f->Finger != 6;
-		ptpOutputReport.Contacts[i].Confidence = driverContext->PalmRejection == FALSE ? TRUE : f->Finger != 6; // valid_size && valid_finger;
-
-#define UINT32_SET_MSB(v) ((UINT32)v | ((UINT32)1 << 31))
-
-		PPTP_REPORT_AUX prev_contact = NULL;
-		if (
-			DeviceContext->PrevPtpReportAux1.Id != UINT32_SET_MSB(f->Id) &&
-			DeviceContext->PrevPtpReportAux2.Id != UINT32_SET_MSB(f->Id) &&
-			(driverContext->IgnoreButtonFinger == FALSE ? TRUE : (!DeviceContext->PrevIsButtonClicked || !ptpOutputReport.IsButtonClicked)) &&
-			(driverContext->StopPressure == 0xffffffff ? TRUE : f->Pressure > driverContext->StopPressure) &&
-			(driverContext->StopSize == 0xffffffff ? TRUE : f->Size > driverContext->StopSize)
-		)
-		{
-			PPTP_REPORT_AUX contact;
-
-			if (DeviceContext->PrevPtpReportAux1.Id == f->Id)
-				contact = &DeviceContext->PrevPtpReportAux1;
-			else if (DeviceContext->PrevPtpReportAux2.Id == f->Id)
-				contact = &DeviceContext->PrevPtpReportAux2;
-			else if (!DeviceContext->PrevPtpReportAux1.TipSwitch)
-				contact = &DeviceContext->PrevPtpReportAux1;
-			else
-				contact = &DeviceContext->PrevPtpReportAux2;
-
-			contact->X = (USHORT)x;
-			contact->Y = (USHORT)y;
-			contact->Id = f->Id;
-			contact->TipSwitch = ptpOutputReport.Contacts[i].TipSwitch;
-		}
-		else // lock the pointer:
-		{
-			size_t j;
-			for (j = 0; j < 2; j++)
-			{
-				PPTP_REPORT_AUX contact = !j ? &DeviceContext->PrevPtpReportAux1 : &DeviceContext->PrevPtpReportAux2;
-
-				if (contact->Id == f->Id || contact->Id == UINT32_SET_MSB(f->Id))
-				{
-					contact->TipSwitch = ptpOutputReport.Contacts[i].TipSwitch;
-
-					if (contact->TipSwitch)
-					{
-						prev_contact = contact;
-						contact->Id = UINT32_SET_MSB(contact->Id);
-					}
-					else
-					{
-						contact->Id = (UINT32)-1;
-					}
-				}
-			}
-		}
-		ptpOutputReport.Contacts[i].X = prev_contact ? prev_contact->X : (USHORT)x;
-		ptpOutputReport.Contacts[i].Y = prev_contact ? prev_contact->Y : (USHORT)y;
-
-		// Optional PTP usages: contact box in X/Y units (zero only on an "up" report, per spec),
-		// per-contact pressure, and the Mechanical Force total; then the vendor extras.
-		if (ptpOutputReport.Contacts[i].TipSwitch) {
-			USHORT width, height; // locals: the report is packed, field addresses may be unaligned
-			AmtPtpMt2ContactBox(f->TouchMajor, f->TouchMinor, (UCHAR)f->Orientation, &width, &height);
-			ptpOutputReport.Contacts[i].Width = width;
-			ptpOutputReport.Contacts[i].Height = height;
-		}
-		ptpOutputReport.Contacts[i].Pressure = f->Pressure;
-		ptpOutputReport.MechanicalForce += f->Pressure;
-		ptpOutputReport.Contacts[i].Size = f->Size;
-		ptpOutputReport.Contacts[i].TouchMajor = f->TouchMajor;
-		ptpOutputReport.Contacts[i].TouchMinor = f->TouchMinor;
-		ptpOutputReport.Contacts[i].Orientation = (UCHAR)f->Orientation;
-		ptpOutputReport.Contacts[i].Finger = (UCHAR)f->Finger;
-		ptpOutputReport.Contacts[i].State = (UCHAR)f->State;
-
-#undef UINT32_SET_MSB
+	for (k = 0; k < releasedSlots.Count; k++) {
+		UINT32 releasedId = releasedSlots.ReleasedIds[k];
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
 	}
 	
 	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
