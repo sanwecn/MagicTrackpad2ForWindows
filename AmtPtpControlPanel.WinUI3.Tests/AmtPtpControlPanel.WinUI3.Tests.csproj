@@ -9,7 +9,17 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <NoWarn>$(NoWarn);CA1416</NoWarn>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="Microsoft.Win32.Registry" Version="5.0.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
 
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="Sources/SettingsUiLogic.cs" />
@@ -20,6 +30,7 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="Sources/DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="Sources/SettingsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="Sources/DiagnosticsService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="Sources/UpdateService.cs" />
   </ItemGroup>
 
 </Project>
