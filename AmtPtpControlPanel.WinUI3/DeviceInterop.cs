@@ -79,7 +79,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
-    public static class UsbDevice
+    public static partial class UsbDevice
     {
         private const string PipePath = @"\\.\pipe\AmtPtpControlPanelUsbUmInterface";
         private const int ConnectTimeoutMs = 250;
@@ -96,8 +96,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint OPEN_EXISTING = 3;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern SafePipeHandle CreateFileW(
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial SafePipeHandle CreateFileW(
             string lpFileName,
             uint dwDesiredAccess,
             uint dwShareMode,
@@ -106,8 +106,9 @@ namespace AmtPtpControlPanel.WinUI3
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool WaitNamedPipeW(
+        [LibraryImport("kernel32.dll", EntryPoint = "WaitNamedPipeW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool WaitNamedPipeW(
             string lpNamedPipeName,
             uint nTimeOut);
 
@@ -254,7 +255,7 @@ namespace AmtPtpControlPanel.WinUI3
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
-    public static class BtDevice
+    public static partial class BtDevice
     {
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
@@ -281,8 +282,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern SafeFileHandle CreateFile(
+        [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+        private static partial SafeFileHandle CreateFile(
             string lpFileName,
             uint dwDesiredAccess,
             uint dwShareMode,
@@ -291,13 +292,50 @@ namespace AmtPtpControlPanel.WinUI3
             uint dwFlagsAndAttributes,
             IntPtr hTemplateFile);
 
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
             SafeFileHandle hDevice,
             uint dwIoControlCode,
             IntPtr lpInBuffer,
             uint nInBufferSize,
             IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            out uint lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            in uint lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped);
+
+        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            in uint lpInBuffer,
+            uint nInBufferSize,
+            out uint lpOutBuffer,
             uint nOutBufferSize,
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
@@ -330,13 +368,10 @@ namespace AmtPtpControlPanel.WinUI3
         private static TransportResult ExecuteIoctl(uint code, uint? input, out uint result, bool expectData)
         {
             result = 0;
-            SafeFileHandle? hDevice = null;
-            IntPtr pInBuffer = IntPtr.Zero;
-            IntPtr pOutBuffer = IntPtr.Zero;
 
             try
             {
-                hDevice = CreateFile(
+                using SafeFileHandle hDevice = CreateFile(
                     @"\\.\AmtPtpControlDeviceUm",
                     GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -348,52 +383,71 @@ namespace AmtPtpControlPanel.WinUI3
                 if (hDevice.IsInvalid)
                     return TransportErrorClassifier.FromWin32Error(Marshal.GetLastWin32Error());
 
-                uint inBufferSize = 0;
-                if (input.HasValue)
-                {
-                    inBufferSize = sizeof(uint);
-                    pInBuffer = Marshal.AllocHGlobal((int)inBufferSize);
-                    Marshal.WriteInt32(pInBuffer, unchecked((int)input.Value));
-                }
+                bool success;
+                uint outValue = 0;
 
-                uint outBufferSize = 0;
-                if (expectData)
+                if (input.HasValue && expectData)
                 {
-                    outBufferSize = sizeof(uint);
-                    pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
+                    uint inValue = input.Value;
+                    success = DeviceIoControl(
+                        hDevice,
+                        code,
+                        in inValue,
+                        sizeof(uint),
+                        out outValue,
+                        sizeof(uint),
+                        out _,
+                        IntPtr.Zero);
                 }
-
-                bool success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    pInBuffer,
-                    inBufferSize,
-                    pOutBuffer,
-                    outBufferSize,
-                    out _,
-                    IntPtr.Zero);
+                else if (input.HasValue)
+                {
+                    uint inValue = input.Value;
+                    success = DeviceIoControl(
+                        hDevice,
+                        code,
+                        in inValue,
+                        sizeof(uint),
+                        IntPtr.Zero,
+                        0,
+                        out _,
+                        IntPtr.Zero);
+                }
+                else if (expectData)
+                {
+                    success = DeviceIoControl(
+                        hDevice,
+                        code,
+                        IntPtr.Zero,
+                        0,
+                        out outValue,
+                        sizeof(uint),
+                        out _,
+                        IntPtr.Zero);
+                }
+                else
+                {
+                    success = DeviceIoControl(
+                        hDevice,
+                        code,
+                        IntPtr.Zero,
+                        0,
+                        IntPtr.Zero,
+                        0,
+                        out _,
+                        IntPtr.Zero);
+                }
 
                 if (!success)
                     return TransportErrorClassifier.FromWin32Error(Marshal.GetLastWin32Error());
 
                 if (expectData)
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
+                    result = outValue;
 
                 return new TransportResult(TransportResultKind.Succeeded);
             }
             catch (Exception ex)
             {
                 return TransportErrorClassifier.FromException(ex);
-            }
-            finally
-            {
-                if (pInBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pInBuffer);
-
-                if (pOutBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(pOutBuffer);
-
-                hDevice?.Dispose();
             }
         }
     }
