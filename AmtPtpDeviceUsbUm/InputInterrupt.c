@@ -754,6 +754,10 @@ AmtPtpServiceTouchInputInterruptType5(
 			tfdInput.Contacts[c].Confidence = PtpReport.Contacts[c].Confidence;
 		}
 
+		RtlZeroMemory(&tfdAction, sizeof(tfdAction));
+		tfdAction.ReportAction = TFD_ACTION_PASSTHROUGH;
+		tfdAction.TimerAction = TFD_TIMER_NONE;
+
 		{
 			BOOLEAN releaseInProgress = FALSE;
 			BOOLEAN deliverPendingNow = FALSE;
@@ -776,9 +780,7 @@ AmtPtpServiceTouchInputInterruptType5(
 					WdfRequestComplete(Request, Status);
 				}
 				goto exit;
-			}
-
-			if (deliverPendingNow) {
+			} else if (deliverPendingNow) {
 				BOOLEAN delivered = AmtPtpCompleteButtonUpRequest(Request, pendingScanTime);
 				WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 				TfdFinishPendingReleaseDelivery(
@@ -791,29 +793,29 @@ AmtPtpServiceTouchInputInterruptType5(
 					AmtPtpTryDeliverPendingRelease(DeviceContext);
 				}
 				goto exit;
-			}
-		}
+			} else {
+				if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+					WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+				} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+					WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+				}
 
-		if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-		} else if (tfdAction.TimerAction == TFD_TIMER_START) {
-			WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
-		}
-
-		if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
-			RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
-			PtpReport.ContactCount = tfdAction.Report.ContactCount;
-			PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
-			PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
-			if (tfdAction.Report.ContactCount == 1) {
-				PtpReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
-				PtpReport.Contacts[0].TipSwitch = tfdAction.Report.Contact.TipSwitch;
-				PtpReport.Contacts[0].Confidence = tfdAction.Report.Contact.Confidence;
-				PtpReport.Contacts[0].X = tfdAction.Report.Contact.X;
-				PtpReport.Contacts[0].Y = tfdAction.Report.Contact.Y;
-				PtpReport.Contacts[0].Width = tfdAction.Report.Contact.Width;
-				PtpReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
-				PtpReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
+				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+					RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
+					PtpReport.ContactCount = tfdAction.Report.ContactCount;
+					PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+					PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
+					if (tfdAction.Report.ContactCount == 1) {
+						PtpReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
+						PtpReport.Contacts[0].TipSwitch = tfdAction.Report.Contact.TipSwitch;
+						PtpReport.Contacts[0].Confidence = tfdAction.Report.Contact.Confidence;
+						PtpReport.Contacts[0].X = tfdAction.Report.Contact.X;
+						PtpReport.Contacts[0].Y = tfdAction.Report.Contact.Y;
+						PtpReport.Contacts[0].Width = tfdAction.Report.Contact.Width;
+						PtpReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
+						PtpReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
+					}
+				}
 			}
 		}
 	}
