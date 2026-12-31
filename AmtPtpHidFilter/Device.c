@@ -141,6 +141,27 @@ PtpFilterCreateDevice(
 	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
 
+	// Initialize three-finger drag state machine, lock, and release timer
+	TfdInit(&deviceContext->ThreeFingerDragState);
+
+	WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+	deviceAttributes.ParentObject = device;
+	status = WdfSpinLockCreate(&deviceAttributes, &deviceContext->ThreeFingerDragLock);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfSpinLockCreate (ThreeFingerDrag) failed: %!STATUS!", status);
+		goto exit;
+	}
+
+	WDF_TIMER_CONFIG_INIT(&timerConfig, PtpFilterThreeFingerDragTimerCallback);
+	timerConfig.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+	deviceAttributes.ParentObject = device;
+	status = WdfTimerCreate(&timerConfig, &deviceAttributes, &deviceContext->ThreeFingerDragTimer);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfTimerCreate (ThreeFingerDrag) failed: %!STATUS!", status);
+		goto exit;
+	}
+
     // Initialize read buffer. Parent the lookaside to the device so it goes away with
     // the device instance; a driver-parented list leaked once per reconnect.
     WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
@@ -287,6 +308,10 @@ PtpFilterDeviceD0Exit(
     // Invalidate current power epoch, clear DeviceConfigured, stop recovery timer,
     // and flush recovery work item before cancelling queued upstream reads.
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
+
+    // Release any active three-finger drag before cancelling queued reads so the
+    // left button never sticks down across sleep or disconnect.
+    PtpFilterResetThreeFingerDrag(Device);
 
     // Cancelling all outstanding requests
     while (NT_SUCCESS(status)) {

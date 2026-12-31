@@ -872,16 +872,24 @@ namespace AmtPtpControlPanel
                 using (RegistryKey keyService = keyServices.CreateSubKey(serviceName, true))
                 using (RegistryKey keyParameters = keyService.CreateSubKey("Parameters", true))
                 {
-                    keyParameters.SetValue("ButtonDisabled", s.ButtonDisabled);
-                    keyParameters.SetValue("FeedbackClick", s.FeedbackClick);
-                    keyParameters.SetValue("FeedbackRelease", s.FeedbackRelease);
-                    keyParameters.SetValue("StopPressure", s.StopPressure);
-                    keyParameters.SetValue("StopSize", s.StopSize);
-                    keyParameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    keyParameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
-                    keyParameters.SetValue("PalmRejection", s.PalmRejection);
+                    WriteValues((name, value) => keyParameters.SetValue(name, value), s);
                 }
             }
+        }
+
+        internal static void WriteValues(Action<string, int> setValue, WinFormsTrackpadSettings s)
+        {
+            // Only write the settings the legacy WinForms UI can edit, preserving
+            // newer keys such as InvertMovement, AllowNonAdminAccess, ThreeFingerDrag,
+            // and ThreeFingerDragReleaseDelayMs.
+            setValue("ButtonDisabled", s.ButtonDisabled);
+            setValue("FeedbackClick", s.FeedbackClick);
+            setValue("FeedbackRelease", s.FeedbackRelease);
+            setValue("StopPressure", s.StopPressure);
+            setValue("StopSize", s.StopSize);
+            setValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
+            setValue("IgnoreNearFingers", s.IgnoreNearFingers);
+            setValue("PalmRejection", s.PalmRejection);
         }
 
         public static bool IsValid(WinFormsTrackpadSettings s)

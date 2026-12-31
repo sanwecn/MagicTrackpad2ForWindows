@@ -607,15 +607,18 @@ namespace AmtPtpControlPanel.Shared
             // users can read battery without elevation or AllowNonAdminAccess. Fall back
             // to the control pipe for compatibility with older driver versions.
             UsbPipeResult primary = await SendCommandAsync(_batteryPipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
-            if (primary.Success ||
-                primary.TimedOut ||
-                string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
-            {
+            if (primary.Success || string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
                 return primary;
-            }
 
             UsbPipeResult fallback = await SendCommandAsync(_pipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
-            if (fallback.Success || fallback.TimedOut || fallback.FailureKind == DeviceIpcFailureKind.DeviceError)
+            if (fallback.Success)
+                return fallback;
+
+            if (fallback.TimedOut)
+                return fallback;
+            if (primary.TimedOut)
+                return primary;
+            if (fallback.FailureKind == DeviceIpcFailureKind.DeviceError)
                 return fallback;
 
             return primary;
@@ -1312,7 +1315,7 @@ namespace AmtPtpControlPanel.Shared
             }
 
             IoctlResult fallback = await SendIoctlAsync(_devicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
-            if (fallback.Success || fallback.TimedOut)
+            if (fallback.Success)
                 return fallback;
 
             if (primary.OpenFailed &&

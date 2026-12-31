@@ -449,6 +449,10 @@ namespace AmtPtpControlPanel.WinUI3
             PalmRejection.Content = T("ctlPalmRejection", "Palm rejection");
             PalmRejectionDescription.Text = T("ctlPalmRejectionDesc", "Ignores accidental palm touches while resting your hand on the trackpad.");
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
+            ThreeFingerDragText.Text = T("ctlThreeFingerDrag", "Enable three-finger dragging");
+            ThreeFingerDragDelayText.Text = T("ctlThreeFingerDragDelay", "Release delay after lifting fingers");
+            ThreeFingerDragDelayUnitText.Text = T("ctlThreeFingerDragDelayUnit", "ms (allows repositioning fingers for long drags)");
+            AutomationProperties.SetName(ThreeFingerDragDelayValue, T("Accessible.ThreeFingerDragDelayValue", "Three-finger drag release delay in milliseconds (0 to 5000)"));
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             AllowNonAdminAccessDescription.Text = T("ctlAllowNonAdminAccessDesc", "Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.");
             ReconnectInfoBar.Message = T("Message.AllowNonAdminReconnect", "Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.");
@@ -703,6 +707,8 @@ namespace AmtPtpControlPanel.WinUI3
                 IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
                 PalmRejection.IsChecked = s.PalmRejection != 0;
                 InvertMovement.IsChecked = s.InvertMovement != 0;
+                ThreeFingerDrag.IsChecked = s.ThreeFingerDrag != 0;
+                ThreeFingerDragDelayValue.Value = SettingsUiLogic.ClampThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs);
                 AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
             }
             finally
@@ -712,6 +718,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             UpdateClickControlsState();
             UpdateLiftControlsState();
+            UpdateThreeFingerDragControlsState();
             UpdateAllSummaries();
         }
 
@@ -941,6 +948,20 @@ namespace AmtPtpControlPanel.WinUI3
             StopSizeValue.IsEnabled = StopSize.IsChecked == true;
         }
 
+        private void UpdateThreeFingerDragControlsState()
+        {
+            ThreeFingerDragDelayValue.IsEnabled = ThreeFingerDrag.IsChecked == true;
+        }
+
+        private void ThreeFingerDrag_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateThreeFingerDragControlsState();
+            UpdateAdvancedSummary();
+        }
+
         private void ApplyStatusInfoBar_Closed(InfoBar sender, InfoBarClosedEventArgs args)
         {
             _applyFeedback = null;
@@ -1049,6 +1070,7 @@ namespace AmtPtpControlPanel.WinUI3
                 PalmRejection.IsChecked == true,
                 IgnoreButtonFinger.IsChecked == true,
                 InvertMovement.IsChecked == true,
+                ThreeFingerDrag.IsChecked == true,
                 AllowNonAdminAccess.IsChecked == true,
                 T);
         }
@@ -1302,6 +1324,15 @@ namespace AmtPtpControlPanel.WinUI3
             s.IgnoreNearFingers = IgnoreNearFingers.IsChecked == true ? 1 : 0;
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
+            s.ThreeFingerDrag = ThreeFingerDrag.IsChecked == true ? 1 : 0;
+            if (!TryReadInt(ThreeFingerDragDelayValue, out s.ThreeFingerDragReleaseDelayMs) ||
+                !SettingsUiLogic.IsValidThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs))
+            {
+                await ShowErrorAsync(
+                    T("Message.Error", "Error"),
+                    T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."));
+                return null;
+            }
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
 
             return s;

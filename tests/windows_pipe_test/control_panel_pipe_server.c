@@ -98,6 +98,11 @@ NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback)
     return STATUS_SUCCESS;
 }
 
+VOID AmtPtpResetThreeFingerDrag(_In_ PDEVICE_CONTEXT DeviceContext)
+{
+    (void)DeviceContext;
+}
+
 #include "../../AmtPtpDeviceUsbUm/ControlPanel.c"
 
 __declspec(dllexport) BOOL __cdecl PipeTest_StartServer(ULONG allowNonAdminAccess, UCHAR batteryLevel)

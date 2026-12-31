@@ -148,4 +148,8 @@ PtpFilterReadSettings(
 	DriverContext->InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
 	DriverContext->FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
 	DriverContext->FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
+	DriverContext->ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+	DriverContext->ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
+	);
 }

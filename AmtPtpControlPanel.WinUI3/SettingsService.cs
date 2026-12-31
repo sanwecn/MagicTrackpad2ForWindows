@@ -25,6 +25,8 @@ namespace AmtPtpControlPanel.WinUI3
         public int PalmRejection = 0;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
+        public int ThreeFingerDrag = 0;
+        public int ThreeFingerDragReleaseDelayMs = 300;
     }
 
     public static class SettingsService
@@ -41,6 +43,9 @@ namespace AmtPtpControlPanel.WinUI3
         private const string SystemServicesBase =
             @"SYSTEM\CurrentControlSet\Services";
 
+        public const int MinThreeFingerDragDelayMs = 0;
+        public const int MaxThreeFingerDragDelayMs = 5000;
+
         private static readonly string[] ValueNames =
         {
             "ButtonDisabled",
@@ -53,6 +58,8 @@ namespace AmtPtpControlPanel.WinUI3
             "PalmRejection",
             "InvertMovement",
             "AllowNonAdminAccess",
+            "ThreeFingerDrag",
+            "ThreeFingerDragReleaseDelayMs",
         };
 
         public static TrackpadSettings Load()
@@ -67,24 +74,34 @@ namespace AmtPtpControlPanel.WinUI3
                 using (RegistryKey? usb = Registry.LocalMachine.OpenSubKey(UmdfParametersPath))
                 using (RegistryKey? bt = Registry.LocalMachine.OpenSubKey(FilterParametersPath))
                 {
-                    int Get(string name, int fallback) => GetInt32(usb, name) ?? GetInt32(bt, name) ?? fallback;
-
-                    s.ButtonDisabled = Get("ButtonDisabled", s.ButtonDisabled);
-                    s.FeedbackClick = Get("FeedbackClick", s.FeedbackClick);
-                    s.FeedbackRelease = Get("FeedbackRelease", s.FeedbackRelease);
-                    s.StopPressure = Get("StopPressure", s.StopPressure);
-                    s.StopSize = Get("StopSize", s.StopSize);
-                    s.IgnoreButtonFinger = Get("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    s.IgnoreNearFingers = Get("IgnoreNearFingers", s.IgnoreNearFingers);
-                    s.PalmRejection = Get("PalmRejection", s.PalmRejection);
-                    s.InvertMovement = Get("InvertMovement", s.InvertMovement);
-                    s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    s = ReadValues(name => GetInt32(usb, name), name => GetInt32(bt, name));
                 }
             }
             catch
             {
                 // Fall back to defaults if the driver parameters cannot be read.
             }
+
+            return s;
+        }
+
+        internal static TrackpadSettings ReadValues(Func<string, int?> readUsb, Func<string, int?> readBt)
+        {
+            TrackpadSettings s = new TrackpadSettings();
+            int Get(string name, int fallback) => readUsb(name) ?? readBt(name) ?? fallback;
+
+            s.ButtonDisabled = Get("ButtonDisabled", s.ButtonDisabled);
+            s.FeedbackClick = Get("FeedbackClick", s.FeedbackClick);
+            s.FeedbackRelease = Get("FeedbackRelease", s.FeedbackRelease);
+            s.StopPressure = Get("StopPressure", s.StopPressure);
+            s.StopSize = Get("StopSize", s.StopSize);
+            s.IgnoreButtonFinger = Get("IgnoreButtonFinger", s.IgnoreButtonFinger);
+            s.IgnoreNearFingers = Get("IgnoreNearFingers", s.IgnoreNearFingers);
+            s.PalmRejection = Get("PalmRejection", s.PalmRejection);
+            s.InvertMovement = Get("InvertMovement", s.InvertMovement);
+            s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+            s.ThreeFingerDrag = Get("ThreeFingerDrag", s.ThreeFingerDrag);
+            s.ThreeFingerDragReleaseDelayMs = Get("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
 
             return s;
         }
@@ -170,9 +187,17 @@ namespace AmtPtpControlPanel.WinUI3
                 !IsBinaryFlag(s.IgnoreNearFingers) ||
                 !IsBinaryFlag(s.PalmRejection) ||
                 !IsBinaryFlag(s.InvertMovement) ||
-                !IsBinaryFlag(s.AllowNonAdminAccess))
+                !IsBinaryFlag(s.AllowNonAdminAccess) ||
+                !IsBinaryFlag(s.ThreeFingerDrag))
             {
                 error = "Boolean settings must be 0 or 1.";
+                return false;
+            }
+
+            if (s.ThreeFingerDragReleaseDelayMs < MinThreeFingerDragDelayMs ||
+                s.ThreeFingerDragReleaseDelayMs > MaxThreeFingerDragDelayMs)
+            {
+                error = $"ThreeFingerDragReleaseDelayMs must be between {MinThreeFingerDragDelayMs} and {MaxThreeFingerDragDelayMs}.";
                 return false;
             }
 
@@ -196,6 +221,8 @@ namespace AmtPtpControlPanel.WinUI3
             sb.Append("PalmRejection=").Append(s.PalmRejection.ToString(CultureInfo.InvariantCulture)).Append('\n');
             sb.Append("InvertMovement=").Append(s.InvertMovement.ToString(CultureInfo.InvariantCulture)).Append('\n');
             sb.Append("AllowNonAdminAccess=").Append(s.AllowNonAdminAccess.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("ThreeFingerDrag=").Append(s.ThreeFingerDrag.ToString(CultureInfo.InvariantCulture)).Append('\n');
+            sb.Append("ThreeFingerDragReleaseDelayMs=").Append(s.ThreeFingerDragReleaseDelayMs.ToString(CultureInfo.InvariantCulture)).Append('\n');
             return sb.ToString();
         }
 
@@ -270,7 +297,9 @@ namespace AmtPtpControlPanel.WinUI3
                 IgnoreNearFingers = values["IgnoreNearFingers"],
                 PalmRejection = values["PalmRejection"],
                 InvertMovement = values["InvertMovement"],
-                AllowNonAdminAccess = values["AllowNonAdminAccess"]
+                AllowNonAdminAccess = values["AllowNonAdminAccess"],
+                ThreeFingerDrag = values["ThreeFingerDrag"],
+                ThreeFingerDragReleaseDelayMs = values["ThreeFingerDragReleaseDelayMs"]
             };
 
             if (!TryValidate(parsedSettings, out error))
@@ -376,18 +405,25 @@ namespace AmtPtpControlPanel.WinUI3
                 using (RegistryKey device = services.CreateSubKey(serviceName, true))
                 using (RegistryKey parameters = device.CreateSubKey("Parameters", true))
                 {
-                    parameters.SetValue("ButtonDisabled", s.ButtonDisabled);
-                    parameters.SetValue("FeedbackClick", s.FeedbackClick);
-                    parameters.SetValue("FeedbackRelease", s.FeedbackRelease);
-                    parameters.SetValue("StopPressure", s.StopPressure);
-                    parameters.SetValue("StopSize", s.StopSize);
-                    parameters.SetValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
-                    parameters.SetValue("IgnoreNearFingers", s.IgnoreNearFingers);
-                    parameters.SetValue("PalmRejection", s.PalmRejection);
-                    parameters.SetValue("InvertMovement", s.InvertMovement);
-                    parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    WriteValues((name, value) => parameters.SetValue(name, value), s);
                 }
             }
+        }
+
+        internal static void WriteValues(Action<string, int> setValue, TrackpadSettings s)
+        {
+            setValue("ButtonDisabled", s.ButtonDisabled);
+            setValue("FeedbackClick", s.FeedbackClick);
+            setValue("FeedbackRelease", s.FeedbackRelease);
+            setValue("StopPressure", s.StopPressure);
+            setValue("StopSize", s.StopSize);
+            setValue("IgnoreButtonFinger", s.IgnoreButtonFinger);
+            setValue("IgnoreNearFingers", s.IgnoreNearFingers);
+            setValue("PalmRejection", s.PalmRejection);
+            setValue("InvertMovement", s.InvertMovement);
+            setValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+            setValue("ThreeFingerDrag", s.ThreeFingerDrag);
+            setValue("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
         }
     }
 }

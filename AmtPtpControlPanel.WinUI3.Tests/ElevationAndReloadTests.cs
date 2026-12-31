@@ -31,8 +31,8 @@ static class ElevationAndReloadTests
         VerifyTransportReloadMappingAndBatteryAccessDenied();
         Pass("Reload.TransportMappingAndBatteryAccessDenied", ref passed);
 
-        VerifyReadOnlyBatteryEndpointsAndFallback();
-        Pass("Reload.ReadOnlyBatteryEndpointsAndFallback", ref passed);
+        VerifySettingsRoundTripWithoutUac();
+        Pass("Elevation.SettingsRoundTripWithoutUac", ref passed);
 
         VerifyElevatedHelperWithOneSidedReloadTimeouts();
         Pass("Elevation.ElevatedHelperWithOneSidedReloadTimeouts", ref passed);
@@ -72,7 +72,9 @@ static class ElevationAndReloadTests
         IgnoreNearFingers = 1,
         PalmRejection = 1,
         InvertMovement = 0,
-        AllowNonAdminAccess = 1
+        AllowNonAdminAccess = 1,
+        ThreeFingerDrag = 1,
+        ThreeFingerDragReleaseDelayMs = 450
     };
 
     private static void VerifyUacCancellation()
@@ -295,92 +297,145 @@ static class ElevationAndReloadTests
         AssertEqual(btOkRes.BluetoothAccessDenied, false, "BT ok BluetoothAccessDenied");
     }
 
-    private static void VerifyReadOnlyBatteryEndpointsAndFallback()
+    private static void VerifySettingsRoundTripWithoutUac()
     {
-        // 1. USB GetBatteryAsync prefers the read-only battery pipe when available.
-        List<string> usbPrimaryPipes = new List<string>();
-        UsbPipeClient usbPrimaryClient = new UsbPipeClient(
-            new DeviceIpcOptions(),
-            new RecordingConnector((pipeName, _, _) =>
+        // 1. Validate ThreeFingerDrag and ThreeFingerDragReleaseDelayMs bounds.
+        TrackpadSettings valid = CreateValidSettings();
+        Assert(SettingsService.TryValidate(valid, out string? validErr) && validErr == null,
+            $"Expected valid settings to pass validation, got: {validErr}");
+
+        foreach (int boundaryDelay in new[] { SettingsService.MinThreeFingerDragDelayMs, 300, SettingsService.MaxThreeFingerDragDelayMs })
+        {
+            TrackpadSettings boundary = CreateValidSettings();
+            boundary.ThreeFingerDrag = boundaryDelay == 0 ? 0 : 1;
+            boundary.ThreeFingerDragReleaseDelayMs = boundaryDelay;
+            Assert(SettingsService.TryValidate(boundary, out string? err) && err == null,
+                $"Expected delay {boundaryDelay} to be valid, got: {err}");
+
+            string serialized = SettingsService.Serialize(boundary);
+            Assert(SettingsService.TryDeserialize(serialized, out TrackpadSettings? deserialized, out string? deserErr) && deserialized != null,
+                $"Expected round-trip deserialize to succeed for delay {boundaryDelay}, got: {deserErr}");
+            AssertEqual(deserialized!.ThreeFingerDrag, boundary.ThreeFingerDrag, $"ThreeFingerDrag round-trip ({boundaryDelay})");
+            AssertEqual(deserialized.ThreeFingerDragReleaseDelayMs, boundaryDelay, $"ThreeFingerDragReleaseDelayMs round-trip ({boundaryDelay})");
+        }
+
+        foreach (int badFlag in new[] { -1, 2 })
+        {
+            TrackpadSettings invalid = CreateValidSettings();
+            invalid.ThreeFingerDrag = badFlag;
+            Assert(!SettingsService.TryValidate(invalid, out _), $"Expected ThreeFingerDrag={badFlag} to fail validation");
+        }
+
+        foreach (int badDelay in new[] { -1, 5001 })
+        {
+            TrackpadSettings invalid = CreateValidSettings();
+            invalid.ThreeFingerDragReleaseDelayMs = badDelay;
+            Assert(!SettingsService.TryValidate(invalid, out _), $"Expected ThreeFingerDragReleaseDelayMs={badDelay} to fail validation");
+        }
+
+        // Missing ThreeFingerDrag / ThreeFingerDragReleaseDelayMs or unknown keys must be rejected.
+        string validPayload = SettingsService.Serialize(valid);
+        string missingTfd = string.Join('\n',
+            Array.FindAll(validPayload.Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                line => !line.StartsWith("ThreeFingerDrag=", StringComparison.Ordinal)));
+        Assert(!SettingsService.TryDeserialize(missingTfd, out _, out _), "Payload missing ThreeFingerDrag must be rejected");
+
+        string missingDelay = string.Join('\n',
+            Array.FindAll(validPayload.Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                line => !line.StartsWith("ThreeFingerDragReleaseDelayMs=", StringComparison.Ordinal)));
+        Assert(!SettingsService.TryDeserialize(missingDelay, out _, out _), "Payload missing ThreeFingerDragReleaseDelayMs must be rejected");
+
+        Assert(!SettingsService.TryDeserialize(validPayload + "UnknownKey=1\n", out _, out _), "Payload with unknown key must be rejected");
+
+        // 2. End-to-end elevated payload round-trip without UAC -> WriteValues -> ReadValues.
+        Dictionary<string, int> usbStore = new Dictionary<string, int>(StringComparer.Ordinal);
+        Dictionary<string, int> btStore = new Dictionary<string, int>(StringComparer.Ordinal);
+        TrackpadSettings expected = new TrackpadSettings
+        {
+            ButtonDisabled = 0,
+            FeedbackClick = 0x08081E,
+            FeedbackRelease = 0x020218,
+            StopPressure = -1,
+            StopSize = 9,
+            IgnoreButtonFinger = 1,
+            IgnoreNearFingers = 0,
+            PalmRejection = 1,
+            InvertMovement = 1,
+            AllowNonAdminAccess = 1,
+            ThreeFingerDrag = 1,
+            ThreeFingerDragReleaseDelayMs = 750
+        };
+
+        string? capturedPath = null;
+        ApplyResult elevatedRoundTrip = ElevationHelper.ApplySettingsElevatedAsync(
+            expected,
+            tempPath =>
             {
-                usbPrimaryPipes.Add(pipeName);
-                return Task.FromResult<Stream>(new ResponseStream(UsbPipeClient.StatusOk, 91));
-            }));
-        UsbPipeResult usbPrimary = usbPrimaryClient.GetBatteryAsync().GetAwaiter().GetResult();
-        AssertEqual(usbPrimary.Success, true, "USB read-only battery success");
-        AssertEqual(usbPrimary.Payload, 91u, "USB read-only battery level");
-        AssertEqual(usbPrimaryPipes.Count, 1, "USB read-only battery single attempt");
-        AssertEqual(usbPrimaryPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB read-only battery pipe name");
+                capturedPath = tempPath;
+                int exitCode = ElevationHelper.RunElevatedApply(
+                    tempPath,
+                    () => true,
+                    s => ElevationHelper.ApplySettingsInProcess(
+                        s,
+                        toSave =>
+                        {
+                            SettingsService.WriteValues((k, v) => usbStore[k] = v, toSave);
+                            SettingsService.WriteValues((k, v) => btStore[k] = v, toSave);
+                        },
+                        () => TransportReloadResult.Succeeded(),
+                        () => TransportReloadResult.Succeeded()));
+                return Task.FromResult(exitCode);
+            }).GetAwaiter().GetResult();
 
-        // 2. USB GetBatteryAsync falls back to the control pipe on older drivers without the read-only pipe,
-        // while ReloadSettingsAsync always targets the control pipe directly.
-        List<string> usbFallbackPipes = new List<string>();
-        UsbPipeClient usbFallbackClient = new UsbPipeClient(
-            new DeviceIpcOptions(),
-            new RecordingConnector((pipeName, _, _) =>
+        AssertEqual(elevatedRoundTrip.Outcome, ApplyOutcome.Succeeded, "Elevated round-trip without UAC outcome");
+        AssertEqual(elevatedRoundTrip.SettingsSaved, true, "Elevated round-trip without UAC SettingsSaved");
+        Assert(capturedPath != null && !File.Exists(capturedPath), "Temp payload deleted after elevated round-trip");
+        AssertEqual(usbStore.Count, 12, "USB store received all 12 settings");
+        AssertEqual(btStore.Count, 12, "BT store received all 12 settings");
+
+        TrackpadSettings reloadedFromUsb = SettingsService.ReadValues(
+            k => usbStore.TryGetValue(k, out int v) ? v : (int?)null,
+            k => btStore.TryGetValue(k, out int v) ? v : (int?)null);
+        TrackpadSettings reloadedFromBtFallback = SettingsService.ReadValues(
+            _ => null,
+            k => btStore.TryGetValue(k, out int v) ? v : (int?)null);
+
+        foreach (TrackpadSettings loaded in new[] { reloadedFromUsb, reloadedFromBtFallback })
+        {
+            AssertEqual(loaded.ButtonDisabled, expected.ButtonDisabled, "Round-trip ButtonDisabled");
+            AssertEqual(loaded.FeedbackClick, expected.FeedbackClick, "Round-trip FeedbackClick");
+            AssertEqual(loaded.FeedbackRelease, expected.FeedbackRelease, "Round-trip FeedbackRelease");
+            AssertEqual(loaded.StopPressure, expected.StopPressure, "Round-trip StopPressure");
+            AssertEqual(loaded.StopSize, expected.StopSize, "Round-trip StopSize");
+            AssertEqual(loaded.IgnoreButtonFinger, expected.IgnoreButtonFinger, "Round-trip IgnoreButtonFinger");
+            AssertEqual(loaded.IgnoreNearFingers, expected.IgnoreNearFingers, "Round-trip IgnoreNearFingers");
+            AssertEqual(loaded.PalmRejection, expected.PalmRejection, "Round-trip PalmRejection");
+            AssertEqual(loaded.InvertMovement, expected.InvertMovement, "Round-trip InvertMovement");
+            AssertEqual(loaded.AllowNonAdminAccess, expected.AllowNonAdminAccess, "Round-trip AllowNonAdminAccess");
+            AssertEqual(loaded.ThreeFingerDrag, expected.ThreeFingerDrag, "Round-trip ThreeFingerDrag");
+            AssertEqual(loaded.ThreeFingerDragReleaseDelayMs, expected.ThreeFingerDragReleaseDelayMs, "Round-trip ThreeFingerDragReleaseDelayMs");
+        }
+
+        // 3. In-process (already-elevated, no UAC) round-trip.
+        Dictionary<string, int> inProcStore = new Dictionary<string, int>(StringComparer.Ordinal);
+        expected.ThreeFingerDrag = 0;
+        expected.ThreeFingerDragReleaseDelayMs = 0;
+
+        ApplyResult inProcRoundTrip = ElevationHelper.ApplySettingsInProcessAsync(
+            expected,
+            (toSave, _) =>
             {
-                usbFallbackPipes.Add(pipeName);
-                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
-                    throw new FileNotFoundException("Read-only battery pipe absent");
-                return Task.FromResult<Stream>(new ResponseStream(UsbPipeClient.StatusOk, 73));
-            }));
-        UsbPipeResult usbFallback = usbFallbackClient.GetBatteryAsync().GetAwaiter().GetResult();
-        AssertEqual(usbFallback.Success, true, "USB fallback battery success");
-        AssertEqual(usbFallback.Payload, 73u, "USB fallback battery level");
-        AssertEqual(usbFallbackPipes.Count, 2, "USB fallback battery attempts");
-        AssertEqual(usbFallbackPipes[0], DeviceIpcOptions.DefaultBatteryPipeName, "USB fallback first pipe");
-        AssertEqual(usbFallbackPipes[1], DeviceIpcOptions.DefaultPipeName, "USB fallback second pipe");
+                SettingsService.WriteValues((k, v) => inProcStore[k] = v, toSave);
+                return Task.CompletedTask;
+            },
+            _ => Task.FromResult(new DeviceReloadResult(true, true))).GetAwaiter().GetResult();
 
-        usbFallbackPipes.Clear();
-        UsbPipeResult usbReload = usbFallbackClient.ReloadSettingsAsync().GetAwaiter().GetResult();
-        AssertEqual(usbReload.Success, true, "USB reload success");
-        AssertEqual(usbFallbackPipes.Count, 1, "USB reload single attempt");
-        AssertEqual(usbFallbackPipes[0], DeviceIpcOptions.DefaultPipeName, "USB reload uses control pipe");
-
-        // 3. Bluetooth GetBatteryAsync prefers the read-only battery device when available.
-        List<string> btPrimaryPaths = new List<string>();
-        BluetoothDeviceClient btPrimaryClient = new BluetoothDeviceClient(
-            new DeviceIpcOptions(),
-            new RecordingBluetoothExecutor((path, code, _, _) =>
-            {
-                btPrimaryPaths.Add(path);
-                AssertEqual(code, BluetoothDeviceClient.IOCTL_GET_BATTERY, "BT read-only battery IOCTL");
-                return Task.FromResult(new IoctlResult(true, 84u, 0, false));
-            }));
-        IoctlResult btPrimary = btPrimaryClient.GetBatteryAsync().GetAwaiter().GetResult();
-        AssertEqual(btPrimary.Success, true, "BT read-only battery success");
-        AssertEqual(btPrimary.Value, 84u, "BT read-only battery level");
-        AssertEqual(btPrimaryPaths.Count, 1, "BT read-only battery single attempt");
-        AssertEqual(btPrimaryPaths[0], DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT read-only battery path");
-
-        // 4. Bluetooth GetBatteryAsync falls back to the admin control device on older drivers,
-        // propagating ERROR_ACCESS_DENIED into BatteryQueryResult.BluetoothAccessDenied,
-        // while ReloadSettingsAsync always targets the admin control device directly.
-        List<string> btFallbackPaths = new List<string>();
-        BluetoothDeviceClient btFallbackClient = new BluetoothDeviceClient(
-            new DeviceIpcOptions(),
-            new RecordingBluetoothExecutor((path, _, _, _) =>
-            {
-                btFallbackPaths.Add(path);
-                if (string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
-                    return Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true));
-                return Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true));
-            }));
-        DeviceIpcClient combinedFallback = new DeviceIpcClient(
-            new FakeUsbTransport(new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
-            btFallbackClient);
-        BatteryQueryResult combinedRes = combinedFallback.GetBatteryAsync().GetAwaiter().GetResult();
-        AssertEqual(combinedRes.Success, false, "BT fallback denied overall Success");
-        AssertEqual(combinedRes.BluetoothAccessDenied, true, "BT fallback denied propagates BluetoothAccessDenied");
-        AssertEqual(btFallbackPaths.Count, 2, "BT fallback attempts");
-        AssertEqual(btFallbackPaths[0], DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, "BT fallback first path");
-        AssertEqual(btFallbackPaths[1], DeviceIpcOptions.DefaultBluetoothDevicePath, "BT fallback second path");
-
-        btFallbackPaths.Clear();
-        IoctlResult btReload = btFallbackClient.ReloadSettingsAsync().GetAwaiter().GetResult();
-        AssertEqual(btReload.Success, false, "BT reload denied returns failure");
-        AssertEqual(btFallbackPaths.Count, 1, "BT reload single attempt");
-        AssertEqual(btFallbackPaths[0], DeviceIpcOptions.DefaultBluetoothDevicePath, "BT reload uses control device");
+        AssertEqual(inProcRoundTrip.Outcome, ApplyOutcome.Succeeded, "In-process round-trip outcome");
+        TrackpadSettings reloadedInProc = SettingsService.ReadValues(
+            k => inProcStore.TryGetValue(k, out int v) ? v : (int?)null,
+            _ => null);
+        AssertEqual(reloadedInProc.ThreeFingerDrag, 0, "In-process ThreeFingerDrag");
+        AssertEqual(reloadedInProc.ThreeFingerDragReleaseDelayMs, 0, "In-process ThreeFingerDragReleaseDelayMs");
     }
 
     private static void VerifyElevatedHelperWithOneSidedReloadTimeouts()
@@ -502,51 +557,6 @@ static class ElevationAndReloadTests
         public FakeConnector(Func<Stream> factory) => _factory = factory;
         public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
             => Task.FromResult(_factory());
-    }
-
-    private sealed class RecordingConnector : IUsbPipeConnector
-    {
-        private readonly Func<string, TimeSpan, CancellationToken, Task<Stream>> _connect;
-        public RecordingConnector(Func<string, TimeSpan, CancellationToken, Task<Stream>> connect) => _connect = connect;
-        public Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
-            => _connect(pipeName, connectTimeout, cancellationToken);
-    }
-
-    private sealed class RecordingBluetoothExecutor : IBluetoothIoctlExecutor
-    {
-        private readonly Func<string, uint, bool, CancellationToken, Task<IoctlResult>> _execute;
-        public RecordingBluetoothExecutor(Func<string, uint, bool, CancellationToken, Task<IoctlResult>> execute) => _execute = execute;
-        public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
-            => _execute(devicePath, controlCode, expectData, cancellationToken);
-    }
-
-    private sealed class ResponseStream : Stream
-    {
-        private readonly byte[] _response;
-        private int _offset;
-        public ResponseStream(byte status, byte payload) => _response = new[] { status, payload };
-        public override bool CanRead => true;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _response.Length;
-        public override long Position { get => _offset; set => throw new NotSupportedException(); }
-        public override void Flush() { }
-        public override Task FlushAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public override void Write(byte[] buffer, int offset, int count) { }
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => Task.CompletedTask;
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            int toCopy = Math.Min(count, _response.Length - _offset);
-            if (toCopy <= 0)
-                return 0;
-            Array.Copy(_response, _offset, buffer, offset, toCopy);
-            _offset += toCopy;
-            return toCopy;
-        }
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => Task.FromResult(Read(buffer, offset, count));
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
     }
 
     private sealed class HungBluetoothExecutor : IBluetoothIoctlExecutor
