@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -102,6 +103,8 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint GENERIC_WRITE = 0x40000000;
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+        private const uint SECURITY_SQOS_PRESENT = 0x00100000;
+        private const uint SECURITY_IDENTIFICATION = 0x00010000;
 
         [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         private static partial SafePipeHandle CreateFileW(
@@ -118,6 +121,57 @@ namespace AmtPtpControlPanel.WinUI3
         private static partial bool WaitNamedPipeW(
             string lpNamedPipeName,
             uint nTimeOut);
+
+        private const uint SE_KERNEL_OBJECT = 6;
+        private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+        private const uint ERROR_SUCCESS = 0;
+
+        [LibraryImport("advapi32.dll", SetLastError = false)]
+        private static partial uint GetSecurityInfo(
+            SafeHandle handle,
+            uint ObjectType,
+            uint SecurityInfo,
+            out IntPtr ppsidOwner,
+            IntPtr ppsidGroup,
+            IntPtr ppDacl,
+            IntPtr ppSacl,
+            out IntPtr ppSecurityDescriptor);
+
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        private static partial IntPtr LocalFree(IntPtr hMem);
+
+        private static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
+        {
+            if (!OperatingSystem.IsWindows() || pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+                return false;
+
+            IntPtr pSecurityDescriptor = IntPtr.Zero;
+            try
+            {
+                uint err = GetSecurityInfo(
+                    pipeHandle,
+                    SE_KERNEL_OBJECT,
+                    OWNER_SECURITY_INFORMATION,
+                    out IntPtr pSidOwner,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    out pSecurityDescriptor);
+
+                if (err != ERROR_SUCCESS || pSidOwner == IntPtr.Zero)
+                    return false;
+
+                SecurityIdentifier ownerSid = new SecurityIdentifier(pSidOwner);
+                return ownerSid.IsWellKnown(WellKnownSidType.LocalServiceSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.LocalSystemSid)
+                    || ownerSid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+            }
+            finally
+            {
+                if (pSecurityDescriptor != IntPtr.Zero)
+                    LocalFree(pSecurityDescriptor);
+            }
+        }
 
         public static bool ReloadSettings()
         {
@@ -196,17 +250,26 @@ namespace AmtPtpControlPanel.WinUI3
                 if (cancellationToken.IsCancellationRequested)
                     return new TransportResult(TransportResultKind.Timeout, "Timed out waiting for driver pipe.");
 
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
                 SafePipeHandle hPipe = CreateFileW(
                     PipePath,
                     GENERIC_READ | GENERIC_WRITE,
                     0,
                     IntPtr.Zero,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     IntPtr.Zero);
 
                 if (!hPipe.IsInvalid)
                 {
+                    if (!IsTrustedPipeServer(hPipe))
+                    {
+                        hPipe.Dispose();
+                        return new TransportResult(TransportResultKind.Rejected, "Untrusted pipe server.");
+                    }
+
                     handle = hPipe;
                     return new TransportResult(TransportResultKind.Succeeded);
                 }
