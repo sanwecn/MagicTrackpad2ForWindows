@@ -14,6 +14,7 @@
   <ItemGroup>
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsUiLogic.cs" Link="Sources/SettingsUiLogic.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/TouchpadReader.cs" Link="Sources/TouchpadReader.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="Sources/WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/PnpDeviceService.cs" Link="Sources/PnpDeviceService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DeviceInterop.cs" Link="Sources/DeviceInterop.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="Sources/SettingsService.cs" />
