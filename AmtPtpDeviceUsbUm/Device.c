@@ -361,7 +361,7 @@ AmtPtpEvtDevicePrepareHardware(
 	// Set default settings
 	pDeviceContext->IsButtonReportOn = TRUE;
 	pDeviceContext->IsSurfaceReportOn = TRUE;
-	pDeviceContext->RequestedInputMode = PTP_COLLECTION_MOUSE;
+	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
@@ -1076,7 +1076,8 @@ AmtPtpEvtDeviceD0Entry(
 	// collection (or Wellspring mode is already active). Selective-report flags
 	// (IsSurfaceReportOn / IsButtonReportOn) are left unchanged on Mouse mode
 	// switches and must not force Wellspring mode back on across sleep/wake.
-	if (pDeviceContext->RequestedInputMode == PTP_COLLECTION_WINDOWS || pDeviceContext->IsWellspringModeOn) {
+	if (InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS ||
+		pDeviceContext->IsWellspringModeOn) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
@@ -1420,11 +1421,12 @@ AmtPtpEmergResetDevice(
 			status);
 	}
 
-	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0) {
+	if (InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&DeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
-			"%!FUNC! Device is no longer active, skipping Wellspring mode re-enable");
+			"%!FUNC! Device is no longer active or Windows PTP mode is no longer requested, skipping Wellspring mode re-enable");
 		return STATUS_CANCELLED;
 	}
 
@@ -1465,10 +1467,14 @@ AmtPtpEvtEmergResetRetryTimer(
 	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
 
 	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
-		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0 &&
-		pDeviceContext->EmergResetWorkItem != NULL &&
-		InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
-		WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
+		if (InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+			InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+			InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+		} else if (pDeviceContext->EmergResetWorkItem != NULL &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+			WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
+		}
 	}
 
 	TraceEvents(
@@ -1497,11 +1503,14 @@ AmtPtpEvtEmergResetWorkItem(
 
 	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
 
-	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0) {
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
+		InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
 		TraceEvents(
 			TRACE_LEVEL_INFORMATION,
 			TRACE_DRIVER,
-			"%!FUNC! Device is not active, skipping emergency reset"
+			"%!FUNC! Device is not active or Windows PTP mode is not requested, skipping emergency reset"
 		);
 		goto exit;
 	}
@@ -1533,7 +1542,9 @@ AmtPtpEvtEmergResetWorkItem(
 			status
 		);
 
-		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0) {
+		if (status != STATUS_CANCELLED &&
+			InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS) {
 			retryCount = InterlockedIncrement(&pDeviceContext->EmergResetRetryCount);
 			if (retryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES) {
 				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
@@ -1558,6 +1569,7 @@ exit:
 	if (scheduleRetryTimer &&
 		pDeviceContext->EmergResetRetryTimer != NULL &&
 		InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
 		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
 		WdfTimerStart(
 			pDeviceContext->EmergResetRetryTimer,

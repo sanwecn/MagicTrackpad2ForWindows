@@ -859,7 +859,7 @@ AmtPtpSetFeatures(
 						"%!FUNC! Report REPORTID_REPORTMODE requested Mouse Input"
 					);
 
-					if (bWellspringMode) {
+					if (bWellspringMode || deviceContext->IsWellspringModeOn) {
 
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
@@ -878,7 +878,7 @@ AmtPtpSetFeatures(
 
 					}
 
-					deviceContext->RequestedInputMode = PTP_COLLECTION_MOUSE;
+					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 					AmtPtpResetThreeFingerDrag(deviceContext);
 				
 					break;
@@ -893,7 +893,7 @@ AmtPtpSetFeatures(
 						"%!FUNC! Report REPORTID_REPORTMODE requested Windows PTP Input"
 					);
 
-					if (!bWellspringMode) {
+					if (!bWellspringMode || !deviceContext->IsWellspringModeOn) {
 						
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
@@ -912,7 +912,7 @@ AmtPtpSetFeatures(
 
 					}
 
-					deviceContext->RequestedInputMode = PTP_COLLECTION_WINDOWS;
+					InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_WINDOWS);
 
 					break;
 
