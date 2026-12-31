@@ -250,8 +250,8 @@ namespace AmtPtpControlPanel.WinUI3
                 {
                     _lastApplyContext = new LastApplyContext(
                         reloadResult,
-                        allowNonAdminChanged: false,
-                        registryError: null);
+                        AllowNonAdminChanged: false,
+                        RegistryError: null);
                     RenderApplyFeedback(_lastApplyContext);
                 }
 
