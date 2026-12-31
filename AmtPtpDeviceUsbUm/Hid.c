@@ -837,7 +837,23 @@ AmtPtpSetFeatures(
 						"%!FUNC! Report REPORTID_REPORTMODE requested Mouse Input"
 					);
 
-					if (bWellspringMode) {
+					// Cancel any pending or in-flight emergency reset recovery so
+					// background retries cannot override the host's mouse mode switch.
+					InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+					InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+					if (deviceContext->EmergResetRetryTimer != NULL) {
+						WdfTimerStop(deviceContext->EmergResetRetryTimer, TRUE);
+					}
+					if (deviceContext->EmergResetWorkItem != NULL) {
+						WdfWorkItemFlush(deviceContext->EmergResetWorkItem);
+					}
+					InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+					InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+					if (deviceContext->EmergResetRetryTimer != NULL) {
+						WdfTimerStop(deviceContext->EmergResetRetryTimer, TRUE);
+					}
+
+					if (bWellspringMode || deviceContext->IsWellspringModeOn) {
 
 						status = AmtPtpSetWellspringMode(
 							deviceContext,
@@ -883,6 +899,12 @@ AmtPtpSetFeatures(
 								status
 							);
 							goto exit;
+						}
+
+						InterlockedExchange(&deviceContext->EmergResetRecoveryPending, 0);
+						InterlockedExchange(&deviceContext->EmergResetRetryCount, 0);
+						if (deviceContext->EmergResetRetryTimer != NULL) {
+							WdfTimerStop(deviceContext->EmergResetRetryTimer, TRUE);
 						}
 
 					}

@@ -18,9 +18,13 @@ POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 RELOAD_TARGET := haptic_reload_test
 RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 
+USB_EMERG_TARGET := usb_emerg_reset_test
+USB_EMERG_OBJS   := usb_emerg_reset_test.o
+USB_EMERG_INC    := -Imock_win32 $(USB_INC)
+
 .PHONY: all test clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_EMERG_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -76,10 +80,21 @@ haptic_reload_test.o: haptic_reload_test.c ../AmtPtpHidFilter/include/ControlDev
 $(RELOAD_TARGET): $(RELOAD_OBJS)
 	$(CC) $(CFLAGS) -pthread $(RELOAD_OBJS) -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET)
+usb_emerg_reset_test.o: usb_emerg_reset_test.c ../AmtPtpDeviceUsbUm/Hid.c \
+	mock_win32/driver.h mock_win32/Hid.tmh win_shims/win_compat.h win_shims/hidport.h \
+	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
+	../common/include/HidCommon.h ../common/include/WindowsHidCommon.h \
+	../common/include/MagicTrackpad2Descriptor.h ../common/include/PtpProtocol.h
+	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) $(USB_EMERG_INC) -pthread -c usb_emerg_reset_test.c -o $@
+
+$(USB_EMERG_TARGET): $(USB_EMERG_OBJS)
+	$(CC) $(CFLAGS) -pthread $(USB_EMERG_OBJS) -o $@
+
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_EMERG_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
+	./$(USB_EMERG_TARGET)
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(USB_EMERG_OBJS) $(USB_EMERG_TARGET) $(USB_EMERG_TARGET).exe *.obj
