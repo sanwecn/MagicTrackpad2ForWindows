@@ -855,6 +855,8 @@ AmtPtpSetFeatures(
 						}
 
 					}
+
+					AmtPtpResetThreeFingerDrag(deviceContext);
 				
 					break;
 
@@ -915,6 +917,10 @@ AmtPtpSetFeatures(
 
 			deviceContext->IsButtonReportOn = secInput->ButtonReport;
 			deviceContext->IsSurfaceReportOn = secInput->SurfaceReport;
+
+			if (!deviceContext->IsSurfaceReportOn) {
+				AmtPtpResetThreeFingerDrag(deviceContext);
+			}
 
 			TraceEvents(
 				TRACE_LEVEL_INFORMATION, 
