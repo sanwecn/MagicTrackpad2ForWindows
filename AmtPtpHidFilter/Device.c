@@ -382,6 +382,48 @@ PtpFilterSelfManagedIoInit(
         goto exit;
     }
 
+    // Preallocate reusable transport read requests and buffers. Partial or zero
+    // allocation is non-fatal: PtpFilterInputIssueTransportRequest falls back to
+    // per-read allocation from HidReadBufferLookaside when no pooled slot is free.
+    for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
+        PHID_READ_REQUEST_SLOT slot = &deviceContext->HidReadRequestPool[i];
+        WDF_OBJECT_ATTRIBUTES requestAttributes;
+        WDF_OBJECT_ATTRIBUTES memoryAttributes;
+        WDFREQUEST poolRequest = NULL;
+        WDFMEMORY poolMemory = NULL;
+        NTSTATUS poolStatus;
+
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&requestAttributes, WORKER_REQUEST_CONTEXT);
+        requestAttributes.ParentObject = Device;
+        poolStatus = WdfRequestCreate(&requestAttributes, deviceContext->HidIoTarget, &poolRequest);
+        if (!NT_SUCCESS(poolStatus)) {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                "%!FUNC! WdfRequestCreate for read pool slot %lu failed, Status = %!STATUS!", i, poolStatus);
+            break;
+        }
+
+        WDF_OBJECT_ATTRIBUTES_INIT(&memoryAttributes);
+        memoryAttributes.ParentObject = poolRequest;
+        poolStatus = WdfMemoryCreate(
+            &memoryAttributes,
+            NonPagedPoolNx,
+            PTP_LIST_POOL_TAG,
+            REPORT_BUFFER_SIZE,
+            &poolMemory,
+            NULL
+        );
+        if (!NT_SUCCESS(poolStatus)) {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE,
+                "%!FUNC! WdfMemoryCreate for read pool slot %lu failed, Status = %!STATUS!", i, poolStatus);
+            WdfObjectDelete(poolRequest);
+            break;
+        }
+
+        slot->Request = poolRequest;
+        slot->Memory = poolMemory;
+        slot->OwnerMask = HID_READ_SLOT_FREE;
+    }
+
     // Request device attribute descriptor for self-identification.
     RtlZeroMemory(&deviceAttributes, sizeof(deviceAttributes));
     WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(

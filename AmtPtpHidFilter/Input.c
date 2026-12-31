@@ -155,8 +155,10 @@ PtpFilterInputIssueTransportRequest(
 	PDEVICE_CONTEXT deviceContext;
 
 	WDF_OBJECT_ATTRIBUTES attributes;
-	WDFREQUEST hidReadRequest;
-	WDFMEMORY hidReadOutputMemory;
+	WDF_REQUEST_REUSE_PARAMS reuseParams;
+	WDFREQUEST hidReadRequest = NULL;
+	WDFMEMORY hidReadOutputMemory = NULL;
+	PHID_READ_REQUEST_SLOT poolSlot = NULL;
 	PWORKER_REQUEST_CONTEXT requestContext;
 	BOOLEAN requestStatus = FALSE;
 	LONG powerEpoch;
@@ -169,24 +171,50 @@ PtpFilterInputIssueTransportRequest(
 		return FALSE;
 	}
 
-	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WORKER_REQUEST_CONTEXT);
-	attributes.ParentObject = Device;
-	status = WdfRequestCreate(&attributes, deviceContext->HidIoTarget, &hidReadRequest);
-	if (!NT_SUCCESS(status)) {
-		// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
-		// Typically this should not fail for USB transport.
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
-		PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
-		return FALSE;
+	// Try to claim a preallocated request/memory slot lock-free.
+	for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
+		PHID_READ_REQUEST_SLOT candidate = &deviceContext->HidReadRequestPool[i];
+		if (candidate->Request != NULL && candidate->Memory != NULL &&
+			InterlockedCompareExchange(&candidate->OwnerMask, HID_READ_SLOT_SENDER_OWNED, HID_READ_SLOT_FREE) == HID_READ_SLOT_FREE) {
+			WDF_REQUEST_REUSE_PARAMS_INIT(
+				&reuseParams,
+				WDF_REQUEST_REUSE_NO_FLAGS,
+				STATUS_SUCCESS
+			);
+			status = WdfRequestReuse(candidate->Request, &reuseParams);
+			if (NT_SUCCESS(status)) {
+				poolSlot = candidate;
+				hidReadRequest = candidate->Request;
+				hidReadOutputMemory = candidate->Memory;
+				break;
+			}
+
+			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
+				"%!FUNC! WdfRequestReuse failed for pool slot %lu, status = %!STATUS!", i, status);
+			InterlockedExchange(&candidate->OwnerMask, HID_READ_SLOT_FREE);
+		}
 	}
 
-	status = WdfMemoryCreateFromLookaside(deviceContext->HidReadBufferLookaside, &hidReadOutputMemory);
-	if (!NT_SUCCESS(status)) {
-		// tbh if you fail here, something seriously went wrong...request a restart.
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfMemoryCreateFromLookaside fails, status = %!STATUS!", status);
-		WdfObjectDelete(hidReadRequest);
-		WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
-		return FALSE;
+	if (poolSlot == NULL) {
+		WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, WORKER_REQUEST_CONTEXT);
+		attributes.ParentObject = Device;
+		status = WdfRequestCreate(&attributes, deviceContext->HidIoTarget, &hidReadRequest);
+		if (!NT_SUCCESS(status)) {
+			// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
+			// Typically this should not fail for USB transport.
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			return FALSE;
+		}
+
+		status = WdfMemoryCreateFromLookaside(deviceContext->HidReadBufferLookaside, &hidReadOutputMemory);
+		if (!NT_SUCCESS(status)) {
+			// tbh if you fail here, something seriously went wrong...request a restart.
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfMemoryCreateFromLookaside fails, status = %!STATUS!", status);
+			WdfObjectDelete(hidReadRequest);
+			WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
+			return FALSE;
+		}
 	}
 
 	// Assign context information
@@ -194,6 +222,7 @@ PtpFilterInputIssueTransportRequest(
 	requestContext = WorkerRequestGetContext(hidReadRequest);
 	requestContext->DeviceContext = deviceContext;
 	requestContext->RequestMemory = hidReadOutputMemory;
+	requestContext->PoolSlot = poolSlot;
 	requestContext->PowerEpoch = powerEpoch;
 	status = WdfIoTargetFormatRequestForInternalIoctl(deviceContext->HidIoTarget, hidReadRequest,
 		IOCTL_HID_READ_REPORT, NULL, 0, hidReadOutputMemory, 0);
@@ -201,12 +230,17 @@ PtpFilterInputIssueTransportRequest(
 		// tbh if you fail here, something seriously went wrong...request a restart.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfIoTargetFormatRequestForInternalIoctl fails, status = %!STATUS!", status);
 
-		if (hidReadOutputMemory != NULL) {
-			WdfObjectDelete(hidReadOutputMemory);
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
 
-		if (hidReadRequest != NULL) {
-			WdfObjectDelete(hidReadRequest);
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
 		}
 
 		WdfDeviceSetFailed(deviceContext->Device, WdfDeviceFailedAttemptRestart);
@@ -220,13 +254,24 @@ PtpFilterInputIssueTransportRequest(
 	// a read after suspend/D0 exit started.
 	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
 		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
-		if (hidReadOutputMemory != NULL) {
-			WdfObjectDelete(hidReadOutputMemory);
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
-		if (hidReadRequest != NULL) {
-			WdfObjectDelete(hidReadRequest);
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
 		}
 		return FALSE;
+	}
+
+	// Grant completion-callback ownership before WdfRequestSend while retaining
+	// sender ownership until WdfRequestSend has fully unwound.
+	if (poolSlot != NULL) {
+		InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_SENDER_OWNED | HID_READ_SLOT_COMPLETION_OWNED);
 	}
 
 	// Count before sending: the completion routine, which decrements, can run before
@@ -245,15 +290,27 @@ PtpFilterInputIssueTransportRequest(
 			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
 		}
 
-		if (hidReadOutputMemory != NULL) {
-			WdfObjectDelete(hidReadOutputMemory);
+		if (poolSlot != NULL) {
+			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
+		else {
+			if (hidReadOutputMemory != NULL) {
+				WdfObjectDelete(hidReadOutputMemory);
+			}
 
-		if (hidReadRequest != NULL) {
-			WdfObjectDelete(hidReadRequest);
+			if (hidReadRequest != NULL) {
+				WdfObjectDelete(hidReadRequest);
+			}
 		}
 
 		return FALSE;
+	}
+
+	// WdfRequestSend has unwound; release sender ownership. If the completion
+	// callback already finished on another thread or inline, this returns the
+	// slot to HID_READ_SLOT_FREE.
+	if (poolSlot != NULL) {
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_SENDER_OWNED);
 	}
 
 	return TRUE;
@@ -435,6 +492,7 @@ PtpFilterInputRequestCompletionCallback(
 {
 	PWORKER_REQUEST_CONTEXT requestContext;
 	PDEVICE_CONTEXT deviceContext;
+	PHID_READ_REQUEST_SLOT poolSlot;
 
 	size_t responseLength;
 	PUCHAR responseBuffer;
@@ -447,6 +505,7 @@ PtpFilterInputRequestCompletionCallback(
 	requestContext = (PWORKER_REQUEST_CONTEXT)Context;
 	deviceContext = requestContext->DeviceContext;
 	WDFMEMORY finishedMemory = requestContext->RequestMemory;
+	poolSlot = requestContext->PoolSlot;
 	requestEpoch = requestContext->PowerEpoch;
 	ioStatus = Params->IoStatus.Status;
 
@@ -492,9 +551,14 @@ PtpFilterInputRequestCompletionCallback(
 	PtpFilterInputParseReport(responseBuffer, responseLength, deviceContext, requestEpoch);
 
 cleanup:
-	WdfObjectDelete(Request);
-	if (finishedMemory != NULL) {
-		WdfObjectDelete(finishedMemory);
+	if (poolSlot != NULL) {
+		InterlockedAnd(&poolSlot->OwnerMask, ~HID_READ_SLOT_COMPLETION_OWNED);
+	}
+	else {
+		WdfObjectDelete(Request);
+		if (finishedMemory != NULL) {
+			WdfObjectDelete(finishedMemory);
+		}
 	}
 
 	// We don't issue new request here (unless it's a spurious request - which is handled earlier) to
