@@ -507,7 +507,7 @@ AmtPtpRunPipeServer(
                     if (!settings.ThreeFingerDrag) {
                         AmtPtpResetThreeFingerDrag(devCtx);
                     }
-                    st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
+                    st = AmtPtpApplyHapticFeedback(devCtx);
                     if (st == STATUS_NOT_SUPPORTED) {
                         // Non-MT2 USB touchpads do not support haptics; non-haptic
                         // settings were already reloaded via AmtPtpLoadSettings.
