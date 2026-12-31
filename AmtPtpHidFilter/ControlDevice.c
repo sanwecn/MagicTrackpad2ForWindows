@@ -474,21 +474,25 @@ PtpFilterHapticTrackpadStarted(
     WdfWaitLockRelease(driverContext->HapticLock);
 }
 
-VOID
+BOOLEAN
 PtpFilterHapticTrackpadStopped(
     _In_ WDFDEVICE Device
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+    BOOLEAN wasActive = FALSE;
 
-    // Clears HapticTrackpad without waiting on ActuateLock; the caller purges HapticIoTarget
-    // to cancel any actuation already in flight on this trackpad.
+    // Clears HapticTrackpad under HapticLock without nesting ActuateLock; the caller then
+    // purges HapticIoTarget and drains ActuateLock when this device was active.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
         InterlockedIncrement(&driverContext->HapticGeneration);
+        wasActive = TRUE;
     }
     WdfWaitLockRelease(driverContext->HapticLock);
+
+    return wasActive;
 }
 
 VOID

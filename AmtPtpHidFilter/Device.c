@@ -303,8 +303,11 @@ PtpFilterSelfManagedIoInit(
         }
     }
 
-    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to it.
-    PtpFilterHapticTrackpadStarted(Device);
+    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to it
+    // once HapticIoTarget is open.
+    if (deviceContext->HapticIoTarget != NULL) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
@@ -339,18 +342,27 @@ PtpFilterSelfManagedIoSuspend(
 )
 {
     PDEVICE_CONTEXT deviceContext;
+    BOOLEAN wasHapticTrackpad;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     deviceContext = PtpFilterGetContext(Device);
     (void)PtpBatterySuspend(Device);
-    // Unpublish HapticTrackpad and bump HapticGeneration before purging so any queued
-    // actuation waiting on ActuateLock sees the generation change and does not fire
-    // after a subsequent restart.
-    PtpFilterHapticTrackpadStopped(Device);
+    // Unpublish HapticTrackpad and bump HapticGeneration before purging so no new or
+    // queued actuation can select this device, then purge HapticIoTarget to cancel any
+    // in-flight write and reject any actuation paused right before WdfRequestSend.
+    wasHapticTrackpad = PtpFilterHapticTrackpadStopped(Device);
     if (deviceContext->HapticIoTarget != NULL) {
         WdfIoTargetPurge(deviceContext->HapticIoTarget, WdfIoTargetPurgeIo);
+    }
+    if (wasHapticTrackpad) {
+        // Drain ActuateLock while HapticIoTarget is still purged so a pre-suspend
+        // actuation that passed the last generation check cannot reach WdfRequestSend
+        // after a subsequent PtpFilterSelfManagedIoRestart restarts the target.
+        PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+        WdfWaitLockAcquire(driverContext->ActuateLock, NULL);
+        WdfWaitLockRelease(driverContext->ActuateLock);
     }
 
     return STATUS_SUCCESS;
@@ -362,6 +374,7 @@ PtpFilterSelfManagedIoCleanup(
 )
 {
     PDEVICE_CONTEXT deviceContext;
+    BOOLEAN wasHapticTrackpad;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
@@ -369,10 +382,17 @@ PtpFilterSelfManagedIoCleanup(
     deviceContext = PtpFilterGetContext(Device);
     (void)PtpBatterySuspend(Device);
     // Clear HapticTrackpad before purging so no new actuation can pick this device,
-    // then purge HapticIoTarget to cancel any actuation already in flight without waiting.
-    PtpFilterHapticTrackpadStopped(Device);
+    // purge HapticIoTarget to cancel any actuation already in flight without waiting,
+    // and drain ActuateLock so any actuation paused before WdfRequestSend unwinds
+    // against the purged target before cleanup completes.
+    wasHapticTrackpad = PtpFilterHapticTrackpadStopped(Device);
     if (deviceContext->HapticIoTarget != NULL) {
         WdfIoTargetPurge(deviceContext->HapticIoTarget, WdfIoTargetPurgeIo);
+    }
+    if (wasHapticTrackpad) {
+        PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+        WdfWaitLockAcquire(driverContext->ActuateLock, NULL);
+        WdfWaitLockRelease(driverContext->ActuateLock);
     }
 }
 
@@ -401,9 +421,13 @@ PtpFilterSelfManagedIoRestart(
     }
 
     if (deviceContext->HapticIoTarget != NULL) {
-        (void)WdfIoTargetStart(deviceContext->HapticIoTarget);
+        NTSTATUS hapticStatus = WdfIoTargetStart(deviceContext->HapticIoTarget);
+        if (NT_SUCCESS(hapticStatus)) {
+            PtpFilterHapticTrackpadStarted(Device);
+        } else {
+            TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart (HapticIoTarget) failed: %!STATUS!", hapticStatus);
+        }
     }
-    PtpFilterHapticTrackpadStarted(Device);
 
     // Set device state
     deviceContext->DeviceConfigured = TRUE;

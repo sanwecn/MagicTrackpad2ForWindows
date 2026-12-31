@@ -27,7 +27,7 @@ PtpFilterHapticTrackpadStarted(
     _In_ WDFDEVICE Device
 );
 
-VOID
+BOOLEAN
 PtpFilterHapticTrackpadStopped(
     _In_ WDFDEVICE Device
 );
