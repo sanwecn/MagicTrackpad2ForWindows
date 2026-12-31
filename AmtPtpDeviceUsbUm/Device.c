@@ -10,9 +10,10 @@ AmtPtpGetDeviceConfig(
 )
 {
 	USHORT id = deviceInfo.idProduct;
-	const struct BCM5974_CONFIG *cfg;
+	size_t i;
 
-	for (cfg = Bcm5974ConfigTable; cfg->ansi; ++cfg) {
+	for (i = 0; i < ARRAYSIZE(Bcm5974ConfigTable); ++i) {
+		const struct BCM5974_CONFIG *cfg = &Bcm5974ConfigTable[i];
 		if (cfg->ansi == id || cfg->iso == id || cfg->jis == id) {
 			return cfg;
 		}
@@ -156,7 +157,7 @@ AmtPtpCreateDevice(
 		return status;
 	}
 
-	// Initialize decoder state lock, three-finger drag state machine, lock, and release timer
+	// Initialize decoder state lock, haptic feedback lock, three-finger drag state machine, lock, and release timer
 	TfdInit(&deviceContext->ThreeFingerDragState);
 	{
 		WDF_OBJECT_ATTRIBUTES tfdAttributes;
@@ -168,6 +169,15 @@ AmtPtpCreateDevice(
 		if (!NT_SUCCESS(status)) {
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
 				"%!FUNC! WdfWaitLockCreate (InputState) failed with Status code %!STATUS!", status);
+			return status;
+		}
+
+		WDF_OBJECT_ATTRIBUTES_INIT(&tfdAttributes);
+		tfdAttributes.ParentObject = device;
+		status = WdfWaitLockCreate(&tfdAttributes, &deviceContext->HapticFeedbackLock);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+				"%!FUNC! WdfWaitLockCreate (HapticFeedback) failed with Status code %!STATUS!", status);
 			return status;
 		}
 
@@ -694,10 +704,7 @@ AmtPtpSetWellspringMode(
 	// Other families have no haptics, so skip the transfers.
 	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
 	{
-		PTP_SETTINGS settings;
-
-		AmtPtpGetSettings(DeviceContext, &settings);
-		AmtPtpSetHapticFeedback(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
+		AmtPtpApplyHapticFeedback(DeviceContext);
 	}
 
 	// Type 3 does not need a mode switch.
@@ -846,8 +853,8 @@ cleanup:
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
+static NTSTATUS
+AmtPtpSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ ULONG FeedbackClick,
 	_In_ ULONG FeedbackRelease
@@ -868,15 +875,6 @@ AmtPtpSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Tr
 		TRACE_DRIVER,
 		"%!FUNC! Entry"
 	);
-
-	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DRIVER,
-			"%!FUNC! Device family has no haptic feedback, skipping"
-		);
-		return STATUS_NOT_SUPPORTED;
-	}
 
 	status = WdfMemoryCreate(
 		WDF_NO_OBJECT_ATTRIBUTES,
@@ -990,6 +988,59 @@ cleanup:
 	if (bufHandle != NULL) {
 		WdfObjectDelete(bufHandle);
 	}
+	return status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpSetHapticFeedback(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ ULONG FeedbackClick,
+	_In_ ULONG FeedbackRelease
+)
+{
+	NTSTATUS status;
+
+	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device family has no haptic feedback, skipping"
+		);
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
+	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, FeedbackClick, FeedbackRelease);
+	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
+	return status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpApplyHapticFeedback(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	PTP_SETTINGS settings;
+	NTSTATUS status;
+
+	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Device family has no haptic feedback, skipping"
+		);
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	// Read the latest coherent settings pair under HapticFeedbackLock so a concurrent
+	// Wellspring mode switch or emergency reset paused before acquiring the lock
+	// cannot overwrite newer Control Panel settings. Lock order: HapticFeedbackLock -> SettingsLock.
+	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
+	AmtPtpGetSettings(DeviceContext, &settings);
+	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
+	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
 	return status;
 }
 

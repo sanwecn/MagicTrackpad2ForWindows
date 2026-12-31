@@ -22,7 +22,7 @@ PtpFilterArmRecoveryTimerForEpoch(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch) {
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch) {
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
@@ -39,8 +39,8 @@ PtpFilterScheduleTransportRecovery(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
-		DeviceContext->DeviceConfigured != FALSE) {
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch &&
+		InterlockedCompareExchange(&DeviceContext->DeviceConfigured, 0, 0) != FALSE) {
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
@@ -59,8 +59,8 @@ PtpFilterEnqueueRecoveryWorkItemForEpoch(
 	}
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
-	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
-		DeviceContext->DeviceConfigured != FALSE) {
+	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch &&
+		InterlockedCompareExchange(&DeviceContext->DeviceConfigured, 0, 0) != FALSE) {
 		WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
@@ -109,7 +109,7 @@ PtpFilterInputReplenishTransportRequests(
 {
 	PDEVICE_CONTEXT deviceContext;
 	ULONG queuedRequests = 0;
-	LONG outstandingReads;
+	LONG activeEpochReads;
 	LONG deficit;
 	LONG powerEpoch;
 
@@ -135,12 +135,21 @@ PtpFilterInputReplenishTransportRequests(
 	// request and does not reissue), under-issue is corrected by the next upstream
 	// request.
 	WdfIoQueueGetState(deviceContext->HidReadQueue, &queuedRequests, NULL);
-	outstandingReads = InterlockedCompareExchange(&deviceContext->OutstandingTransportReads, 0, 0);
-	deficit = (LONG) queuedRequests - outstandingReads;
+	WdfSpinLockAcquire(deviceContext->RecoveryLock);
+	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
+		WdfSpinLockRelease(deviceContext->RecoveryLock);
+		return;
+	}
+	activeEpochReads = deviceContext->ActiveEpochTransportReads;
+	WdfSpinLockRelease(deviceContext->RecoveryLock);
+	deficit = (LONG) queuedRequests - activeEpochReads;
 
 	if (deficit > 1) {
-		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "%!FUNC! Transport reads fell behind: queued = %lu, outstanding = %ld, issuing %ld",
-			queuedRequests, outstandingReads, deficit);
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "%!FUNC! Transport reads fell behind: queued = %lu, active = %ld, outstanding = %ld, issuing %ld",
+			queuedRequests, activeEpochReads,
+			InterlockedCompareExchange(&deviceContext->OutstandingTransportReads, 0, 0),
+			deficit);
 	}
 
 	while (deficit > 0) {
@@ -261,10 +270,13 @@ PtpFilterInputIssueTransportRequest(
 	// Set callback
 	WdfRequestSetCompletionRoutine(hidReadRequest, PtpFilterInputRequestCompletionCallback, requestContext);
 
-	// Re-check epoch and configured state right before sending so we don't dispatch
-	// a read after suspend/D0 exit started.
+	// Re-check epoch and configured state atomically under RecoveryLock before
+	// committing to send, so ActiveEpochTransportReads is only incremented for
+	// requests belonging to the current active epoch.
+	WdfSpinLockAcquire(deviceContext->RecoveryLock);
 	if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) != powerEpoch ||
 		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
+		WdfSpinLockRelease(deviceContext->RecoveryLock);
 		if (poolSlot != NULL) {
 			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
 		}
@@ -288,12 +300,21 @@ PtpFilterInputIssueTransportRequest(
 	// Count before sending: the completion routine, which decrements, can run before
 	// WdfRequestSend returns.
 	InterlockedIncrement(&deviceContext->OutstandingTransportReads);
+	deviceContext->ActiveEpochTransportReads++;
+	WdfSpinLockRelease(deviceContext->RecoveryLock);
+
 	requestStatus = WdfRequestSend(hidReadRequest, deviceContext->HidIoTarget, NULL);
 	if (!requestStatus) {
 		NTSTATUS sendStatus = WdfRequestGetStatus(hidReadRequest);
 
 		// Not sent, so the completion routine will not run for this request.
 		InterlockedDecrement(&deviceContext->OutstandingTransportReads);
+		WdfSpinLockAcquire(deviceContext->RecoveryLock);
+		if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) == powerEpoch &&
+			deviceContext->ActiveEpochTransportReads > 0) {
+			deviceContext->ActiveEpochTransportReads--;
+		}
+		WdfSpinLockRelease(deviceContext->RecoveryLock);
 
 		// Retry after 3 seconds, in case this is a transportation issue (skip on cancellation).
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", sendStatus);
@@ -808,8 +829,24 @@ PtpFilterInputRequestCompletionCallback(
 	// this routine (recovery work item) sees the right count.
 	InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
-	// Ignore completions from a prior power epoch or while the device is no longer active.
+	// Update active-epoch read depth and check whether this completion is stale.
+	// If a prior-epoch read drains while a newer active epoch is configured,
+	// enqueue the recovery work item to replenish asynchronously without recursing inline.
+	WdfSpinLockAcquire(deviceContext->RecoveryLock);
 	currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+	if (currentEpoch == requestEpoch &&
+		deviceContext->ActiveEpochTransportReads > 0) {
+		deviceContext->ActiveEpochTransportReads--;
+	}
+	else if (currentEpoch != requestEpoch &&
+		(currentEpoch & 1) != 0 &&
+		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) != FALSE &&
+		deviceContext->HidTransportRecoveryWorkItem != NULL) {
+		WdfWorkItemEnqueue(deviceContext->HidTransportRecoveryWorkItem);
+	}
+	WdfSpinLockRelease(deviceContext->RecoveryLock);
+
+	// Ignore completions from a prior power epoch or while the device is no longer active.
 	if ((currentEpoch & 1) == 0 || currentEpoch != requestEpoch) {
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "Ignoring stale transport read: %!STATUS! (epoch %ld != %ld)",
 			ioStatus, requestEpoch, currentEpoch);

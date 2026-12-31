@@ -51,6 +51,8 @@ typedef struct _DEVICE_CONTEXT
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;
 	BOOLEAN                     SettingsInitialized;
+	// Serializes USB haptic reads/writes (0x0322 + 0x0323). Lock order: HapticFeedbackLock -> SettingsLock.
+	WDFWAITLOCK                 HapticFeedbackLock;
 
 	// Three-finger drag state machine
 	TFD_STATE                   ThreeFingerDragState;
@@ -161,6 +163,12 @@ AmtPtpSetHapticFeedback(
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ ULONG FeedbackClick,
 	_In_ ULONG FeedbackRelease
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpApplyHapticFeedback(
+	_In_ PDEVICE_CONTEXT DeviceContext
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

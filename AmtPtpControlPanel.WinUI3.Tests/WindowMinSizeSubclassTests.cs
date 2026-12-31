@@ -1,39 +1,17 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using Xunit;
 
 namespace AmtPtpControlPanel.WinUI3.Tests
 {
-    internal static unsafe class WindowMinSizeSubclassTests
+    public sealed unsafe class WindowMinSizeSubclassTests
     {
         private const uint WM_GETMINMAXINFO = 0x0024;
         private const uint WM_NCDESTROY = 0x0082;
 
-        public static void RunAll(Action<string> pass)
-        {
-            (string Name, Action Test)[] tests =
-            {
-                (nameof(TestMinMaxInfoStructLayout), TestMinMaxInfoStructLayout),
-                (nameof(TestDpiSizing96_144_192), TestDpiSizing96_144_192),
-                (nameof(TestDpiSizingWorkAreaClampingAndFallbacks), TestDpiSizingWorkAreaClampingAndFallbacks),
-                (nameof(TestMinSizeDispatchAt96_144_192Dpi), TestMinSizeDispatchAt96_144_192Dpi),
-                (nameof(TestRepeatedInstallUninstall), TestRepeatedInstallUninstall),
-                (nameof(TestSetWindowSubclassFailureFreesFreshHandle), TestSetWindowSubclassFailureFreesFreshHandle),
-                (nameof(TestFailedRemovalOnUninstallKeepsHandleAliveUntilNcDestroy), TestFailedRemovalOnUninstallKeepsHandleAliveUntilNcDestroy),
-                (nameof(TestFailedRemovalOnDisposeRetriesAndKeepsHandleAliveIfStillFailing), TestFailedRemovalOnDisposeRetriesAndKeepsHandleAliveIfStillFailing),
-                (nameof(TestFailedRemovalThenReinstallAndFailureDoesNotFreeRetainedHandle), TestFailedRemovalThenReinstallAndFailureDoesNotFreeRetainedHandle),
-                (nameof(TestWindowDestroyedWhileInstalledCleansUp), TestWindowDestroyedWhileInstalledCleansUp),
-                (nameof(TestGetMinMaxInfoNullLParamAndProviderExceptionSafety), TestGetMinMaxInfoNullLParamAndProviderExceptionSafety),
-            };
-
-            foreach ((string name, Action test) in tests)
-            {
-                test();
-                pass(name);
-            }
-        }
-
-        private static void TestMinMaxInfoStructLayout()
+        [Fact]
+        public void TestMinMaxInfoStructLayout()
         {
             Assert(Marshal.SizeOf<WindowMinSizeSubclass.POINT>() == 8, "POINT should be 8 bytes.");
             Assert(Marshal.SizeOf<WindowMinSizeSubclass.MINMAXINFO>() == 40, "MINMAXINFO should be 40 bytes.");
@@ -42,7 +20,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "MINMAXINFO.ptMinTrackSize should be at offset 24.");
         }
 
-        private static void TestDpiSizing96_144_192()
+        [Fact]
+        public void TestDpiSizing96_144_192()
         {
             Assert(WindowSizing.DpiToScale(96) == 1.0, "96 DPI should map to 1.0x.");
             Assert(WindowSizing.DpiToScale(144) == 1.5, "144 DPI should map to 1.5x.");
@@ -117,7 +96,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Min 192 DPI on 4K");
         }
 
-        private static void TestDpiSizingWorkAreaClampingAndFallbacks()
+        [Fact]
+        public void TestDpiSizingWorkAreaClampingAndFallbacks()
         {
             // Clamped default window size on smaller work areas at 96 / 144 / 192 DPI
             AssertSize(
@@ -184,7 +164,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "Negative DPI scale should fall back to 1.0x");
         }
 
-        private static void TestMinSizeDispatchAt96_144_192Dpi()
+        [Fact]
+        public void TestMinSizeDispatchAt96_144_192Dpi()
         {
             (uint Dpi, int WorkW, int WorkH, int ExpectedW, int ExpectedH)[] cases =
             {
@@ -229,7 +210,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             }
         }
 
-        private static void TestRepeatedInstallUninstall()
+        [Fact]
+        public void TestRepeatedInstallUninstall()
         {
             IntPtr hwnd = new IntPtr(0x1101);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -263,7 +245,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(subclass.ActiveSubclassHandleCount == 0, "Disposed subclass should not allocate handles.");
         }
 
-        private static void TestSetWindowSubclassFailureFreesFreshHandle()
+        [Fact]
+        public void TestSetWindowSubclassFailureFreesFreshHandle()
         {
             IntPtr hwnd = new IntPtr(0x2001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi { SetResult = false };
@@ -274,7 +257,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(subclass.ActiveSubclassHandleCount == 0, "Fresh failed SetWindowSubclass should free its GCHandle.");
         }
 
-        private static void TestFailedRemovalOnUninstallKeepsHandleAliveUntilNcDestroy()
+        [Fact]
+        public void TestFailedRemovalOnUninstallKeepsHandleAliveUntilNcDestroy()
         {
             IntPtr hwnd = new IntPtr(0x3001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -322,7 +306,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             subclass.Dispose();
         }
 
-        private static void TestFailedRemovalOnDisposeRetriesAndKeepsHandleAliveIfStillFailing()
+        [Fact]
+        public void TestFailedRemovalOnDisposeRetriesAndKeepsHandleAliveIfStillFailing()
         {
             // Case A: RemoveWindowSubclass fails in both Uninstall and Dispose -> kept alive until WM_NCDESTROY.
             {
@@ -367,7 +352,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             }
         }
 
-        private static void TestFailedRemovalThenReinstallAndFailureDoesNotFreeRetainedHandle()
+        [Fact]
+        public void TestFailedRemovalThenReinstallAndFailureDoesNotFreeRetainedHandle()
         {
             IntPtr hwnd = new IntPtr(0x5001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -400,7 +386,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(subclass.ActiveSubclassHandleCount == 0, "Handle should be freed.");
         }
 
-        private static void TestWindowDestroyedWhileInstalledCleansUp()
+        [Fact]
+        public void TestWindowDestroyedWhileInstalledCleansUp()
         {
             IntPtr hwnd = new IntPtr(0x6001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi();
@@ -419,7 +406,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert(subclass.ActiveSubclassHandleCount == 0, "Handle count should remain 0.");
         }
 
-        private static void TestGetMinMaxInfoNullLParamAndProviderExceptionSafety()
+        [Fact]
+        public void TestGetMinMaxInfoNullLParamAndProviderExceptionSafety()
         {
             IntPtr hwnd = new IntPtr(0x7001);
             FakeWindowSubclassApi api = new FakeWindowSubclassApi { DefProcReturn = new IntPtr(42) };

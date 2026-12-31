@@ -290,6 +290,9 @@ static VOID FreeObj(MOCK_OBJECT *o)
         if (ctx->HapticFeedbackLock) {
             WdfObjectDelete(ctx->HapticFeedbackLock);
         }
+        if (ctx->InputStateLock) {
+            WdfObjectDelete(ctx->InputStateLock);
+        }
         if (ctx->ThreeFingerDragLock) {
             WdfObjectDelete(ctx->ThreeFingerDragLock);
         }
