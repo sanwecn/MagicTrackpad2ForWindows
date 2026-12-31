@@ -473,7 +473,8 @@ PtpFilterThreeFingerDragTimerCallback(
 	nowMs = KeQueryInterruptTime() / 10000ULL;
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
-	active = (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) != 0;
+	active = !deviceContext->ThreeFingerDragTimerStopping &&
+		(InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) != 0;
 	if (active) {
 		TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
 		if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
@@ -507,7 +508,8 @@ PtpFilterResetThreeFingerDrag(
 	}
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
-	if (deviceContext->ThreeFingerDragTimer != NULL) {
+	if (deviceContext->ThreeFingerDragTimer != NULL &&
+		!deviceContext->ThreeFingerDragTimerStopping) {
 		WdfTimerStop(deviceContext->ThreeFingerDragTimer, FALSE);
 	}
 	TfdReset(&deviceContext->ThreeFingerDragState, &scanTime);
@@ -677,12 +679,14 @@ PtpFilterInputParseMT2Report(
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
 					syntheticDownInFlight = TRUE;
 				}
-				if (tfdAction.TimerAction == TFD_TIMER_STOP && DeviceContext->ThreeFingerDragTimer != NULL) {
-					WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-				} else if (tfdAction.TimerAction == TFD_TIMER_START &&
-					DeviceContext->ThreeFingerDragTimer != NULL &&
-					(InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
-					WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+				if (DeviceContext->ThreeFingerDragTimer != NULL &&
+					!DeviceContext->ThreeFingerDragTimerStopping) {
+					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+					} else if (tfdAction.TimerAction == TFD_TIMER_START &&
+						(InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
+						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+					}
 				}
 			}
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);

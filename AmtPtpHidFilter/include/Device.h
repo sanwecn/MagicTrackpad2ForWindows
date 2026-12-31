@@ -139,6 +139,10 @@ typedef struct _DEVICE_CONTEXT
 	TFD_STATE       ThreeFingerDragState;
 	WDFSPINLOCK     ThreeFingerDragLock;
 	WDFTIMER        ThreeFingerDragTimer;
+	// TRUE from PtpFilterStopThreeFingerDragTimer until the next active PowerEpoch
+	// starts; guarded by ThreeFingerDragLock to exclude WdfTimerStart/WdfTimerStop
+	// while a synchronous WdfTimerStop(..., TRUE) drain is in progress.
+	BOOLEAN         ThreeFingerDragTimerStopping;
 	
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 

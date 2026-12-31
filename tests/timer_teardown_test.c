@@ -83,6 +83,9 @@ typedef struct _MOCK_OBJECT {
     LONG StopWaitFalseCalls;
     LONG ActiveCallbacks;
     LONG WaitersBlocked;
+    LONG ActiveStops;
+    LONG OverlappingStopCalls;
+    LONG StartDuringStopCalls;
 } MOCK_OBJECT;
 
 struct _IO_WORKITEM {
@@ -181,6 +184,9 @@ static struct {
     PAUSE_GATE SpinLockPause;
     PAUSE_GATE BatteryReqCreatePause;
     PAUSE_GATE TfdTimePause;
+    WDFTIMER PauseSyncStopTimer;
+    PAUSE_GATE SyncStopPause;
+    PAUSE_GATE InputCompletionPause;
 } gMock;
 
 static VOID InitMockOnce(VOID)
@@ -192,6 +198,8 @@ static VOID InitMockOnce(VOID)
         PauseGateInit(&gMock.SpinLockPause);
         PauseGateInit(&gMock.BatteryReqCreatePause);
         PauseGateInit(&gMock.TfdTimePause);
+        PauseGateInit(&gMock.SyncStopPause);
+        PauseGateInit(&gMock.InputCompletionPause);
         initialized = TRUE;
     }
 }
@@ -205,9 +213,12 @@ static VOID ResetMockState(VOID)
     __atomic_store_n(&gMock.CancelledReadCalls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.InterruptTime, 1000000ULL, __ATOMIC_SEQ_CST);
     gMock.PauseBeforeAcquireLock = NULL;
+    __atomic_store_n(&gMock.PauseSyncStopTimer, NULL, __ATOMIC_RELEASE);
     PauseGateReset(&gMock.SpinLockPause);
     PauseGateReset(&gMock.BatteryReqCreatePause);
     PauseGateReset(&gMock.TfdTimePause);
+    PauseGateReset(&gMock.SyncStopPause);
+    PauseGateReset(&gMock.InputCompletionPause);
 }
 
 static MOCK_OBJECT *AllocObj(MOCK_OBJ_TYPE type, MOCK_OBJECT *parent, SIZE_T ctxSize)
@@ -410,7 +421,11 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
 }
 
 NTSTATUS WdfRequestGetStatus(WDFREQUEST req) { return req->Status; }
-SIZE_T WdfRequestGetInformation(WDFREQUEST req) { return req->Information; }
+SIZE_T WdfRequestGetInformation(WDFREQUEST req)
+{
+    PauseGateHit(&gMock.InputCompletionPause);
+    return req->Information;
+}
 VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info) { if (req) req->Information = info; }
 PIRP WdfRequestWdmGetIrp(WDFREQUEST req) { return &req->Irp; }
 
@@ -482,6 +497,10 @@ BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
     CHECK(timer != NULL && timer->Type == OBJ_TIMER);
     pthread_mutex_lock(&timer->TimerLock);
+    if (timer->ActiveStops > 0) {
+        timer->StartDuringStopCalls++;
+    }
+    CHECK(timer->ActiveStops == 0);
     BOOLEAN wasArmed = timer->Armed;
     timer->Armed = TRUE;
     timer->LastDueTime = dueTime;
@@ -498,6 +517,11 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
         CHECK(tHeldSpinLocks == 0);
     }
     pthread_mutex_lock(&timer->TimerLock);
+    if (timer->ActiveStops > 0) {
+        timer->OverlappingStopCalls++;
+    }
+    CHECK(timer->ActiveStops == 0);
+    timer->ActiveStops++;
     BOOLEAN wasArmed = timer->Armed;
     timer->Armed = FALSE;
     timer->StopCalls++;
@@ -508,10 +532,19 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
         while (timer->ActiveCallbacks > 0) {
             pthread_cond_wait(&timer->TimerCond, &timer->TimerLock);
         }
+        pthread_mutex_unlock(&timer->TimerLock);
+
+        if (timer == __atomic_load_n(&gMock.PauseSyncStopTimer, __ATOMIC_ACQUIRE)) {
+            PauseGateHit(&gMock.SyncStopPause);
+        }
+
+        pthread_mutex_lock(&timer->TimerLock);
         timer->WaitersBlocked--;
     } else {
         timer->StopWaitFalseCalls++;
     }
+    CHECK(timer->ActiveStops > 0);
+    timer->ActiveStops--;
     pthread_mutex_unlock(&timer->TimerLock);
     return wasArmed;
 }
@@ -1214,6 +1247,209 @@ static VOID TestD0ExitStillFlushesPendingThreeFingerDragRelease(VOID)
     printf("PASS: TestD0ExitStillFlushesPendingThreeFingerDragRelease\n");
 }
 
+typedef struct _INPUT_COMPLETION_ARGS {
+    PDEVICE_CONTEXT DeviceContext;
+    LONG PowerEpoch;
+    UCHAR ReportBuf[64];
+    SIZE_T ReportLen;
+} INPUT_COMPLETION_ARGS;
+
+static void *RunInputCompletionThread(void *arg)
+{
+    INPUT_COMPLETION_ARGS *a = (INPUT_COMPLETION_ARGS *)arg;
+    WDFREQUEST req = NULL;
+    WDFMEMORY mem = NULL;
+    WDF_OBJECT_ATTRIBUTES reqAttrs;
+    WDF_REQUEST_COMPLETION_PARAMS params;
+    PWORKER_REQUEST_CONTEXT reqCtx;
+    PVOID buf = NULL;
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&reqAttrs, WORKER_REQUEST_CONTEXT);
+    CHECK(NT_SUCCESS(WdfRequestCreate(&reqAttrs, a->DeviceContext->HidIoTarget, &req)));
+    CHECK(NT_SUCCESS(WdfMemoryCreate(WDF_NO_OBJECT_ATTRIBUTES, NonPagedPoolNx, 0, sizeof(a->ReportBuf), &mem, &buf)));
+    memcpy(buf, a->ReportBuf, a->ReportLen);
+    req->Information = a->ReportLen;
+
+    reqCtx = WorkerRequestGetContext(req);
+    reqCtx->DeviceContext = a->DeviceContext;
+    reqCtx->RequestMemory = mem;
+    reqCtx->PoolSlot = NULL;
+    reqCtx->PowerEpoch = a->PowerEpoch;
+
+    InterlockedIncrement(&a->DeviceContext->OutstandingTransportReads);
+
+    memset(&params, 0, sizeof(params));
+    params.IoStatus.Status = STATUS_SUCCESS;
+    params.IoStatus.Information = a->ReportLen;
+    params.Parameters.Ioctl.Output.Buffer = mem;
+
+    PtpFilterInputRequestCompletionCallback(req, a->DeviceContext->HidIoTarget, &params, reqCtx);
+    return NULL;
+}
+
+static VOID ReadTimerCounters(
+    WDFTIMER timer,
+    LONG *stopCalls,
+    LONG *stopWaitFalseCalls,
+    LONG *startCalls,
+    LONG *activeStops,
+    LONG *overlappingStops,
+    LONG *startsDuringStop)
+{
+    pthread_mutex_lock(&timer->TimerLock);
+    if (stopCalls) *stopCalls = timer->StopCalls;
+    if (stopWaitFalseCalls) *stopWaitFalseCalls = timer->StopWaitFalseCalls;
+    if (startCalls) *startCalls = timer->StartCalls;
+    if (activeStops) *activeStops = timer->ActiveStops;
+    if (overlappingStops) *overlappingStops = timer->OverlappingStopCalls;
+    if (startsDuringStop) *startsDuringStop = timer->StartDuringStopCalls;
+    pthread_mutex_unlock(&timer->TimerLock);
+}
+
+/* Test 3b: Pause PtpFilterStopThreeFingerDragTimer inside WdfTimerStop(..., TRUE)
+ * (outside ThreeFingerDragLock), then run a late input completion (already past its
+ * epoch check, hitting TFD_TIMER_STOP) and a late PtpFilterResetThreeFingerDrag.
+ * Verifies:
+ *   - No overlapping WdfTimerStop or WdfTimerStart occurs during the synchronous drain.
+ *   - WdfTimerStop(..., TRUE) still runs outside all spinlocks.
+ *   - Reopening on the next active epoch (PtpFilterSelfManagedIoRestart) restores
+ *     normal ThreeFingerDragTimer start/stop operations. */
+static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
+{
+    ResetMockState();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK((ctx->PowerEpoch & 1) != 0);
+    CHECK(ctx->ThreeFingerDragTimerStopping == FALSE);
+
+    /* Drive 3FD into LIFT_DELAY so ThreeFingerDragTimer is armed. */
+    EnterThreeFingerDragLiftDelay(ctx, 5000ULL);
+    __atomic_store_n(&gMock.InterruptTime, (5000ULL + 25ULL) * 10000ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.QueuedUpstreamReads, 4, __ATOMIC_SEQ_CST);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+
+    /* Launch a valid 0x31 MT2 report completion (physical button click -> TFD_TIMER_STOP)
+     * and pause it right AFTER it passes the PowerEpoch check in
+     * PtpFilterInputRequestCompletionCallback. */
+    INPUT_COMPLETION_ARGS compArgs;
+    memset(&compArgs, 0, sizeof(compArgs));
+    compArgs.DeviceContext = ctx;
+    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    {
+        TRACKPAD_REPORT_TYPE5 mt;
+        memset(&mt, 0, sizeof(mt));
+        mt.ReportId = 0x31;
+        mt.Button = 1;
+        memcpy(compArgs.ReportBuf, &mt, sizeof(mt));
+        compArgs.ReportLen = sizeof(mt);
+    }
+
+    PauseGateArm(&gMock.InputCompletionPause);
+    pthread_t compThread;
+    CHECK(pthread_create(&compThread, NULL, RunInputCompletionThread, &compArgs) == 0);
+    PauseGateWaitUntilPaused(&gMock.InputCompletionPause);
+
+    /* Now start SelfManagedIoSuspend and pause it INSIDE WdfTimerStop(ThreeFingerDragTimer, TRUE). */
+    __atomic_store_n(&gMock.PauseSyncStopTimer, ctx->ThreeFingerDragTimer, __ATOMIC_RELEASE);
+    PauseGateArm(&gMock.SyncStopPause);
+    pthread_t suspendThread;
+    CHECK(pthread_create(&suspendThread, NULL, SuspendThread, dev) == 0);
+    PauseGateWaitUntilPaused(&gMock.SyncStopPause);
+
+    /* Confirm synchronous stop is actively in progress and stopping gate is published. */
+    LONG stopsBefore = 0, stopFalseBefore = 0, startsBefore = 0;
+    LONG activeStops = 0, overlapping = 0, startsDuringStop = 0;
+    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+                      &stopsBefore, &stopFalseBefore, &startsBefore,
+                      &activeStops, &overlapping, &startsDuringStop);
+    CHECK(activeStops == 1);
+    CHECK(overlapping == 0);
+    CHECK(startsDuringStop == 0);
+
+    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
+    CHECK(ctx->ThreeFingerDragTimerStopping == TRUE);
+    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
+
+    /* 1) Release the late MT2 completion (already past epoch check): it enters
+     * PtpFilterInputParseMT2Report, TfdProcessFrame returns TFD_TIMER_STOP and transitions
+     * Phase to IDLE, and the stopping gate MUST exclude WdfTimerStop(FALSE). */
+    PauseGateRelease(&gMock.InputCompletionPause);
+    CHECK(pthread_join(compThread, NULL) == 0);
+
+    LONG stopsAfterComp = 0, stopFalseAfterComp = 0, startsAfterComp = 0;
+    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+                      &stopsAfterComp, &stopFalseAfterComp, &startsAfterComp,
+                      &activeStops, &overlapping, &startsDuringStop);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(activeStops == 1);
+    CHECK(stopsAfterComp == stopsBefore);
+    CHECK(stopFalseAfterComp == stopFalseBefore);
+    CHECK(startsAfterComp == startsBefore);
+    CHECK(overlapping == 0);
+    CHECK(startsDuringStop == 0);
+
+    /* 2) Run a late PtpFilterResetThreeFingerDrag while WdfTimerStop(TRUE) is still paused:
+     * it MUST NOT call WdfTimerStop(FALSE). */
+    PtpFilterResetThreeFingerDrag(dev);
+
+    LONG stopsAfterReset = 0, stopFalseAfterReset = 0, startsAfterReset = 0;
+    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+                      &stopsAfterReset, &stopFalseAfterReset, &startsAfterReset,
+                      &activeStops, &overlapping, &startsDuringStop);
+    CHECK(activeStops == 1);
+    CHECK(stopsAfterReset == stopsBefore);
+    CHECK(stopFalseAfterReset == stopFalseBefore);
+    CHECK(startsAfterReset == startsBefore);
+    CHECK(overlapping == 0);
+    CHECK(startsDuringStop == 0);
+
+    /* Release the synchronous stop and join suspend. */
+    __atomic_store_n(&gMock.PauseSyncStopTimer, NULL, __ATOMIC_RELEASE);
+    PauseGateRelease(&gMock.SyncStopPause);
+    CHECK(pthread_join(suspendThread, NULL) == 0);
+
+    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+                      NULL, NULL, NULL,
+                      &activeStops, &overlapping, &startsDuringStop);
+    CHECK(activeStops == 0);
+    CHECK(overlapping == 0);
+    CHECK(startsDuringStop == 0);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDragTimerStopping == TRUE);
+
+    /* 3) Reopen on the next active epoch via SelfManagedIoRestart and confirm normal
+     * TFD_TIMER_STOP and PtpFilterResetThreeFingerDrag timer stops work again. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK((ctx->PowerEpoch & 1) != 0);
+    CHECK(ctx->ThreeFingerDragTimerStopping == FALSE);
+
+    EnterThreeFingerDragLiftDelay(ctx, 6000ULL);
+    __atomic_store_n(&gMock.InterruptTime, (6000ULL + 25ULL) * 10000ULL, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.QueuedUpstreamReads, 4, __ATOMIC_SEQ_CST);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+
+    LONG stopFalseBeforeActive = ctx->ThreeFingerDragTimer->StopWaitFalseCalls;
+    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    CHECK(pthread_create(&compThread, NULL, RunInputCompletionThread, &compArgs) == 0);
+    CHECK(pthread_join(compThread, NULL) == 0);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 1);
+
+    EnterThreeFingerDragLiftDelay(ctx, 7000ULL);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+    PtpFilterResetThreeFingerDrag(dev);
+    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 2);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    CHECK(ctx->ThreeFingerDragTimer->OverlappingStopCalls == 0);
+    CHECK(ctx->ThreeFingerDragTimer->StartDuringStopCalls == 0);
+    DestroyTestDevice(dev);
+    printf("PASS: TestThreeFingerDragNoOverlappingStopsDuringSyncDrain\n");
+}
+
 typedef struct _STRESS_ARGS {
     WDFDEVICE Device;
     volatile LONG Stop;
@@ -1306,6 +1542,7 @@ int main(void)
     TestBatterySuspendThenCleanupDrainsAndPreventsRearm();
     TestThreeFingerDragTimerSuspendAndCleanup();
     TestD0ExitStillFlushesPendingThreeFingerDragRelease();
+    TestThreeFingerDragNoOverlappingStopsDuringSyncDrain();
     TestConcurrentTimerAndPowerTransitionStress();
     printf("PASSED: %ld checks across all timer teardown and power-transition scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));

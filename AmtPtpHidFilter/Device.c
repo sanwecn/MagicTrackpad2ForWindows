@@ -8,10 +8,29 @@
 #endif
 
 static VOID
+PtpFilterReopenThreeFingerDragTimer(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    if (DeviceContext->ThreeFingerDragLock != NULL) {
+        WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
+        DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+        WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
+    }
+    else {
+        DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+    }
+}
+
+static VOID
 PtpFilterStartTransportRecovery(
     _In_ PDEVICE_CONTEXT DeviceContext
 )
 {
+    // Reopen three-finger drag timer operations before activating PowerEpoch
+    // (outside RecoveryLock to avoid nesting RecoveryLock and ThreeFingerDragLock).
+    PtpFilterReopenThreeFingerDragTimer(DeviceContext);
+
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
     if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) == 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
@@ -64,20 +83,31 @@ PtpFilterStopThreeFingerDragTimer(
     _In_ BOOLEAN WaitForCallbacks
 )
 {
+    BOOLEAN alreadyStopping = FALSE;
+
     if (DeviceContext->ThreeFingerDragTimer == NULL) {
         return;
     }
 
-    // Cancel any armed timer under ThreeFingerDragLock after PowerEpoch has been
-    // closed so neither PtpFilterThreeFingerDragTimerCallback nor input parsing
-    // can re-arm it afterwards.
+    // Publish the stopping gate and cancel any armed timer under ThreeFingerDragLock
+    // after PowerEpoch has been closed so neither PtpFilterThreeFingerDragTimerCallback,
+    // PtpFilterResetThreeFingerDrag, nor input parsing can start or stop the timer
+    // concurrently with the synchronous drain below.
     if (DeviceContext->ThreeFingerDragLock != NULL) {
         WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+        DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+        if (!alreadyStopping) {
+            WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        }
         WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
     }
     else {
-        WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+        DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+        if (!alreadyStopping) {
+            WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+        }
     }
 
     // Blocking waits must run at PASSIVE_LEVEL outside ThreeFingerDragLock and RecoveryLock.
@@ -277,6 +307,7 @@ PtpFilterCreateDevice(
     deviceContext->AppliedFeedbackClickGeneration = 0;
     deviceContext->AppliedFeedbackReleaseGeneration = 0;
     deviceContext->HapticFeedbackEnabled = FALSE;
+    deviceContext->ThreeFingerDragTimerStopping = FALSE;
 
     // Initialize IO queue
     status = PtpFilterIoQueueInitialize(device);
