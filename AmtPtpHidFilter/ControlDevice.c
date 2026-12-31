@@ -107,6 +107,9 @@ PtpFilterEvtIoDeviceControl(
 			status = STATUS_INVALID_DEVICE_STATE;
 		} else {
 			PtpFilterReadSettings(driverContext);
+			if (!driverContext->ThreeFingerDrag) {
+				PtpFilterResetThreeFingerDrag(driverContext->CDFirstDevice);
+			}
 			PtpFilterSetHapticFeedback(driverContext->CDFirstDevice, driverContext->FeedbackClick, driverContext->FeedbackRelease);
 		}
         break;

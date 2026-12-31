@@ -1,5 +1,7 @@
 // Device.h: Device definitions
 
+#include "../../common/ThreeFingerDrag.h"
+
 EXTERN_C_START
 
 typedef struct _PTP_SETTINGS {
@@ -12,6 +14,8 @@ typedef struct _PTP_SETTINGS {
 	BOOL                        InvertMovement;
 	ULONG                       FeedbackClick;
 	ULONG                       FeedbackRelease;
+	BOOL                        ThreeFingerDrag;
+	ULONG                       ThreeFingerDragReleaseDelayMs;
 	ULONGLONG                   Generation;
 } PTP_SETTINGS, *PPTP_SETTINGS;
 
@@ -45,6 +49,11 @@ typedef struct _DEVICE_CONTEXT
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;
 	BOOLEAN                     SettingsInitialized;
+
+	// Three-finger drag state machine
+	TFD_STATE                   ThreeFingerDragState;
+	WDFWAITLOCK                 ThreeFingerDragLock;
+	WDFTIMER                    ThreeFingerDragTimer;
 
 	//
 	// Emergency reset work item and delayed retry timer
@@ -219,6 +228,20 @@ AmtPtpServiceTouchInputInterruptType5(
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpEmergResetDevice(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpResetThreeFingerDrag(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+BOOLEAN
+AmtPtpTryDeliverPendingRelease(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
 

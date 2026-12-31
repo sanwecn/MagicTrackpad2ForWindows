@@ -176,6 +176,8 @@ typedef struct _PTP_SETTINGS {
     BOOL      InvertMovement;
     ULONG     FeedbackClick;
     ULONG     FeedbackRelease;
+    BOOL      ThreeFingerDrag;
+    ULONG     ThreeFingerDragReleaseDelayMs;
     ULONGLONG Generation;
 } PTP_SETTINGS, *PPTP_SETTINGS;
 
@@ -408,6 +410,13 @@ static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG 
     g_mock.lastFeedbackClick = click;
     g_mock.lastFeedbackRelease = release;
     return STATUS_SUCCESS;
+}
+
+static VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
+{
+    (void)ctx;
+    /* Must NEVER be called while impersonating a pipe client! */
+    assert(!g_mock.impersonating);
 }
 
 static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)

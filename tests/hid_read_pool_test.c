@@ -560,6 +560,13 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
     return STATUS_SUCCESS;
 }
 
+NTSTATUS WdfRequestRequeue(WDFREQUEST req)
+{
+    UNREFERENCED_PARAMETER(req);
+    InterlockedIncrement(&gMock.QueuedUpstreamReads);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
 {
     *mem = req->OutMemory;
@@ -1173,6 +1180,9 @@ static WDFDEVICE CreateTestDevice(VOID)
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
+    TfdInit(&ctx->ThreeFingerDragState);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
+    ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
     gMock.InFlightHead = 0;
@@ -1210,6 +1220,11 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
         free(ctx->RecoveryLock);
     }
+    if (ctx->ThreeFingerDragLock) {
+        pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
+        free(ctx->ThreeFingerDragLock);
+    }
+    free(ctx->ThreeFingerDragTimer);
     if (drvCtx->HapticLock) {
         pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
         free(drvCtx->HapticLock);

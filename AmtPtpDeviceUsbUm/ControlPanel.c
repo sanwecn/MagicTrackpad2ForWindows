@@ -491,6 +491,9 @@ AmtPtpControlPanelPipeThread(
                 st = AmtPtpLoadSettings(devCtx, FALSE);
                 if (NT_SUCCESS(st)) {
                     AmtPtpGetSettings(devCtx, &settings);
+                    if (!settings.ThreeFingerDrag) {
+                        AmtPtpResetThreeFingerDrag(devCtx);
+                    }
                     st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
                 }
 
