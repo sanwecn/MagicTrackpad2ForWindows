@@ -7,9 +7,6 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public partial class App : Application
     {
-        private const double DefaultWidthDip = 1121;
-        private const double DefaultHeightDip = 774;
-
         private Window? _window;
 
         public App()
@@ -40,9 +37,9 @@ namespace AmtPtpControlPanel.WinUI3
                 workAreaHeight = workArea.Height;
             }
 
-            (int width, int height) = MainWindow.CalculateClampedPixelSize(
-                DefaultWidthDip,
-                DefaultHeightDip,
+            (int width, int height) = WindowSizing.CalculateClampedPixelSize(
+                WindowSizing.DefaultWindowWidthDip,
+                WindowSizing.DefaultWindowHeightDip,
                 scale,
                 workAreaWidth,
                 workAreaHeight);

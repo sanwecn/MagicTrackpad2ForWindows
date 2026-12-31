@@ -16,8 +16,6 @@ namespace AmtPtpControlPanel.WinUI3
 {
     public sealed partial class MainWindow : Window
     {
-        private const double MinWindowWidthDip = 640;
-        private const double MinWindowHeightDip = 480;
         private const double MainPaneNarrowThresholdDip = 680;
         private const double LiveViewToolbarStackThresholdDip = 920;
 
@@ -34,9 +32,7 @@ namespace AmtPtpControlPanel.WinUI3
         private string? _batterySource;
         private DateTime? _batteryLastUpdated;
         private IntPtr _hwnd;
-        private WndProcDelegate? _wndProcDelegate;
-        private IntPtr _wndProcPtr;
-        private IntPtr _previousWndProc;
+        private WindowMinSizeSubclass? _minSizeSubclass;
         private bool? _mainPaneNarrow;
         private bool? _liveViewToolbarStacked;
 
@@ -109,8 +105,8 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static double GetDpiScale(IntPtr hwnd)
         {
-            uint dpi = hwnd != IntPtr.Zero ? GetDpiForWindow(hwnd) : 96;
-            return (dpi > 0 ? dpi : 96) / 96.0;
+            uint dpi = hwnd != IntPtr.Zero ? GetDpiForWindow(hwnd) : WindowSizing.DefaultDpi;
+            return WindowSizing.DpiToScale(dpi);
         }
 
         internal static (int Width, int Height) CalculateClampedPixelSize(
@@ -120,16 +116,12 @@ namespace AmtPtpControlPanel.WinUI3
             int workAreaWidth,
             int workAreaHeight)
         {
-            double scale = dpiScale > 0 ? dpiScale : 1.0;
-            int width = (int)Math.Round(widthDip * scale);
-            int height = (int)Math.Round(heightDip * scale);
-
-            if (workAreaWidth > 0)
-                width = Math.Min(width, workAreaWidth);
-            if (workAreaHeight > 0)
-                height = Math.Min(height, workAreaHeight);
-
-            return (Math.Max(1, width), Math.Max(1, height));
+            return WindowSizing.CalculateClampedPixelSize(
+                widthDip,
+                heightDip,
+                dpiScale,
+                workAreaWidth,
+                workAreaHeight);
         }
 
         private void InstallMinSizeSubclass()
@@ -138,60 +130,13 @@ namespace AmtPtpControlPanel.WinUI3
             if (_hwnd == IntPtr.Zero)
                 return;
 
-            _wndProcDelegate = WindowProc;
-            _wndProcPtr = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate);
-            _previousWndProc = SetWindowLongPtr(_hwnd, GWLP_WNDPROC, _wndProcPtr);
-            if (_previousWndProc == IntPtr.Zero)
-            {
-                _wndProcPtr = IntPtr.Zero;
-                _wndProcDelegate = null;
-            }
+            _minSizeSubclass ??= new WindowMinSizeSubclass(GetMinimumWindowSizePx);
+            _minSizeSubclass.Install(_hwnd);
         }
 
         private void UninstallMinSizeSubclass()
         {
-            if (_hwnd == IntPtr.Zero || _previousWndProc == IntPtr.Zero)
-                return;
-
-            if (GetWindowLongPtr(_hwnd, GWLP_WNDPROC) == _wndProcPtr)
-            {
-                SetWindowLongPtr(_hwnd, GWLP_WNDPROC, _previousWndProc);
-                _previousWndProc = IntPtr.Zero;
-                _wndProcPtr = IntPtr.Zero;
-                _wndProcDelegate = null;
-            }
-        }
-
-        private IntPtr WindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
-        {
-            IntPtr prevWndProc = _previousWndProc;
-            if (prevWndProc == IntPtr.Zero)
-                return DefWindowProcW(hwnd, msg, wParam, lParam);
-
-            if (msg == WM_GETMINMAXINFO && lParam != IntPtr.Zero)
-            {
-                CallWindowProcW(prevWndProc, hwnd, msg, wParam, lParam);
-
-                MINMAXINFO mmi = Marshal.PtrToStructure<MINMAXINFO>(lParam);
-                (int minWidth, int minHeight) = GetMinimumWindowSizePx(hwnd);
-                mmi.ptMinTrackSize.X = minWidth;
-                mmi.ptMinTrackSize.Y = minHeight;
-                Marshal.StructureToPtr(mmi, lParam, fDeleteOld: false);
-                return IntPtr.Zero;
-            }
-
-            if (msg == WM_NCDESTROY)
-            {
-                if (GetWindowLongPtr(hwnd, GWLP_WNDPROC) == _wndProcPtr)
-                    SetWindowLongPtr(hwnd, GWLP_WNDPROC, prevWndProc);
-
-                _previousWndProc = IntPtr.Zero;
-                _wndProcPtr = IntPtr.Zero;
-                _wndProcDelegate = null;
-                _hwnd = IntPtr.Zero;
-            }
-
-            return CallWindowProcW(prevWndProc, hwnd, msg, wParam, lParam);
+            _minSizeSubclass?.Dispose();
         }
 
         private (int Width, int Height) GetMinimumWindowSizePx(IntPtr hwnd)
@@ -217,9 +162,9 @@ namespace AmtPtpControlPanel.WinUI3
                 // Fall back to unclamped DPI-scaled minimum size if DisplayArea is unavailable.
             }
 
-            return CalculateClampedPixelSize(
-                MinWindowWidthDip,
-                MinWindowHeightDip,
+            return WindowSizing.CalculateClampedPixelSize(
+                WindowSizing.MinWindowWidthDip,
+                WindowSizing.MinWindowHeightDip,
                 scale,
                 workAreaWidth,
                 workAreaHeight);
@@ -1090,67 +1035,16 @@ namespace AmtPtpControlPanel.WinUI3
             await dialog.ShowAsync();
         }
 
-        private const int GWLP_WNDPROC = -4;
-        private const uint WM_GETMINMAXINFO = 0x0024;
-        private const uint WM_NCDESTROY = 0x0082;
-
         private const uint IMAGE_ICON = 1;
         private const uint LR_DEFAULTSIZE = 0x00000040;
         private const uint LR_SHARED = 0x00008000;
         private static readonly IntPtr IDI_APPLICATION = new IntPtr(32512);
 
-        private delegate IntPtr WndProcDelegate(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct POINT
-        {
-            public int X;
-            public int Y;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct MINMAXINFO
-        {
-            public POINT ptReserved;
-            public POINT ptMaxSize;
-            public POINT ptMaxPosition;
-            public POINT ptMinTrackSize;
-            public POINT ptMaxTrackSize;
-        }
-
-        private static IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong) =>
-            IntPtr.Size == 8
-                ? SetWindowLongPtr64(hWnd, nIndex, dwNewLong)
-                : SetWindowLong32(hWnd, nIndex, dwNewLong);
-
-        private static IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex) =>
-            IntPtr.Size == 8
-                ? GetWindowLongPtr64(hWnd, nIndex)
-                : GetWindowLong32(hWnd, nIndex);
-
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr GetModuleHandleW(string? lpModuleName);
 
-        [DllImport("user32.dll", ExactSpelling = true)]
-        private static extern uint GetDpiForWindow(IntPtr hwnd);
-
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongW", ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr SetWindowLong32(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
-
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongW", ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr GetWindowLong32(IntPtr hWnd, int nIndex);
-
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", ExactSpelling = true, SetLastError = true)]
-        private static extern IntPtr GetWindowLongPtr64(IntPtr hWnd, int nIndex);
-
-        [DllImport("user32.dll", ExactSpelling = true)]
-        private static extern IntPtr CallWindowProcW(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-
-        [DllImport("user32.dll", ExactSpelling = true)]
-        private static extern IntPtr DefWindowProcW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+        [LibraryImport("user32.dll")]
+        private static partial uint GetDpiForWindow(IntPtr hwnd);
 
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr LoadImageW(
