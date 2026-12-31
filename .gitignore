@@ -5,4 +5,5 @@ AmtPtpDeviceUsbUm/build/
 AmtPtpHidFilter/build/
 intermediate/
 build/result/
+/result/
 /packages
