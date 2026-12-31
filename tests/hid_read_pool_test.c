@@ -176,6 +176,7 @@ static struct {
     LOCK_PAUSE_STATE LockPause;
     BOOLEAN CapturePtpReports;
     PTP_REPORT CapturedPtpReports[32];
+    LONG CapturedPtpReportDeviceConfigured[32];
     LONG CapturedPtpReportCount;
 } gMock;
 
@@ -620,6 +621,10 @@ VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
         memcpy(&gMock.CapturedPtpReports[gMock.CapturedPtpReportCount],
                req->OutMemory->Buffer,
                sizeof(PTP_REPORT));
+        gMock.CapturedPtpReportDeviceConfigured[gMock.CapturedPtpReportCount] =
+            (gMock.ActiveDevice != NULL)
+                ? __atomic_load_n(&PtpFilterGetContext(gMock.ActiveDevice)->DeviceConfigured, __ATOMIC_SEQ_CST)
+                : FALSE;
         gMock.CapturedPtpReportCount++;
     }
     if (gMock.ReenterOnUpstreamComplete) {
@@ -2666,7 +2671,7 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
 
     /* Sub-case C: Simulate concurrent drag state present right before PtpFilterRecoveryTimerCallback
-     * completes -> callback must reset drag before replenishing transport reads. */
+     * completes -> callback must reset drag BEFORE publishing DeviceConfigured=TRUE and replenishing reads. */
     WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
     ctx->ThreeFingerDragState.Phase = TFD_STATE_DRAGGING;
     WdfSpinLockRelease(ctx->ThreeFingerDragLock);
@@ -2679,6 +2684,7 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     CHECK(gMock.CapturedPtpReportCount == 4);
     CHECK(gMock.CapturedPtpReports[3].ContactCount == 0);
     CHECK(gMock.CapturedPtpReports[3].IsButtonClicked == 0);
+    CHECK(gMock.CapturedPtpReportDeviceConfigured[3] == FALSE);
     CHECK(ctx->OutstandingTransportReads == 1);
 
     len = BuildMt2BtReport(pkt, sizeof(pkt), 60, 0, x1, y1, 1);
@@ -2692,6 +2698,119 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     DestroyTestDevice(dev);
     CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
     printf("PASS: TestThreeFingerDragResetOnTransportRecovery\n");
+}
+
+/* Test 12b: Healthy three-finger drag started after pairing/init or resume before the
+ * initial 1-second configuration timer fires survives a successful PtpFilterRecoveryTimerCallback. */
+static VOID TestThreeFingerDragSurvivesInitialConfigTimer(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    ctx->VendorID = HID_VID_APPLE_BT;
+    ctx->X.min = -3678;
+    ctx->X.max = 3934;
+    ctx->Y.min = -2478;
+    ctx->Y.max = 2587;
+    drvCtx->ThreeFingerDrag = TRUE;
+    drvCtx->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    gMock.RegistryThreeFingerDrag = TRUE;
+    gMock.CapturePtpReports = TRUE;
+
+    UCHAR pkt[sizeof(TRACKPAD_REPORT_TYPE5) + 3 * sizeof(TRACKPAD_FINGER_TYPE5)];
+    INT x3Start[3] = { 0, 100, 200 };
+    INT y3Start[3] = { 0, 0, 0 };
+    INT x3Moved1[3] = { 200, 300, 400 };
+    INT y3Moved1[3] = { 0, 0, 0 };
+    INT x3Moved2[3] = { 350, 450, 550 };
+    INT y3Moved2[3] = { 0, 0, 0 };
+
+    /* Part 1: Initial pairing/start path (PtpFilterStartTransportRecovery set DeviceConfigured=TRUE
+     * and armed the 1-second configuration timer). Start a healthy 3-finger drag before it fires. */
+    CHECK(ctx->DeviceConfigured != FALSE);
+    gMock.QueuedUpstreamReads = 3;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->OutstandingTransportReads == 3);
+
+    size_t len = BuildMt2BtReport(pkt, sizeof(pkt), 10, 0, x3Start, y3Start, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_ARMED);
+    CHECK(gMock.CapturedPtpReportCount == 1);
+    CHECK(gMock.CapturedPtpReports[0].IsButtonClicked == 0);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 20, 0, x3Moved1, y3Moved1, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+    CHECK(gMock.CapturedPtpReports[1].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[1].IsButtonClicked == 1);
+
+    /* Initial configuration timer fires and succeeds -> must NOT reset the healthy drag. */
+    CHECK(gMock.QueuedUpstreamReads == 1);
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+    CHECK(gMock.QueuedUpstreamReads == 1);
+
+    /* Subsequent healthy 3-finger frame continues dragging with button still down. */
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 30, 0, x3Moved2, y3Moved2, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 3);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 1);
+    CheckPoolIdle(ctx);
+
+    /* Part 2: Prior-epoch transport failure followed by suspend/resume must not leak a stale
+     * failure generation into the resumed epoch's initial 1-second configuration timer. */
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_DEVICE_NOT_CONNECTED, NULL, 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(ctx->DeviceConfigured != FALSE);
+
+    gMock.CapturedPtpReportCount = 0;
+    gMock.QueuedUpstreamReads = 3;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->OutstandingTransportReads == 3);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 40, 0, x3Start, y3Start, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 50, 0, x3Moved1, y3Moved1, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+    CHECK(gMock.CapturedPtpReports[1].IsButtonClicked == 1);
+
+    /* Resume configuration timer fires and succeeds -> drag must survive. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
+    CHECK(gMock.CapturedPtpReportCount == 2);
+
+    len = BuildMt2BtReport(pkt, sizeof(pkt), 60, 0, x3Moved2, y3Moved2, 3);
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, pkt, len);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    CHECK(gMock.CapturedPtpReportCount == 3);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 1);
+    CheckPoolIdle(ctx);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestThreeFingerDragSurvivesInitialConfigTimer\n");
 }
 
 /* Test 13: Sleep/wake with 1 and 2 stale prior-epoch reads completing after resume
@@ -2881,6 +3000,7 @@ int main(void)
     TestDeferredHapticWorkerPausedBeforeWriteLockAcrossNewerReload();
     TestGuardedReloadTransactionBatteryAndSuspendCancellation();
     TestThreeFingerDragResetOnTransportRecovery();
+    TestThreeFingerDragSurvivesInitialConfigTimer();
     TestSleepWakeStaleCompletionReplenishment();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));

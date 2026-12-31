@@ -44,6 +44,7 @@ PtpFilterScheduleTransportRecovery(
 	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
 		DeviceContext->DeviceConfigured != FALSE) {
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+		DeviceContext->TransportFailureGeneration++;
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 		shouldResetDrag = TRUE;

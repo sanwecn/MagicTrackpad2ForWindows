@@ -129,6 +129,13 @@ typedef struct _DEVICE_CONTEXT
     // exit/suspend and on a transport failure until the recovery timer has reconfigured the
     // device. Always mutated under RecoveryLock and accessed via interlocked operations.
     volatile LONG DeviceConfigured;
+    // Incremented under RecoveryLock by PtpFilterScheduleTransportRecovery when an actual
+    // transport read failure clears DeviceConfigured in an active power epoch. Compared
+    // against RecoveryDragResetGeneration so PtpFilterRecoveryTimerCallback only resets
+    // three-finger drag (before publishing DeviceConfigured=TRUE) when recovering from a
+    // failed transport generation, never on the normal initial/resume configuration timer.
+    LONG TransportFailureGeneration;
+    LONG RecoveryDragResetGeneration;
 
 	// for locking the pointer
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
