@@ -56,11 +56,20 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Cancel</String>
     <String id="Message.Error">Error</String>
+    <String id="Message.Warning">Warning</String>
     <String id="Message.NoDevice">No Magic Trackpad 2 connected via USB or Bluetooth found.</String>
     <String id="Message.PressureInvalid">Pressure must be between 0 and 255.</String>
     <String id="Message.SizeInvalid">Touch area size must be between 0 and 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Release delay must be between 0 and 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
+    <String id="Message.RegistryReadError">Error reading settings from the registry. Default values may be shown:
+{0}</String>
+    <String id="Message.RegistrySyncError">Error synchronizing USB and Bluetooth settings:
+{0}</String>
+    <String id="Message.SettingsConflict">USB and Bluetooth settings differ for: {0}. USB values are currently shown; click Apply to write the same settings to both drivers.</String>
+    <String id="Message.ApplyAfterLoadError">Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?</String>
+    <String id="Message.ReloadError">Failed to reload settings on the connected trackpad:
+{0}</String>
     <String id="Message.BtReloadFailed">Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry.</String>
     <String id="Message.AllowNonAdminReconnect">Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.</String>
     <String id="Message.ResetDefaultsTitle">Reset to defaults</String>
@@ -269,6 +278,15 @@
     <String id="Message.SizeInvalid">La dimensione dell'area di contatto deve essere compresa tra 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Il ritardo di rilascio deve essere compreso tra 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
+    <String id="Message.Warning">Avviso</String>
+    <String id="Message.RegistryReadError">Errore di lettura del registro. Potrebbero essere mostrati i valori predefiniti.
+{0}</String>
+    <String id="Message.RegistrySyncError">Impossibile sincronizzare le impostazioni USB e Bluetooth.
+{0}</String>
+    <String id="Message.SettingsConflict">Le impostazioni USB e Bluetooth differiscono per {0}. Sono mostrati i valori USB. Fai clic su Applica per usarli per entrambi i driver.</String>
+    <String id="Message.ApplyAfterLoadError">Lettura del registro incompleta all’avvio. L’applicazione potrebbe sostituire le impostazioni esistenti con i valori predefiniti. Continuare?</String>
+    <String id="Message.ReloadError">Impossibile ricaricare le impostazioni sul trackpad connesso.
+{0}</String>
     <String id="Message.BtReloadFailed">Le impostazioni sono state salvate, ma l'applicazione al trackpad Bluetooth non è riuscita (errore {0}). Fai clic su Applica per riprovare.</String>
     <String id="Message.AllowNonAdminReconnect">Le modifiche all'accesso driver non amministratore hanno effetto dopo aver riconnesso il trackpad o riavviato il driver.</String>
     <String id="Message.ResetDefaultsTitle">Ripristina predefiniti</String>
@@ -477,6 +495,15 @@
     <String id="Message.SizeInvalid">El tamaño del área táctil debe estar entre 0 y 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">El retardo de liberación debe estar entre 0 y 5000 ms.</String>
     <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
+    <String id="Message.Warning">Advertencia</String>
+    <String id="Message.RegistryReadError">Error al leer el registro. Es posible que se muestren valores predeterminados.
+{0}</String>
+    <String id="Message.RegistrySyncError">No se pudo sincronizar la configuración de USB y Bluetooth.
+{0}</String>
+    <String id="Message.SettingsConflict">Los valores de USB y Bluetooth difieren en {0}. Se muestran los de USB. Haz clic en Aplicar para usarlos en ambos controladores.</String>
+    <String id="Message.ApplyAfterLoadError">No se pudieron leer todos los ajustes del registro al iniciar. Aplicar podría sobrescribirlos con los valores predeterminados. ¿Continuar?</String>
+    <String id="Message.ReloadError">No se pudo volver a cargar la configuración en el trackpad conectado.
+{0}</String>
     <String id="Message.BtReloadFailed">Se guardó la configuración, pero no se pudo aplicar al trackpad Bluetooth (error {0}). Haz clic en Aplicar para reintentar.</String>
     <String id="Message.AllowNonAdminReconnect">Los cambios en el acceso no administrador al controlador surten efecto después de volver a conectar el trackpad o reiniciar el controlador.</String>
     <String id="Message.ResetDefaultsTitle">Restablecer valores predeterminados</String>
@@ -685,6 +712,15 @@
     <String id="Message.SizeInvalid">La taille de la zone tactile doit être comprise entre 0 et 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Le délai de relâchement doit être compris entre 0 et 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
+    <String id="Message.Warning">Avertissement</String>
+    <String id="Message.RegistryReadError">Erreur de lecture du registre. Les valeurs par défaut peuvent s’afficher.
+{0}</String>
+    <String id="Message.RegistrySyncError">Échec de la synchronisation des paramètres USB et Bluetooth.
+{0}</String>
+    <String id="Message.SettingsConflict">Les valeurs USB et Bluetooth diffèrent pour {0}. Les valeurs USB sont affichées. Cliquez sur Appliquer pour les utiliser pour les deux pilotes.</String>
+    <String id="Message.ApplyAfterLoadError">La lecture du registre au démarrage est incomplète. Les valeurs par défaut risquent de remplacer les paramètres existants. Continuer ?</String>
+    <String id="Message.ReloadError">Impossible de recharger les paramètres sur le trackpad connecté.
+{0}</String>
     <String id="Message.BtReloadFailed">Les paramètres ont été enregistrés, mais leur application au trackpad Bluetooth a échoué (erreur {0}). Cliquez sur Appliquer pour réessayer.</String>
     <String id="Message.AllowNonAdminReconnect">Les modifications d'accès pilote non administrateur prennent effet après reconnexion du trackpad ou redémarrage du pilote.</String>
     <String id="Message.ResetDefaultsTitle">Rétablir les valeurs par défaut</String>
@@ -893,6 +929,15 @@
     <String id="Message.SizeInvalid">Die Größe der Berührungsfläche muss zwischen 0 und 255 liegen.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Die Freigabeverzögerung muss zwischen 0 und 5000 ms liegen.</String>
     <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
+    <String id="Message.Warning">Warnung</String>
+    <String id="Message.RegistryReadError">Fehler beim Lesen der Registrierung. Möglicherweise werden Standardwerte angezeigt.
+{0}</String>
+    <String id="Message.RegistrySyncError">USB- und Bluetooth-Einstellungen konnten nicht synchronisiert werden.
+{0}</String>
+    <String id="Message.SettingsConflict">USB- und Bluetooth-Werte für {0} unterscheiden sich. Die USB-Werte werden angezeigt. Klicken Sie auf Übernehmen, um sie für beide Treiber zu verwenden.</String>
+    <String id="Message.ApplyAfterLoadError">Die Registrierung konnte beim Start nur teilweise gelesen werden. Beim Übernehmen könnten Standardwerte Ihre Einstellungen überschreiben. Fortfahren?</String>
+    <String id="Message.ReloadError">Die Einstellungen konnten auf dem verbundenen Trackpad nicht neu geladen werden.
+{0}</String>
     <String id="Message.BtReloadFailed">Die Einstellungen wurden gespeichert, konnten aber nicht auf das Bluetooth-Trackpad angewendet werden (Fehler {0}). Klicken Sie auf Übernehmen, um es erneut zu versuchen.</String>
     <String id="Message.AllowNonAdminReconnect">Änderungen am Nicht-Admin-Treiberzugriff werden wirksam, nachdem Sie das Trackpad neu verbunden oder den Treiber neu gestartet haben.</String>
     <String id="Message.ResetDefaultsTitle">Standardwerte wiederherstellen</String>
@@ -1101,6 +1146,15 @@
     <String id="Message.SizeInvalid">O tamanho da área de toque deve estar entre 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">O atraso de liberação deve estar entre 0 e 5000 ms.</String>
     <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
+    <String id="Message.Warning">Aviso</String>
+    <String id="Message.RegistryReadError">Erro ao ler o registro. Os valores padrão podem ser exibidos.
+{0}</String>
+    <String id="Message.RegistrySyncError">Não foi possível sincronizar as configurações de USB e Bluetooth.
+{0}</String>
+    <String id="Message.SettingsConflict">Os valores de USB e Bluetooth diferem em {0}. Os valores de USB estão visíveis. Clique em Aplicar para usá-los nos dois drivers.</String>
+    <String id="Message.ApplyAfterLoadError">A leitura do registro na inicialização foi incompleta. Aplicar pode substituir as configurações atuais pelos valores padrão. Continuar?</String>
+    <String id="Message.ReloadError">Não foi possível recarregar as configurações no trackpad conectado.
+{0}</String>
     <String id="Message.BtReloadFailed">As configurações foram salvas, mas não foi possível aplicá-las ao trackpad Bluetooth (erro {0}). Clique em Aplicar para tentar novamente.</String>
     <String id="Message.AllowNonAdminReconnect">As alterações no acesso não administrador ao driver entram em vigor após reconectar o trackpad ou reiniciar o driver.</String>
     <String id="Message.ResetDefaultsTitle">Restaurar padrões</String>
@@ -1309,6 +1363,15 @@
     <String id="Message.SizeInvalid">Размер области касания должен быть от 0 до 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Задержка отпускания должна быть от 0 до 5000 мс.</String>
     <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
+    <String id="Message.Warning">Предупреждение</String>
+    <String id="Message.RegistryReadError">Ошибка чтения реестра. Могут отображаться значения по умолчанию.
+{0}</String>
+    <String id="Message.RegistrySyncError">Не удалось синхронизировать настройки USB и Bluetooth.
+{0}</String>
+    <String id="Message.SettingsConflict">Значения USB и Bluetooth различаются для {0}. Отображаются значения USB. Нажмите «Применить», чтобы задать их для обоих драйверов.</String>
+    <String id="Message.ApplyAfterLoadError">При запуске удалось прочитать не все настройки из реестра. Применение может заменить текущие значения стандартными. Продолжить?</String>
+    <String id="Message.ReloadError">Не удалось повторно загрузить настройки на подключённом трекпаде.
+{0}</String>
     <String id="Message.BtReloadFailed">Настройки сохранены, но применить их к Bluetooth-трекпаду не удалось (ошибка {0}). Нажмите «Применить», чтобы повторить попытку.</String>
     <String id="Message.AllowNonAdminReconnect">Изменения доступа к драйверу без прав администратора вступят в силу после переподключения трекпада или перезапуска драйвера.</String>
     <String id="Message.ResetDefaultsTitle">Сбросить по умолчанию</String>
@@ -1517,6 +1580,15 @@
     <String id="Message.SizeInvalid">触摸区域大小必须在 0 到 255 之间。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">释放延迟必须在 0 到 5000 毫秒之间。</String>
     <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
+    <String id="Message.Warning">警告</String>
+    <String id="Message.RegistryReadError">读取注册表出错，部分设置可能显示为默认值。
+{0}</String>
+    <String id="Message.RegistrySyncError">无法同步 USB 和蓝牙设置。
+{0}</String>
+    <String id="Message.SettingsConflict">USB 和蓝牙的以下设置不一致：{0}。当前显示的是 USB 设置。点击“应用”可将这些设置写入两个驱动程序。</String>
+    <String id="Message.ApplyAfterLoadError">启动时未能完整读取注册表。现在应用可能会用默认值覆盖现有设置。是否继续？</String>
+    <String id="Message.ReloadError">已连接的触控板无法重新加载设置。
+{0}</String>
     <String id="Message.BtReloadFailed">设置已保存，但应用到蓝牙触控板失败（错误 {0}）。请点击“应用”重试。</String>
     <String id="Message.AllowNonAdminReconnect">非管理员驱动程序访问更改将在重新连接触控板或重启驱动程序后生效。</String>
     <String id="Message.ResetDefaultsTitle">恢复默认设置</String>
@@ -1725,6 +1797,15 @@
     <String id="Message.SizeInvalid">タッチ領域のサイズは 0 から 255 の間である必要があります。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">解除遅延は 0 ～ 5000 ミリ秒の間である必要があります。</String>
     <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
+    <String id="Message.Warning">警告</String>
+    <String id="Message.RegistryReadError">レジストリの読み取りに失敗しました。既定値が表示される場合があります。
+{0}</String>
+    <String id="Message.RegistrySyncError">USB と Bluetooth の設定を同期できませんでした。
+{0}</String>
+    <String id="Message.SettingsConflict">USB と Bluetooth で設定が異なります（{0}）。現在は USB の値を表示しています。両方のドライバーに書き込むには「適用」をクリックしてください。</String>
+    <String id="Message.ApplyAfterLoadError">起動時に一部の設定をレジストリから読み取れませんでした。適用すると既存の設定が既定値で上書きされる可能性があります。続行しますか？</String>
+    <String id="Message.ReloadError">接続中のトラックパッドで設定を再読み込みできませんでした。
+{0}</String>
     <String id="Message.BtReloadFailed">設定は保存されましたが、Bluetooth トラックパッドへの適用に失敗しました（エラー {0}）。「適用」をクリックして再試行してください。</String>
     <String id="Message.AllowNonAdminReconnect">管理者以外のドライバーアクセス設定の変更は、トラックパッドを再接続するかドライバーを再起動すると有効になります。</String>
     <String id="Message.ResetDefaultsTitle">デフォルトに戻す</String>
@@ -1933,6 +2014,15 @@
     <String id="Message.SizeInvalid">터치 영역 크기는 0에서 255 사이여야 합니다.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">해제 지연 시간은 0에서 5000 ms 사이여야 합니다.</String>
     <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
+    <String id="Message.Warning">경고</String>
+    <String id="Message.RegistryReadError">레지스트리를 읽지 못했습니다. 기본값이 표시될 수 있습니다.
+{0}</String>
+    <String id="Message.RegistrySyncError">USB 및 Bluetooth 설정을 동기화하지 못했습니다.
+{0}</String>
+    <String id="Message.SettingsConflict">USB와 Bluetooth의 다음 설정이 다릅니다. {0}. 현재 USB 값이 표시됩니다. 두 드라이버에 이 값을 쓰려면 적용을 클릭하세요.</String>
+    <String id="Message.ApplyAfterLoadError">시작할 때 레지스트리에서 일부 설정을 읽지 못했습니다. 지금 적용하면 기존 설정이 기본값으로 바뀔 수 있습니다. 계속하시겠습니까?</String>
+    <String id="Message.ReloadError">연결된 트랙패드에서 설정을 다시 불러오지 못했습니다.
+{0}</String>
     <String id="Message.BtReloadFailed">설정이 저장되었지만 Bluetooth 트랙패드에 적용하지 못했습니다(오류 {0}). 다시 시도하려면 적용을 클릭하세요.</String>
     <String id="Message.AllowNonAdminReconnect">비관리자 드라이버 액세스 변경 사항은 트랙패드를 다시 연결하거나 드라이버를 재시작한 후 적용됩니다.</String>
     <String id="Message.ResetDefaultsTitle">기본값으로 재설정</String>

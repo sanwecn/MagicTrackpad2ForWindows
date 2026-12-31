@@ -123,20 +123,6 @@ namespace AmtPtpControlPanel.WinUI3
         private const int MaxSections = 20;
         private const int MaxTotalChars = 256 * 1024;
 
-        private static readonly string[] RelevantTokens =
-        {
-            "AmtPtp",
-            "Magic Trackpad",
-            "VID_05AC",
-            "VID&0001004C",
-            "VID&0002004C",
-            "VID_004C",
-            "PID_0265",
-            "PID&0265",
-            "PID_0324",
-            "PID&0324"
-        };
-
         public static string ExtractFromFile(string path = DefaultSetupApiLogPath)
         {
             try
@@ -219,16 +205,10 @@ namespace AmtPtpControlPanel.WinUI3
             queue.Enqueue(section.ToString());
         }
 
-        private static bool ContainsRelevantToken(string line)
-        {
-            foreach (string token in RelevantTokens)
-            {
-                if (line.Contains(token, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-
-            return false;
-        }
+        private static bool ContainsRelevantToken(string line) =>
+            line.Contains("AmtPtp", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("Magic Trackpad", StringComparison.OrdinalIgnoreCase) ||
+            SystemEventLogSanitizer.ContainsSupportedHardwareId(line);
     }
 
     /// <summary>
@@ -279,6 +259,9 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly Regex SupportedAppleVidPidRegex = new Regex(
             @"(?:VID_05AC&PID_(?:0265|0324)|VID&000[12]004C_PID&(?:0265|0324)|VID_004C&PID_(?:0265|0324))(?![0-9A-Fa-f])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        internal static bool ContainsSupportedHardwareId(string text) =>
+            SupportedAppleVidPidRegex.IsMatch(text);
 
         private static readonly Regex SupportedAppleDeviceTokenRegex = new Regex(
             @"\b(?:USB|HID|BTHENUM|BTH|BTHLE|BTHLEDEVICE)(?:\\|#)[^\s""'\[\]()<>,;]*(?:VID_05AC&PID_(?:0265|0324)|VID&000[12]004C_PID&(?:0265|0324)|VID_004C&PID_(?:0265|0324))(?![0-9A-Fa-f])(?:[^\s""'\[\]()<>,;]+|<REDACTED>)*",

@@ -51,6 +51,8 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
         private bool _showingGitHubDialog;
+        private bool _settingsLoadFailed;
+        private SettingsConflictState _conflicts = new(false);
         private bool _checkingForUpdates;
         private bool _loadingSettings = true;
         private bool _showingResetDialog;
@@ -277,17 +279,29 @@ namespace AmtPtpControlPanel.WinUI3
                 // Installing or updating the driver empties the USB driver's settings, so it
                 // falls back to its defaults while Bluetooth keeps the user's settings. Copy
                 // anything missing across and let the drivers pick it up off the UI thread.
-                syncedMissingValues = _isAdmin && await SettingsService.SyncMissingValuesAsync(ct);
-                if (syncedMissingValues)
+                SettingsSyncResult syncResult = _isAdmin
+                    ? await SettingsService.SyncMissingValuesAsync(ct)
+                    : new SettingsSyncResult(false, Array.Empty<string>(), Array.Empty<string>());
+                syncedMissingValues = syncResult.Changed;
+                List<string> reloadFailures = new List<string>();
+                if (syncResult.Changed)
                 {
                     reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                    CollectReloadFailures(reloadResult, reloadFailures);
                 }
 
-                TrackpadSettings settings = await SettingsService.LoadAsync(ct);
+                SettingsLoadResult loadResult = await SettingsService.LoadAsync(ct);
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                ApplySettingsToControls(settings);
+                _conflicts = new SettingsConflictState(loadResult.HasConflicts || syncResult.HasConflicts);
+                ApplySettingsToControls(loadResult.Settings);
+                _settingsLoadFailed = loadResult.HasErrors;
+
+                await ShowStartupIssuesAsync(syncResult, loadResult, reloadFailures);
+
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
 
                 if (syncedMissingValues && reloadResult.BluetoothFailed && !_isClosed && !ct.IsCancellationRequested)
                 {
@@ -1280,7 +1294,7 @@ namespace AmtPtpControlPanel.WinUI3
             }
             else if (TryBuildSettingsFromControls(out TrackpadSettings current))
             {
-                _isDirty = !current.ValueEquals(_savedSettings);
+                _isDirty = _conflicts.RequiresApply(!current.ValueEquals(_savedSettings));
             }
             else
             {
@@ -1484,6 +1498,15 @@ namespace AmtPtpControlPanel.WinUI3
             SetApplyingState(true);
             try
             {
+                if (_settingsLoadFailed)
+                {
+                    bool proceed = await ConfirmAsync(
+                        T("Message.Warning", "Warning"),
+                        T("Message.ApplyAfterLoadError", "Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?"));
+                    if (!proceed || _isClosed || ct.IsCancellationRequested)
+                        return;
+                }
+
                 if (_isAdmin)
                 {
                     try
@@ -1507,6 +1530,8 @@ namespace AmtPtpControlPanel.WinUI3
                     if (_isClosed || ct.IsCancellationRequested)
                         return;
 
+                    _settingsLoadFailed = false;
+                    _conflicts.MarkSaved();
                     _savedSettings = current.Clone();
                     UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                     UpdateDirtyState();
@@ -1530,6 +1555,8 @@ namespace AmtPtpControlPanel.WinUI3
 
                     if (result.SettingsSaved)
                     {
+                        _settingsLoadFailed = false;
+                        _conflicts.MarkSaved();
                         _savedSettings = current.Clone();
                         UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                         UpdateDirtyState();
@@ -2588,6 +2615,103 @@ namespace AmtPtpControlPanel.WinUI3
 
             value = (int)Math.Round(v);
             return true;
+        }
+
+        private static void CollectReloadFailures(
+            DeviceReloadResult reloadResult,
+            List<string> failures)
+        {
+            if (reloadResult.UsbFailed)
+            {
+                string detail = !string.IsNullOrWhiteSpace(reloadResult.UsbErrorMessage)
+                    ? reloadResult.UsbErrorMessage
+                    : reloadResult.UsbFailureKind == DeviceIpcFailureKind.TimedOut
+                        ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                        : "Driver reported failure.";
+                failures.Add($"USB: {detail}");
+            }
+
+            if (reloadResult.BluetoothFailed)
+            {
+                string detail = !string.IsNullOrWhiteSpace(reloadResult.BluetoothErrorMessage)
+                    ? reloadResult.BluetoothErrorMessage
+                    : reloadResult.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut
+                        ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                        : "Driver reported failure.";
+                failures.Add($"Bluetooth: {detail}");
+            }
+        }
+
+        private async Task ShowStartupIssuesAsync(
+            SettingsSyncResult syncResult,
+            SettingsLoadResult loadResult,
+            List<string> reloadFailures)
+        {
+            List<string> messages = new List<string>();
+
+            if (loadResult.HasErrors)
+            {
+                messages.Add(string.Format(
+                    T("Message.RegistryReadError", "Error reading settings from the registry. Default values may be shown:\n{0}"),
+                    string.Join("\n", loadResult.Errors)));
+            }
+            else if (syncResult.HasErrors)
+            {
+                messages.Add(string.Format(
+                    T("Message.RegistrySyncError", "Error synchronizing USB and Bluetooth settings:\n{0}"),
+                    string.Join("\n", syncResult.Errors)));
+            }
+
+            List<string> conflictingKeys = new List<string>();
+            HashSet<string> seenConflicts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in syncResult.ConflictingKeys)
+            {
+                if (seenConflicts.Add(key))
+                    conflictingKeys.Add(key);
+            }
+            foreach (string key in loadResult.ConflictingKeys)
+            {
+                if (seenConflicts.Add(key))
+                    conflictingKeys.Add(key);
+            }
+
+            if (conflictingKeys.Count > 0)
+            {
+                messages.Add(string.Format(
+                    T("Message.SettingsConflict", "USB and Bluetooth settings differ for: {0}. USB values are currently shown; click Apply to write the same settings to both drivers."),
+                    string.Join(", ", conflictingKeys)));
+            }
+
+            if (reloadFailures.Count > 0)
+            {
+                messages.Add(string.Format(
+                    T("Message.ReloadError", "Failed to reload settings on the connected trackpad:\n{0}"),
+                    string.Join("\n", reloadFailures)));
+            }
+
+            if (messages.Count == 0)
+                return;
+
+            string title = (loadResult.HasErrors || syncResult.HasErrors || reloadFailures.Count > 0)
+                ? T("Message.Error", "Error")
+                : T("Message.Warning", "Warning");
+
+            await ShowErrorAsync(title, string.Join("\n\n", messages));
+        }
+
+        private async Task<bool> ConfirmAsync(string title, string message)
+        {
+            ContentDialog dialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = title,
+                Content = message,
+                PrimaryButtonText = T("Message.OK", "OK"),
+                CloseButtonText = T("Message.Cancel", "Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
+
+            return await dialog.ShowAsync() == ContentDialogResult.Primary;
         }
 
         private async Task ShowErrorAsync(string title, string message)
