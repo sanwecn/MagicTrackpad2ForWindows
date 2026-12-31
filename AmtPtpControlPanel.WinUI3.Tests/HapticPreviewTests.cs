@@ -5,7 +5,9 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
+using Microsoft.Win32.SafeHandles;
 
 static class HapticPreviewTests
 {
@@ -37,14 +39,20 @@ static class HapticPreviewTests
         VerifyStalledBtIoctlRecoversWorkerForNextPreview().GetAwaiter().GetResult();
         Pass("HapticPreview.StalledBtIoctlRecoversWorkerForNextPreview", ref passed);
 
-        VerifyBtIoctlRejectsShortOutputOnSyncPath();
+        VerifyBtIoctlRejectsShortOutputOnSyncPath().GetAwaiter().GetResult();
         Pass("HapticPreview.BtIoctlRejectsShortOutputOnSyncPath", ref passed);
 
-        VerifyBtIoctlRejectsShortOutputOnOverlappedPath();
+        VerifyBtIoctlRejectsShortOutputOnOverlappedPath().GetAwaiter().GetResult();
         Pass("HapticPreview.BtIoctlRejectsShortOutputOnOverlappedPath", ref passed);
 
-        VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath();
+        VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath().GetAwaiter().GetResult();
         Pass("HapticPreview.BtIoctlRejectsShortOutputOnCancellationDrainPath", ref passed);
+
+        VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload().GetAwaiter().GetResult();
+        Pass("HapticPreview.BusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload", ref passed);
+
+        VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave().GetAwaiter().GetResult();
+        Pass("HapticPreview.MissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave", ref passed);
 
         VerifyProtocolPayloadsAndErrorClassification();
         Pass("HapticPreview.ProtocolPayloadsAndErrorClassification", ref passed);
@@ -62,6 +70,17 @@ static class HapticPreviewTests
     {
         if (!EqualityComparer<T>.Default.Equals(actual, expected))
             throw new Exception($"Assertion failed ({message}): expected '{expected}', got '{actual}'");
+    }
+
+    private static async Task WaitUntilClosedAsync(SafeFileHandle handle, ManualResetEvent? waitEvent, TimeSpan timeout)
+    {
+        Stopwatch sw = Stopwatch.StartNew();
+        while (!handle.IsClosed || (waitEvent != null && !waitEvent.SafeWaitHandle.IsClosed))
+        {
+            if (sw.Elapsed >= timeout)
+                throw new TimeoutException($"Timed out waiting for handle/event cleanup after {sw.ElapsedMilliseconds} ms.");
+            await Task.Delay(5).ConfigureAwait(false);
+        }
     }
 
     private static void Pass(string name, ref int passed)
@@ -342,82 +361,62 @@ static class HapticPreviewTests
     }
 
     /// <summary>
-    /// Verifies that when a Bluetooth IOCTL times out and CancelIoEx does not complete
-    /// before the caller deadline, BtDevice returns within a bounded time without calling
-    /// GetOverlappedResult(..., bWait: true) and transfers ownership of the event, native
-    /// buffers, and device handle to the late-completion path until the IRP finally completes.
+    /// Verifies that when a Bluetooth actuation IOCTL times out and CancelIoEx does not complete
+    /// before the caller deadline, BluetoothDeviceClient returns within a bounded time without
+    /// calling GetOverlappedResult(..., bWait: true) and keeps the event, native buffers, and
+    /// device handle alive until late completion signals.
     /// </summary>
     private static async Task VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer()
     {
-        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: false);
-        OverlappedIoctlResources? transferred = null;
-        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: false);
+        DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromMilliseconds(50) };
+        BluetoothDeviceClient client = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(fakeApi));
 
         Stopwatch sw = Stopwatch.StartNew();
-        HapticActuationStatus status = BtDevice.ActuateWithStatus(
-            0x040415u,
-            fakeApi,
-            CancellationToken.None,
-            ioTimeout: TimeSpan.FromMilliseconds(40),
-            cancelDrainTimeout: TimeSpan.FromMilliseconds(20),
-            onTransferredToLateCompletion: r => transferred = r,
-            onLateCompletionFinished: r => lateCompleted.TrySetResult(r));
+        IoctlResult result = await client.ActuateAsync(0x040415u);
         sw.Stop();
 
-        AssertEqual(status, HapticActuationStatus.Failed, "Timed-out stalled IOCTL should report Failed");
+        Assert(!result.Success && result.TimedOut, "Timed-out stalled IOCTL should report TimedOut");
+        AssertEqual(DeviceIpcClient.ClassifyBluetoothActuationResult(result), HapticActuationStatus.Failed, "Timed-out actuation maps to Failed");
         Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Caller wait must be bounded, took {sw.ElapsedMilliseconds} ms");
         AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be requested on timeout");
         AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "GetOverlappedResult(..., bWait: true) must never be called");
-        Assert(transferred != null, "Ownership should transfer to late-completion path");
 
-        // Before late completion signals, native buffers, event, and device handle must remain alive.
-        FakeDeviceHandle handle = fakeApi.Handles[0];
-        Assert(!transferred!.IsDisposed, "Resources must stay alive while IRP is still pending");
-        Assert(transferred.OverlappedPtr != IntPtr.Zero, "OVERLAPPED buffer must not be freed while pending");
-        Assert(transferred.InBuffer != IntPtr.Zero, "Input buffer must not be freed while pending");
-        Assert(!transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event handle must stay open while pending");
-        Assert(!handle.IsDisposed, "Device handle must stay open while pending");
+        // Before late completion signals, event and device handle must remain alive.
+        SafeFileHandle handle = fakeApi.Handles[0];
+        ManualResetEvent waitEvent = fakeApi.WaitEvents[0];
+        Assert(!handle.IsClosed, "Device handle must stay open while IRP is still pending");
+        Assert(!waitEvent.SafeWaitHandle.IsClosed, "Event handle must stay open while IRP is still pending");
 
         // Now complete the cancelled IRP after the caller deadline.
-        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
-        OverlappedIoctlResources completedResources = await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: IoctlResult.ErrorOperationAborted);
+        await WaitUntilClosedAsync(handle, waitEvent, TimeSpan.FromSeconds(2));
 
-        Assert(ReferenceEquals(completedResources, transferred), "Late completion should dispose transferred resources");
         AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "Late completion must also avoid blocking GetOverlappedResult");
         Assert(fakeApi.NonBlockingGetOverlappedCalls >= 1, "Late completion should query GetOverlappedResult(..., bWait: false)");
-        Assert(transferred.IsDisposed, "Resources must be disposed after late completion");
-        AssertEqual(transferred.OverlappedPtr, IntPtr.Zero, "OVERLAPPED buffer must be freed after late completion");
-        AssertEqual(transferred.InBuffer, IntPtr.Zero, "Input buffer must be freed after late completion");
-        Assert(transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event handle must be closed after late completion");
-        Assert(handle.IsDisposed, "Device handle must be closed after late completion");
+        Assert(handle.IsClosed, "Device handle must be closed after late completion");
+        Assert(waitEvent.SafeWaitHandle.IsClosed, "Event handle must be closed after late completion");
     }
 
     /// <summary>
     /// Verifies that when HapticPreviewController.Dispose() cancels an in-flight Bluetooth IOCTL
     /// whose IRP completes only after the caller deadline and after disposal, Dispose() returns
-    /// promptly, ownership transfers to late completion, resources are freed only on late completion,
-    /// and no pending or post-disposal preview is ever sent.
+    /// promptly, resources remain alive until late completion, and no pending or post-disposal
+    /// preview is ever sent.
     /// </summary>
     private static async Task VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal()
     {
-        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: false);
-        OverlappedIoctlResources? transferred = null;
-        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: false);
+        DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromSeconds(5) };
+        BluetoothDeviceClient btClient = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(fakeApi));
         int callbacks = 0;
 
         HapticPreviewController controller = new(
-            (strength, ct) => Task.Run(
-                () => BtDevice.ActuateWithStatus(
-                    strength,
-                    fakeApi,
-                    ct,
-                    ioTimeout: TimeSpan.FromSeconds(5),
-                    cancelDrainTimeout: TimeSpan.FromMilliseconds(25),
-                    onTransferredToLateCompletion: r => transferred = r,
-                    onLateCompletionFinished: r => lateCompleted.TrySetResult(r)),
-                ct),
+            async (strength, ct) =>
+            {
+                IoctlResult r = await btClient.ActuateAsync(strength, ct).ConfigureAwait(false);
+                return DeviceIpcClient.ClassifyBluetoothActuationResult(r);
+            },
             (_, _) => Interlocked.Increment(ref callbacks),
             operationTimeout: TimeSpan.FromSeconds(5),
             disposeDrainTimeout: TimeSpan.FromSeconds(2));
@@ -428,7 +427,7 @@ static class HapticPreviewTests
         // Queue a pending preview while the first IOCTL is stalled.
         controller.Enqueue(0x08081Eu, forMaximumOption: false);
 
-        // Dispose while the IOCTL ignores CancelIoEx past the caller cancel-drain deadline.
+        // Dispose while the IOCTL ignores CancelIoEx past the caller deadline.
         Stopwatch sw = Stopwatch.StartNew();
         controller.Dispose();
         sw.Stop();
@@ -439,24 +438,18 @@ static class HapticPreviewTests
         AssertEqual(fakeApi.IoctlStrengths.Count, 1, "Pending preview must not be sent during disposal");
         AssertEqual(callbacks, 0, "No UI callback may fire on disposal");
 
-        // Resources must still be owned by the late-completion path until the IRP completes.
-        Assert(transferred != null, "Cancelled stalled IOCTL must transfer ownership to late completion");
-        FakeDeviceHandle handle = fakeApi.Handles[0];
-        Assert(!transferred!.IsDisposed, "Resources must remain alive before late IRP completion");
-        Assert(transferred.OverlappedPtr != IntPtr.Zero, "OVERLAPPED buffer must remain allocated before late completion");
-        Assert(transferred.InBuffer != IntPtr.Zero, "Input buffer must remain allocated before late completion");
-        Assert(!transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event must remain open before late completion");
-        Assert(!handle.IsDisposed, "Device handle must remain open before late completion");
+        // Resources must still be owned by PendingOverlappedIoctl until the IRP completes.
+        SafeFileHandle handle = fakeApi.Handles[0];
+        ManualResetEvent waitEvent = fakeApi.WaitEvents[0];
+        Assert(!handle.IsClosed, "Device handle must remain open before late IRP completion");
+        Assert(!waitEvent.SafeWaitHandle.IsClosed, "Event must remain open before late IRP completion");
 
         // Complete the cancelled IRP after the caller deadline and after Dispose() has returned.
-        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
-        await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: IoctlResult.ErrorOperationAborted);
+        await WaitUntilClosedAsync(handle, waitEvent, TimeSpan.FromSeconds(2));
 
-        Assert(transferred.IsDisposed, "Transferred resources must be disposed upon late completion");
-        AssertEqual(transferred.OverlappedPtr, IntPtr.Zero, "OVERLAPPED buffer freed on late completion");
-        AssertEqual(transferred.InBuffer, IntPtr.Zero, "Input buffer freed on late completion");
-        Assert(transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event closed on late completion");
-        Assert(handle.IsDisposed, "Device handle closed on late completion");
+        Assert(handle.IsClosed, "Device handle closed on late completion");
+        Assert(waitEvent.SafeWaitHandle.IsClosed, "Event closed on late completion");
 
         // Confirm no preview is sent either by the late completion or by post-disposal Enqueue calls.
         controller.Enqueue(0x060617u, forMaximumOption: false);
@@ -467,28 +460,22 @@ static class HapticPreviewTests
 
     /// <summary>
     /// Verifies that a stalled first Bluetooth IOCTL does not wedge the preview worker:
-    /// after the bounded caller deadline transfers ownership to late completion, the worker
-    /// immediately executes the queued preview while the first IRP is still pending.
+    /// after the bounded timeout leaves the stalled IRP in late-completion ownership, the
+    /// worker immediately executes the queued preview while the first IRP is still pending.
     /// </summary>
     private static async Task VerifyStalledBtIoctlRecoversWorkerForNextPreview()
     {
-        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: true);
-        OverlappedIoctlResources? transferred = null;
-        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        FakeNativeOverlappedApi fakeApi = new(stallFirstIoctlOnly: true);
+        DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromMilliseconds(50) };
+        BluetoothDeviceClient btClient = new(options, BluetoothDeviceClient.CreateOverlappedExecutor(fakeApi));
         List<HapticActuationStatus> completed = new();
 
         using HapticPreviewController controller = new(
-            (strength, ct) => Task.Run(
-                () => BtDevice.ActuateWithStatus(
-                    strength,
-                    fakeApi,
-                    ct,
-                    ioTimeout: TimeSpan.FromMilliseconds(40),
-                    cancelDrainTimeout: TimeSpan.FromMilliseconds(20),
-                    onTransferredToLateCompletion: r => transferred = r,
-                    onLateCompletionFinished: r => lateCompleted.TrySetResult(r)),
-                ct),
+            async (strength, ct) =>
+            {
+                IoctlResult r = await btClient.ActuateAsync(strength, ct).ConfigureAwait(false);
+                return DeviceIpcClient.ClassifyBluetoothActuationResult(r);
+            },
             (_, status) =>
             {
                 lock (completed)
@@ -513,154 +500,248 @@ static class HapticPreviewTests
         AssertEqual(fakeApi.IoctlStrengths[1], 0x08081Eu, "Recovered second preview strength");
         AssertEqual(completed.Count, 1, "Only the non-superseded recovered preview should report");
         AssertEqual(completed[0], HapticActuationStatus.Succeeded, "Recovered preview should succeed");
-        Assert(transferred != null && !transferred.IsDisposed, "First stalled IOCTL resources must stay alive until late completion");
+        Assert(!fakeApi.Handles[0].IsClosed, "First stalled IOCTL handle must stay alive until late completion");
 
         // Now let the first stalled IRP finish late and verify cleanup.
-        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
-        await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert(transferred!.IsDisposed, "Late completion should free stalled IOCTL resources");
-        Assert(fakeApi.Handles[0].IsDisposed, "First device handle should be disposed on late completion");
-        Assert(fakeApi.Handles[1].IsDisposed, "Second synchronous device handle should already be disposed");
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: IoctlResult.ErrorOperationAborted);
+        await WaitUntilClosedAsync(fakeApi.Handles[0], fakeApi.WaitEvents[0], TimeSpan.FromSeconds(2));
+        Assert(fakeApi.Handles[0].IsClosed, "First device handle should be disposed on late completion");
+        Assert(fakeApi.Handles[1].IsClosed, "Second synchronous device handle should already be disposed");
     }
 
-    private static void VerifyBtIoctlRejectsShortOutputOnSyncPath()
+    private static async Task VerifyBtIoctlRejectsShortOutputOnSyncPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 1u, 2u, 3u })
         {
-            OutputLengthBtIoctlApi api = new(
-                OutputLengthMode.SyncComplete,
-                bytesReturned: shortLen,
-                outputValue: 0x55AA1234u);
+            OutputLengthNativeApi api = new(OutputLengthMode.SyncComplete, bytesReturned: shortLen, outputValue: 0x55AA1234u);
+            BluetoothDeviceClient client = new(new DeviceIpcOptions(), BluetoothDeviceClient.CreateOverlappedExecutor(api));
 
-            bool ok = BtDevice.ExecuteIoctl(
-                BtDevice.IOCTL_GET_BATTERY,
-                input: 0u,
-                hasInput: false,
-                out uint result,
-                expectData: true,
-                out int win32Error,
-                api: api);
+            IoctlResult result = await client.GetBatteryAsync();
 
-            Assert(!ok, $"Sync completion with {shortLen} bytes must fail when expectData is true");
-            AssertEqual(result, 0u, $"Sync short output ({shortLen} bytes) must leave result at 0");
-            AssertEqual(win32Error, 13, $"Sync short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
-            Assert(api.Handle.IsDisposed, "Device handle must be disposed after sync short output");
+            Assert(!result.Success, $"Sync completion with {shortLen} bytes must fail when expectData is true");
+            AssertEqual(result.Value, 0u, $"Sync short output ({shortLen} bytes) must leave Value at 0");
+            AssertEqual(result.Win32Error, IoctlResult.ErrorInvalidData, $"Sync short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            Assert(api.Handle.IsClosed, "Device handle must be disposed after sync short output");
         }
 
-        OutputLengthBtIoctlApi fullApi = new(
-            OutputLengthMode.SyncComplete,
-            bytesReturned: sizeof(uint),
-            outputValue: 0x55AA1234u);
+        OutputLengthNativeApi fullApi = new(OutputLengthMode.SyncComplete, bytesReturned: sizeof(uint), outputValue: 0x55AA1234u);
+        BluetoothDeviceClient fullClient = new(new DeviceIpcOptions(), BluetoothDeviceClient.CreateOverlappedExecutor(fullApi));
+        IoctlResult fullResult = await fullClient.GetBatteryAsync();
 
-        bool fullOk = BtDevice.ExecuteIoctl(
-            BtDevice.IOCTL_GET_BATTERY,
-            input: 0u,
-            hasInput: false,
-            out uint fullResult,
-            expectData: true,
-            out int fullError,
-            api: fullApi);
-
-        Assert(fullOk, "Sync completion with 4 bytes must succeed");
-        AssertEqual(fullResult, 0x55AA1234u, "Sync full output value");
-        AssertEqual(fullError, 0, "Sync full output win32Error");
-        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after sync success");
+        Assert(fullResult.Success, "Sync completion with 4 bytes must succeed");
+        AssertEqual(fullResult.Value, 0x55AA1234u, "Sync full output value");
+        AssertEqual(fullResult.Win32Error, 0, "Sync full output win32Error");
+        Assert(fullApi.Handle.IsClosed, "Device handle must be disposed after sync success");
     }
 
-    private static void VerifyBtIoctlRejectsShortOutputOnOverlappedPath()
+    private static async Task VerifyBtIoctlRejectsShortOutputOnOverlappedPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 2u, 3u })
         {
-            OutputLengthBtIoctlApi api = new(
-                OutputLengthMode.OverlappedComplete,
-                bytesReturned: shortLen,
-                outputValue: 0x0000005Au);
+            OutputLengthNativeApi api = new(OutputLengthMode.OverlappedComplete, bytesReturned: shortLen, outputValue: 0x0000005Au);
+            BluetoothDeviceClient client = new(new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(300) }, BluetoothDeviceClient.CreateOverlappedExecutor(api));
 
-            bool ok = BtDevice.ExecuteIoctl(
-                BtDevice.IOCTL_GET_BATTERY,
-                input: 0u,
-                hasInput: false,
-                out uint result,
-                expectData: true,
-                out int win32Error,
-                ioTimeout: TimeSpan.FromMilliseconds(200),
-                api: api);
+            IoctlResult result = await client.GetBatteryAsync();
 
-            Assert(!ok, $"Overlapped completion with {shortLen} bytes must fail when expectData is true");
-            AssertEqual(result, 0u, $"Overlapped short output ({shortLen} bytes) must leave result at 0");
-            AssertEqual(win32Error, 13, $"Overlapped short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
-            Assert(api.Handle.IsDisposed, "Device handle must be disposed after overlapped short output");
+            Assert(!result.Success, $"Overlapped completion with {shortLen} bytes must fail when expectData is true");
+            AssertEqual(result.Value, 0u, $"Overlapped short output ({shortLen} bytes) must leave Value at 0");
+            AssertEqual(result.Win32Error, IoctlResult.ErrorInvalidData, $"Overlapped short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            await WaitUntilClosedAsync(api.Handle, api.WaitEvent, TimeSpan.FromSeconds(2));
+            Assert(api.Handle.IsClosed, "Device handle must be disposed after overlapped short output");
         }
 
-        OutputLengthBtIoctlApi fullApi = new(
-            OutputLengthMode.OverlappedComplete,
-            bytesReturned: sizeof(uint),
-            outputValue: 0x0000005Au);
+        OutputLengthNativeApi fullApi = new(OutputLengthMode.OverlappedComplete, bytesReturned: sizeof(uint), outputValue: 0x0000005Au);
+        BluetoothDeviceClient fullClient = new(new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(300) }, BluetoothDeviceClient.CreateOverlappedExecutor(fullApi));
+        IoctlResult fullResult = await fullClient.GetBatteryAsync();
 
-        bool fullOk = BtDevice.ExecuteIoctl(
-            BtDevice.IOCTL_GET_BATTERY,
-            input: 0u,
-            hasInput: false,
-            out uint fullResult,
-            expectData: true,
-            out int fullError,
-            ioTimeout: TimeSpan.FromMilliseconds(200),
-            api: fullApi);
-
-        Assert(fullOk, "Overlapped completion with 4 bytes must succeed");
-        AssertEqual(fullResult, 0x0000005Au, "Overlapped full output value");
-        AssertEqual(fullError, 0, "Overlapped full output win32Error");
-        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after overlapped success");
+        Assert(fullResult.Success, "Overlapped completion with 4 bytes must succeed");
+        AssertEqual(fullResult.Value, 0x0000005Au, "Overlapped full output value");
+        AssertEqual(fullResult.Win32Error, 0, "Overlapped full output win32Error");
+        await WaitUntilClosedAsync(fullApi.Handle, fullApi.WaitEvent, TimeSpan.FromSeconds(2));
+        Assert(fullApi.Handle.IsClosed, "Device handle must be disposed after overlapped success");
     }
 
-    private static void VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath()
+    private static async Task VerifyBtIoctlRejectsShortOutputOnCancellationDrainPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 3u })
         {
-            OutputLengthBtIoctlApi api = new(
-                OutputLengthMode.CancelDrainComplete,
-                bytesReturned: shortLen,
-                outputValue: 0x00000042u);
+            OutputLengthNativeApi api = new(OutputLengthMode.CancelDrainComplete, bytesReturned: shortLen, outputValue: 0x00000042u);
+            IBluetoothIoctlExecutor executor = BluetoothDeviceClient.CreateOverlappedExecutor(api);
 
-            bool ok = BtDevice.ExecuteIoctl(
-                BtDevice.IOCTL_GET_BATTERY,
-                input: 0u,
-                hasInput: false,
-                out uint result,
-                expectData: true,
-                out int win32Error,
-                ioTimeout: TimeSpan.FromMilliseconds(10),
-                cancelDrainTimeout: TimeSpan.FromMilliseconds(100),
-                api: api);
+            using CancellationTokenSource cts = new(TimeSpan.FromMilliseconds(25));
+            bool caughtCancel = false;
+            IoctlResult? returned = null;
+            try
+            {
+                returned = await executor.ExecuteAsync(DeviceIpcOptions.DefaultBluetoothDevicePath, BluetoothDeviceClient.IOCTL_GET_BATTERY, true, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                caughtCancel = true;
+            }
 
-            AssertEqual(api.CancelCalls, 1, "CancelIoEx must be invoked on timeout before drain");
-            Assert(!ok, $"Cancellation drain with {shortLen} bytes must fail when expectData is true");
-            AssertEqual(result, 0u, $"Cancellation drain short output ({shortLen} bytes) must leave result at 0");
-            AssertEqual(win32Error, 13, $"Cancellation drain short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
-            Assert(api.Handle.IsDisposed, "Device handle must be disposed after cancel-drain short output");
+            await WaitUntilClosedAsync(api.Handle, api.WaitEvent, TimeSpan.FromSeconds(2));
+            AssertEqual(api.CancelCalls, 1, "CancelIoEx must be invoked on cancellation");
+            Assert(api.Handle.IsClosed, "Device handle must be disposed after cancel-drain short output");
+            if (!caughtCancel)
+            {
+                Assert(returned.HasValue && !returned.Value.Success, $"Cancellation drain with {shortLen} bytes must not succeed");
+                AssertEqual(returned!.Value.Value, 0u, $"Cancellation drain short output ({shortLen} bytes) must leave Value at 0");
+                AssertEqual(returned.Value.Win32Error, IoctlResult.ErrorInvalidData, $"Cancellation drain short output ({shortLen} bytes) must report ERROR_INVALID_DATA");
+            }
         }
 
-        OutputLengthBtIoctlApi fullApi = new(
-            OutputLengthMode.CancelDrainComplete,
-            bytesReturned: sizeof(uint),
-            outputValue: 0x00000042u);
+        // Also directly validate CreateSuccessResult for short vs full byte counts.
+        IntPtr buf = Marshal.AllocHGlobal(sizeof(uint));
+        try
+        {
+            Marshal.WriteInt32(buf, 0x00000042);
+            foreach (uint shortLen in new uint[] { 0u, 1u, 2u, 3u })
+            {
+                IoctlResult shortRes = BluetoothDeviceClient.CreateSuccessResult(true, buf, shortLen);
+                Assert(!shortRes.Success && shortRes.Value == 0u && shortRes.Win32Error == IoctlResult.ErrorInvalidData,
+                    $"CreateSuccessResult must reject {shortLen} bytes");
+            }
 
-        bool fullOk = BtDevice.ExecuteIoctl(
-            BtDevice.IOCTL_GET_BATTERY,
-            input: 0u,
-            hasInput: false,
-            out uint fullResult,
-            expectData: true,
-            out int fullError,
-            ioTimeout: TimeSpan.FromMilliseconds(10),
-            cancelDrainTimeout: TimeSpan.FromMilliseconds(100),
-            api: fullApi);
+            IoctlResult fullRes = BluetoothDeviceClient.CreateSuccessResult(true, buf, sizeof(uint));
+            Assert(fullRes.Success && fullRes.Value == 0x00000042u && fullRes.Win32Error == 0,
+                "CreateSuccessResult must accept 4 bytes");
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
 
-        AssertEqual(fullApi.CancelCalls, 1, "CancelIoEx must be invoked on timeout before full drain");
-        Assert(fullOk, "Cancellation drain with 4 bytes must succeed");
-        AssertEqual(fullResult, 0x00000042u, "Cancellation drain full output value");
-        AssertEqual(fullError, 0, "Cancellation drain full output win32Error");
-        Assert(fullApi.Handle.IsDisposed, "Device handle must be disposed after cancel-drain success");
+    /// <summary>
+    /// Verifies that a #11 STATUS_DEVICE_BUSY (ERROR_BUSY = 170) response from the Bluetooth
+    /// haptic target produces a fast, bounded Busy preview outcome without falling back to USB
+    /// or triggering any settings reload.
+    /// </summary>
+    private static async Task VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload()
+    {
+        TrackingUsbTransport usb = new(() => Task.FromResult(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None)));
+        TrackingBluetoothTransport bt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false)));
+        DeviceIpcClient ipc = new(usb, bt);
+
+        List<HapticActuationStatus> reported = new();
+        using HapticPreviewController controller = new(
+            ipc.ActuateAsync,
+            (_, status) =>
+            {
+                lock (reported)
+                    reported.Add(status);
+            },
+            operationTimeout: TimeSpan.FromSeconds(1),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        controller.Enqueue(0x060617u, forMaximumOption: false);
+        await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(1));
+        sw.Stop();
+
+        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Busy preview must be bounded, took {sw.ElapsedMilliseconds} ms");
+        AssertEqual(reported.Count, 1, "Busy preview should report once");
+        AssertEqual(reported[0], HapticActuationStatus.Busy, "ERROR_BUSY must map to HapticActuationStatus.Busy");
+        AssertEqual(bt.ActuateCalls, 1, "Bluetooth ActuateAsync should be called once");
+        AssertEqual(usb.ActuateCalls, 0, "Busy Bluetooth target should not fall back to USB");
+        AssertEqual(bt.ReloadCalls, 0, "Preview must never reload Bluetooth settings");
+        AssertEqual(usb.ReloadCalls, 0, "Preview must never reload USB settings");
+    }
+
+    /// <summary>
+    /// Verifies that a missing #11 haptic target (ERROR_DEVICE_NOT_CONNECTED = 1167) falls back
+    /// to USB, returns a bounded NoDevice outcome when USB is also absent, and never invokes reload.
+    /// </summary>
+    private static async Task VerifyMissingBluetoothTargetReturnsBoundedOutcomeAndPreservesNoSave()
+    {
+        TrackingUsbTransport missingUsb = new(() => Task.FromResult(new UsbPipeResult(false, 0u, "Pipe not found", DeviceIpcFailureKind.Disconnected)));
+        TrackingBluetoothTransport missingBt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false)));
+        DeviceIpcClient ipc = new(missingUsb, missingBt);
+
+        List<HapticActuationStatus> reported = new();
+        using HapticPreviewController controller = new(
+            ipc.ActuateAsync,
+            (_, status) =>
+            {
+                lock (reported)
+                    reported.Add(status);
+            },
+            operationTimeout: TimeSpan.FromSeconds(1),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        controller.Enqueue(0x08081Eu, forMaximumOption: false);
+        await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(1));
+        sw.Stop();
+
+        Assert(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Missing-target preview must be bounded, took {sw.ElapsedMilliseconds} ms");
+        AssertEqual(reported.Count, 1, "Missing-target preview should report once");
+        AssertEqual(reported[0], HapticActuationStatus.NoDevice, "Missing BT + missing USB must map to NoDevice");
+        AssertEqual(missingBt.ActuateCalls, 1, "Bluetooth ActuateAsync should be called once");
+        AssertEqual(missingUsb.ActuateCalls, 1, "USB ActuateAsync fallback should be tried once");
+        AssertEqual(missingBt.ReloadCalls, 0, "Preview must never reload Bluetooth settings");
+        AssertEqual(missingUsb.ReloadCalls, 0, "Preview must never reload USB settings");
+    }
+
+    private sealed class TrackingUsbTransport : IUsbDeviceTransport
+    {
+        private readonly Func<Task<UsbPipeResult>> _actuate;
+
+        public TrackingUsbTransport(Func<Task<UsbPipeResult>> actuate)
+        {
+            _actuate = actuate;
+        }
+
+        public int ActuateCalls { get; private set; }
+        public int ReloadCalls { get; private set; }
+
+        public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
+        {
+            ReloadCalls++;
+            return Task.FromResult(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None));
+        }
+
+        public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(new UsbPipeResult(false, 0u, "Not used", DeviceIpcFailureKind.Disconnected));
+        }
+
+        public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default)
+        {
+            ActuateCalls++;
+            return _actuate();
+        }
+    }
+
+    private sealed class TrackingBluetoothTransport : IBluetoothDeviceTransport
+    {
+        private readonly Func<Task<IoctlResult>> _actuate;
+
+        public TrackingBluetoothTransport(Func<Task<IoctlResult>> actuate)
+        {
+            _actuate = actuate;
+        }
+
+        public int ActuateCalls { get; private set; }
+        public int ReloadCalls { get; private set; }
+
+        public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default)
+        {
+            ReloadCalls++;
+            return Task.FromResult(new IoctlResult(true, 0u, 0, false));
+        }
+
+        public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default)
+        {
+            return Task.FromResult(IoctlResult.CreateDisconnected());
+        }
+
+        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default)
+        {
+            ActuateCalls++;
+            return _actuate();
+        }
     }
 
     private enum OutputLengthMode
@@ -670,7 +751,7 @@ static class HapticPreviewTests
         CancelDrainComplete
     }
 
-    private sealed class OutputLengthBtIoctlApi : IBtIoctlApi
+    private sealed class OutputLengthNativeApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
     {
         private readonly OutputLengthMode _mode;
         private readonly uint _bytesReturned;
@@ -679,63 +760,75 @@ static class HapticPreviewTests
         private IntPtr _outBuffer;
         private bool _completed;
 
-        public OutputLengthBtIoctlApi(OutputLengthMode mode, uint bytesReturned, uint outputValue)
+        public OutputLengthNativeApi(OutputLengthMode mode, uint bytesReturned, uint outputValue)
         {
             _mode = mode;
             _bytesReturned = bytesReturned;
             _outputValue = outputValue;
         }
 
-        public FakeDeviceHandle Handle { get; } = new();
+        public SafeFileHandle Handle { get; } = new(new IntPtr(1), ownsHandle: false);
+        public ManualResetEvent? WaitEvent => _waitEvent;
         public int CancelCalls { get; private set; }
 
-        public IDisposable? OpenControlDevice(out int win32Error)
+        public SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile,
+            out int win32Error)
         {
             win32Error = 0;
             return Handle;
         }
 
+        public ManualResetEvent CreateWaitEvent()
+        {
+            _waitEvent = new ManualResetEvent(false);
+            return _waitEvent;
+        }
+
         public bool DeviceIoControl(
-            IDisposable deviceHandle,
-            uint ioControlCode,
-            IntPtr inBuffer,
-            uint inBufferSize,
-            IntPtr outBuffer,
-            uint outBufferSize,
-            out uint bytesReturned,
-            IntPtr overlappedPtr,
-            ManualResetEvent waitEvent,
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped,
             out int win32Error)
         {
-            _waitEvent = waitEvent;
-            _outBuffer = outBuffer;
+            _outBuffer = lpOutBuffer;
 
-            if (outBuffer != IntPtr.Zero && outBufferSize >= sizeof(uint))
-                Marshal.WriteInt32(outBuffer, unchecked((int)_outputValue));
+            if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                Marshal.WriteInt32(lpOutBuffer, unchecked((int)_outputValue));
 
             if (_mode == OutputLengthMode.SyncComplete)
             {
-                bytesReturned = _bytesReturned;
+                lpBytesReturned = _bytesReturned;
                 win32Error = 0;
                 return true;
             }
 
-            bytesReturned = 0;
+            lpBytesReturned = 0;
             win32Error = 997; // ERROR_IO_PENDING
 
             if (_mode == OutputLengthMode.OverlappedComplete)
             {
                 _completed = true;
-                waitEvent.Set();
+                _waitEvent?.Set();
             }
 
             return false;
         }
 
-        public bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error)
+        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
         {
             CancelCalls++;
-            win32Error = 0;
 
             if (_mode == OutputLengthMode.CancelDrainComplete)
             {
@@ -749,9 +842,9 @@ static class HapticPreviewTests
         }
 
         public bool GetOverlappedResult(
-            IDisposable deviceHandle,
-            IntPtr overlappedPtr,
-            out uint bytesTransferred,
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
             bool bWait,
             out int win32Error)
         {
@@ -760,29 +853,18 @@ static class HapticPreviewTests
 
             if (_completed)
             {
-                bytesTransferred = _bytesReturned;
+                lpNumberOfBytesTransferred = _bytesReturned;
                 win32Error = 0;
                 return true;
             }
 
-            bytesTransferred = 0;
+            lpNumberOfBytesTransferred = 0;
             win32Error = 996; // ERROR_IO_INCOMPLETE
             return false;
         }
     }
 
-    private sealed class FakeDeviceHandle : IDisposable
-    {
-        private int _disposed;
-        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
-
-        public void Dispose()
-        {
-            Interlocked.Exchange(ref _disposed, 1);
-        }
-    }
-
-    private sealed class FakeBtIoctlApi : IBtIoctlApi
+    private sealed class FakeNativeOverlappedApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
     {
         private sealed class PendingIoctl
         {
@@ -801,13 +883,15 @@ static class HapticPreviewTests
         private readonly bool _stallFirstIoctlOnly;
         private readonly List<PendingIoctl> _pending = new();
         private readonly Dictionary<IntPtr, PendingIoctl> _pendingByOverlapped = new();
+        private ManualResetEvent? _lastWaitEvent;
 
-        public FakeBtIoctlApi(bool stallFirstIoctlOnly)
+        public FakeNativeOverlappedApi(bool stallFirstIoctlOnly)
         {
             _stallFirstIoctlOnly = stallFirstIoctlOnly;
         }
 
-        public List<FakeDeviceHandle> Handles { get; } = new();
+        public List<SafeFileHandle> Handles { get; } = new();
+        public List<ManualResetEvent> WaitEvents { get; } = new();
         public List<uint> IoctlStrengths { get; } = new();
         public TaskCompletionSource<bool> FirstIoctlEntered { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -816,10 +900,18 @@ static class HapticPreviewTests
         public int BlockingGetOverlappedCalls { get; private set; }
         public int NonBlockingGetOverlappedCalls { get; private set; }
 
-        public IDisposable? OpenControlDevice(out int win32Error)
+        public SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile,
+            out int win32Error)
         {
             win32Error = 0;
-            FakeDeviceHandle handle = new();
+            SafeFileHandle handle = new(new IntPtr(1), ownsHandle: false);
             lock (_gate)
             {
                 Handles.Add(handle);
@@ -828,20 +920,31 @@ static class HapticPreviewTests
             return handle;
         }
 
+        public ManualResetEvent CreateWaitEvent()
+        {
+            ManualResetEvent ev = new(false);
+            lock (_gate)
+            {
+                _lastWaitEvent = ev;
+                WaitEvents.Add(ev);
+            }
+
+            return ev;
+        }
+
         public bool DeviceIoControl(
-            IDisposable deviceHandle,
-            uint ioControlCode,
-            IntPtr inBuffer,
-            uint inBufferSize,
-            IntPtr outBuffer,
-            uint outBufferSize,
-            out uint bytesReturned,
-            IntPtr overlappedPtr,
-            ManualResetEvent waitEvent,
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped,
             out int win32Error)
         {
-            bytesReturned = 0;
-            uint strength = inBuffer != IntPtr.Zero ? unchecked((uint)Marshal.ReadInt32(inBuffer)) : 0u;
+            lpBytesReturned = 0;
+            uint strength = lpInBuffer != IntPtr.Zero ? unchecked((uint)Marshal.ReadInt32(lpInBuffer)) : 0u;
 
             int callIndex;
             lock (_gate)
@@ -851,9 +954,9 @@ static class HapticPreviewTests
 
                 if (callIndex == 0 || !_stallFirstIoctlOnly)
                 {
-                    PendingIoctl pending = new(waitEvent);
+                    PendingIoctl pending = new(_lastWaitEvent!);
                     _pending.Add(pending);
-                    _pendingByOverlapped[overlappedPtr] = pending;
+                    _pendingByOverlapped[lpOverlapped] = pending;
                     win32Error = 997; // ERROR_IO_PENDING
                     FirstIoctlEntered.TrySetResult(true);
                     return false;
@@ -864,7 +967,7 @@ static class HapticPreviewTests
             return true;
         }
 
-        public bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error)
+        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
         {
             lock (_gate)
             {
@@ -872,18 +975,17 @@ static class HapticPreviewTests
             }
 
             // Simulate a cancel request that does NOT immediately complete the IRP.
-            win32Error = 0;
             return true;
         }
 
         public bool GetOverlappedResult(
-            IDisposable deviceHandle,
-            IntPtr overlappedPtr,
-            out uint bytesTransferred,
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
             bool bWait,
             out int win32Error)
         {
-            bytesTransferred = 0;
+            lpNumberOfBytesTransferred = 0;
             lock (_gate)
             {
                 if (bWait)
@@ -891,7 +993,7 @@ static class HapticPreviewTests
                 else
                     NonBlockingGetOverlappedCalls++;
 
-                if (_pendingByOverlapped.TryGetValue(overlappedPtr, out PendingIoctl? pending) && pending.Completed)
+                if (_pendingByOverlapped.TryGetValue(lpOverlapped, out PendingIoctl? pending) && pending.Completed)
                 {
                     win32Error = pending.Win32Error;
                     return pending.Succeeded;
@@ -920,50 +1022,83 @@ static class HapticPreviewTests
     private static void VerifyProtocolPayloadsAndErrorClassification()
     {
         // Verify Bluetooth ACTUATE IOCTL code: CTL_CODE(0x22, 0x802, METHOD_BUFFERED=0, FILE_WRITE_ACCESS=2)
-        AssertEqual(BtDevice.IOCTL_PTPFILTER_ACTUATE, 0x0022A008u, "IOCTL_PTPFILTER_ACTUATE code");
-        AssertEqual(BtDevice.IOCTL_RELOAD_SETTINGS, 0x00222000u, "IOCTL_RELOAD_SETTINGS code");
-        AssertEqual(BtDevice.IOCTL_GET_BATTERY, 0x00222004u, "IOCTL_GET_BATTERY code");
+        AssertEqual(BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE, 0x0022A008u, "IOCTL_PTPFILTER_ACTUATE code");
+        AssertEqual(BluetoothDeviceClient.IOCTL_RELOAD_SETTINGS, 0x00222000u, "IOCTL_RELOAD_SETTINGS code");
+        AssertEqual(BluetoothDeviceClient.IOCTL_GET_BATTERY, 0x00222004u, "IOCTL_GET_BATTERY code");
 
         // Verify USB 4-byte little-endian ACTUATE frame [0x02, low, mid, high]
-        byte[] light = UsbDevice.BuildActuateRequest(0x040415u);
+        byte[] light = UsbPipeClient.BuildActuateRequest(0x040415u);
         AssertEqual(light.Length, 4, "USB ACTUATE frame length");
         AssertEqual(light[0], (byte)0x02, "USB ACTUATE command byte");
         AssertEqual(light[1], (byte)0x15, "USB ACTUATE low byte");
         AssertEqual(light[2], (byte)0x04, "USB ACTUATE mid byte");
         AssertEqual(light[3], (byte)0x04, "USB ACTUATE high byte");
 
-        byte[] max = UsbDevice.BuildActuateRequest(0xFFFFFFu);
+        byte[] max = UsbPipeClient.BuildActuateRequest(0xFFFFFFu);
         AssertEqual(max[0], (byte)0x02, "USB ACTUATE max command byte");
         AssertEqual(max[1], (byte)0xFF, "USB ACTUATE max low byte");
         AssertEqual(max[2], (byte)0xFF, "USB ACTUATE max mid byte");
         AssertEqual(max[3], (byte)0xFF, "USB ACTUATE max high byte");
 
-        // Verify Win32 and pipe error classification
-        AssertEqual(BtDevice.ClassifyWin32Error(5), HapticActuationStatus.AccessDenied, "BT ERROR_ACCESS_DENIED");
-        AssertEqual(BtDevice.ClassifyWin32Error(2), HapticActuationStatus.NoDevice, "BT ERROR_FILE_NOT_FOUND");
-        AssertEqual(BtDevice.ClassifyWin32Error(1167), HapticActuationStatus.NoDevice, "BT ERROR_DEVICE_NOT_CONNECTED");
-        AssertEqual(BtDevice.ClassifyWin32Error(1460), HapticActuationStatus.Failed, "BT ERROR_TIMEOUT");
-
-        AssertEqual(UsbDevice.ClassifyPipeException(new UnauthorizedAccessException()), HapticActuationStatus.AccessDenied, "USB UnauthorizedAccessException");
-        AssertEqual(UsbDevice.ClassifyPipeException(new TimeoutException()), HapticActuationStatus.NoDevice, "USB TimeoutException");
-        AssertEqual(UsbDevice.ClassifyPipeException(new FileNotFoundException()), HapticActuationStatus.NoDevice, "USB FileNotFoundException");
-        AssertEqual(UsbDevice.ClassifyPipeException(new IOException("pipe broken")), HapticActuationStatus.Failed, "USB IOException");
-
-        // Verify transport status combination never masks AccessDenied/Failed with NoDevice
+        // Verify Bluetooth Win32 error classification including #11 ERROR_BUSY and missing target
         AssertEqual(
-            TrackpadHaptics.CombineStatuses(HapticActuationStatus.AccessDenied, HapticActuationStatus.NoDevice),
+            DeviceIpcClient.ClassifyBluetoothActuationResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true)),
+            HapticActuationStatus.AccessDenied,
+            "BT ERROR_ACCESS_DENIED");
+        AssertEqual(
+            DeviceIpcClient.ClassifyBluetoothActuationResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false)),
+            HapticActuationStatus.Busy,
+            "BT ERROR_BUSY (#11)");
+        AssertEqual(
+            DeviceIpcClient.ClassifyBluetoothActuationResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true)),
+            HapticActuationStatus.NoDevice,
+            "BT ERROR_FILE_NOT_FOUND");
+        AssertEqual(
+            DeviceIpcClient.ClassifyBluetoothActuationResult(new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, false)),
+            HapticActuationStatus.NoDevice,
+            "BT ERROR_DEVICE_NOT_CONNECTED (#11)");
+        AssertEqual(
+            DeviceIpcClient.ClassifyBluetoothActuationResult(IoctlResult.CreateTimeout()),
+            HapticActuationStatus.Failed,
+            "BT TimedOut");
+
+        // Verify USB result classification
+        AssertEqual(
+            DeviceIpcClient.ClassifyUsbActuationResult(new UsbPipeResult(false, 0u, "Denied", DeviceIpcFailureKind.DeviceError, isAccessDenied: true)),
+            HapticActuationStatus.AccessDenied,
+            "USB AccessDenied");
+        AssertEqual(
+            DeviceIpcClient.ClassifyUsbActuationResult(new UsbPipeResult(false, 0u, "Missing", DeviceIpcFailureKind.Disconnected)),
+            HapticActuationStatus.NoDevice,
+            "USB Disconnected");
+        AssertEqual(
+            DeviceIpcClient.ClassifyUsbActuationResult(new UsbPipeResult(false, 0u, "Timeout", DeviceIpcFailureKind.TimedOut)),
+            HapticActuationStatus.Failed,
+            "USB TimedOut");
+        AssertEqual(
+            DeviceIpcClient.ClassifyUsbActuationResult(new UsbPipeResult(false, 0u, "Driver failure", DeviceIpcFailureKind.DeviceError)),
+            HapticActuationStatus.Failed,
+            "USB DeviceError");
+
+        // Verify transport status combination never masks AccessDenied/Busy/Failed with NoDevice
+        AssertEqual(
+            DeviceIpcClient.CombineActuationStatuses(HapticActuationStatus.AccessDenied, HapticActuationStatus.NoDevice),
             HapticActuationStatus.AccessDenied,
             "AccessDenied + NoDevice -> AccessDenied");
         AssertEqual(
-            TrackpadHaptics.CombineStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.Failed),
+            DeviceIpcClient.CombineActuationStatuses(HapticActuationStatus.Busy, HapticActuationStatus.NoDevice),
+            HapticActuationStatus.Busy,
+            "Busy + NoDevice -> Busy");
+        AssertEqual(
+            DeviceIpcClient.CombineActuationStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.Failed),
             HapticActuationStatus.Failed,
             "NoDevice + Failed -> Failed");
         AssertEqual(
-            TrackpadHaptics.CombineStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.Succeeded),
+            DeviceIpcClient.CombineActuationStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.Succeeded),
             HapticActuationStatus.Succeeded,
             "NoDevice + Succeeded -> Succeeded");
         AssertEqual(
-            TrackpadHaptics.CombineStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.NoDevice),
+            DeviceIpcClient.CombineActuationStatuses(HapticActuationStatus.NoDevice, HapticActuationStatus.NoDevice),
             HapticActuationStatus.NoDevice,
             "NoDevice + NoDevice -> NoDevice");
     }
