@@ -33,6 +33,8 @@ AmtPtpCreateDevice(
 	WDF_OBJECT_ATTRIBUTES				deviceAttributes;
 	WDF_WORKITEM_CONFIG					workitemConfig;
 	WDF_OBJECT_ATTRIBUTES				workitemAttributes;
+	WDF_TIMER_CONFIG					timerConfig;
+	WDF_OBJECT_ATTRIBUTES				timerAttributes;
 	PDEVICE_CONTEXT						deviceContext;
 	WDFDEVICE							device;
 	NTSTATUS							status;
@@ -97,6 +99,26 @@ AmtPtpCreateDevice(
 	if (!NT_SUCCESS(status)) {
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
 			"%!FUNC! WdfWorkItemCreate failed with Status code %!STATUS!", status);
+		return status;
+	}
+
+	//
+	// Create timer to schedule bounded delayed emergency reset retries independent of new input.
+	//
+	WDF_TIMER_CONFIG_INIT(&timerConfig, AmtPtpEvtEmergResetRetryTimer);
+	timerConfig.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+	timerAttributes.ParentObject = device;
+
+	status = WdfTimerCreate(
+		&timerConfig,
+		&timerAttributes,
+		&deviceContext->EmergResetRetryTimer
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfTimerCreate failed with Status code %!STATUS!", status);
 		return status;
 	}
 
@@ -899,8 +921,14 @@ End:
 				WdfUsbTargetPipeGetIoTarget(pDeviceContext->InterruptPipe), 
 				WdfIoTargetCancelSentIo
 			);
+			if (pDeviceContext->EmergResetRetryTimer != NULL) {
+				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+			}
 			if (pDeviceContext->EmergResetWorkItem != NULL) {
 				WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+			}
+			if (pDeviceContext->EmergResetRetryTimer != NULL) {
+				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
 			}
 		}
 	}
@@ -947,10 +975,17 @@ AmtPtpEvtDeviceD0Exit(
 	);
 
 	// Mark the device inactive to prevent any queued or in-flight emergency reset
-	// from re-enabling Wellspring mode, then wait for it to finish before power-down.
+	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
+	// then cancel/drain the timer and flush the work item before power-down.
 	InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
+	if (pDeviceContext->EmergResetRetryTimer != NULL) {
+		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
+	}
 	if (pDeviceContext->EmergResetWorkItem != NULL) {
 		WdfWorkItemFlush(pDeviceContext->EmergResetWorkItem);
+	}
+	if (pDeviceContext->EmergResetRetryTimer != NULL) {
+		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
 	}
 	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
@@ -1155,12 +1190,42 @@ AmtPtpEmergResetDevice(
 }
 
 VOID
+AmtPtpEvtEmergResetRetryTimer(
+	_In_ WDFTIMER Timer
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
+
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0 &&
+		pDeviceContext->EmergResetWorkItem != NULL &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
+		WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
+}
+
+VOID
 AmtPtpEvtEmergResetWorkItem(
 	_In_ WDFWORKITEM WorkItem
 )
 {
 	PDEVICE_CONTEXT pDeviceContext;
 	NTSTATUS        status;
+	BOOLEAN         scheduleRetryTimer = FALSE;
 
 	PAGED_CODE();
 
@@ -1195,6 +1260,9 @@ AmtPtpEvtEmergResetWorkItem(
 	if (NT_SUCCESS(status)) {
 		InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 		InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
+		if (pDeviceContext->EmergResetRetryTimer != NULL) {
+			WdfTimerStop(pDeviceContext->EmergResetRetryTimer, FALSE);
+		}
 	} else {
 		LONG retryCount;
 
@@ -1209,6 +1277,7 @@ AmtPtpEvtEmergResetWorkItem(
 			retryCount = InterlockedIncrement(&pDeviceContext->EmergResetRetryCount);
 			if (retryCount <= AMT_PTP_EMERG_RESET_MAX_RETRIES) {
 				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 1);
+				scheduleRetryTimer = TRUE;
 			} else {
 				InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 				TraceEvents(
@@ -1225,6 +1294,16 @@ AmtPtpEvtEmergResetWorkItem(
 
 exit:
 	InterlockedExchange(&pDeviceContext->EmergResetInProgress, 0);
+
+	if (scheduleRetryTimer &&
+		pDeviceContext->EmergResetRetryTimer != NULL &&
+		InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
+		WdfTimerStart(
+			pDeviceContext->EmergResetRetryTimer,
+			AMT_PTP_EMERG_RESET_RETRY_DELAY
+		);
+	}
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,

@@ -106,23 +106,6 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 
 	if (!pDeviceContext->IsWellspringModeOn) {
 
-		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
-			InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) != 0) {
-
-			TraceEvents(
-				TRACE_LEVEL_WARNING,
-				TRACE_DRIVER,
-				"%!FUNC! Wellspring mode disabled after reset failure. Retrying reset."
-			);
-
-			if (pDeviceContext->EmergResetWorkItem != NULL &&
-				InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
-				WdfWorkItemEnqueue(pDeviceContext->EmergResetWorkItem);
-			}
-
-			return;
-		}
-
 		TraceEvents(
 			TRACE_LEVEL_WARNING,
 			TRACE_DRIVER,
@@ -145,6 +128,7 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 		);
 
 		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->EmergResetRecoveryPending, 0, 0) == 0 &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetRetryCount, 0, 0) <= AMT_PTP_EMERG_RESET_MAX_RETRIES &&
 			pDeviceContext->EmergResetWorkItem != NULL &&
 			InterlockedCompareExchange(&pDeviceContext->EmergResetInProgress, 1, 0) == 0) {
