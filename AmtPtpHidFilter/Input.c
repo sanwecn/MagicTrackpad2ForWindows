@@ -31,7 +31,8 @@ PtpFilterArmRecoveryTimerForEpoch(
 static VOID
 PtpFilterScheduleTransportRecovery(
 	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ LONG ExpectedEpoch
+	_In_ LONG ExpectedEpoch,
+	_In_ LONG ExpectedGeneration
 )
 {
 	BOOLEAN shouldResetDrag = FALSE;
@@ -42,9 +43,11 @@ PtpFilterScheduleTransportRecovery(
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
 	if (DeviceContext->PowerEpoch == ExpectedEpoch &&
+		InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0) == ExpectedGeneration &&
 		DeviceContext->DeviceConfigured != FALSE) {
 		InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
-		DeviceContext->TransportFailureGeneration++;
+		InterlockedIncrement(&DeviceContext->TransportFailureGeneration);
+		DeviceContext->ActiveEpochTransportReads = 0;
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
 		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
 		shouldResetDrag = TRUE;
@@ -192,10 +195,12 @@ PtpFilterInputIssueTransportRequest(
 	PWORKER_REQUEST_CONTEXT requestContext;
 	BOOLEAN requestStatus = FALSE;
 	LONG powerEpoch;
+	LONG transportGeneration;
 
 	deviceContext = PtpFilterGetContext(Device);
 
 	powerEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+	transportGeneration = InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
 	if ((powerEpoch & 1) == 0 ||
 		InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE) {
 		return FALSE;
@@ -233,7 +238,7 @@ PtpFilterInputIssueTransportRequest(
 			// This can fail for Bluetooth devices. We will set up a 3 second timer for retry triage.
 			// Typically this should not fail for USB transport.
 			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate fails, status = %!STATUS!", status);
-			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, transportGeneration);
 			return FALSE;
 		}
 
@@ -303,6 +308,8 @@ PtpFilterInputIssueTransportRequest(
 
 	// Grant completion-callback ownership before WdfRequestSend while retaining
 	// sender ownership until WdfRequestSend has fully unwound.
+	transportGeneration = InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
+	requestContext->TransportFailureGeneration = transportGeneration;
 	if (poolSlot != NULL) {
 		InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_SENDER_OWNED | HID_READ_SLOT_COMPLETION_OWNED);
 	}
@@ -321,6 +328,7 @@ PtpFilterInputIssueTransportRequest(
 		InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 		WdfSpinLockAcquire(deviceContext->RecoveryLock);
 		if (deviceContext->PowerEpoch == powerEpoch &&
+			InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0) == transportGeneration &&
 			deviceContext->ActiveEpochTransportReads > 0) {
 			deviceContext->ActiveEpochTransportReads--;
 		}
@@ -329,7 +337,7 @@ PtpFilterInputIssueTransportRequest(
 		// Retry after 3 seconds, in case this is a transportation issue (skip on cancellation).
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", sendStatus);
 		if (sendStatus != STATUS_CANCELLED) {
-			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch);
+			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, transportGeneration);
 		}
 
 		if (poolSlot != NULL) {
@@ -480,11 +488,11 @@ PtpFilterThreeFingerDragTimerCallback(
 
 	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
-	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
-
-	if (action.TimerAction == TFD_TIMER_START) {
+	if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
 	}
+	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
+
 	PtpFilterTryDeliverPendingRelease(deviceContext);
 }
 
@@ -506,11 +514,10 @@ PtpFilterResetThreeFingerDrag(
 		return;
 	}
 
+	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	if (deviceContext->ThreeFingerDragTimer != NULL) {
 		WdfTimerStop(deviceContext->ThreeFingerDragTimer, FALSE);
 	}
-
-	WdfSpinLockAcquire(deviceContext->ThreeFingerDragLock);
 	TfdReset(&deviceContext->ThreeFingerDragState, &scanTime);
 	WdfSpinLockRelease(deviceContext->ThreeFingerDragLock);
 
@@ -522,7 +529,8 @@ PtpFilterInputParseMT2Report(
 	_In_ PUCHAR Buffer,
 	_In_ SIZE_T BufferLength,
 	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ LONG PowerEpoch
+	_In_ LONG PowerEpoch,
+	_In_ LONG TransportFailureGeneration
 )
 {
 	NTSTATUS status;
@@ -662,11 +670,15 @@ PtpFilterInputParseMT2Report(
 
 		{
 			BOOLEAN deferFrame = FALSE;
+			BOOLEAN staleFrame = FALSE;
 			BOOLEAN deliverPendingNow = FALSE;
 			TFD_U16 pendingScanTime = 0;
 
 			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
-			if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
+			if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != PowerEpoch ||
+				InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0) != TransportFailureGeneration) {
+				staleFrame = TRUE;
+			} else if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
 				TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
 				deferFrame = TRUE;
 			} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
@@ -678,10 +690,30 @@ PtpFilterInputParseMT2Report(
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
 					syntheticDownInFlight = TRUE;
 				}
+				if (DeviceContext->ThreeFingerDragTimer != NULL) {
+					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+					} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+					}
+				}
 			}
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 
-			if (deferFrame) {
+			if (staleFrame) {
+				status = WdfRequestRequeue(ptpRequest);
+				if (!NT_SUCCESS(status)) {
+					WdfRequestComplete(ptpRequest, status);
+				}
+				WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+				if ((DeviceContext->PowerEpoch & 1) != 0 &&
+					DeviceContext->DeviceConfigured != FALSE &&
+					DeviceContext->HidTransportRecoveryWorkItem != NULL) {
+					WdfWorkItemEnqueue(DeviceContext->HidTransportRecoveryWorkItem);
+				}
+				WdfSpinLockRelease(DeviceContext->RecoveryLock);
+				return;
+			} else if (deferFrame) {
 				status = WdfRequestRequeue(ptpRequest);
 				if (!NT_SUCCESS(status)) {
 					WdfRequestComplete(ptpRequest, status);
@@ -702,12 +734,6 @@ PtpFilterInputParseMT2Report(
 				}
 				return;
 			} else {
-				if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-					WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-				} else if (tfdAction.TimerAction == TFD_TIMER_START) {
-					WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
-				}
-
 				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 					RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
 					ptpOutputReport.ContactCount = tfdAction.Report.ContactCount;
@@ -764,7 +790,8 @@ PtpFilterInputParseReport(
 	_In_ PUCHAR Buffer,
 	_In_ SIZE_T BufferLength,
 	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ LONG PowerEpoch
+	_In_ LONG PowerEpoch,
+	_In_ LONG TransportFailureGeneration
 )
 {
 	UCHAR reportId = Buffer[0];
@@ -776,7 +803,7 @@ PtpFilterInputParseReport(
 		{
 			Buffer += sizeof(MOUSE_REPORT);
 			BufferLength -= sizeof(MOUSE_REPORT);
-			PtpFilterInputParseReport(Buffer, BufferLength, DeviceContext, PowerEpoch);
+			PtpFilterInputParseReport(Buffer, BufferLength, DeviceContext, PowerEpoch, TransportFailureGeneration);
 		}
 		else
 		{
@@ -788,7 +815,7 @@ PtpFilterInputParseReport(
 		break;
 
 	case 0x31: // MT2 report
-		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext, PowerEpoch);
+		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext, PowerEpoch, TransportFailureGeneration);
 		break;
 
 	case 0xF7: // Two packets in one (0xF7, pkt 1 len, <pkt 1>, <pkt 2>)
@@ -819,6 +846,9 @@ PtpFilterInputRequestCompletionCallback(
 	PUCHAR responseBuffer;
 	LONG requestEpoch;
 	LONG currentEpoch;
+	LONG requestGeneration;
+	LONG currentGeneration;
+	BOOLEAN isStale;
 	NTSTATUS ioStatus;
 
 	UNREFERENCED_PARAMETER(Target);
@@ -828,6 +858,7 @@ PtpFilterInputRequestCompletionCallback(
 	WDFMEMORY finishedMemory = requestContext->RequestMemory;
 	poolSlot = requestContext->PoolSlot;
 	requestEpoch = requestContext->PowerEpoch;
+	requestGeneration = requestContext->TransportFailureGeneration;
 	ioStatus = Params->IoStatus.Status;
 
 	// This read is no longer in flight. Decrement first so a replenish triggered from
@@ -835,26 +866,32 @@ PtpFilterInputRequestCompletionCallback(
 	InterlockedDecrement(&deviceContext->OutstandingTransportReads);
 
 	// Update active-epoch read depth and check whether this completion is stale.
-	// If a prior-epoch read drains while a newer active epoch is configured,
+	// If a prior-epoch or pre-outage read drains while the device is active and configured,
 	// enqueue the recovery work item to replenish asynchronously without recursing inline.
 	WdfSpinLockAcquire(deviceContext->RecoveryLock);
 	currentEpoch = deviceContext->PowerEpoch;
-	if (currentEpoch == requestEpoch &&
-		deviceContext->ActiveEpochTransportReads > 0) {
-		deviceContext->ActiveEpochTransportReads--;
+	currentGeneration = InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
+	isStale = ((currentEpoch & 1) == 0 ||
+		currentEpoch != requestEpoch ||
+		currentGeneration != requestGeneration);
+	if (!isStale) {
+		if (deviceContext->ActiveEpochTransportReads > 0) {
+			deviceContext->ActiveEpochTransportReads--;
+		}
 	}
-	else if (currentEpoch != requestEpoch &&
-		(currentEpoch & 1) != 0 &&
+	else if ((currentEpoch & 1) != 0 &&
 		deviceContext->DeviceConfigured != FALSE &&
 		deviceContext->HidTransportRecoveryWorkItem != NULL) {
 		WdfWorkItemEnqueue(deviceContext->HidTransportRecoveryWorkItem);
 	}
 	WdfSpinLockRelease(deviceContext->RecoveryLock);
 
-	// Ignore completions from a prior power epoch or while the device is no longer active.
-	if ((currentEpoch & 1) == 0 || currentEpoch != requestEpoch) {
-		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "Ignoring stale transport read: %!STATUS! (epoch %ld != %ld)",
-			ioStatus, requestEpoch, currentEpoch);
+	// Ignore completions from a prior power epoch, a prior failed transport
+	// generation, or while the device is no longer active.
+	if (isStale) {
+		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
+			"Ignoring stale transport read: %!STATUS! (epoch %ld != %ld, gen %ld != %ld)",
+			ioStatus, requestEpoch, currentEpoch, requestGeneration, currentGeneration);
 		goto cleanup;
 	}
 
@@ -867,7 +904,7 @@ PtpFilterInputRequestCompletionCallback(
 	responseLength = WdfRequestGetInformation(Request);
 	if (!NT_SUCCESS(ioStatus) || responseLength > REPORT_BUFFER_SIZE) {
 		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT, "Transport read: %!STATUS!, length=%Iu", ioStatus, responseLength);
-		PtpFilterScheduleTransportRecovery(deviceContext, requestEpoch);
+		PtpFilterScheduleTransportRecovery(deviceContext, requestEpoch, requestGeneration);
 		goto cleanup;
 	}
 	responseBuffer = WdfMemoryGetBuffer(Params->Parameters.Ioctl.Output.Buffer, NULL);
@@ -885,7 +922,7 @@ PtpFilterInputRequestCompletionCallback(
 		goto cleanup;
 	}
 
-	PtpFilterInputParseReport(responseBuffer, responseLength, deviceContext, requestEpoch);
+	PtpFilterInputParseReport(responseBuffer, responseLength, deviceContext, requestEpoch, requestGeneration);
 
 cleanup:
 	if (poolSlot != NULL) {
