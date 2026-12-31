@@ -47,6 +47,21 @@ DriverEntry(
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfWaitLockCreate failed %!STATUS!", status);
         return status;
     }
+
+    WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
+    attributes.ParentObject = driver;
+    status = WdfWaitLockCreate(&attributes, &PtpFilterDriverGetContext(driver)->ReloadLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "WdfWaitLockCreate (ReloadLock) failed %!STATUS!", status);
+        return status;
+    }
+
+    PtpFilterPublishHapticSettings(
+        PtpFilterDriverGetContext(driver),
+        PTP_DEFAULT_FEEDBACK_CLICK,
+        PTP_DEFAULT_FEEDBACK_RELEASE
+    );
+    PtpFilterDriverGetContext(driver)->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
 	
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Driver Initialized");
     return STATUS_SUCCESS;
@@ -139,17 +154,24 @@ PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext
 )
 {
-	DriverContext->ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-	DriverContext->StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
-	DriverContext->StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
-	DriverContext->IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	DriverContext->IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	DriverContext->PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-	DriverContext->InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-	DriverContext->FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", 0x08081E);
-	DriverContext->FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", 0x020218);
-	DriverContext->ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
-	DriverContext->ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+	LONG readSequence;
+	PTP_SETTINGS_SNAPSHOT snapshot;
+
+	readSequence = PtpFilterBeginSettingsRead(DriverContext);
+
+	snapshot.ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
+	snapshot.StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
+	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
+	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
+	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
+	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
+	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+	snapshot.FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
+	snapshot.FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
+	snapshot.ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+	snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
 		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
 	);
+
+	(void)PtpFilterPublishSettingsSnapshot(DriverContext, readSequence, &snapshot);
 }

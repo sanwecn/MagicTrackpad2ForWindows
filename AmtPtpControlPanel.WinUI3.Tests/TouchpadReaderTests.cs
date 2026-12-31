@@ -580,6 +580,7 @@ static class TouchpadReaderTests
 
             _passed += SettingsUiLogicTests.RunAll();
             _passed += ElevationAndReloadTests.RunAll();
+            _passed += DeviceStatusPollingTests.RunAll();
             _passed += ApplyOutcomeTests.RunAll();
             _passed += HapticPreviewTests.RunAll();
 

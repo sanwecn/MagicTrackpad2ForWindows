@@ -16,6 +16,7 @@ PtpFilterStartTransportRecovery(
     if ((DeviceContext->PowerEpoch & 1) == 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
+    PtpFilterAdvanceHapticGeneration(DeviceContext);
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
@@ -39,6 +40,7 @@ PtpFilterStopTransportRecovery(
         InterlockedIncrement(&DeviceContext->PowerEpoch);
     }
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
+    PtpFilterAdvanceHapticGeneration(DeviceContext);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, FALSE);
     }
@@ -61,18 +63,26 @@ PtpFilterEvtDeviceContextCleanup(
 {
 	WDFDRIVER driver;
 	PDRIVER_CONTEXT driverContext;
+	BOOLEAN deleteControlDevices = FALSE;
 	
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Cleanup");
 
 	PtpFilterHapticTrackpadRemoved((WDFDEVICE)DeviceObject);
 
-	// delete the control device
+	// Delete the control and read-only battery devices via PtpFilterDeleteControlDevice
+	// (which detaches both under HapticLock and deletes them outside HapticLock).
 	driver = WdfDeviceGetDriver((WDFDEVICE)DeviceObject);
 	driverContext = PtpFilterDriverGetContext(driver);
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
 	if (driverContext->CDFirstDevice == (WDFDEVICE)DeviceObject) {
-		PtpFilterDeleteControlDevice((WDFOBJECT)driver);
 		driverContext->CDFirstDevice = NULL;
+		deleteControlDevices = TRUE;
+	}
+	WdfWaitLockRelease(driverContext->HapticLock);
+
+	if (deleteControlDevices) {
+		PtpFilterDeleteControlDevice((WDFOBJECT)driver);
 	}
 }
 
@@ -206,12 +216,36 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize deferred haptic feedback workitem
+    WDF_WORKITEM_CONFIG_INIT(&workitemConfig, PtpFilterHapticWorkItemCallback);
+    workitemConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfWorkItemCreate(&workitemConfig, &deviceAttributes, &deviceContext->HapticFeedbackWorkItem);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfWorkItemCreate (haptic) failed: %!STATUS!", status);
+        goto exit;
+    }
+
+    // Initialize haptic feedback state lock
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfWaitLockCreate(&deviceAttributes, &deviceContext->HapticFeedbackLock);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfWaitLockCreate (haptic) failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Set initial state
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
     deviceContext->VersionNumber = 0;
     InterlockedExchange(&deviceContext->PowerEpoch, 0);
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    deviceContext->HapticGeneration = 1;
+    deviceContext->AppliedFeedbackClickGeneration = 0;
+    deviceContext->AppliedFeedbackReleaseGeneration = 0;
+    deviceContext->HapticFeedbackEnabled = FALSE;
 
     // Initialize IO queue
     status = PtpFilterIoQueueInitialize(device);
@@ -223,7 +257,10 @@ PtpFilterCreateDevice(
 	// Create the control device. Only the Control Panel talks to it, so a failure here
 	// is not fatal: the trackpad must keep working without the settings interface.
 	driverContext = PtpFilterDriverGetContext(Driver);
-	if (driverContext->CDFirstDevice == NULL && driverContext->ControlDevice == NULL) {
+	WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+	if (driverContext->CDFirstDevice == NULL &&
+		driverContext->ControlDevice == NULL &&
+		driverContext->BatteryDevice == NULL) {
 		status = PtpFilterCreateControlDevice(Driver);
 		if (!NT_SUCCESS(status)) {
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_DRIVER, "PtpFilterCreateControlDevice failed %!STATUS!, continuing without the control device", status);
@@ -233,6 +270,7 @@ PtpFilterCreateDevice(
 			driverContext->CDFirstDevice = device;
 		}
 	}
+	WdfWaitLockRelease(driverContext->HapticLock);
 
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -266,6 +304,7 @@ PtpFilterPrepareHardware(
         InterlockedIncrement(&deviceContext->PowerEpoch);
     }
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
+    PtpFilterAdvanceHapticGeneration(deviceContext);
     WdfSpinLockRelease(deviceContext->RecoveryLock);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
@@ -305,8 +344,8 @@ PtpFilterDeviceD0Exit(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
-    // Invalidate current power epoch, clear DeviceConfigured, stop recovery timer,
-    // and flush recovery work item before cancelling queued upstream reads.
+    // Invalidate current power epoch and haptic generation, clear DeviceConfigured,
+    // stop recovery timer, and flush recovery work item before cancelling queued reads.
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
 
     // Release any active three-finger drag before cancelling queued reads so the
@@ -472,13 +511,6 @@ PtpFilterSelfManagedIoInit(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", deviceContext->VendorID,
         deviceContext->ProductID, deviceContext->VersionNumber);
 
-    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to its
-    // dedicated target, which self-managed I/O suspend and cleanup can purge independently of touch reads.
-    // Only publish the trackpad for haptics if its dedicated target initialized; ordinary input still works without it.
-    if (NT_SUCCESS(PtpFilterHapticTargetInitialize(Device))) {
-        PtpFilterHapticTrackpadStarted(Device);
-    }
-
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
     deviceContext->X.min = -3678;
@@ -494,9 +526,23 @@ PtpFilterSelfManagedIoInit(
     // and after a fresh pairing the pad may never acknowledge the first SET_FEATURE, which
     // held the start (and the touch pad above it) until the Bluetooth link dropped. Allow
     // reads now: the pad may still be in multitouch mode from its previous host.
-    // Activate power epoch, allow reads, and arm the initial 1-second timer atomically
-    // under RecoveryLock so stale completions cannot race with timer/state ownership.
+    // Activate power epoch, advance haptic generation, allow reads, and arm the initial
+    // 1-second timer atomically under RecoveryLock so stale completions cannot race with
+    // timer/state ownership.
     PtpFilterStartTransportRecovery(deviceContext);
+
+    // Allow per-device haptic configuration writes before publishing the trackpad to
+    // control IOCTLs.
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+    deviceContext->HapticFeedbackEnabled = TRUE;
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
+
+    // The HID transport is usable from here on: IOCTL_PTPFILTER_ACTUATE may send to its
+    // dedicated target, which self-managed I/O suspend and cleanup can purge independently of touch reads.
+    // Only publish the trackpad for haptics if its dedicated target initialized; ordinary input still works without it.
+    if (NT_SUCCESS(PtpFilterHapticTargetInitialize(Device))) {
+        PtpFilterHapticTrackpadStarted(Device);
+    }
 
     PtpBatteryInitialize(Device);
     PtpBatteryStart(Device);
@@ -518,10 +564,12 @@ PtpFilterSelfManagedIoSuspend(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
+    // Unpublish and quiesce haptics (reload, deferred recovery haptics, and actuation)
+    // before closing the power epoch so no feature write can span a power transition.
+    PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    PtpFilterHapticTrackpadStopped(Device);
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", STATUS_SUCCESS);
     return STATUS_SUCCESS;
@@ -538,12 +586,25 @@ PtpFilterSelfManagedIoCleanup(
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
     deviceContext = PtpFilterGetContext(Device);
 
-    // Synchronously drain recovery timer and work item before device teardown.
+    // Unpublish and quiesce haptics before the device and its I/O targets are deleted.
+    // HapticLock is never held across haptic I/O and HapticIoTarget is purged before
+    // waiting on HapticRundown, so in-flight reload/actuation cancels promptly.
+    PtpFilterHapticTrackpadStopped(Device);
+    // Synchronously drain recovery timer and work item before device teardown, and
+    // advance PowerEpoch to even so any remaining haptic path aborts promptly.
     PtpFilterStopTransportRecovery(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
-    // Before the device and its I/O target are deleted.
-    PtpFilterHapticTrackpadStopped(Device);
+
+    // Wait for any in-flight PtpFilterSetHapticFeedback on this device and prevent any
+    // late haptic configuration write from touching an I/O target during teardown.
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+    deviceContext->HapticFeedbackEnabled = FALSE;
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
+
+    if (deviceContext->HapticFeedbackWorkItem != NULL) {
+        WdfWorkItemFlush(deviceContext->HapticFeedbackWorkItem);
+    }
 }
 
 NTSTATUS
@@ -566,8 +627,8 @@ PtpFilterSelfManagedIoRestart(
     }
 
     // As in self-managed IO init, do not block the power-up path on the pad:
-    // atomically activate the new power epoch, allow reads, and arm the 1-second
-    // recovery timer under RecoveryLock.
+    // atomically activate the new power epoch, advance haptic generation, allow reads,
+    // and arm the 1-second recovery timer under RecoveryLock.
     PtpFilterStartTransportRecovery(deviceContext);
     // Only publish the trackpad for haptics after the dedicated target restarts;
     // a haptic target restart failure must not fail resume or break ordinary input.
@@ -744,42 +805,173 @@ PtpFilterSendHidOutputReport(
     return PtpFilterSendHidReport(PtpFilterGetContext(Device)->HapticIoTarget, IOCTL_HID_WRITE_REPORT, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(3));
 }
 
-NTSTATUS
-PtpFilterSetHapticFeedback( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
-    _In_ WDFDEVICE Device,
+static NTSTATUS
+PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux-Magic-Trackpad-2-Driver/blob/master/linux/drivers/hid/hid-magicmouse.c
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_opt_ WDFIOTARGET IoTarget,
     _In_ ULONG FeedbackClick,
     _In_ ULONG FeedbackRelease
 )
 {
     NTSTATUS status = STATUS_SUCCESS;
+    LONG epoch;
+    LONG generation;
+    BOOLEAN updateClick;
+    BOOLEAN updateRelease;
     BYTE mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
     BYTE mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
 
     PAGED_CODE();
+
+    if (!DeviceContext->HapticFeedbackEnabled || IoTarget == NULL) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device is stopping or not started");
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    epoch = InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0);
+    if ((epoch & 1) == 0) {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device not in active power epoch (%ld)", epoch);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    generation = InterlockedCompareExchange(&DeviceContext->HapticGeneration, 0, 0);
+    updateClick = (DeviceContext->AppliedFeedbackClickGeneration != generation ||
+                   DeviceContext->AppliedFeedbackClick != FeedbackClick);
+    updateRelease = (DeviceContext->AppliedFeedbackReleaseGeneration != generation ||
+                     DeviceContext->AppliedFeedbackRelease != FeedbackRelease);
+
+    if (updateClick) {
+        mt2Click[2] = (BYTE)(FeedbackClick >> 0);
+        mt2Click[5] = (BYTE)(FeedbackClick >> 8);
+        mt2Click[10] = (BYTE)(FeedbackClick >> 16);
+
+        status = PtpFilterSendHidReport(
+            IoTarget,
+            IOCTL_HID_SET_FEATURE,
+            0xF2,
+            mt2Click,
+            sizeof(mt2Click),
+            WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (click) failed: %!STATUS!", status);
+            return status;
+        }
+
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during click report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        DeviceContext->AppliedFeedbackClick = FeedbackClick;
+        DeviceContext->AppliedFeedbackClickGeneration = generation;
+    }
+
+    if (updateRelease) {
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed before release report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
+        mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
+        mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
+
+        status = PtpFilterSendHidReport(
+            IoTarget,
+            IOCTL_HID_SET_FEATURE,
+            0xF2,
+            mt2Release,
+            sizeof(mt2Release),
+            WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (release) failed: %!STATUS!", status);
+            return status;
+        }
+
+        if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) != epoch) {
+            TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during release report (%ld)", epoch);
+            return STATUS_DEVICE_NOT_READY;
+        }
+
+        DeviceContext->AppliedFeedbackRelease = FeedbackRelease;
+        DeviceContext->AppliedFeedbackReleaseGeneration = generation;
+    }
+
+    return status;
+}
+
+NTSTATUS
+PtpFilterApplyHapticFeedbackOnTarget(
+    _In_ WDFDEVICE Device,
+    _In_ WDFIOTARGET IoTarget
+)
+{
+    NTSTATUS status;
+    PDEVICE_CONTEXT deviceContext;
+    PDRIVER_CONTEXT driverContext;
+    ULONG feedbackClick = 0;
+    ULONG feedbackRelease = 0;
+
+    PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
-    mt2Click[2] = (BYTE)(FeedbackClick >> 0);
-    mt2Click[5] = (BYTE)(FeedbackClick >> 8);
-    mt2Click[10] = (BYTE)(FeedbackClick >> 16);
-
-    status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Click, sizeof(mt2Click));
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
+    if (Device == NULL) {
+        status = STATUS_INVALID_PARAMETER;
         goto Exit;
     }
 
-    mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
-    mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
-    mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
+    deviceContext = PtpFilterGetContext(Device);
+    driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
 
-    status = PtpFilterSendHidFeatureReport(Device, 0xF2, mt2Release, sizeof(mt2Release));
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidFeatureReport failed: %!STATUS!", status);
-        goto Exit;
-    }
+    // Read the latest coherent settings pair under HapticFeedbackLock so a deferred
+    // recovery worker paused before acquiring the lock cannot overwrite a newer Apply.
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+    PtpFilterReadHapticSettings(driverContext, &feedbackClick, &feedbackRelease);
+    status = PtpFilterSetHapticFeedbackLocked(deviceContext, IoTarget, feedbackClick, feedbackRelease);
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
 Exit:
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
+    return status;
+}
 
+NTSTATUS
+PtpFilterApplyHapticFeedback(
+    _In_ WDFDEVICE Device
+)
+{
+    PAGED_CODE();
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    return PtpFilterApplyHapticFeedbackOnTarget(Device, PtpFilterGetContext(Device)->HidIoTarget);
+}
+
+NTSTATUS
+PtpFilterSetHapticFeedback(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG FeedbackClick,
+    _In_ ULONG FeedbackRelease
+)
+{
+    NTSTATUS status;
+    PDEVICE_CONTEXT deviceContext;
+
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
+
+    if (Device == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    deviceContext = PtpFilterGetContext(Device);
+    WdfWaitLockAcquire(deviceContext->HapticFeedbackLock, NULL);
+    status = PtpFilterSetHapticFeedbackLocked(deviceContext, deviceContext->HidIoTarget, FeedbackClick, FeedbackRelease);
+    WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
+
+Exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
     return status;
 }
@@ -944,12 +1136,6 @@ PtpFilterConfigureMultiTouch(
     }
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Changed trackpad status to multitouch mode");
 
-    // Haptics after the mode switch, so a slow or failed haptic report cannot hold up
-    // multitouch. Not fatal. driverContext is only set for Bluetooth.
-    if (driverContext != NULL) {
-        PtpFilterSetHapticFeedback(Device, driverContext->FeedbackClick, driverContext->FeedbackRelease);
-    }
-
 cleanup:
     if (configRequest != NULL) {
         WdfObjectDelete(configRequest);
@@ -957,6 +1143,38 @@ cleanup:
 exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
+}
+
+VOID
+PtpFilterHapticWorkItemCallback(
+    _In_ WDFWORKITEM WorkItem
+)
+{
+    WDFDEVICE device;
+    PDEVICE_CONTEXT deviceContext;
+    WDFIOTARGET target = NULL;
+
+    PAGED_CODE();
+
+    device = WdfWorkItemGetParentObject(WorkItem);
+    deviceContext = PtpFilterGetContext(device);
+
+    // Clear before applying so a new recovery completing while this callback runs can
+    // re-enqueue the work item for the new generation.
+    InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
+
+    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0 ||
+        InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE ||
+        deviceContext->VendorID != HID_VID_APPLE_BT) {
+        return;
+    }
+
+    if (deviceContext->HapticIoTarget != NULL &&
+        ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+        target = deviceContext->HapticIoTarget;
+        (void)PtpFilterApplyHapticFeedbackOnTarget(device, target);
+        ExReleaseRundownProtection(&deviceContext->HapticRundown);
+    }
 }
 
 VOID
@@ -1019,6 +1237,7 @@ PtpFilterRecoveryTimerCallback(
     }
 
     if (NT_SUCCESS(status)) {
+        PtpFilterAdvanceHapticGeneration(deviceContext);
         InterlockedExchange(&deviceContext->DeviceConfigured, TRUE);
         shouldReplenish = TRUE;
     }
@@ -1035,5 +1254,18 @@ PtpFilterRecoveryTimerCallback(
     if (shouldReplenish) {
         // Bring the transport reads back up to one per queued HID read (a no-op while not configured).
         PtpFilterInputReplenishTransportRequests(device);
+
+        // Defer Bluetooth haptic writes until after multitouch input is flowing again,
+        // gated on the same active power epoch under RecoveryLock.
+        if (deviceContext->VendorID == HID_VID_APPLE_BT &&
+            deviceContext->HapticFeedbackWorkItem != NULL) {
+            WdfSpinLockAcquire(deviceContext->RecoveryLock);
+            if (deviceContext->PowerEpoch == epoch &&
+                deviceContext->DeviceConfigured != FALSE &&
+                InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
+                WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+            }
+            WdfSpinLockRelease(deviceContext->RecoveryLock);
+        }
     }
 }
