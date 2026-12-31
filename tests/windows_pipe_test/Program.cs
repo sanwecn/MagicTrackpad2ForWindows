@@ -18,6 +18,8 @@ namespace WindowsPipeContractTests
         private const byte StatusOk = 0x00;
         private const byte StatusFail = 0xFF;
         private const byte ExpectedBatteryLevel = 77;
+        private const uint WdfRequestSendOptionTimeout = 0x00000001u;
+        private const long ExpectedUsbControlTimeout = -30_000_000L; // WDF_REL_TIMEOUT_IN_SEC(3)
 
         [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -32,6 +34,11 @@ namespace WindowsPipeContractTests
             out uint batteryCount,
             out uint actuateCount,
             out uint lastActuateFeedback);
+
+        [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern void PipeTest_GetLastBatteryTransferOptions(
+            out uint flags,
+            out long timeout);
 
         [DllImport("control_panel_pipe_server.dll", CallingConvention = CallingConvention.Cdecl)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -94,6 +101,14 @@ namespace WindowsPipeContractTests
                 PipeTest_GetStats(out uint reloadCount, out uint batteryCount, out _, out _);
                 Assert(reloadCount == 2, $"Expected reloadCount=2, got {reloadCount}");
                 Assert(batteryCount == 2, $"Expected batteryCount=2, got {batteryCount}");
+
+                PipeTest_GetLastBatteryTransferOptions(out uint batteryFlags, out long batteryTimeout);
+                Assert(
+                    (batteryFlags & WdfRequestSendOptionTimeout) != 0,
+                    $"Expected WDF_REQUEST_SEND_OPTION_TIMEOUT flag, got 0x{batteryFlags:X8}");
+                Assert(
+                    batteryTimeout == ExpectedUsbControlTimeout,
+                    $"Expected battery control transfer timeout {ExpectedUsbControlTimeout}, got {batteryTimeout}");
 
                 Console.WriteLine("PASS: actual Identification clients (WinUI3 + Legacy) authorized by real server token check");
             }
