@@ -84,6 +84,52 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(300), true, "300 ms is valid");
         AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(5000), true, "5000 ms is valid");
         AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(5001), false, "5001 ms is invalid");
+
+        // Enabled state: valid values succeed with rounded value
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 0, 300, out int resolved), true, "Enabled 0 ms is valid");
+        AssertEqual(resolved, 0, "Enabled 0 ms resolves to 0");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 299.6, 150, out resolved), true, "Enabled fractional 299.6 ms is valid");
+        AssertEqual(resolved, 300, "Enabled fractional 299.6 ms rounds to 300");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, -0.4, 300, out resolved), true, "Enabled -0.4 ms rounds to 0");
+        AssertEqual(resolved, 0, "Enabled -0.4 ms resolves to 0");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 5000.4, 300, out resolved), true, "Enabled 5000.4 ms rounds to 5000");
+        AssertEqual(resolved, 5000, "Enabled 5000.4 ms resolves to 5000");
+
+        // Enabled state: NaN, infinity, and out-of-range values fail validation
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, double.NaN, 300, out _), false, "Enabled NaN fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, double.PositiveInfinity, 300, out _), false, "Enabled +Infinity fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, double.NegativeInfinity, 300, out _), false, "Enabled -Infinity fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, -1, 300, out _), false, "Enabled -1 ms fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, -0.6, 300, out _), false, "Enabled -0.6 ms fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 5001, 300, out _), false, "Enabled 5001 ms fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 5000.6, 300, out _), false, "Enabled 5000.6 ms fails validation");
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(true, 1e20, 300, out _), false, "Enabled 1e20 fails validation");
+
+        // Disabled state: valid values are preserved
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, 450.2, 300, out resolved), true, "Disabled valid value succeeds");
+        AssertEqual(resolved, 450, "Disabled valid value preserves rounded input");
+
+        // Disabled state: NaN, infinity, and out-of-range values fall back to clamped fallback delay
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, double.NaN, 420, out resolved), true, "Disabled NaN succeeds with fallback");
+        AssertEqual(resolved, 420, "Disabled NaN resolves to fallback delay");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, double.PositiveInfinity, 420, out resolved), true, "Disabled +Infinity succeeds with fallback");
+        AssertEqual(resolved, 420, "Disabled +Infinity resolves to fallback delay");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, -10, 420, out resolved), true, "Disabled negative value succeeds with fallback");
+        AssertEqual(resolved, 420, "Disabled negative value resolves to fallback delay");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, 9999, 420, out resolved), true, "Disabled overflow value succeeds with fallback");
+        AssertEqual(resolved, 420, "Disabled overflow value resolves to fallback delay");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, double.NaN, -50, out resolved), true, "Disabled NaN with negative fallback succeeds");
+        AssertEqual(resolved, 0, "Disabled NaN clamps negative fallback to 0");
+
+        AssertEqual(SettingsUiLogic.TryResolveThreeFingerDragDelay(false, double.NaN, 9999, out resolved), true, "Disabled NaN with overflow fallback succeeds");
+        AssertEqual(resolved, 5000, "Disabled NaN clamps overflow fallback to 5000");
     }
 
     private static void VerifyReconnectNotice()

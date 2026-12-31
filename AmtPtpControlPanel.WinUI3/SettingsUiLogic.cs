@@ -39,6 +39,32 @@ namespace AmtPtpControlPanel.WinUI3
         public static bool IsValidThreeFingerDragDelay(int value) =>
             value >= MinThreeFingerDragDelayMs && value <= MaxThreeFingerDragDelayMs;
 
+        public static bool TryResolveThreeFingerDragDelay(
+            bool isEnabled,
+            double rawValue,
+            int fallbackDelayMs,
+            out int resolvedDelayMs)
+        {
+            if (double.IsFinite(rawValue))
+            {
+                double rounded = Math.Round(rawValue);
+                if (rounded >= MinThreeFingerDragDelayMs && rounded <= MaxThreeFingerDragDelayMs)
+                {
+                    resolvedDelayMs = (int)rounded;
+                    return true;
+                }
+            }
+
+            if (isEnabled)
+            {
+                resolvedDelayMs = 0;
+                return false;
+            }
+
+            resolvedDelayMs = ClampThreeFingerDragDelay(fallbackDelayMs);
+            return true;
+        }
+
         public static bool ShouldShowReconnectNotice(int previousAllowNonAdminAccess, int currentAllowNonAdminAccess) =>
             previousAllowNonAdminAccess != currentAllowNonAdminAccess;
 
