@@ -7,43 +7,10 @@ using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
-static class DeviceStatusPollingTests
+public sealed class DeviceStatusPollingTests
 {
-    public static int RunAll()
-    {
-        int passed = 0;
-
-        VerifyDeviceStatusResolutionAndIntervals();
-        Pass("DeviceStatus.ResolutionAndIntervals", ref passed);
-
-        VerifyBluetoothBatteryTargets();
-        Pass("DeviceStatus.WindowsBatteryTargets", ref passed);
-
-        VerifyWindowsBatteryFallback().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.WindowsBatteryFallback", ref passed);
-
-        VerifyWindowsBatteryCancellation().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.WindowsBatteryCancellation", ref passed);
-
-        VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.SharedTransportsSurviveTimeoutsAndRecover", ref passed);
-
-        VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.SharedClientSurvivesTimeoutsCoalescesAndRecovers", ref passed);
-
-        VerifyPollerWindowCloseCancelsInFlightSharedTransportsPromptly().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.WindowCloseCancelsSharedTransportsPromptly", ref passed);
-
-        VerifyPollerWindowCloseCancelsInFlightSharedClientPromptly().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.WindowCloseCancelsSharedClientPromptly", ref passed);
-
-        VerifyPollerWithRealNamedPipeTimeoutAndRecovery().GetAwaiter().GetResult();
-        Pass("DeviceStatusPoller.RealNamedPipeTimeoutAndRecovery", ref passed);
-
-        return passed;
-    }
-
     private static void Assert(bool condition, string message)
     {
         if (!condition)
@@ -56,13 +23,8 @@ static class DeviceStatusPollingTests
             throw new Exception($"Assertion failed ({message}): expected '{expected}', got '{actual}'");
     }
 
-    private static void Pass(string name, ref int passed)
-    {
-        passed++;
-        Console.WriteLine($"[PASS] {name}");
-    }
-
-    private static void VerifyDeviceStatusResolutionAndIntervals()
+    [Fact]
+    public void VerifyDeviceStatusResolutionAndIntervals()
     {
         DateTime now = new DateTime(2026, 12, 30, 12, 0, 0);
 
@@ -223,7 +185,8 @@ static class DeviceStatusPollingTests
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Disconnected), TimeSpan.FromSeconds(10), "Disconnected poll interval");
     }
 
-    private static void VerifyBluetoothBatteryTargets()
+    [Fact]
+    public void VerifyBluetoothBatteryTargets()
     {
         const string id = @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01\TEST";
         Assert(PnpHardwareIdMatcher.IsBluetoothTrackpad(id), "Bluetooth Lightning");
@@ -234,7 +197,8 @@ static class DeviceStatusPollingTests
         Assert(!PnpHardwareIdMatcher.IsBluetoothTrackpad(@"USB\VID_05AC&PID_0265&MI_01\TEST"), "Skip USB");
     }
 
-    private static async Task VerifyWindowsBatteryFallback()
+    [Fact]
+    public async Task VerifyWindowsBatteryFallback()
     {
         var denied = new IoctlResult(false, 0, IoctlResult.ErrorAccessDenied, openFailed: true);
         var bluetooth = denied;
@@ -294,7 +258,8 @@ static class DeviceStatusPollingTests
         AssertEqual(current.BatteryLevel, (uint?)72, "Shared IPC path reads Windows property");
     }
 
-    private static async Task VerifyWindowsBatteryCancellation()
+    [Fact]
+    public async Task VerifyWindowsBatteryCancellation()
     {
         var options = new DeviceIpcOptions();
         var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((_, _, _, _) =>
@@ -315,7 +280,8 @@ static class DeviceStatusPollingTests
         AssertEqual(updates, 0, "No update after window close");
     }
 
-    private static async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()
+    [Fact]
+    public async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()
     {
         int btMode = 0; // 0 = stall/timeout, 1 = warming up, 2 = connected 88%, 3 = disconnected
         bool usbConnected = true;
@@ -401,7 +367,8 @@ static class DeviceStatusPollingTests
         AssertEqual(updates[5].BatteryLevel, (uint?)null, "Disconnected clears battery level");
     }
 
-    private static async Task VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers()
+    [Fact]
+    public async Task VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers()
     {
         int pollAttempt = 0;
         TaskCompletionSource<bool> firstPollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -468,7 +435,8 @@ static class DeviceStatusPollingTests
         AssertEqual(updates[1].BatteryLevel, (uint?)92, "Coalesced follow-up BT battery");
     }
 
-    private static async Task VerifyPollerWindowCloseCancelsInFlightSharedTransportsPromptly()
+    [Fact]
+    public async Task VerifyPollerWindowCloseCancelsInFlightSharedTransportsPromptly()
     {
         TaskCompletionSource<bool> btStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<bool> usbStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -520,7 +488,8 @@ static class DeviceStatusPollingTests
         Assert(stalledPipe != null && stalledPipe.WasDisposed, "USB pipe stream disposed on window close");
     }
 
-    private static async Task VerifyPollerWindowCloseCancelsInFlightSharedClientPromptly()
+    [Fact]
+    public async Task VerifyPollerWindowCloseCancelsInFlightSharedClientPromptly()
     {
         TaskCompletionSource<bool> btStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -566,7 +535,8 @@ static class DeviceStatusPollingTests
         Assert(btExecutor.LastTokenWasCancelled, "Shared client propagated cancellation to Bluetooth transport");
     }
 
-    private static async Task VerifyPollerWithRealNamedPipeTimeoutAndRecovery()
+    [Fact]
+    public async Task VerifyPollerWithRealNamedPipeTimeoutAndRecovery()
     {
         string pipeName = $"AmtPtpPollerPipe_{Guid.NewGuid():N}";
         using CancellationTokenSource serverCts = new CancellationTokenSource();
