@@ -47,6 +47,16 @@ typedef struct _DEVICE_CONTEXT
 	BOOLEAN                     SettingsInitialized;
 
 	//
+	// Emergency reset work item and delayed retry timer
+	//
+	WDFWORKITEM                 EmergResetWorkItem;
+	WDFTIMER                    EmergResetRetryTimer;
+	volatile LONG               EmergResetInProgress;
+	volatile LONG               IsDeviceActive;
+	volatile LONG               EmergResetRecoveryPending;
+	volatile LONG               EmergResetRetryCount;
+
+	//
 	// Battery-level named-pipe server
 	//
 	HANDLE                      ControlPanelPipeThread;
@@ -67,6 +77,17 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 // Pool tags
 //
 #define POOL_TAG_PTP_CONTROL 'PTPC'
+
+//
+// Timeout for synchronous USB control transfers
+//
+#define AMT_PTP_USB_CONTROL_TIMEOUT WDF_REL_TIMEOUT_IN_SEC(3)
+
+//
+// Maximum retry attempts and backoff delay after a failed emergency reset while the device is active
+//
+#define AMT_PTP_EMERG_RESET_MAX_RETRIES 3
+#define AMT_PTP_EMERG_RESET_RETRY_DELAY WDF_REL_TIMEOUT_IN_SEC(1)
 
 //
 // Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
@@ -92,6 +113,8 @@ AmtPtpCreateDevice(
 EVT_WDF_DEVICE_PREPARE_HARDWARE AmtPtpEvtDevicePrepareHardware;
 EVT_WDF_DEVICE_D0_ENTRY AmtPtpEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AmtPtpEvtDeviceD0Exit;
+EVT_WDF_WORKITEM AmtPtpEvtEmergResetWorkItem;
+EVT_WDF_TIMER AmtPtpEvtEmergResetRetryTimer;
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
