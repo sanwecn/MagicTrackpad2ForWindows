@@ -29,6 +29,7 @@ typedef struct _DRIVER_CONTEXT {
 	WDFDEVICE HapticTrackpad;     // started trackpad with an active haptic target for IOCTL_PTPFILTER_ACTUATE and IOCTL_PTPFILTER_RELOAD_SETTINGS
 	WDFDEVICE BatteryTrackpad;    // started trackpad that IOCTL_PTPFILTER_GET_BATTERY reads cached battery from
 	ULONGLONG LastActuateTime;    // KeQueryInterruptTime() of the last actuation
+	BOOLEAN HapticActuateInProgress; // TRUE while an actuation HID report is in flight
 	
 	BOOLEAN ButtonDisabled;
 	ULONG StopPressure;

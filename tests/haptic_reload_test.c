@@ -95,6 +95,8 @@ typedef struct _MOCK_OBJECT {
     struct _MOCK_OBJECT *ChildQueue;
 } MOCK_OBJECT;
 
+const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, NULL };
+
 static struct {
     WDFDRIVER ActiveDriver;
     WDFDEVICE ControlDevice;
@@ -103,6 +105,8 @@ static struct {
 
     pthread_mutex_t StateLock;
     pthread_cond_t StateCond;
+    pthread_mutex_t RundownLock;
+    pthread_cond_t RundownCond;
 
     /* Simulated registry settings (paired click/release generation) */
     ULONG RegGen;
@@ -139,6 +143,8 @@ static VOID InitMockOnce(VOID)
     if (!initialized) {
         pthread_mutex_init(&gMock.StateLock, NULL);
         pthread_cond_init(&gMock.StateCond, NULL);
+        pthread_mutex_init(&gMock.RundownLock, NULL);
+        pthread_cond_init(&gMock.RundownCond, NULL);
         initialized = TRUE;
     }
 }
@@ -203,10 +209,6 @@ static VOID FreeObj(MOCK_OBJECT *o)
     }
     if (o->Type == OBJ_DEVICE && o->Context != NULL) {
         PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)o->Context;
-        if (ctx->HapticReloadDone.Initialized) {
-            pthread_mutex_destroy(&ctx->HapticReloadDone.Lock);
-            pthread_cond_destroy(&ctx->HapticReloadDone.Cond);
-        }
         if (ctx->HapticIoTarget) {
             WdfObjectDelete(ctx->HapticIoTarget);
             ctx->HapticIoTarget = NULL;
@@ -308,17 +310,68 @@ NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock)
     return STATUS_SUCCESS;
 }
 
-VOID WdfWaitLockAcquire(WDFWAITLOCK lock, LONGLONG *timeout)
+NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
 {
     UNREFERENCED_PARAMETER(timeout);
     CHECK(lock != NULL);
     CHECK(pthread_mutex_lock(&lock->Lock) == 0);
+    return STATUS_SUCCESS;
 }
 
 VOID WdfWaitLockRelease(WDFWAITLOCK lock)
 {
     CHECK(lock != NULL);
     CHECK(pthread_mutex_unlock(&lock->Lock) == 0);
+}
+
+VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    RunRef->ActiveCount = 0;
+    RunRef->RundownActive = 0;
+    pthread_mutex_unlock(&gMock.RundownLock);
+}
+
+VOID ExReInitializeRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    ExInitializeRundownProtection(RunRef);
+}
+
+BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    BOOLEAN acquired = FALSE;
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    if (!RunRef->RundownActive) {
+        RunRef->ActiveCount++;
+        acquired = TRUE;
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
+    return acquired;
+}
+
+VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    CHECK(RunRef->ActiveCount > 0);
+    RunRef->ActiveCount--;
+    if (RunRef->ActiveCount == 0 && RunRef->RundownActive) {
+        pthread_cond_broadcast(&gMock.RundownCond);
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
+}
+
+VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF RunRef)
+{
+    CHECK(RunRef != NULL);
+    pthread_mutex_lock(&gMock.RundownLock);
+    RunRef->RundownActive = 1;
+    while (RunRef->ActiveCount > 0) {
+        pthread_cond_wait(&gMock.RundownCond, &gMock.RundownLock);
+    }
+    pthread_mutex_unlock(&gMock.RundownLock);
 }
 
 NTSTATUS WdfIoTargetCreate(WDFDEVICE dev, PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET *target)
@@ -762,19 +815,6 @@ ULONGLONG KeQueryInterruptTime(VOID)
     return NowMs() * 10000ULL;
 }
 
-NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE waitMode, BOOLEAN alertable, LARGE_INTEGER *interval)
-{
-    UNREFERENCED_PARAMETER(waitMode);
-    UNREFERENCED_PARAMETER(alertable);
-    if (interval && interval->QuadPart < 0) {
-        ULONG ms = (ULONG)((-interval->QuadPart) / 10000LL);
-        if (ms > 0) {
-            SleepMs(ms);
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
 VOID WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT init, WDF_PNPPOWER_EVENT_CALLBACKS *cb)
 {
     UNREFERENCED_PARAMETER(init);
@@ -994,7 +1034,7 @@ static WDFDEVICE CreateTestTrackpad(WDFDRIVER drv)
     WDFDEVICE dev = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     ctx->Device = dev;
-    KeInitializeEvent(&ctx->HapticReloadDone, NotificationEvent, TRUE);
+    ExInitializeRundownProtection(&ctx->HapticRundown);
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
@@ -1190,7 +1230,7 @@ static VOID TestSimultaneousReloadAndSuspendNoEpochCrossing(VOID)
     ULONGLONG suspendMs = NowMs() - t0;
 
     CHECK(suspendMs < 200);
-    CHECK(ctx->HapticReloadInFlight == 0);
+    CHECK(ctx->HapticStopped == 1);
     CHECK(dctx->HapticTrackpad == NULL);
     CHECK(dctx->BatteryTrackpad == NULL);
     CHECK((ctx->PowerEpoch & 1) == 0);
@@ -1272,7 +1312,7 @@ static VOID RunReloadDisconnectCase(BOOLEAN suspendBeforeCleanup)
     ULONGLONG stopMs = NowMs() - t0;
 
     CHECK(stopMs < 200);
-    CHECK(ctx->HapticReloadInFlight == 0);
+    CHECK(ctx->HapticStopped == 1);
     CHECK(dctx->HapticTrackpad == NULL);
     CHECK(dctx->BatteryTrackpad == NULL);
 
@@ -1347,7 +1387,7 @@ static VOID TestFailedRestartCannotAdmitIoAndBatteryIndependent(VOID)
     gMock.ExpectNoHapticIo = TRUE;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
     CHECK(dctx->HapticTrackpad == NULL);
-    CHECK(!ctx->HapticActive);
+    CHECK(ctx->HapticStopped == 1);
     CHECK(dctx->BatteryTrackpad == dev);
 
     /* Failed restart must admit neither reload nor actuation */
@@ -1368,7 +1408,7 @@ static VOID TestFailedRestartCannotAdmitIoAndBatteryIndependent(VOID)
     gMock.ExpectNoHapticIo = FALSE;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
     CHECK(dctx->HapticTrackpad == dev);
-    CHECK(ctx->HapticActive);
+    CHECK(ctx->HapticStopped == 0);
 
     SetMockRegistryGen(9);
     CHECK(NT_SUCCESS(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL)));

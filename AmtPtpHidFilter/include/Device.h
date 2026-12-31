@@ -79,13 +79,11 @@ typedef struct _DEVICE_CONTEXT
 
     // System HID transport
     WDFIOTARGET HidIoTarget;
-    BOOLEAN     IsHidIoDetourCompleted;
-    // Dedicated I/O target and teardown/power coordination for off-lock settings reload.
     WDFIOTARGET HapticIoTarget;
+    EX_RUNDOWN_REF HapticRundown;
+    volatile LONG HapticStopped;
     BOOLEAN     HapticStopping;
-    BOOLEAN     HapticActive;
-    LONG        HapticReloadInFlight;
-    KEVENT      HapticReloadDone;
+    BOOLEAN     IsHidIoDetourCompleted;
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
     // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
