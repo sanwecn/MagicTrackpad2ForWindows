@@ -176,6 +176,7 @@ static struct {
 
     volatile LONG QueuedUpstreamReads;
     volatile LONG QueueRetrieveCalls;
+    volatile LONG RequeuedReadCalls;
     volatile LONG CompletedButtonUpCalls;
     volatile LONG CancelledReadCalls;
     volatile ULONGLONG InterruptTime;
@@ -209,6 +210,7 @@ static VOID ResetMockState(VOID)
     InitMockOnce();
     __atomic_store_n(&gMock.QueuedUpstreamReads, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.QueueRetrieveCalls, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.RequeuedReadCalls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.CompletedButtonUpCalls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.CancelledReadCalls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.InterruptTime, 1000000ULL, __ATOMIC_SEQ_CST);
@@ -453,6 +455,7 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
 NTSTATUS WdfRequestRequeue(WDFREQUEST req)
 {
     UNREFERENCED_PARAMETER(req);
+    InterlockedIncrement(&gMock.RequeuedReadCalls);
     InterlockedIncrement(&gMock.QueuedUpstreamReads);
     return STATUS_SUCCESS;
 }
@@ -1307,9 +1310,14 @@ static VOID ReadTimerCounters(
 }
 
 /* Test 3b: Pause PtpFilterStopThreeFingerDragTimer inside WdfTimerStop(..., TRUE)
- * (outside ThreeFingerDragLock), then run a late input completion (already past its
- * epoch check, hitting TFD_TIMER_STOP) and a late PtpFilterResetThreeFingerDrag.
+ * (outside ThreeFingerDragLock), then run a late pre-suspend input completion
+ * (already past its initial epoch check) and a late PtpFilterResetThreeFingerDrag.
  * Verifies:
+ *   - Under ThreeFingerDragLock, PtpFilterInputParseMT2Report rechecks PowerEpoch,
+ *     requeues the stale upstream request, leaves ThreeFingerDragState in LIFT_DELAY,
+ *     and does not touch ThreeFingerDragTimer.
+ *   - The explicit PtpFilterResetThreeFingerDrag transitions Phase to IDLE while the
+ *     stopping gate excludes WdfTimerStop(FALSE).
  *   - No overlapping WdfTimerStop or WdfTimerStart occurs during the synchronous drain.
  *   - WdfTimerStop(..., TRUE) still runs outside all spinlocks.
  *   - Reopening on the next active epoch (PtpFilterSelfManagedIoRestart) restores
@@ -1372,9 +1380,12 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     CHECK(ctx->ThreeFingerDragTimerStopping == TRUE);
     WdfSpinLockRelease(ctx->ThreeFingerDragLock);
 
-    /* 1) Release the late MT2 completion (already past epoch check): it enters
-     * PtpFilterInputParseMT2Report, TfdProcessFrame returns TFD_TIMER_STOP and transitions
-     * Phase to IDLE, and the stopping gate MUST exclude WdfTimerStop(FALSE). */
+    /* 1) Release the late pre-suspend MT2 completion (already past its initial epoch
+     * check): under ThreeFingerDragLock, PtpFilterInputParseMT2Report rechecks
+     * PowerEpoch, detects the stale frame, requeues the upstream request, leaves
+     * Phase unchanged in LIFT_DELAY, and does not touch ThreeFingerDragTimer. */
+    LONG requeuedBeforeComp = __atomic_load_n(&gMock.RequeuedReadCalls, __ATOMIC_SEQ_CST);
+    LONG queuedBeforeComp = __atomic_load_n(&gMock.QueuedUpstreamReads, __ATOMIC_SEQ_CST);
     PauseGateRelease(&gMock.InputCompletionPause);
     CHECK(pthread_join(compThread, NULL) == 0);
 
@@ -1382,7 +1393,9 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     ReadTimerCounters(ctx->ThreeFingerDragTimer,
                       &stopsAfterComp, &stopFalseAfterComp, &startsAfterComp,
                       &activeStops, &overlapping, &startsDuringStop);
-    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(__atomic_load_n(&gMock.RequeuedReadCalls, __ATOMIC_SEQ_CST) == requeuedBeforeComp + 1);
+    CHECK(__atomic_load_n(&gMock.QueuedUpstreamReads, __ATOMIC_SEQ_CST) == queuedBeforeComp);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
     CHECK(activeStops == 1);
     CHECK(stopsAfterComp == stopsBefore);
     CHECK(stopFalseAfterComp == stopFalseBefore);
@@ -1391,13 +1404,14 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     CHECK(startsDuringStop == 0);
 
     /* 2) Run a late PtpFilterResetThreeFingerDrag while WdfTimerStop(TRUE) is still paused:
-     * it MUST NOT call WdfTimerStop(FALSE). */
+     * it MUST transition Phase to IDLE and MUST NOT call WdfTimerStop(FALSE). */
     PtpFilterResetThreeFingerDrag(dev);
 
     LONG stopsAfterReset = 0, stopFalseAfterReset = 0, startsAfterReset = 0;
     ReadTimerCounters(ctx->ThreeFingerDragTimer,
                       &stopsAfterReset, &stopFalseAfterReset, &startsAfterReset,
                       &activeStops, &overlapping, &startsDuringStop);
+    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
     CHECK(activeStops == 1);
     CHECK(stopsAfterReset == stopsBefore);
     CHECK(stopFalseAfterReset == stopFalseBefore);
