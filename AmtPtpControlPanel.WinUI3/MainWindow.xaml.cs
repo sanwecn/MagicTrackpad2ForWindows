@@ -29,7 +29,6 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _showingResetDialog;
         private int _appliedAllowNonAdminAccess;
         private bool _isWindowVisible = true;
-        private bool _liveViewRunning;
         private bool _windowClosed;
         private uint? _batteryLevel;
         private string? _batterySource;
@@ -556,8 +555,11 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
         {
-            if (args.WindowActivationState != WindowActivationState.Deactivated && !_liveViewRunning)
-                UpdateLiveViewState();
+            LiveViewLifecycle.HandleActivated(
+                LiveView,
+                isActivated: args.WindowActivationState != WindowActivationState.Deactivated,
+                shouldRun: ShouldRunLiveView,
+                getWindowHandle: () => WinRT.Interop.WindowNative.GetWindowHandle(this));
         }
 
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
@@ -569,7 +571,6 @@ namespace AmtPtpControlPanel.WinUI3
         private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
             _windowClosed = true;
-            _liveViewRunning = false;
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
@@ -594,16 +595,10 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void UpdateLiveViewState()
         {
-            if (ShouldRunLiveView())
-            {
-                if (!_liveViewRunning)
-                    _liveViewRunning = LiveView.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
-            }
-            else if (_liveViewRunning)
-            {
-                _liveViewRunning = false;
-                LiveView.Stop();
-            }
+            LiveViewLifecycle.SyncState(
+                LiveView,
+                ShouldRunLiveView(),
+                () => WinRT.Interop.WindowNative.GetWindowHandle(this));
         }
 
         private void NavView_SelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
