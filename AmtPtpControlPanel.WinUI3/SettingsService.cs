@@ -238,15 +238,15 @@ namespace AmtPtpControlPanel.WinUI3
                 return false;
             }
 
-            if (s.StopPressure < -1)
+            if (s.StopPressure != -1 && !SettingsUiLogic.IsValidThreshold(s.StopPressure))
             {
-                error = "StopPressure must be -1 or greater than or equal to 0.";
+                error = "StopPressure must be -1 or between 0 and 255.";
                 return false;
             }
 
-            if (s.StopSize < -1)
+            if (s.StopSize != -1 && !SettingsUiLogic.IsValidThreshold(s.StopSize))
             {
-                error = "StopSize must be -1 or greater than or equal to 0.";
+                error = "StopSize must be -1 or between 0 and 255.";
                 return false;
             }
 

@@ -462,6 +462,17 @@ static class ElevationAndReloadTests
             Assert(!SettingsService.TryValidate(invalid, out _), $"Expected ThreeFingerDrag={badFlag} to fail validation");
         }
 
+        foreach (int value in new[] { -2, -1, 0, 255, 256, int.MaxValue })
+        {
+            bool validThreshold = value >= -1 && value <= 255;
+            TrackpadSettings threshold = CreateValidSettings();
+            threshold.StopPressure = value;
+            AssertEqual(SettingsService.TryValidate(threshold, out _), validThreshold, $"Pressure threshold {value}");
+            threshold.StopPressure = -1;
+            threshold.StopSize = value;
+            AssertEqual(SettingsService.TryValidate(threshold, out _), validThreshold, $"Size threshold {value}");
+        }
+
         foreach (int badDelay in new[] { -1, 5001 })
         {
             TrackpadSettings invalid = CreateValidSettings();
