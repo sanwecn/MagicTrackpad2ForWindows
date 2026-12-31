@@ -35,15 +35,19 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorPathNotFound = 3;
         private const int ErrorAccessDenied = 5;
 
+        internal const int ConnectTimeoutMs = 250;
+        internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromMilliseconds(1000);
+
         public static bool ReloadSettings()
         {
-            return SendWithStatus(new[] { CmdReloadSettings }, CancellationToken.None, out _) == HapticActuationStatus.Succeeded;
+            return SendWithStatusAsync(new[] { CmdReloadSettings }, CancellationToken.None).GetAwaiter().GetResult().Status == HapticActuationStatus.Succeeded;
         }
 
         public static bool GetBattery(out uint result)
         {
-            if (SendWithStatus(new[] { CmdGetBattery }, CancellationToken.None, out uint? payload) == HapticActuationStatus.Succeeded &&
-                payload is uint value)
+            (HapticActuationStatus status, uint? payload) =
+                SendWithStatusAsync(new[] { CmdGetBattery }, CancellationToken.None).GetAwaiter().GetResult();
+            if (status == HapticActuationStatus.Succeeded && payload is uint value)
             {
                 result = value;
                 return true;
@@ -60,7 +64,16 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static HapticActuationStatus ActuateWithStatus(uint feedbackClick, CancellationToken cancellationToken = default)
         {
-            return SendWithStatus(BuildActuateRequest(feedbackClick), cancellationToken, out _);
+            return ActuateWithStatusAsync(feedbackClick, cancellationToken).GetAwaiter().GetResult();
+        }
+
+        public static async Task<HapticActuationStatus> ActuateWithStatusAsync(
+            uint feedbackClick,
+            CancellationToken cancellationToken = default)
+        {
+            (HapticActuationStatus status, _) =
+                await SendWithStatusAsync(BuildActuateRequest(feedbackClick), cancellationToken).ConfigureAwait(false);
+            return status;
         }
 
         internal static byte[] BuildActuateRequest(uint feedbackClick)
@@ -95,56 +108,69 @@ namespace AmtPtpControlPanel.WinUI3
             return HapticActuationStatus.Failed;
         }
 
-        private static HapticActuationStatus SendWithStatus(byte[] request, CancellationToken cancellationToken, out uint? batteryPayload)
+        private static async Task<(HapticActuationStatus Status, uint? BatteryPayload)> SendWithStatusAsync(
+            byte[] request,
+            CancellationToken cancellationToken,
+            TimeSpan? ioTimeout = null)
         {
-            batteryPayload = null;
             cancellationToken.ThrowIfCancellationRequested();
 
             try
             {
-                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                using NamedPipeClientStream pipe = new NamedPipeClientStream(
+                    ".",
+                    PipeName,
+                    PipeDirection.InOut,
+                    PipeOptions.Asynchronous);
+
+                await pipe.ConnectAsync(ConnectTimeoutMs, cancellationToken).ConfigureAwait(false);
+
+                using CancellationTokenSource ioCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                ioCts.CancelAfter(ioTimeout ?? DefaultIoTimeout);
+                CancellationToken ioToken = ioCts.Token;
+
+                // Send the request as a single message write (1 byte for legacy commands,
+                // 4 bytes for ACTUATE with explicit little-endian 3-byte strength).
+                await pipe.WriteAsync(request.AsMemory(), ioToken).ConfigureAwait(false);
+                await pipe.FlushAsync(ioToken).ConfigureAwait(false);
+
+                // Read 2-byte response [status][payload].
+                byte[] response = new byte[2];
+                int read = 0;
+                while (read < response.Length)
                 {
-                    if (cancellationToken.CanBeCanceled)
-                        pipe.ConnectAsync(250, cancellationToken).GetAwaiter().GetResult();
-                    else
-                        pipe.Connect(250);
-
-                    // Send the request as a single message write (1 byte for legacy commands,
-                    // 4 bytes for ACTUATE with explicit little-endian 3-byte strength).
-                    pipe.Write(request, 0, request.Length);
-                    pipe.Flush();
-
-                    // Read 2-byte response [status][payload].
-                    byte[] response = new byte[2];
-                    int read = 0;
-                    while (read < response.Length)
-                    {
-                        int n = pipe.Read(response, read, response.Length - read);
-                        if (n <= 0)
-                            return HapticActuationStatus.Failed;
-                        read += n;
-                    }
-
-                    byte status = response[0];
-                    byte payload = response[1];
-
-                    if (status == StatusOk)
-                    {
-                        if (request[0] == CmdGetBattery)
-                            batteryPayload = payload;
-                        return HapticActuationStatus.Succeeded;
-                    }
-
-                    return HapticActuationStatus.Failed;
+                    int n = await pipe.ReadAsync(response.AsMemory(read, response.Length - read), ioToken).ConfigureAwait(false);
+                    if (n <= 0)
+                        return (HapticActuationStatus.Failed, null);
+                    read += n;
                 }
+
+                byte status = response[0];
+                byte payload = response[1];
+
+                if (status == StatusOk)
+                {
+                    uint? batteryPayload = request[0] == CmdGetBattery ? payload : null;
+                    return (HapticActuationStatus.Succeeded, batteryPayload);
+                }
+
+                return (HapticActuationStatus.Failed, null);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
+            catch (OperationCanceledException)
+            {
+                // Internal I/O timeout expired during write/flush/read.
+                return (HapticActuationStatus.Failed, null);
+            }
             catch (Exception ex)
             {
-                return ClassifyPipeException(ex);
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellationToken);
+
+                return (ClassifyPipeException(ex), null);
             }
         }
     }
@@ -163,7 +189,12 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorPathNotFound = 3;
         private const int ErrorAccessDenied = 5;
         private const int ErrorNotReady = 21;
+        private const int ErrorOperationAborted = 995;
+        private const int ErrorIoPending = 997;
         private const int ErrorDeviceNotConnected = 1167;
+        private const int ErrorTimeout = 1460;
+
+        internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromMilliseconds(1000);
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -184,6 +215,17 @@ namespace AmtPtpControlPanel.WinUI3
         private const uint OPEN_EXISTING = 3;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
+        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Overlapped
+        {
+            public IntPtr InternalLow;
+            public IntPtr InternalHigh;
+            public uint OffsetLow;
+            public uint OffsetHigh;
+            public IntPtr EventHandle;
+        }
 
         [LibraryImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
         private static partial SafeFileHandle CreateFile(
@@ -207,41 +249,19 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpBytesReturned,
             IntPtr lpOverlapped);
 
-        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [LibraryImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            IntPtr lpInBuffer,
-            uint nInBufferSize,
-            out uint lpOutBuffer,
-            uint nOutBufferSize,
-            out uint lpBytesReturned,
+        private static partial bool CancelIoEx(
+            SafeFileHandle hFile,
             IntPtr lpOverlapped);
 
-        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
+        [LibraryImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            in uint lpInBuffer,
-            uint nInBufferSize,
-            IntPtr lpOutBuffer,
-            uint nOutBufferSize,
-            out uint lpBytesReturned,
-            IntPtr lpOverlapped);
-
-        [LibraryImport("kernel32.dll", EntryPoint = "DeviceIoControl", SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static partial bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            in uint lpInBuffer,
-            uint nInBufferSize,
-            out uint lpOutBuffer,
-            uint nOutBufferSize,
-            out uint lpBytesReturned,
-            IntPtr lpOverlapped);
+        private static partial bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            [MarshalAs(UnmanagedType.Bool)] bool bWait);
 
         public static bool SendIoctl(uint code)
         {
@@ -263,10 +283,19 @@ namespace AmtPtpControlPanel.WinUI3
             return ActuateWithStatus(feedbackClick) == HapticActuationStatus.Succeeded;
         }
 
-        public static HapticActuationStatus ActuateWithStatus(uint feedbackClick)
+        public static HapticActuationStatus ActuateWithStatus(uint feedbackClick, CancellationToken cancellationToken = default)
         {
-            if (ExecuteIoctl(IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu, true, out _, false, out int win32Error))
+            if (ExecuteIoctl(
+                IOCTL_PTPFILTER_ACTUATE,
+                feedbackClick & 0xFFFFFFu,
+                hasInput: true,
+                out _,
+                expectData: false,
+                out int win32Error,
+                cancellationToken))
+            {
                 return HapticActuationStatus.Succeeded;
+            }
 
             return ClassifyWin32Error(win32Error);
         }
@@ -281,10 +310,19 @@ namespace AmtPtpControlPanel.WinUI3
             };
         }
 
-        private static bool ExecuteIoctl(uint code, uint input, bool hasInput, out uint result, bool expectData, out int win32Error)
+        private static bool ExecuteIoctl(
+            uint code,
+            uint input,
+            bool hasInput,
+            out uint result,
+            bool expectData,
+            out int win32Error,
+            CancellationToken cancellationToken = default,
+            TimeSpan? ioTimeout = null)
         {
             result = 0;
             win32Error = 0;
+            cancellationToken.ThrowIfCancellationRequested();
 
             using SafeFileHandle hDevice = CreateFile(
                 @"\\.\AmtPtpControlDeviceUm",
@@ -292,7 +330,7 @@ namespace AmtPtpControlPanel.WinUI3
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 IntPtr.Zero,
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 IntPtr.Zero);
 
             if (hDevice.IsInvalid)
@@ -301,66 +339,107 @@ namespace AmtPtpControlPanel.WinUI3
                 return false;
             }
 
-            bool success;
-            if (hasInput && expectData)
+            using ManualResetEvent waitEvent = new ManualResetEvent(false);
+            bool eventRefAdded = false;
+            IntPtr overlappedPtr = IntPtr.Zero;
+            IntPtr inBuffer = IntPtr.Zero;
+            IntPtr outBuffer = IntPtr.Zero;
+
+            try
             {
-                success = DeviceIoControl(
+                waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
+
+                overlappedPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Overlapped>());
+                Overlapped overlapped = new Overlapped
+                {
+                    EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
+                };
+                Marshal.StructureToPtr(overlapped, overlappedPtr, fDeleteOld: false);
+
+                if (hasInput)
+                {
+                    inBuffer = Marshal.AllocHGlobal(sizeof(uint));
+                    Marshal.WriteInt32(inBuffer, unchecked((int)input));
+                }
+
+                if (expectData)
+                {
+                    outBuffer = Marshal.AllocHGlobal(sizeof(uint));
+                    Marshal.WriteInt32(outBuffer, 0);
+                }
+
+                bool success = DeviceIoControl(
                     hDevice,
                     code,
-                    in input,
-                    sizeof(uint),
-                    out uint outValue,
-                    sizeof(uint),
+                    inBuffer,
+                    hasInput ? (uint)sizeof(uint) : 0u,
+                    outBuffer,
+                    expectData ? (uint)sizeof(uint) : 0u,
                     out _,
-                    IntPtr.Zero);
+                    overlappedPtr);
 
                 if (success)
-                    result = outValue;
-            }
-            else if (hasInput)
-            {
-                success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    in input,
-                    sizeof(uint),
-                    IntPtr.Zero,
-                    0,
-                    out _,
-                    IntPtr.Zero);
-            }
-            else if (expectData)
-            {
-                success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    out uint outValue,
-                    sizeof(uint),
-                    out _,
-                    IntPtr.Zero);
+                {
+                    if (expectData)
+                        result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+                    return true;
+                }
 
-                if (success)
-                    result = outValue;
+                int error = Marshal.GetLastWin32Error();
+                if (error != ErrorIoPending)
+                {
+                    win32Error = error;
+                    return false;
+                }
+
+                int timeoutMs = Math.Max(1, (int)Math.Ceiling((ioTimeout ?? DefaultIoTimeout).TotalMilliseconds));
+                int signaled = cancellationToken.CanBeCanceled
+                    ? WaitHandle.WaitAny(new[] { waitEvent, cancellationToken.WaitHandle }, timeoutMs)
+                    : (waitEvent.WaitOne(timeoutMs) ? 0 : WaitHandle.WaitTimeout);
+
+                if (signaled == 0)
+                {
+                    if (GetOverlappedResult(hDevice, overlappedPtr, out _, bWait: true))
+                    {
+                        if (expectData)
+                            result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+                        return true;
+                    }
+
+                    win32Error = Marshal.GetLastWin32Error();
+                    return false;
+                }
+
+                // Timed out or cancelled: cancel the pending IRP and drain it via
+                // GetOverlappedResult(..., bWait: true) before freeing unmanaged buffers.
+                CancelIoEx(hDevice, overlappedPtr);
+                bool completedAfterCancel = GetOverlappedResult(hDevice, overlappedPtr, out _, bWait: true);
+
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellationToken);
+
+                if (completedAfterCancel)
+                {
+                    if (expectData)
+                        result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+                    return true;
+                }
+
+                int finalError = Marshal.GetLastWin32Error();
+                win32Error = finalError == ErrorOperationAborted ? ErrorTimeout : finalError;
+                return false;
             }
-            else
+            finally
             {
-                success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    IntPtr.Zero,
-                    0,
-                    out _,
-                    IntPtr.Zero);
+                if (outBuffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(outBuffer);
+                if (inBuffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(inBuffer);
+                if (overlappedPtr != IntPtr.Zero)
+                    Marshal.FreeHGlobal(overlappedPtr);
+                if (eventRefAdded)
+                    waitEvent.SafeWaitHandle.DangerousRelease();
             }
-
-            if (!success)
-                win32Error = Marshal.GetLastWin32Error();
-
-            return success;
         }
     }
 
@@ -379,14 +458,24 @@ namespace AmtPtpControlPanel.WinUI3
             return ActuateWithStatus(feedbackClick) == HapticActuationStatus.Succeeded;
         }
 
-        public static Task<HapticActuationStatus> ActuateWithStatusAsync(
+        public static async Task<HapticActuationStatus> ActuateWithStatusAsync(
             uint feedbackClick,
             CancellationToken cancellationToken = default)
         {
-            if (cancellationToken.IsCancellationRequested)
-                return Task.FromCanceled<HapticActuationStatus>(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
 
-            return Task.Run(() => ActuateWithStatus(feedbackClick, cancellationToken), cancellationToken);
+            HapticActuationStatus btStatus = await Task.Run(
+                () => BtDevice.ActuateWithStatus(feedbackClick, cancellationToken),
+                cancellationToken).ConfigureAwait(false);
+            if (btStatus == HapticActuationStatus.Succeeded)
+                return HapticActuationStatus.Succeeded;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            HapticActuationStatus usbStatus = await UsbDevice.ActuateWithStatusAsync(
+                feedbackClick,
+                cancellationToken).ConfigureAwait(false);
+            return CombineStatuses(btStatus, usbStatus);
         }
 
         public static HapticActuationStatus ActuateWithStatus(
@@ -395,7 +484,7 @@ namespace AmtPtpControlPanel.WinUI3
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            HapticActuationStatus btStatus = BtDevice.ActuateWithStatus(feedbackClick);
+            HapticActuationStatus btStatus = BtDevice.ActuateWithStatus(feedbackClick, cancellationToken);
             if (btStatus == HapticActuationStatus.Succeeded)
                 return HapticActuationStatus.Succeeded;
 
