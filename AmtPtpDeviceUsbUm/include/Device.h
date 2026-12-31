@@ -2,6 +2,19 @@
 
 EXTERN_C_START
 
+typedef struct _PTP_SETTINGS {
+	BOOL                        ButtonDisabled;
+	ULONG                       StopPressure;
+	ULONG                       StopSize;
+	BOOL                        IgnoreButtonFinger;
+	BOOL                        IgnoreNearFingers;
+	BOOL                        PalmRejection;
+	BOOL                        InvertMovement;
+	ULONG                       FeedbackClick;
+	ULONG                       FeedbackRelease;
+	ULONGLONG                   Generation;
+} PTP_SETTINGS, *PPTP_SETTINGS;
+
 // Device context struct
 typedef struct _DEVICE_CONTEXT
 {
@@ -27,15 +40,11 @@ typedef struct _DEVICE_CONTEXT
 	LARGE_INTEGER				PerfCounter;
 
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
-	BOOL						PrevPtpReportAuxAndSettingsInited;
+	ULONGLONG                   InputSettingsGeneration;
 	UCHAR                       PrevIsButtonClicked;
-	BOOL                        ButtonDisabled;
-	ULONG                       StopPressure;
-	ULONG                       StopSize;
-	BOOL                        IgnoreButtonFinger;
-	BOOL                        IgnoreNearFingers;
-	BOOL                        PalmRejection;
-	BOOL                        InvertMovement;
+	SRWLOCK                     SettingsLock;
+	PTP_SETTINGS                Settings;
+	BOOLEAN                     SettingsInitialized;
 
 	//
 	// Emergency reset work item and delayed retry timer
@@ -152,6 +161,20 @@ _IRQL_requires_(PASSIVE_LEVEL)
 ULONG ReadSettingValue(
 	_In_ PWCHAR SettingName,
 	_In_ ULONG DefaultValue
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpLoadSettings(
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN UseDefaultsOnOpenFailure
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpGetSettings(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ PPTP_SETTINGS Settings
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

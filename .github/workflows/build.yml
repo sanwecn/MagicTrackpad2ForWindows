@@ -34,16 +34,19 @@ jobs:
           set -euo pipefail
           COMMIT_SHA=$(git rev-parse HEAD)
           echo "commit_sha=${COMMIT_SHA}" >> "$GITHUB_OUTPUT"
-          mkdir -p .tarball
-          tar -czf ".tarball/source-${COMMIT_SHA}.tar.gz" --exclude='.git' --exclude='.tarball' .
-          (cd .tarball && sha256sum "source-${COMMIT_SHA}.tar.gz" > "source-${COMMIT_SHA}.tar.gz.sha256")
-          cat ".tarball/source-${COMMIT_SHA}.tar.gz.sha256"
+          mkdir -p source-artifact
+          tar -czf "source-artifact/source-${COMMIT_SHA}.tar.gz" --exclude='.git' --exclude='source-artifact' .
+          (cd source-artifact && sha256sum "source-${COMMIT_SHA}.tar.gz" > "source-${COMMIT_SHA}.tar.gz.sha256")
+          cat "source-artifact/source-${COMMIT_SHA}.tar.gz.sha256"
 
       - name: Upload Source Tarball
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source-code-${{ steps.create_tarball.outputs.commit_sha }}
-          path: .tarball/
+          path: |
+            source-artifact/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz
+            source-artifact/source-${{ steps.create_tarball.outputs.commit_sha }}.tar.gz.sha256
+          if-no-files-found: error
 
   build-drivers:
     name: Build Drivers (${{ matrix.platform }})
