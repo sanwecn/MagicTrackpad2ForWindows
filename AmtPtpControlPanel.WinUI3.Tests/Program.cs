@@ -27,6 +27,10 @@ internal static class Program
         await RunAsync("Fake PnP backend: transient locate + enable failure recovers within bounded retries", TestFakePnpTransientLocateAndEnableRecovers);
         await RunAsync("Fake PnP backend: persistent CM_Enable_DevNode failure stops at retry bound and returns actionable recovery", TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance);
         await RunAsync("Fake PnP backend: CM_Disable_DevNode failure does not retry enable or mark device disabled", TestFakePnpDisableFailureDoesNotRetryEnable);
+        await RunAsync("Fake PnP backend: delayed disable reports Unknown (not ConfirmedDisabled), holds guard, and recovers when disable finishes", TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit);
+        await RunAsync("Fake PnP backend: cancellation after confirmed disable does not stop bounded enable retry", TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery);
+        await RunAsync("Fake PnP backend: post-disable recovery stops at its own bounded RecoveryBudget and reports ConfirmedDisabled", TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled);
+        await RunAsync("Fake PnP backend: second click is rejected while hung worker is running and allowed after worker exits", TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit);
 
         Console.WriteLine();
         Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
@@ -570,12 +574,277 @@ internal static class Program
         AssertEqual(0, fake.EnabledDevInsts.Count, "Fake backend should record 0 enable calls.");
     }
 
+    private static async Task TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        using ManualResetEventSlim disableEntered = new ManualResetEventSlim(false);
+        using ManualResetEventSlim releaseDisable = new ManualResetEventSlim(false);
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 500u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            onDisable: () =>
+            {
+                disableEntered.Set();
+                releaseDisable.Wait(TimeSpan.FromSeconds(5));
+            });
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 2,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0,
+            TimeoutGracePeriod = TimeSpan.FromMilliseconds(40),
+            RecoveryBudget = TimeSpan.FromSeconds(1)
+        };
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromMilliseconds(60),
+            fake,
+            options);
+
+        AssertTrue(disableEntered.IsSet, "DisableDevNode should have been entered before timing out.");
+        AssertTrue(result.TimedOut, "Delayed disable should time out.");
+        AssertFalse(result.AllSucceeded, "Delayed disable must not report AllSucceeded.");
+        AssertTrue(result.WorkerStillRunning, "Result must report WorkerStillRunning while DisableDevNode is still blocked.");
+        AssertFalse(result.AnyRemainsDisabled, "Unconfirmed delayed disable must NOT report AnyRemainsDisabled.");
+        AssertTrue(result.AnyDisabledStateUnknown, "Unconfirmed delayed disable must report AnyDisabledStateUnknown.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        AssertEqual(PnpDeviceDisabledState.Unknown, result.Outcomes[0].DisabledState, "Outcome DisabledState must be Unknown before disable is confirmed.");
+        AssertFalse(result.Outcomes[0].RemainsDisabled, "Outcome RemainsDisabled must be false when disable is not confirmed.");
+        AssertTrue(result.Outcomes[0].WorkerStillRunning, "Outcome must report WorkerStillRunning.");
+        AssertTrue(coordinator.IsRestartInProgress, "Single-flight guard must stay held while delayed disable worker is still running.");
+
+        // Release the delayed disable and verify the worker still runs bounded re-enable recovery before releasing the guard.
+        releaseDisable.Set();
+        await coordinator.WaitForIdleAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once the worker exits.");
+        AssertEqual(1, fake.GetEnabledCount(), "Worker must still re-enable the device after a delayed disable eventually succeeds.");
+    }
+
+    private static async Task TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\8&44444444&0&0000",
+            FriendlyName = "Apple Multi-touch Trackpad HID Filter",
+            Transport = "Bluetooth",
+            Service = "AmtPtpHidFilter",
+            IsPresent = true,
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0324&Col01" }
+        };
+
+        using CancellationTokenSource outerCts = new CancellationTokenSource();
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 600u),
+                (PnpDeviceService.CR_SUCCESS, 601u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_INVALID_DEVNODE,
+                PnpDeviceService.CR_SUCCESS
+            },
+            onDisable: () =>
+            {
+                // Cancel the outer token right as disable completes, before enable attempts run.
+                outerCts.Cancel();
+            });
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0,
+            TimeoutGracePeriod = TimeSpan.FromMilliseconds(40),
+            RecoveryBudget = TimeSpan.FromSeconds(2)
+        };
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options,
+            outerCts.Token);
+
+        AssertTrue(result.AllSucceeded, "Outer cancellation after confirmed disable must not stop bounded recovery from succeeding.");
+        AssertFalse(result.AnyRemainsDisabled, "Recovered device must not remain disabled.");
+        AssertEqual(2, result.Outcomes[0].EnableAttempts, "Recovery must still perform the retry enable attempt after outer cancellation.");
+        AssertEqual(2, fake.GetEnabledCount(), "EnableDevNode must be called twice despite outer cancellation.");
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once recovery finishes.");
+    }
+
+    private static async Task TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0265&MI_01" }
+        };
+
+        using CancellationTokenSource outerCts = new CancellationTokenSource();
+
+        var fake = new FakePnpBackend(
+            locateResults: Enumerable.Range(0, 15).Select(i => (PnpDeviceService.CR_SUCCESS, (uint)(700 + i))),
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: Enumerable.Repeat(PnpDeviceService.CR_ACCESS_DENIED, 15),
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 22u),
+            onDisable: () => outerCts.Cancel(),
+            respectSleepDelay: true);
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 10,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 60,
+            TimeoutGracePeriod = TimeSpan.FromMilliseconds(40),
+            RecoveryBudget = TimeSpan.FromMilliseconds(110)
+        };
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options,
+            outerCts.Token);
+
+        AssertFalse(result.AllSucceeded, "Recovery exhausted by RecoveryBudget must not succeed.");
+        AssertTrue(result.AnyRemainsDisabled, "Exhausted recovery after confirmed disable must report AnyRemainsDisabled.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertEqual(PnpDeviceDisabledState.ConfirmedDisabled, outcome.DisabledState, "Outcome must report ConfirmedDisabled.");
+        AssertTrue(outcome.RemainsDisabled, "Outcome must report RemainsDisabled=true.");
+        AssertTrue(outcome.TimedOut, "Outcome must report TimedOut when RecoveryBudget expires.");
+        AssertTrue(outcome.EnableAttempts >= 1 && outcome.EnableAttempts < 11, $"RecoveryBudget must bound attempts before exhausting all 11 retries (actual: {outcome.EnableAttempts}).");
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released after bounded recovery exits.");
+    }
+
+    private static async Task TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        using ManualResetEventSlim enableEntered = new ManualResetEventSlim(false);
+        using ManualResetEventSlim releaseEnable = new ManualResetEventSlim(false);
+        int enableCallIndex = 0;
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 800u),
+                (PnpDeviceService.CR_SUCCESS, 801u)
+            },
+            disableResults: new[]
+            {
+                PnpDeviceService.CR_SUCCESS,
+                PnpDeviceService.CR_SUCCESS
+            },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_SUCCESS,
+                PnpDeviceService.CR_SUCCESS
+            },
+            onEnable: () =>
+            {
+                if (Interlocked.Increment(ref enableCallIndex) == 1)
+                {
+                    enableEntered.Set();
+                    releaseEnable.Wait(TimeSpan.FromSeconds(5));
+                }
+            });
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0,
+            TimeoutGracePeriod = TimeSpan.FromMilliseconds(30),
+            RecoveryBudget = TimeSpan.FromMilliseconds(60)
+        };
+
+        // First click: Disable succeeds, then Enable hangs past timeout + RecoveryBudget.
+        PnpRestartResult firstResult = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromMilliseconds(40),
+            fake,
+            options);
+
+        AssertTrue(enableEntered.IsSet, "First restart should have reached EnableDevNode.");
+        AssertTrue(firstResult.TimedOut, "First restart should report TimedOut.");
+        AssertTrue(firstResult.WorkerStillRunning, "First restart should report WorkerStillRunning.");
+        AssertTrue(firstResult.AnyRemainsDisabled, "Timeout after confirmed disable must report AnyRemainsDisabled.");
+        AssertEqual(PnpDeviceDisabledState.ConfirmedDisabled, firstResult.Outcomes[0].DisabledState, "Outcome must be ConfirmedDisabled after confirmed disable.");
+        AssertTrue(coordinator.IsRestartInProgress, "Single-flight guard must stay held while EnableDevNode worker is still blocked.");
+
+        // Second click while worker is still running must be rejected without touching PnP.
+        PnpRestartResult secondResult = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(secondResult.AlreadyInProgress, "Second click while worker is running must be rejected with AlreadyInProgress=true.");
+        AssertTrue(secondResult.WorkerStillRunning, "Second click result should indicate worker is still running.");
+        AssertFalse(secondResult.AllSucceeded, "Rejected second click must not succeed.");
+        AssertEqual(0, secondResult.MatchedCount, "Rejected second click must not run any target outcomes.");
+        AssertEqual(1, fake.GetDisabledCount(), "Second click must not invoke DisableDevNode while first worker is still running.");
+
+        // Unblock the first worker and wait for it to exit.
+        releaseEnable.Set();
+        await coordinator.WaitForIdleAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once the first worker exits.");
+
+        // Third click after worker exit must proceed normally.
+        PnpRestartResult thirdResult = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(thirdResult.AllSucceeded, "Restart after previous worker exited should succeed.");
+        AssertFalse(thirdResult.AlreadyInProgress, "Restart after worker exit must not be marked AlreadyInProgress.");
+        AssertEqual(2, fake.GetDisabledCount(), "Third click should execute a fresh PnP disable/enable cycle.");
+    }
+
     private sealed class FakePnpBackend : IPnpBackend
     {
+        private readonly object _sync = new object();
         private readonly Queue<(uint Cr, uint DevInst)> _locateQueue;
         private readonly Queue<uint> _disableQueue;
         private readonly Queue<uint> _enableQueue;
         private readonly (uint Cr, uint StatusFlags, uint ProblemCode) _statusResult;
+        private readonly Action? _onDisable;
+        private readonly Action? _onEnable;
+        private readonly bool _respectSleepDelay;
 
         public List<string> LocatedInstanceIds { get; } = new List<string>();
         public List<uint> DisabledDevInsts { get; } = new List<uint>();
@@ -586,38 +855,77 @@ internal static class Program
             IEnumerable<(uint Cr, uint DevInst)> locateResults,
             IEnumerable<uint> disableResults,
             IEnumerable<uint> enableResults,
-            (uint Cr, uint StatusFlags, uint ProblemCode)? statusResult = null)
+            (uint Cr, uint StatusFlags, uint ProblemCode)? statusResult = null,
+            Action? onDisable = null,
+            Action? onEnable = null,
+            bool respectSleepDelay = false)
         {
             _locateQueue = new Queue<(uint, uint)>(locateResults);
             _disableQueue = new Queue<uint>(disableResults);
             _enableQueue = new Queue<uint>(enableResults);
             _statusResult = statusResult ?? (PnpDeviceService.CR_NO_SUCH_DEVNODE, 0u, 0u);
+            _onDisable = onDisable;
+            _onEnable = onEnable;
+            _respectSleepDelay = respectSleepDelay;
+        }
+
+        public int GetDisabledCount()
+        {
+            lock (_sync)
+            {
+                return DisabledDevInsts.Count;
+            }
+        }
+
+        public int GetEnabledCount()
+        {
+            lock (_sync)
+            {
+                return EnabledDevInsts.Count;
+            }
         }
 
         public uint LocateDevNode(string instanceId, uint flags, out uint devInst)
         {
-            LocatedInstanceIds.Add(instanceId);
-            if (_locateQueue.Count > 0)
+            lock (_sync)
             {
-                (uint cr, uint inst) = _locateQueue.Dequeue();
-                devInst = inst;
-                return cr;
-            }
+                LocatedInstanceIds.Add(instanceId);
+                if (_locateQueue.Count > 0)
+                {
+                    (uint cr, uint inst) = _locateQueue.Dequeue();
+                    devInst = inst;
+                    return cr;
+                }
 
-            devInst = 0;
-            return PnpDeviceService.CR_NO_SUCH_DEVNODE;
+                devInst = 0;
+                return PnpDeviceService.CR_NO_SUCH_DEVNODE;
+            }
         }
 
         public uint DisableDevNode(uint devInst, uint flags)
         {
-            DisabledDevInsts.Add(devInst);
-            return _disableQueue.Count > 0 ? _disableQueue.Dequeue() : PnpDeviceService.CR_SUCCESS;
+            uint result;
+            lock (_sync)
+            {
+                DisabledDevInsts.Add(devInst);
+                result = _disableQueue.Count > 0 ? _disableQueue.Dequeue() : PnpDeviceService.CR_SUCCESS;
+            }
+
+            _onDisable?.Invoke();
+            return result;
         }
 
         public uint EnableDevNode(uint devInst, uint flags)
         {
-            EnabledDevInsts.Add(devInst);
-            return _enableQueue.Count > 0 ? _enableQueue.Dequeue() : PnpDeviceService.CR_ACCESS_DENIED;
+            uint result;
+            lock (_sync)
+            {
+                EnabledDevInsts.Add(devInst);
+                result = _enableQueue.Count > 0 ? _enableQueue.Dequeue() : PnpDeviceService.CR_ACCESS_DENIED;
+            }
+
+            _onEnable?.Invoke();
+            return result;
         }
 
         public uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode)
@@ -629,7 +937,15 @@ internal static class Program
 
         public void Sleep(int milliseconds, CancellationToken cancellationToken)
         {
-            SleepDelaysMs.Add(milliseconds);
+            lock (_sync)
+            {
+                SleepDelaysMs.Add(milliseconds);
+            }
+
+            if (_respectSleepDelay && milliseconds > 0)
+            {
+                cancellationToken.WaitHandle.WaitOne(milliseconds);
+            }
         }
     }
 
