@@ -13,12 +13,9 @@ namespace AmtPtpControlPanel.WinUI3
         {
             AppLaunchOptions options = AppLaunchOptions.Parse(args);
 
-            // Short-lived elevated worker modes run synchronously without initializing WinUI 3.
+            // Short-lived elevated worker mode runs synchronously without initializing WinUI 3.
             if (options.Mode == AppLaunchMode.ElevatedApply)
                 return ElevationHelper.RunElevatedApplyWorker(options.PayloadPath);
-
-            if (options.Mode == AppLaunchMode.ElevatedSync)
-                return ElevationHelper.RunElevatedSyncWorker();
 
             ComWrappersSupport.InitializeComWrappers();
 

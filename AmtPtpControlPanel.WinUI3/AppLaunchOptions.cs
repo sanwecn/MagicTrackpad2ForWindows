@@ -6,11 +6,13 @@ namespace AmtPtpControlPanel.WinUI3
     {
         Normal,
         ElevatedApply,
-        ElevatedSync,
     }
 
     public sealed class AppLaunchOptions
     {
+        public const string ApplySettingsFlag = "--apply-settings";
+        public const string LegacyApplySettingsFlag = "--elevated-apply";
+
         public AppLaunchMode Mode { get; init; } = AppLaunchMode.Normal;
         public string? PayloadPath { get; init; }
 
@@ -22,21 +24,14 @@ namespace AmtPtpControlPanel.WinUI3
             for (int i = 0; i < args.Length; i++)
             {
                 string arg = args[i];
-                if (string.Equals(arg, "--elevated-apply", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(arg, ApplySettingsFlag, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(arg, LegacyApplySettingsFlag, StringComparison.OrdinalIgnoreCase))
                 {
                     string? path = i + 1 < args.Length ? args[i + 1] : null;
                     return new AppLaunchOptions
                     {
                         Mode = AppLaunchMode.ElevatedApply,
                         PayloadPath = path,
-                    };
-                }
-
-                if (string.Equals(arg, "--elevated-sync", StringComparison.OrdinalIgnoreCase))
-                {
-                    return new AppLaunchOptions
-                    {
-                        Mode = AppLaunchMode.ElevatedSync,
                     };
                 }
             }

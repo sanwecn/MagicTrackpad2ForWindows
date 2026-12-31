@@ -6,6 +6,40 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public enum TransportReloadStatus
+    {
+        NotAttempted = 0,
+        Succeeded = 1,
+        NotPresent = 2,
+        Failed = 3,
+    }
+
+    public readonly struct TransportReloadResult
+    {
+        public TransportReloadStatus Status { get; }
+        public int? ErrorCode { get; }
+        public string? Detail { get; }
+
+        public TransportReloadResult(TransportReloadStatus status, int? errorCode = null, string? detail = null)
+        {
+            Status = status;
+            ErrorCode = errorCode;
+            Detail = detail;
+        }
+
+        public static TransportReloadResult NotAttempted() =>
+            new TransportReloadResult(TransportReloadStatus.NotAttempted);
+
+        public static TransportReloadResult Succeeded() =>
+            new TransportReloadResult(TransportReloadStatus.Succeeded);
+
+        public static TransportReloadResult NotPresent(string? detail = null, int? errorCode = null) =>
+            new TransportReloadResult(TransportReloadStatus.NotPresent, errorCode, detail);
+
+        public static TransportReloadResult Failed(string? detail = null, int? errorCode = null) =>
+            new TransportReloadResult(TransportReloadStatus.Failed, errorCode, detail);
+    }
+
     /// <summary>
     /// Talks to the USB UMDF driver through a named pipe.
     /// </summary>
@@ -21,9 +55,90 @@ namespace AmtPtpControlPanel.WinUI3
         private const byte StatusFail = 0xFF;
         private const byte StatusUnknown = 0xFE;
 
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+        private const int ErrorAccessDenied = 5;
+
         public static bool ReloadSettings()
         {
-            return Send(PipeName, CmdReloadSettings) == null;
+            return ReloadSettingsWithResult().Status == TransportReloadStatus.Succeeded;
+        }
+
+        public static TransportReloadResult ReloadSettingsWithResult()
+        {
+            try
+            {
+                using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut))
+                {
+                    try
+                    {
+                        pipe.Connect(250);
+                    }
+                    catch (Exception ex)
+                    {
+                        return ClassifyConnectException(ex);
+                    }
+
+                    // Send command byte.
+                    pipe.WriteByte(CmdReloadSettings);
+                    pipe.Flush();
+
+                    // Read 2-byte response [status][payload].
+                    byte[] response = new byte[2];
+                    int read = 0;
+                    while (read < response.Length)
+                    {
+                        int n = pipe.Read(response, read, response.Length - read);
+                        if (n <= 0)
+                            throw new IOException("Pipe closed before full response.");
+                        read += n;
+                    }
+
+                    return ClassifyReloadResponse(response[0]);
+                }
+            }
+            catch (Exception ex)
+            {
+                return TransportReloadResult.Failed($"Error: {ex.Message}");
+            }
+        }
+
+        internal static TransportReloadResult ClassifyConnectException(Exception ex)
+        {
+            if (ex is TimeoutException)
+                return TransportReloadResult.NotPresent("USB driver pipe not present.");
+
+            if (ex is FileNotFoundException)
+                return TransportReloadResult.NotPresent("USB driver pipe not present.", ErrorFileNotFound);
+
+            if (ex is UnauthorizedAccessException)
+                return TransportReloadResult.Failed("Access denied to USB driver pipe.", ErrorAccessDenied);
+
+            if (ex is IOException ioEx)
+            {
+                int win32Code = ioEx.HResult & 0xFFFF;
+                if (win32Code == ErrorFileNotFound || win32Code == ErrorPathNotFound)
+                    return TransportReloadResult.NotPresent("USB driver pipe not present.", win32Code);
+
+                return TransportReloadResult.Failed($"Error connecting to USB driver pipe: {ioEx.Message}", win32Code);
+            }
+
+            return TransportReloadResult.Failed($"Error connecting to USB driver pipe: {ex.Message}");
+        }
+
+        internal static TransportReloadResult ClassifyReloadResponse(byte status)
+        {
+            switch (status)
+            {
+                case StatusOk:
+                    return TransportReloadResult.Succeeded();
+                case StatusFail:
+                    return TransportReloadResult.Failed("Driver reported failure.");
+                case StatusUnknown:
+                    return TransportReloadResult.Failed("Driver reported unknown command.");
+                default:
+                    return TransportReloadResult.Failed($"Unexpected status 0x{status:X2}.");
+            }
         }
 
         public static bool GetBattery(out uint result)
@@ -161,6 +276,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private const string ControlDevicePath = @"\\.\AmtPtpControlDeviceUm";
         private const string BatteryDevicePath = @"\\.\AmtPtpBatteryDeviceUm";
+        private const int ERROR_FILE_NOT_FOUND = 2;
+        private const int ERROR_PATH_NOT_FOUND = 3;
+        private const int ERROR_ACCESS_DENIED = 5;
 
         public static bool SendIoctl(uint code)
         {
@@ -179,6 +297,64 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             return ExecuteIoctl(ControlDevicePath, GENERIC_READ | GENERIC_WRITE, code, out result, true);
+        }
+
+        public static TransportReloadResult ReloadSettingsWithResult()
+        {
+            return SendIoctlWithResult(IOCTL_RELOAD_SETTINGS);
+        }
+
+        public static TransportReloadResult SendIoctlWithResult(uint code)
+        {
+            try
+            {
+                using SafeFileHandle hDevice = CreateFile(
+                    ControlDevicePath,
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    0,
+                    IntPtr.Zero);
+
+                if (hDevice.IsInvalid)
+                    return ClassifyOpenError(Marshal.GetLastWin32Error());
+
+                bool success = DeviceIoControl(
+                    hDevice,
+                    code,
+                    IntPtr.Zero,
+                    0,
+                    IntPtr.Zero,
+                    0,
+                    out _,
+                    IntPtr.Zero);
+
+                if (success)
+                    return TransportReloadResult.Succeeded();
+
+                return ClassifyIoctlError(Marshal.GetLastWin32Error());
+            }
+            catch (Exception ex)
+            {
+                return TransportReloadResult.Failed($"Bluetooth IOCTL failed: {ex.Message}");
+            }
+        }
+
+        internal static TransportReloadResult ClassifyOpenError(int win32Error)
+        {
+            if (win32Error == ERROR_FILE_NOT_FOUND || win32Error == ERROR_PATH_NOT_FOUND)
+                return TransportReloadResult.NotPresent("Bluetooth control device not present.", win32Error);
+
+            if (win32Error == ERROR_ACCESS_DENIED)
+                return TransportReloadResult.Failed("Access denied to Bluetooth control device.", win32Error);
+
+            return TransportReloadResult.Failed($"Failed to open Bluetooth control device (Win32 error {win32Error}).", win32Error);
+        }
+
+        internal static TransportReloadResult ClassifyIoctlError(int win32Error)
+        {
+            return TransportReloadResult.Failed($"Bluetooth driver rejected command (Win32 error {win32Error}).", win32Error);
         }
 
         private static bool ExecuteIoctl(string devicePath, uint desiredAccess, uint code, out uint result, bool expectData)
