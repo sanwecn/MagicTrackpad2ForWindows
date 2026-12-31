@@ -365,7 +365,6 @@ PtpFilterSetHidFeatures(
 		{
 			PtpFilterResetThreeFingerDrag(Device);
 		}
-		WdfRequestSetInformation(Request, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT));
 
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Report REPORTID_FUNCSWITCH requested Button = %d, Surface = %d",
 			InputSelection->ButtonReport, InputSelection->SurfaceReport);

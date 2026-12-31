@@ -118,6 +118,8 @@ typedef struct _HID_DESCRIPTOR {
 #define STATUS_INVALID_BUFFER_SIZE ((NTSTATUS)0xC0000206)
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 
+#define RTL_FIELD_SIZE(type, field) (sizeof(((type *)0)->field))
+
 #define RtlZeroMemory(dst, len) memset((dst), 0, (len))
 #define RtlCopyMemory(dst, src, len) memcpy((dst), (src), (len))
 #ifndef min
@@ -265,13 +267,34 @@ typedef struct _WDF_REQUEST_SEND_OPTIONS {
     LONGLONG Timeout;
 } WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
 
-#define WDF_REQUEST_SEND_OPTION_TIMEOUT     0x1
-#define WDF_REQUEST_SEND_OPTION_SYNCHRONOUS 0x2
+#define WDF_REQUEST_SEND_OPTION_TIMEOUT         0x1
+#define WDF_REQUEST_SEND_OPTION_SYNCHRONOUS     0x2
+#define WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET 0x8
 static inline VOID WDF_REQUEST_SEND_OPTIONS_INIT(PWDF_REQUEST_SEND_OPTIONS o, ULONG flags)
 {
     memset(o, 0, sizeof(*o));
     o->Size = sizeof(*o);
     o->Flags = flags;
+}
+
+typedef struct _WDF_REQUEST_PARAMETERS {
+    USHORT Size;
+    UCHAR MinorFunction;
+    ULONG Type;
+    union {
+        struct {
+            size_t OutputBufferLength;
+            size_t InputBufferLength;
+            ULONG IoControlCode;
+            PVOID Type3InputBuffer;
+        } DeviceIoControl;
+    } Parameters;
+} WDF_REQUEST_PARAMETERS, *PWDF_REQUEST_PARAMETERS;
+
+static inline VOID WDF_REQUEST_PARAMETERS_INIT(PWDF_REQUEST_PARAMETERS Parameters)
+{
+    memset(Parameters, 0, sizeof(*Parameters));
+    Parameters->Size = sizeof(*Parameters);
 }
 
 static inline VOID WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(PWDF_REQUEST_SEND_OPTIONS o, LONGLONG t)
@@ -484,6 +507,8 @@ VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status);
 NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue);
 NTSTATUS WdfRequestRequeue(WDFREQUEST req);
 NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem);
+VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST req);
+VOID WdfRequestGetParameters(WDFREQUEST req, PWDF_REQUEST_PARAMETERS params);
 NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes);
 PVOID WdfMemoryGetBuffer(WDFMEMORY mem, SIZE_T *size);
 VOID WdfObjectDelete(WDFOBJECT obj);
@@ -564,26 +589,4 @@ NTSTATUS IoSetDevicePropertyData(
     ULONG Size,
     PVOID Data);
 
-typedef struct _WDF_REQUEST_PARAMETERS {
-    USHORT Size;
-    UCHAR MinorFunction;
-    union {
-        struct {
-            SIZE_T OutputBufferLength;
-            SIZE_T InputBufferLength;
-            ULONG IoControlCode;
-        } DeviceIoControl;
-    } Parameters;
-} WDF_REQUEST_PARAMETERS, *PWDF_REQUEST_PARAMETERS;
-
-static inline VOID WDF_REQUEST_PARAMETERS_INIT(PWDF_REQUEST_PARAMETERS p) {
-    memset(p, 0, sizeof(*p));
-    p->Size = (USHORT)sizeof(*p);
-}
-
-VOID WdfRequestGetParameters(WDFREQUEST Request, PWDF_REQUEST_PARAMETERS Parameters);
-VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST Request);
-
-#define WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET 0x00000010
-#define RTL_FIELD_SIZE(type, field) (sizeof(((type *)0)->field))
 #define C_ASSERT(e) _Static_assert((e), #e)
