@@ -234,6 +234,90 @@ namespace AmtPtpControlPanel.WinUI3
         }
     }
 
+    internal interface IBtIoctlApi
+    {
+        IDisposable? OpenControlDevice(out int win32Error);
+
+        bool DeviceIoControl(
+            IDisposable deviceHandle,
+            uint ioControlCode,
+            IntPtr inBuffer,
+            uint inBufferSize,
+            IntPtr outBuffer,
+            uint outBufferSize,
+            out uint bytesReturned,
+            IntPtr overlappedPtr,
+            ManualResetEvent waitEvent,
+            out int win32Error);
+
+        bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error);
+
+        bool GetOverlappedResult(
+            IDisposable deviceHandle,
+            IntPtr overlappedPtr,
+            out uint bytesTransferred,
+            bool bWait,
+            out int win32Error);
+    }
+
+    internal sealed class OverlappedIoctlResources : IDisposable
+    {
+        private readonly IDisposable _deviceHandle;
+        private readonly ManualResetEvent _waitEvent;
+        private readonly bool _eventRefAdded;
+        private IntPtr _overlappedPtr;
+        private IntPtr _inBuffer;
+        private IntPtr _outBuffer;
+        private int _disposed;
+
+        public OverlappedIoctlResources(
+            IDisposable deviceHandle,
+            ManualResetEvent waitEvent,
+            bool eventRefAdded,
+            IntPtr overlappedPtr,
+            IntPtr inBuffer,
+            IntPtr outBuffer)
+        {
+            _deviceHandle = deviceHandle;
+            _waitEvent = waitEvent;
+            _eventRefAdded = eventRefAdded;
+            _overlappedPtr = overlappedPtr;
+            _inBuffer = inBuffer;
+            _outBuffer = outBuffer;
+        }
+
+        public IDisposable DeviceHandle => _deviceHandle;
+        public ManualResetEvent WaitEvent => _waitEvent;
+        public IntPtr OverlappedPtr => Volatile.Read(ref _overlappedPtr);
+        public IntPtr InBuffer => Volatile.Read(ref _inBuffer);
+        public IntPtr OutBuffer => Volatile.Read(ref _outBuffer);
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            IntPtr outBuf = Interlocked.Exchange(ref _outBuffer, IntPtr.Zero);
+            if (outBuf != IntPtr.Zero)
+                Marshal.FreeHGlobal(outBuf);
+
+            IntPtr inBuf = Interlocked.Exchange(ref _inBuffer, IntPtr.Zero);
+            if (inBuf != IntPtr.Zero)
+                Marshal.FreeHGlobal(inBuf);
+
+            IntPtr overlapped = Interlocked.Exchange(ref _overlappedPtr, IntPtr.Zero);
+            if (overlapped != IntPtr.Zero)
+                Marshal.FreeHGlobal(overlapped);
+
+            if (_eventRefAdded)
+                _waitEvent.SafeWaitHandle.DangerousRelease();
+
+            _waitEvent.Dispose();
+            _deviceHandle.Dispose();
+        }
+    }
+
     /// <summary>
     /// Talks to the Bluetooth driver control device through DeviceIoControl.
     /// </summary>
@@ -249,11 +333,15 @@ namespace AmtPtpControlPanel.WinUI3
         private const int ErrorAccessDenied = 5;
         private const int ErrorNotReady = 21;
         private const int ErrorOperationAborted = 995;
+        private const int ErrorIoIncomplete = 996;
         private const int ErrorIoPending = 997;
         private const int ErrorDeviceNotConnected = 1167;
         private const int ErrorTimeout = 1460;
 
         internal static readonly TimeSpan DefaultIoTimeout = TimeSpan.FromMilliseconds(1000);
+        internal static readonly TimeSpan DefaultCancelDrainTimeout = TimeSpan.FromMilliseconds(50);
+
+        private static readonly IBtIoctlApi DefaultApi = new Win32BtIoctlApi();
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -322,6 +410,79 @@ namespace AmtPtpControlPanel.WinUI3
             out uint lpNumberOfBytesTransferred,
             [MarshalAs(UnmanagedType.Bool)] bool bWait);
 
+        private sealed class Win32BtIoctlApi : IBtIoctlApi
+        {
+            public IDisposable? OpenControlDevice(out int win32Error)
+            {
+                SafeFileHandle hDevice = CreateFile(
+                    @"\\.\AmtPtpControlDeviceUm",
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    IntPtr.Zero);
+
+                if (hDevice.IsInvalid)
+                {
+                    win32Error = Marshal.GetLastWin32Error();
+                    hDevice.Dispose();
+                    return null;
+                }
+
+                win32Error = 0;
+                return hDevice;
+            }
+
+            public bool DeviceIoControl(
+                IDisposable deviceHandle,
+                uint ioControlCode,
+                IntPtr inBuffer,
+                uint inBufferSize,
+                IntPtr outBuffer,
+                uint outBufferSize,
+                out uint bytesReturned,
+                IntPtr overlappedPtr,
+                ManualResetEvent waitEvent,
+                out int win32Error)
+            {
+                bool success = BtDevice.DeviceIoControl(
+                    (SafeFileHandle)deviceHandle,
+                    ioControlCode,
+                    inBuffer,
+                    inBufferSize,
+                    outBuffer,
+                    outBufferSize,
+                    out bytesReturned,
+                    overlappedPtr);
+                win32Error = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error)
+            {
+                bool success = BtDevice.CancelIoEx((SafeFileHandle)deviceHandle, overlappedPtr);
+                win32Error = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+
+            public bool GetOverlappedResult(
+                IDisposable deviceHandle,
+                IntPtr overlappedPtr,
+                out uint bytesTransferred,
+                bool bWait,
+                out int win32Error)
+            {
+                bool success = BtDevice.GetOverlappedResult(
+                    (SafeFileHandle)deviceHandle,
+                    overlappedPtr,
+                    out bytesTransferred,
+                    bWait);
+                win32Error = success ? 0 : Marshal.GetLastWin32Error();
+                return success;
+            }
+        }
+
         public static bool SendIoctl(uint code)
         {
             return ExecuteIoctl(code, 0, false, out _, false, out _);
@@ -344,6 +505,21 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static HapticActuationStatus ActuateWithStatus(uint feedbackClick, CancellationToken cancellationToken = default)
         {
+            return ActuateWithStatus(
+                feedbackClick,
+                DefaultApi,
+                cancellationToken);
+        }
+
+        internal static HapticActuationStatus ActuateWithStatus(
+            uint feedbackClick,
+            IBtIoctlApi api,
+            CancellationToken cancellationToken = default,
+            TimeSpan? ioTimeout = null,
+            TimeSpan? cancelDrainTimeout = null,
+            Action<OverlappedIoctlResources>? onTransferredToLateCompletion = null,
+            Action<OverlappedIoctlResources>? onLateCompletionFinished = null)
+        {
             if (ExecuteIoctl(
                 IOCTL_PTPFILTER_ACTUATE,
                 feedbackClick & 0xFFFFFFu,
@@ -351,7 +527,12 @@ namespace AmtPtpControlPanel.WinUI3
                 out _,
                 expectData: false,
                 out int win32Error,
-                cancellationToken))
+                cancellationToken,
+                ioTimeout,
+                cancelDrainTimeout,
+                api,
+                onTransferredToLateCompletion,
+                onLateCompletionFinished))
             {
                 return HapticActuationStatus.Succeeded;
             }
@@ -377,35 +558,34 @@ namespace AmtPtpControlPanel.WinUI3
             bool expectData,
             out int win32Error,
             CancellationToken cancellationToken = default,
-            TimeSpan? ioTimeout = null)
+            TimeSpan? ioTimeout = null,
+            TimeSpan? cancelDrainTimeout = null,
+            IBtIoctlApi? api = null,
+            Action<OverlappedIoctlResources>? onTransferredToLateCompletion = null,
+            Action<OverlappedIoctlResources>? onLateCompletionFinished = null)
         {
             result = 0;
             win32Error = 0;
             cancellationToken.ThrowIfCancellationRequested();
 
-            using SafeFileHandle hDevice = CreateFile(
-                @"\\.\AmtPtpControlDeviceUm",
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                IntPtr.Zero,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                IntPtr.Zero);
-
-            if (hDevice.IsInvalid)
+            IBtIoctlApi ioctlApi = api ?? DefaultApi;
+            IDisposable? deviceHandle = ioctlApi.OpenControlDevice(out int openError);
+            if (deviceHandle == null)
             {
-                win32Error = Marshal.GetLastWin32Error();
+                win32Error = openError;
                 return false;
             }
 
-            using ManualResetEvent waitEvent = new ManualResetEvent(false);
+            ManualResetEvent? waitEvent = null;
             bool eventRefAdded = false;
             IntPtr overlappedPtr = IntPtr.Zero;
             IntPtr inBuffer = IntPtr.Zero;
             IntPtr outBuffer = IntPtr.Zero;
+            OverlappedIoctlResources? resources = null;
 
             try
             {
+                waitEvent = new ManualResetEvent(false);
                 waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
 
                 overlappedPtr = Marshal.AllocHGlobal(Marshal.SizeOf<Overlapped>());
@@ -427,77 +607,207 @@ namespace AmtPtpControlPanel.WinUI3
                     Marshal.WriteInt32(outBuffer, 0);
                 }
 
-                bool success = DeviceIoControl(
-                    hDevice,
-                    code,
+                resources = new OverlappedIoctlResources(
+                    deviceHandle,
+                    waitEvent,
+                    eventRefAdded,
+                    overlappedPtr,
                     inBuffer,
+                    outBuffer);
+
+                // Ownership now belongs exclusively to resources.
+                deviceHandle = null;
+                waitEvent = null;
+                eventRefAdded = false;
+                overlappedPtr = IntPtr.Zero;
+                inBuffer = IntPtr.Zero;
+                outBuffer = IntPtr.Zero;
+
+                bool success = ioctlApi.DeviceIoControl(
+                    resources.DeviceHandle,
+                    code,
+                    resources.InBuffer,
                     hasInput ? (uint)sizeof(uint) : 0u,
-                    outBuffer,
+                    resources.OutBuffer,
                     expectData ? (uint)sizeof(uint) : 0u,
                     out _,
-                    overlappedPtr);
+                    resources.OverlappedPtr,
+                    resources.WaitEvent,
+                    out int ioError);
 
                 if (success)
                 {
                     if (expectData)
-                        result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+                        result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
                     return true;
                 }
 
-                int error = Marshal.GetLastWin32Error();
-                if (error != ErrorIoPending)
+                if (ioError != ErrorIoPending)
                 {
-                    win32Error = error;
+                    win32Error = ioError;
                     return false;
                 }
 
                 int timeoutMs = Math.Max(1, (int)Math.Ceiling((ioTimeout ?? DefaultIoTimeout).TotalMilliseconds));
                 int signaled = cancellationToken.CanBeCanceled
-                    ? WaitHandle.WaitAny(new[] { waitEvent, cancellationToken.WaitHandle }, timeoutMs)
-                    : (waitEvent.WaitOne(timeoutMs) ? 0 : WaitHandle.WaitTimeout);
+                    ? WaitHandle.WaitAny(new[] { resources.WaitEvent, cancellationToken.WaitHandle }, timeoutMs)
+                    : (resources.WaitEvent.WaitOne(timeoutMs) ? 0 : WaitHandle.WaitTimeout);
 
                 if (signaled == 0)
                 {
-                    if (GetOverlappedResult(hDevice, overlappedPtr, out _, bWait: true))
+                    if (ioctlApi.GetOverlappedResult(
+                        resources.DeviceHandle,
+                        resources.OverlappedPtr,
+                        out _,
+                        bWait: false,
+                        out int overlappedError))
                     {
                         if (expectData)
-                            result = unchecked((uint)Marshal.ReadInt32(outBuffer));
+                            result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
                         return true;
                     }
 
-                    win32Error = Marshal.GetLastWin32Error();
+                    if (overlappedError != ErrorIoIncomplete)
+                    {
+                        win32Error = overlappedError;
+                        return false;
+                    }
+                }
+
+                // Timed out, cancelled, or still incomplete: request IRP cancellation and wait
+                // at most cancelDrainTimeout. Never call GetOverlappedResult(..., bWait: true).
+                _ = ioctlApi.CancelIoEx(resources.DeviceHandle, resources.OverlappedPtr, out _);
+
+                int cancelDrainMs = Math.Max(0, (int)Math.Ceiling((cancelDrainTimeout ?? DefaultCancelDrainTimeout).TotalMilliseconds));
+                bool eventSignaledAfterCancel = cancelDrainMs > 0
+                    ? resources.WaitEvent.WaitOne(cancelDrainMs)
+                    : resources.WaitEvent.WaitOne(0);
+
+                bool completedAfterCancel = false;
+                int finalError = ErrorIoIncomplete;
+                if (eventSignaledAfterCancel)
+                {
+                    completedAfterCancel = ioctlApi.GetOverlappedResult(
+                        resources.DeviceHandle,
+                        resources.OverlappedPtr,
+                        out _,
+                        bWait: false,
+                        out finalError);
+                }
+
+                if (completedAfterCancel || (eventSignaledAfterCancel && finalError != ErrorIoIncomplete))
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
+
+                    if (completedAfterCancel)
+                    {
+                        if (expectData)
+                            result = unchecked((uint)Marshal.ReadInt32(resources.OutBuffer));
+                        return true;
+                    }
+
+                    win32Error = finalError == ErrorOperationAborted ? ErrorTimeout : finalError;
                     return false;
                 }
 
-                // Timed out or cancelled: cancel the pending IRP and drain it via
-                // GetOverlappedResult(..., bWait: true) before freeing unmanaged buffers.
-                CancelIoEx(hDevice, overlappedPtr);
-                bool completedAfterCancel = GetOverlappedResult(hDevice, overlappedPtr, out _, bWait: true);
+                // The IRP did not complete before the caller deadline. Transfer ownership of
+                // the event, native buffers, and device handle to the late-completion path so
+                // the caller returns without blocking or freeing kernel-referenced memory.
+                OverlappedIoctlResources transferred = resources;
+                resources = null;
+                TransferToLateCompletion(
+                    ioctlApi,
+                    transferred,
+                    onTransferredToLateCompletion,
+                    onLateCompletionFinished);
 
                 if (cancellationToken.IsCancellationRequested)
                     throw new OperationCanceledException(cancellationToken);
 
-                if (completedAfterCancel)
-                {
-                    if (expectData)
-                        result = unchecked((uint)Marshal.ReadInt32(outBuffer));
-                    return true;
-                }
-
-                int finalError = Marshal.GetLastWin32Error();
-                win32Error = finalError == ErrorOperationAborted ? ErrorTimeout : finalError;
+                win32Error = ErrorTimeout;
                 return false;
             }
             finally
             {
-                if (outBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(outBuffer);
-                if (inBuffer != IntPtr.Zero)
-                    Marshal.FreeHGlobal(inBuffer);
-                if (overlappedPtr != IntPtr.Zero)
-                    Marshal.FreeHGlobal(overlappedPtr);
-                if (eventRefAdded)
-                    waitEvent.SafeWaitHandle.DangerousRelease();
+                if (resources != null)
+                {
+                    resources.Dispose();
+                }
+                else
+                {
+                    if (outBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(outBuffer);
+                    if (inBuffer != IntPtr.Zero)
+                        Marshal.FreeHGlobal(inBuffer);
+                    if (overlappedPtr != IntPtr.Zero)
+                        Marshal.FreeHGlobal(overlappedPtr);
+                    if (eventRefAdded && waitEvent != null)
+                        waitEvent.SafeWaitHandle.DangerousRelease();
+                    waitEvent?.Dispose();
+                    deviceHandle?.Dispose();
+                }
+            }
+        }
+
+        private static void TransferToLateCompletion(
+            IBtIoctlApi api,
+            OverlappedIoctlResources resources,
+            Action<OverlappedIoctlResources>? onTransferred,
+            Action<OverlappedIoctlResources>? onCompleted)
+        {
+            onTransferred?.Invoke(resources);
+
+            RegisteredWaitHandle? registeredWait = null;
+            object registrationLock = new object();
+            bool completed = false;
+
+            void CompleteCleanup()
+            {
+                RegisteredWaitHandle? handleToUnregister = null;
+                lock (registrationLock)
+                {
+                    if (completed)
+                        return;
+                    completed = true;
+                    handleToUnregister = registeredWait;
+                    registeredWait = null;
+                }
+
+                handleToUnregister?.Unregister(null);
+                try
+                {
+                    _ = api.GetOverlappedResult(
+                        resources.DeviceHandle,
+                        resources.OverlappedPtr,
+                        out _,
+                        bWait: false,
+                        out _);
+                }
+                finally
+                {
+                    resources.Dispose();
+                    onCompleted?.Invoke(resources);
+                }
+            }
+
+            RegisteredWaitHandle handle = ThreadPool.RegisterWaitForSingleObject(
+                resources.WaitEvent,
+                (_, _) => CompleteCleanup(),
+                state: null,
+                millisecondsTimeOutInterval: Timeout.Infinite,
+                executeOnlyOnce: true);
+
+            lock (registrationLock)
+            {
+                if (completed)
+                {
+                    handle.Unregister(null);
+                }
+                else
+                {
+                    registeredWait = handle;
+                }
             }
         }
     }

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.WinUI3;
@@ -25,6 +27,15 @@ static class HapticPreviewTests
 
         VerifyCancelPendingSuppressesStaleStatus().GetAwaiter().GetResult();
         Pass("HapticPreview.CancelPendingSuppressesStaleStatus", ref passed);
+
+        VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer().GetAwaiter().GetResult();
+        Pass("HapticPreview.BtIoctlTimeoutLateCompletionOwnershipTransfer", ref passed);
+
+        VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal().GetAwaiter().GetResult();
+        Pass("HapticPreview.CancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal", ref passed);
+
+        VerifyStalledBtIoctlRecoversWorkerForNextPreview().GetAwaiter().GetResult();
+        Pass("HapticPreview.StalledBtIoctlRecoversWorkerForNextPreview", ref passed);
 
         VerifyProtocolPayloadsAndErrorClassification();
         Pass("HapticPreview.ProtocolPayloadsAndErrorClassification", ref passed);
@@ -319,6 +330,334 @@ static class HapticPreviewTests
 
         AssertEqual(started.Count, 1, "Pending preview must be dropped by CancelPending");
         AssertEqual(callbacks, 0, "Stale in-flight status must be suppressed after CancelPending");
+    }
+
+    /// <summary>
+    /// Verifies that when a Bluetooth IOCTL times out and CancelIoEx does not complete
+    /// before the caller deadline, BtDevice returns within a bounded time without calling
+    /// GetOverlappedResult(..., bWait: true) and transfers ownership of the event, native
+    /// buffers, and device handle to the late-completion path until the IRP finally completes.
+    /// </summary>
+    private static async Task VerifyBtIoctlTimeoutLateCompletionOwnershipTransfer()
+    {
+        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: false);
+        OverlappedIoctlResources? transferred = null;
+        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        Stopwatch sw = Stopwatch.StartNew();
+        HapticActuationStatus status = BtDevice.ActuateWithStatus(
+            0x040415u,
+            fakeApi,
+            CancellationToken.None,
+            ioTimeout: TimeSpan.FromMilliseconds(40),
+            cancelDrainTimeout: TimeSpan.FromMilliseconds(20),
+            onTransferredToLateCompletion: r => transferred = r,
+            onLateCompletionFinished: r => lateCompleted.TrySetResult(r));
+        sw.Stop();
+
+        AssertEqual(status, HapticActuationStatus.Failed, "Timed-out stalled IOCTL should report Failed");
+        Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Caller wait must be bounded, took {sw.ElapsedMilliseconds} ms");
+        AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be requested on timeout");
+        AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "GetOverlappedResult(..., bWait: true) must never be called");
+        Assert(transferred != null, "Ownership should transfer to late-completion path");
+
+        // Before late completion signals, native buffers, event, and device handle must remain alive.
+        FakeDeviceHandle handle = fakeApi.Handles[0];
+        Assert(!transferred!.IsDisposed, "Resources must stay alive while IRP is still pending");
+        Assert(transferred.OverlappedPtr != IntPtr.Zero, "OVERLAPPED buffer must not be freed while pending");
+        Assert(transferred.InBuffer != IntPtr.Zero, "Input buffer must not be freed while pending");
+        Assert(!transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event handle must stay open while pending");
+        Assert(!handle.IsDisposed, "Device handle must stay open while pending");
+
+        // Now complete the cancelled IRP after the caller deadline.
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
+        OverlappedIoctlResources completedResources = await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert(ReferenceEquals(completedResources, transferred), "Late completion should dispose transferred resources");
+        AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "Late completion must also avoid blocking GetOverlappedResult");
+        Assert(fakeApi.NonBlockingGetOverlappedCalls >= 1, "Late completion should query GetOverlappedResult(..., bWait: false)");
+        Assert(transferred.IsDisposed, "Resources must be disposed after late completion");
+        AssertEqual(transferred.OverlappedPtr, IntPtr.Zero, "OVERLAPPED buffer must be freed after late completion");
+        AssertEqual(transferred.InBuffer, IntPtr.Zero, "Input buffer must be freed after late completion");
+        Assert(transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event handle must be closed after late completion");
+        Assert(handle.IsDisposed, "Device handle must be closed after late completion");
+    }
+
+    /// <summary>
+    /// Verifies that when HapticPreviewController.Dispose() cancels an in-flight Bluetooth IOCTL
+    /// whose IRP completes only after the caller deadline and after disposal, Dispose() returns
+    /// promptly, ownership transfers to late completion, resources are freed only on late completion,
+    /// and no pending or post-disposal preview is ever sent.
+    /// </summary>
+    private static async Task VerifyCancellationCompletingAfterCallerDeadlineAndNoPreviewAfterDisposal()
+    {
+        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: false);
+        OverlappedIoctlResources? transferred = null;
+        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int callbacks = 0;
+
+        HapticPreviewController controller = new(
+            (strength, ct) => Task.Run(
+                () => BtDevice.ActuateWithStatus(
+                    strength,
+                    fakeApi,
+                    ct,
+                    ioTimeout: TimeSpan.FromSeconds(5),
+                    cancelDrainTimeout: TimeSpan.FromMilliseconds(25),
+                    onTransferredToLateCompletion: r => transferred = r,
+                    onLateCompletionFinished: r => lateCompleted.TrySetResult(r)),
+                ct),
+            (_, _) => Interlocked.Increment(ref callbacks),
+            operationTimeout: TimeSpan.FromSeconds(5),
+            disposeDrainTimeout: TimeSpan.FromSeconds(2));
+
+        controller.Enqueue(0x040415u, forMaximumOption: false);
+        await fakeApi.FirstIoctlEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Queue a pending preview while the first IOCTL is stalled.
+        controller.Enqueue(0x08081Eu, forMaximumOption: false);
+
+        // Dispose while the IOCTL ignores CancelIoEx past the caller cancel-drain deadline.
+        Stopwatch sw = Stopwatch.StartNew();
+        controller.Dispose();
+        sw.Stop();
+
+        Assert(sw.Elapsed < TimeSpan.FromSeconds(1), $"Dispose drain must be bounded even for a stalled IOCTL, took {sw.ElapsedMilliseconds} ms");
+        AssertEqual(fakeApi.CancelCalls, 1, "CancelIoEx should be called when disposal cancels the IOCTL");
+        AssertEqual(fakeApi.BlockingGetOverlappedCalls, 0, "GetOverlappedResult(..., bWait: true) must never be called");
+        AssertEqual(fakeApi.IoctlStrengths.Count, 1, "Pending preview must not be sent during disposal");
+        AssertEqual(callbacks, 0, "No UI callback may fire on disposal");
+
+        // Resources must still be owned by the late-completion path until the IRP completes.
+        Assert(transferred != null, "Cancelled stalled IOCTL must transfer ownership to late completion");
+        FakeDeviceHandle handle = fakeApi.Handles[0];
+        Assert(!transferred!.IsDisposed, "Resources must remain alive before late IRP completion");
+        Assert(transferred.OverlappedPtr != IntPtr.Zero, "OVERLAPPED buffer must remain allocated before late completion");
+        Assert(transferred.InBuffer != IntPtr.Zero, "Input buffer must remain allocated before late completion");
+        Assert(!transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event must remain open before late completion");
+        Assert(!handle.IsDisposed, "Device handle must remain open before late completion");
+
+        // Complete the cancelled IRP after the caller deadline and after Dispose() has returned.
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
+        await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert(transferred.IsDisposed, "Transferred resources must be disposed upon late completion");
+        AssertEqual(transferred.OverlappedPtr, IntPtr.Zero, "OVERLAPPED buffer freed on late completion");
+        AssertEqual(transferred.InBuffer, IntPtr.Zero, "Input buffer freed on late completion");
+        Assert(transferred.WaitEvent.SafeWaitHandle.IsClosed, "Event closed on late completion");
+        Assert(handle.IsDisposed, "Device handle closed on late completion");
+
+        // Confirm no preview is sent either by the late completion or by post-disposal Enqueue calls.
+        controller.Enqueue(0x060617u, forMaximumOption: false);
+        await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(1));
+        AssertEqual(fakeApi.IoctlStrengths.Count, 1, "No preview may be sent after disposal");
+        AssertEqual(callbacks, 0, "No callback may fire after disposal");
+    }
+
+    /// <summary>
+    /// Verifies that a stalled first Bluetooth IOCTL does not wedge the preview worker:
+    /// after the bounded caller deadline transfers ownership to late completion, the worker
+    /// immediately executes the queued preview while the first IRP is still pending.
+    /// </summary>
+    private static async Task VerifyStalledBtIoctlRecoversWorkerForNextPreview()
+    {
+        FakeBtIoctlApi fakeApi = new FakeBtIoctlApi(stallFirstIoctlOnly: true);
+        OverlappedIoctlResources? transferred = null;
+        TaskCompletionSource<OverlappedIoctlResources> lateCompleted =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        List<HapticActuationStatus> completed = new();
+
+        using HapticPreviewController controller = new(
+            (strength, ct) => Task.Run(
+                () => BtDevice.ActuateWithStatus(
+                    strength,
+                    fakeApi,
+                    ct,
+                    ioTimeout: TimeSpan.FromMilliseconds(40),
+                    cancelDrainTimeout: TimeSpan.FromMilliseconds(20),
+                    onTransferredToLateCompletion: r => transferred = r,
+                    onLateCompletionFinished: r => lateCompleted.TrySetResult(r)),
+                ct),
+            (_, status) =>
+            {
+                lock (completed)
+                {
+                    completed.Add(status);
+                }
+            },
+            operationTimeout: TimeSpan.FromSeconds(2),
+            disposeDrainTimeout: TimeSpan.FromSeconds(1));
+
+        controller.Enqueue(0x040415u, forMaximumOption: false);
+        await fakeApi.FirstIoctlEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        // Queue a second preview while the first IOCTL is stalled.
+        controller.Enqueue(0x08081Eu, forMaximumOption: false);
+
+        // Worker must recover and complete the second preview BEFORE the first IRP completes.
+        await controller.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(2));
+
+        AssertEqual(fakeApi.IoctlStrengths.Count, 2, "Second preview should execute after first IOCTL times out");
+        AssertEqual(fakeApi.IoctlStrengths[0], 0x040415u, "First stalled preview strength");
+        AssertEqual(fakeApi.IoctlStrengths[1], 0x08081Eu, "Recovered second preview strength");
+        AssertEqual(completed.Count, 1, "Only the non-superseded recovered preview should report");
+        AssertEqual(completed[0], HapticActuationStatus.Succeeded, "Recovered preview should succeed");
+        Assert(transferred != null && !transferred.IsDisposed, "First stalled IOCTL resources must stay alive until late completion");
+
+        // Now let the first stalled IRP finish late and verify cleanup.
+        fakeApi.CompletePendingIoctl(0, success: false, win32Error: 995);
+        await lateCompleted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert(transferred!.IsDisposed, "Late completion should free stalled IOCTL resources");
+        Assert(fakeApi.Handles[0].IsDisposed, "First device handle should be disposed on late completion");
+        Assert(fakeApi.Handles[1].IsDisposed, "Second synchronous device handle should already be disposed");
+    }
+
+    private sealed class FakeDeviceHandle : IDisposable
+    {
+        private int _disposed;
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _disposed, 1);
+        }
+    }
+
+    private sealed class FakeBtIoctlApi : IBtIoctlApi
+    {
+        private sealed class PendingIoctl
+        {
+            public PendingIoctl(ManualResetEvent waitEvent)
+            {
+                WaitEvent = waitEvent;
+            }
+
+            public ManualResetEvent WaitEvent { get; }
+            public bool Completed;
+            public bool Succeeded;
+            public int Win32Error = 996; // ERROR_IO_INCOMPLETE
+        }
+
+        private readonly object _gate = new();
+        private readonly bool _stallFirstIoctlOnly;
+        private readonly List<PendingIoctl> _pending = new();
+        private readonly Dictionary<IntPtr, PendingIoctl> _pendingByOverlapped = new();
+
+        public FakeBtIoctlApi(bool stallFirstIoctlOnly)
+        {
+            _stallFirstIoctlOnly = stallFirstIoctlOnly;
+        }
+
+        public List<FakeDeviceHandle> Handles { get; } = new();
+        public List<uint> IoctlStrengths { get; } = new();
+        public TaskCompletionSource<bool> FirstIoctlEntered { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int CancelCalls { get; private set; }
+        public int BlockingGetOverlappedCalls { get; private set; }
+        public int NonBlockingGetOverlappedCalls { get; private set; }
+
+        public IDisposable? OpenControlDevice(out int win32Error)
+        {
+            win32Error = 0;
+            FakeDeviceHandle handle = new();
+            lock (_gate)
+            {
+                Handles.Add(handle);
+            }
+
+            return handle;
+        }
+
+        public bool DeviceIoControl(
+            IDisposable deviceHandle,
+            uint ioControlCode,
+            IntPtr inBuffer,
+            uint inBufferSize,
+            IntPtr outBuffer,
+            uint outBufferSize,
+            out uint bytesReturned,
+            IntPtr overlappedPtr,
+            ManualResetEvent waitEvent,
+            out int win32Error)
+        {
+            bytesReturned = 0;
+            uint strength = inBuffer != IntPtr.Zero ? unchecked((uint)Marshal.ReadInt32(inBuffer)) : 0u;
+
+            int callIndex;
+            lock (_gate)
+            {
+                callIndex = IoctlStrengths.Count;
+                IoctlStrengths.Add(strength);
+
+                if (callIndex == 0 || !_stallFirstIoctlOnly)
+                {
+                    PendingIoctl pending = new(waitEvent);
+                    _pending.Add(pending);
+                    _pendingByOverlapped[overlappedPtr] = pending;
+                    win32Error = 997; // ERROR_IO_PENDING
+                    FirstIoctlEntered.TrySetResult(true);
+                    return false;
+                }
+            }
+
+            win32Error = 0;
+            return true;
+        }
+
+        public bool CancelIoEx(IDisposable deviceHandle, IntPtr overlappedPtr, out int win32Error)
+        {
+            lock (_gate)
+            {
+                CancelCalls++;
+            }
+
+            // Simulate a cancel request that does NOT immediately complete the IRP.
+            win32Error = 0;
+            return true;
+        }
+
+        public bool GetOverlappedResult(
+            IDisposable deviceHandle,
+            IntPtr overlappedPtr,
+            out uint bytesTransferred,
+            bool bWait,
+            out int win32Error)
+        {
+            bytesTransferred = 0;
+            lock (_gate)
+            {
+                if (bWait)
+                    BlockingGetOverlappedCalls++;
+                else
+                    NonBlockingGetOverlappedCalls++;
+
+                if (_pendingByOverlapped.TryGetValue(overlappedPtr, out PendingIoctl? pending) && pending.Completed)
+                {
+                    win32Error = pending.Win32Error;
+                    return pending.Succeeded;
+                }
+            }
+
+            win32Error = 996; // ERROR_IO_INCOMPLETE
+            return false;
+        }
+
+        public void CompletePendingIoctl(int index, bool success, int win32Error)
+        {
+            PendingIoctl pending;
+            lock (_gate)
+            {
+                pending = _pending[index];
+                pending.Completed = true;
+                pending.Succeeded = success;
+                pending.Win32Error = win32Error;
+            }
+
+            pending.WaitEvent.Set();
+        }
     }
 
     private static void VerifyProtocolPayloadsAndErrorClassification()
