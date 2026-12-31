@@ -442,6 +442,39 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert.Equal(403, result.HttpStatusCode);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task CheckForUpdatesAsync_Http404_ReturnsNoPublishedReleaseWithoutUpstreamFallbackOrUpToDate(
+            bool isStartupCheck)
+        {
+            StubHttpMessageHandler handler = new StubHttpMessageHandler((_, _) =>
+                Task.FromResult(JsonResponse(
+                    HttpStatusCode.NotFound,
+                    """{"message":"Not Found"}""")));
+
+            using HttpClient client = new HttpClient(handler);
+            UpdateService service = new UpdateService(
+                client,
+                new InMemoryPreferences(),
+                currentVersionOverride: "2.2.0",
+                channel: UpdateChannel.Default);
+
+            UpdateCheckResult result = await service.CheckForUpdatesAsync(isStartupCheck);
+            Assert.Equal(UpdateCheckStatus.NoPublishedRelease, result.Status);
+            Assert.NotEqual(UpdateCheckStatus.UpToDate, result.Status);
+            Assert.NotEqual(UpdateCheckStatus.NetworkError, result.Status);
+            Assert.Equal(404, result.HttpStatusCode);
+            Assert.Equal(UpdateChannel.Default, result.Channel);
+            Assert.Null(result.LatestRelease);
+            Assert.False(string.IsNullOrWhiteSpace(result.ErrorMessage));
+            Assert.Equal(1, handler.CallCount);
+            Assert.NotNull(handler.LastRequest);
+            Assert.Equal(
+                "https://api.github.com/repos/sanwecn/MagicTrackpad2ForWindows/releases/latest",
+                handler.LastRequest!.RequestUri!.ToString());
+        }
+
         [Fact]
         public async Task CheckForUpdatesAsync_OfflineException_ReturnsNetworkError()
         {
@@ -485,7 +518,8 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 "About.DownloadUpdate",
                 "About.ErrorOffline",
                 "About.ErrorRateLimited",
-                "About.UnknownCurrentVersion"
+                "About.UnknownCurrentVersion",
+                "About.NoPublishedRelease"
             };
 
             foreach (XElement lang in languages)
@@ -506,6 +540,7 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 string bannerMessage = strings["About.UpdateBannerMessage"];
                 Assert.Contains("{0}", bannerMessage);
                 Assert.Contains("{1}", bannerMessage);
+                Assert.Contains("{0}", strings["About.NoPublishedRelease"]);
             }
         }
     }

@@ -456,6 +456,7 @@ namespace AmtPtpControlPanel.WinUI3
         Dismissed,
         DevBuildSkipped,
         UnknownCurrentVersion,
+        NoPublishedRelease,
         RateLimited,
         NetworkError,
         ParseError
@@ -648,6 +649,16 @@ namespace AmtPtpControlPanel.WinUI3
                         channel: _channel,
                         httpStatusCode: (int)response.StatusCode,
                         errorMessage: response.ReasonPhrase);
+                }
+
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return new UpdateCheckResult(
+                        UpdateCheckStatus.NoPublishedRelease,
+                        _currentVersion,
+                        channel: _channel,
+                        httpStatusCode: (int)response.StatusCode,
+                        errorMessage: $"No published release is available on {_channel.RepositorySlug}.");
                 }
 
                 if (!response.IsSuccessStatusCode)
