@@ -21,6 +21,14 @@ namespace AmtPtpControlPanel.WinUI3
         private const double MainPaneNarrowThresholdDip = 680;
         private const double LiveViewToolbarStackThresholdDip = 920;
 
+        private enum SettingsValidationError
+        {
+            None,
+            PressureInvalid,
+            SizeInvalid,
+            ThreeFingerDragDelayInvalid
+        }
+
         private sealed record LastApplyContext(
             DeviceReloadResult? ReloadResult,
             bool AllowNonAdminChanged,
@@ -446,6 +454,10 @@ namespace AmtPtpControlPanel.WinUI3
             PalmRejection.Content = T("ctlPalmRejection", "Palm rejection");
             PalmRejectionDescription.Text = T("ctlPalmRejectionDesc", "Ignores accidental palm touches while resting your hand on the trackpad.");
             InvertMovementText.Text = T("ctlInvertMovement", "Invert up/down and left/right (for upside-down use)");
+            ThreeFingerDragText.Text = T("ctlThreeFingerDrag", "Enable three-finger dragging");
+            ThreeFingerDragDelayText.Text = T("ctlThreeFingerDragDelay", "Release delay after lifting fingers");
+            ThreeFingerDragDelayUnitText.Text = T("ctlThreeFingerDragDelayUnit", "ms (allows repositioning fingers for long drags)");
+            AutomationProperties.SetName(ThreeFingerDragDelayValue, T("Accessible.ThreeFingerDragDelayValue", "Three-finger drag release delay in milliseconds (0 to 5000)"));
             AllowNonAdminAccessText.Text = T("ctlAllowNonAdminAccess", "ADVANCED: Let non-admin apps communicate with the drivers");
             AllowNonAdminAccessDescription.Text = T("ctlAllowNonAdminAccessDesc", "Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.");
 
@@ -519,7 +531,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             _savedSettings = TryBuildSettingsFromControls(out TrackpadSettings normalized)
                 ? normalized
-                : s.Clone();
+                : s.CreateNormalizedSnapshot();
 
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
             UpdateDirtyState();
@@ -700,6 +712,8 @@ namespace AmtPtpControlPanel.WinUI3
                 IgnoreNearFingers.IsChecked = s.IgnoreNearFingers != 0;
                 PalmRejection.IsChecked = s.PalmRejection != 0;
                 InvertMovement.IsChecked = s.InvertMovement != 0;
+                ThreeFingerDrag.IsChecked = s.ThreeFingerDrag != 0;
+                ThreeFingerDragDelayValue.Value = SettingsUiLogic.ClampThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs);
                 AllowNonAdminAccess.IsChecked = s.AllowNonAdminAccess != 0;
             }
             finally
@@ -709,6 +723,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             UpdateClickControlsState();
             UpdateLiftControlsState();
+            UpdateThreeFingerDragControlsState();
             UpdateAllSummaries();
             UpdateDirtyState();
         }
@@ -979,6 +994,29 @@ namespace AmtPtpControlPanel.WinUI3
             StatusInfoBarRetryButton.IsEnabled = !applying;
         }
 
+        private void UpdateThreeFingerDragControlsState()
+        {
+            ThreeFingerDragDelayValue.IsEnabled = ThreeFingerDrag.IsChecked == true;
+        }
+
+        private void ThreeFingerDrag_Changed(object sender, RoutedEventArgs e)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateThreeFingerDragControlsState();
+            UpdateAdvancedSummary();
+            UpdateDirtyState();
+        }
+
+        private void ThreeFingerDragDelayValue_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
+        {
+            if (_loadingSettings)
+                return;
+
+            UpdateDirtyState();
+        }
+
         private void LiftThresholdValue_ValueChanged(NumberBox sender, NumberBoxValueChangedEventArgs args)
         {
             if (_loadingSettings)
@@ -1047,6 +1085,7 @@ namespace AmtPtpControlPanel.WinUI3
                 PalmRejection.IsChecked == true,
                 IgnoreButtonFinger.IsChecked == true,
                 InvertMovement.IsChecked == true,
+                ThreeFingerDrag.IsChecked == true,
                 AllowNonAdminAccess.IsChecked == true,
                 T);
         }
@@ -1107,20 +1146,20 @@ namespace AmtPtpControlPanel.WinUI3
             if (_isApplying || _isClosed)
                 return;
 
-            if (!TryBuildSettingsFromControls(out TrackpadSettings current))
+            if (!TryBuildSettingsFromControls(out TrackpadSettings current, out SettingsValidationError validationError))
             {
-                if (StopPressure.IsChecked == true)
+                string errorMessage = validationError switch
                 {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."));
-                }
-                else
-                {
-                    await ShowErrorAsync(
-                        T("Message.Error", "Error"),
-                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."));
-                }
+                    SettingsValidationError.PressureInvalid =>
+                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."),
+                    SettingsValidationError.SizeInvalid =>
+                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."),
+                    SettingsValidationError.ThreeFingerDragDelayInvalid =>
+                        T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."),
+                    _ => T("Message.Error", "Error")
+                };
+
+                await ShowErrorAsync(T("Message.Error", "Error"), errorMessage);
                 return;
             }
 
@@ -1362,9 +1401,13 @@ namespace AmtPtpControlPanel.WinUI3
                 updated.ToString(CultureInfo.CurrentCulture));
         }
 
-        private bool TryBuildSettingsFromControls(out TrackpadSettings s)
+        private bool TryBuildSettingsFromControls(out TrackpadSettings s) =>
+            TryBuildSettingsFromControls(out s, out _);
+
+        private bool TryBuildSettingsFromControls(out TrackpadSettings s, out SettingsValidationError validationError)
         {
             s = new TrackpadSettings();
+            validationError = SettingsValidationError.None;
 
             ClickMode clickMode = GetSelectedClickMode();
             if (clickMode == ClickMode.Disabled)
@@ -1404,20 +1447,33 @@ namespace AmtPtpControlPanel.WinUI3
                 s.StopSize = -1;
 
                 if (!TryReadInt(StopPressureValue, out s.StopPressure) || !SettingsUiLogic.IsValidThreshold(s.StopPressure))
+                {
+                    validationError = SettingsValidationError.PressureInvalid;
                     return false;
+                }
             }
             else
             {
                 s.StopPressure = -1;
 
                 if (!TryReadInt(StopSizeValue, out s.StopSize) || !SettingsUiLogic.IsValidThreshold(s.StopSize))
+                {
+                    validationError = SettingsValidationError.SizeInvalid;
                     return false;
+                }
             }
 
             s.IgnoreButtonFinger = IgnoreButtonFinger.IsChecked == true ? 1 : 0;
             s.IgnoreNearFingers = IgnoreNearFingers.IsChecked == true ? 1 : 0;
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
+            s.ThreeFingerDrag = ThreeFingerDrag.IsChecked == true ? 1 : 0;
+            if (!TryReadInt(ThreeFingerDragDelayValue, out s.ThreeFingerDragReleaseDelayMs) ||
+                !SettingsUiLogic.IsValidThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs))
+            {
+                validationError = SettingsValidationError.ThreeFingerDragDelayInvalid;
+                return false;
+            }
             s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
             return true;
         }

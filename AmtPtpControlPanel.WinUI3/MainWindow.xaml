@@ -522,6 +522,49 @@
                                 TextWrapping="Wrap" />
                         </CheckBox>
 
+                        <CheckBox
+                            x:Name="ThreeFingerDrag"
+                            Checked="ThreeFingerDrag_Changed"
+                            Unchecked="ThreeFingerDrag_Changed">
+                            <TextBlock
+                                x:Name="ThreeFingerDragText"
+                                Text="Enable three-finger dragging"
+                                TextWrapping="Wrap" />
+                        </CheckBox>
+
+                        <Grid
+                            x:Name="ThreeFingerDragDelayPanel"
+                            Padding="28,0,0,0"
+                            ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock
+                                x:Name="ThreeFingerDragDelayText"
+                                VerticalAlignment="Center"
+                                Text="Release delay after lifting fingers" />
+                            <NumberBox
+                                x:Name="ThreeFingerDragDelayValue"
+                                Grid.Column="1"
+                                Width="120"
+                                VerticalAlignment="Center"
+                                Minimum="0"
+                                Maximum="5000"
+                                SmallChange="50"
+                                LargeChange="100"
+                                SpinButtonPlacementMode="Compact"
+                                Value="300"
+                                ValueChanged="ThreeFingerDragDelayValue_ValueChanged" />
+                            <TextBlock
+                                x:Name="ThreeFingerDragDelayUnitText"
+                                Grid.Column="2"
+                                VerticalAlignment="Center"
+                                TextWrapping="Wrap"
+                                Text="ms (allows repositioning fingers for long drags)" />
+                        </Grid>
+
                         <StackPanel Spacing="2">
                             <CheckBox x:Name="AllowNonAdminAccess" Click="AdvancedOption_Click">
                                 <TextBlock

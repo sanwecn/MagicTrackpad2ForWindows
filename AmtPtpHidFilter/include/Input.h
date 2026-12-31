@@ -35,3 +35,11 @@ PtpFilterInputRequestCompletionCallback(
 	_In_ PWDF_REQUEST_COMPLETION_PARAMS Params,
 	_In_ WDFCONTEXT Context
 );
+
+EVT_WDF_TIMER PtpFilterThreeFingerDragTimerCallback;
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+PtpFilterResetThreeFingerDrag(
+	_In_ WDFDEVICE Device
+);

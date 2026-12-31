@@ -16,6 +16,7 @@ EXTERN_C_START
 // Driver context
 typedef struct _DRIVER_CONTEXT {
     WDFDEVICE ControlDevice;
+    WDFDEVICE BatteryDevice;
 	WDFDEVICE CDFirstDevice;
 
 	// \\.\AmtPtpHapticDeviceUm. Unlike the control device it is not deleted with the trackpad
@@ -39,6 +40,8 @@ typedef struct _DRIVER_CONTEXT {
 	BOOLEAN InvertMovement;
 	ULONG FeedbackClick;
 	ULONG FeedbackRelease;
+	BOOLEAN ThreeFingerDrag;
+	ULONG ThreeFingerDragReleaseDelayMs;
 } DRIVER_CONTEXT, *PDRIVER_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DRIVER_CONTEXT, PtpFilterDriverGetContext)

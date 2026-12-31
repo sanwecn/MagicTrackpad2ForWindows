@@ -1,3 +1,4 @@
+using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
@@ -21,6 +22,8 @@ namespace AmtPtpControlPanel.WinUI3
         public int PalmRejection = 0;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
+        public int ThreeFingerDrag = 0;
+        public int ThreeFingerDragReleaseDelayMs = 300;
 
         public TrackpadSettings Clone()
         {
@@ -36,6 +39,8 @@ namespace AmtPtpControlPanel.WinUI3
                 PalmRejection = PalmRejection,
                 InvertMovement = InvertMovement,
                 AllowNonAdminAccess = AllowNonAdminAccess,
+                ThreeFingerDrag = ThreeFingerDrag,
+                ThreeFingerDragReleaseDelayMs = ThreeFingerDragReleaseDelayMs,
             };
         }
 
@@ -53,7 +58,42 @@ namespace AmtPtpControlPanel.WinUI3
                 && IgnoreNearFingers == other.IgnoreNearFingers
                 && PalmRejection == other.PalmRejection
                 && InvertMovement == other.InvertMovement
-                && AllowNonAdminAccess == other.AllowNonAdminAccess;
+                && AllowNonAdminAccess == other.AllowNonAdminAccess
+                && ThreeFingerDrag == other.ThreeFingerDrag
+                && ThreeFingerDragReleaseDelayMs == other.ThreeFingerDragReleaseDelayMs;
+        }
+
+        public TrackpadSettings CreateNormalizedSnapshot()
+        {
+            TrackpadSettings normalized = Clone();
+            normalized.ButtonDisabled = normalized.ButtonDisabled != 0 ? 1 : 0;
+
+            if (normalized.StopPressure == -1 && normalized.StopSize == -1)
+            {
+                normalized.StopPressure = -1;
+                normalized.StopSize = -1;
+            }
+            else if (normalized.StopPressure != -1)
+            {
+                normalized.StopPressure = SettingsUiLogic.ClampThreshold(normalized.StopPressure);
+                normalized.StopSize = -1;
+            }
+            else
+            {
+                normalized.StopPressure = -1;
+                normalized.StopSize = SettingsUiLogic.ClampThreshold(normalized.StopSize);
+            }
+
+            normalized.IgnoreButtonFinger = normalized.IgnoreButtonFinger != 0 ? 1 : 0;
+            normalized.IgnoreNearFingers = normalized.IgnoreNearFingers != 0 ? 1 : 0;
+            normalized.PalmRejection = normalized.PalmRejection != 0 ? 1 : 0;
+            normalized.InvertMovement = normalized.InvertMovement != 0 ? 1 : 0;
+            normalized.AllowNonAdminAccess = normalized.AllowNonAdminAccess != 0 ? 1 : 0;
+            normalized.ThreeFingerDrag = normalized.ThreeFingerDrag != 0 ? 1 : 0;
+            normalized.ThreeFingerDragReleaseDelayMs =
+                SettingsUiLogic.ClampThreeFingerDragDelay(normalized.ThreeFingerDragReleaseDelayMs);
+
+            return normalized;
         }
     }
 
@@ -83,11 +123,15 @@ namespace AmtPtpControlPanel.WinUI3
             "PalmRejection",
             "InvertMovement",
             "AllowNonAdminAccess",
+            "ThreeFingerDrag",
+            "ThreeFingerDragReleaseDelayMs",
         };
 
         public static TrackpadSettings Load()
         {
             TrackpadSettings s = new TrackpadSettings();
+            if (!OperatingSystem.IsWindows())
+                return s;
 
             try
             {
@@ -109,6 +153,8 @@ namespace AmtPtpControlPanel.WinUI3
                     s.PalmRejection = Get("PalmRejection", s.PalmRejection);
                     s.InvertMovement = Get("InvertMovement", s.InvertMovement);
                     s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    s.ThreeFingerDrag = Get("ThreeFingerDrag", s.ThreeFingerDrag);
+                    s.ThreeFingerDragReleaseDelayMs = Get("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
                 }
             }
             catch
@@ -164,6 +210,9 @@ namespace AmtPtpControlPanel.WinUI3
         /// </summary>
         public static bool SyncMissingValues()
         {
+            if (!OperatingSystem.IsWindows())
+                return false;
+
             bool changed = false;
 
             try
@@ -203,6 +252,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static RegistryKey? OpenParametersForWriting(string serviceKeyPath)
         {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
             using (RegistryKey? service = Registry.LocalMachine.OpenSubKey(serviceKeyPath, true))
             {
                 return service?.CreateSubKey("Parameters", true);
@@ -211,6 +263,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static int? GetInt32(RegistryKey? key, string name)
         {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
             try
             {
                 if (key?.GetValue(name) is int i)
@@ -225,6 +280,9 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static void Save(string baseKeyPath, string serviceName, TrackpadSettings s)
         {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows Registry is only supported on Windows.");
+
             using (RegistryKey? services = Registry.LocalMachine.OpenSubKey(baseKeyPath, true))
             {
                 if (services == null)
@@ -243,6 +301,8 @@ namespace AmtPtpControlPanel.WinUI3
                     parameters.SetValue("PalmRejection", s.PalmRejection);
                     parameters.SetValue("InvertMovement", s.InvertMovement);
                     parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    parameters.SetValue("ThreeFingerDrag", s.ThreeFingerDrag);
+                    parameters.SetValue("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
                 }
             }
         }

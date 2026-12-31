@@ -28,6 +28,12 @@ static class ApplyOutcomeTests
         VerifyPartialApplyRetryFlowWithSharedDeviceIpcClient().GetAwaiter().GetResult();
         Pass("ApplyOutcome.PartialApplyRetryFlowWithSharedClient", ref passed);
 
+        VerifyThreeFingerDragCloneAndNormalizedSnapshot();
+        Pass("ApplyOutcome.ThreeFingerDragCloneAndNormalizedSnapshot", ref passed);
+
+        VerifyThreeFingerDragDirtyStateSaveAndRevert();
+        Pass("ApplyOutcome.ThreeFingerDragDirtyStateSaveAndRevert", ref passed);
+
         return passed;
     }
 
@@ -260,4 +266,83 @@ static class ApplyOutcomeTests
         AssertEqual(retryFeedback.Severity, ApplyStatusSeverity.Success, "Retry after partial apply must report Success");
         AssertEqual(retryFeedback.RetryAction, ApplyRetryAction.None, "Retry success must clear RetryAction");
     }
+
+    private static void VerifyThreeFingerDragCloneAndNormalizedSnapshot()
+    {
+        TrackpadSettings raw = new TrackpadSettings
+        {
+            ThreeFingerDrag = 2,
+            ThreeFingerDragReleaseDelayMs = 9999,
+        };
+
+        TrackpadSettings cloned = raw.Clone();
+        AssertEqual(cloned.ThreeFingerDrag, 2, "Clone must retain ThreeFingerDrag");
+        AssertEqual(cloned.ThreeFingerDragReleaseDelayMs, 9999, "Clone must retain ThreeFingerDragReleaseDelayMs");
+        Assert(cloned.ValueEquals(raw), "Clone must equal original via ValueEquals");
+
+        cloned.ThreeFingerDrag = 0;
+        Assert(!cloned.ValueEquals(raw), "Changing only ThreeFingerDrag must break ValueEquals");
+        AssertEqual(raw.ThreeFingerDrag, 2, "Mutating clone ThreeFingerDrag must not affect original");
+
+        cloned.ThreeFingerDrag = 2;
+        cloned.ThreeFingerDragReleaseDelayMs = 300;
+        Assert(!cloned.ValueEquals(raw), "Changing only ThreeFingerDragReleaseDelayMs must break ValueEquals");
+        AssertEqual(raw.ThreeFingerDragReleaseDelayMs, 9999, "Mutating clone delay must not affect original");
+
+        TrackpadSettings normalized = raw.CreateNormalizedSnapshot();
+        AssertEqual(normalized.ThreeFingerDrag, 1, "Normalized snapshot canonicalizes ThreeFingerDrag to 1");
+        AssertEqual(normalized.ThreeFingerDragReleaseDelayMs, 5000, "Normalized snapshot clamps delay to 5000 ms");
+
+        TrackpadSettings negativeDelay = new TrackpadSettings
+        {
+            ThreeFingerDrag = 0,
+            ThreeFingerDragReleaseDelayMs = -100,
+        }.CreateNormalizedSnapshot();
+        AssertEqual(negativeDelay.ThreeFingerDrag, 0, "Normalized snapshot preserves ThreeFingerDrag = 0");
+        AssertEqual(negativeDelay.ThreeFingerDragReleaseDelayMs, 0, "Normalized snapshot clamps negative delay to 0 ms");
+    }
+
+    private static void VerifyThreeFingerDragDirtyStateSaveAndRevert()
+    {
+        TrackpadSettings saved = new TrackpadSettings
+        {
+            ThreeFingerDrag = 0,
+            ThreeFingerDragReleaseDelayMs = 300,
+        }.CreateNormalizedSnapshot();
+
+        // 1. Toggle only ThreeFingerDrag -> dirty, revert -> clean.
+        TrackpadSettings current = saved.Clone();
+        Assert(!IsDirty(saved, current), "Initial snapshot must be clean");
+
+        current.ThreeFingerDrag = 1;
+        Assert(IsDirty(saved, current), "Changing only ThreeFingerDrag must mark dirty");
+
+        current.ThreeFingerDrag = saved.ThreeFingerDrag;
+        Assert(!IsDirty(saved, current), "Reverting ThreeFingerDrag must return to clean");
+
+        // 2. Toggle only ThreeFingerDrag -> dirty, save -> clean.
+        current.ThreeFingerDrag = 1;
+        Assert(IsDirty(saved, current), "Changing only ThreeFingerDrag before save must mark dirty");
+
+        saved = current.Clone();
+        Assert(!IsDirty(saved, current), "Saving ThreeFingerDrag change must return to clean");
+
+        // 3. Change only ThreeFingerDragReleaseDelayMs -> dirty, revert -> clean.
+        current = saved.Clone();
+        current.ThreeFingerDragReleaseDelayMs = 450;
+        Assert(IsDirty(saved, current), "Changing only ThreeFingerDragReleaseDelayMs must mark dirty");
+
+        current.ThreeFingerDragReleaseDelayMs = saved.ThreeFingerDragReleaseDelayMs;
+        Assert(!IsDirty(saved, current), "Reverting ThreeFingerDragReleaseDelayMs must return to clean");
+
+        // 4. Change only ThreeFingerDragReleaseDelayMs -> dirty, save -> clean.
+        current.ThreeFingerDragReleaseDelayMs = 600;
+        Assert(IsDirty(saved, current), "Changing only ThreeFingerDragReleaseDelayMs before save must mark dirty");
+
+        saved = current.Clone();
+        Assert(!IsDirty(saved, current), "Saving ThreeFingerDragReleaseDelayMs change must return to clean");
+    }
+
+    private static bool IsDirty(TrackpadSettings saved, TrackpadSettings current) =>
+        !current.ValueEquals(saved);
 }
