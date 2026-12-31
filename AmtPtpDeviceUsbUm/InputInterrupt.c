@@ -648,20 +648,24 @@ AmtPtpServiceTouchInputInterruptType5(
 	PtpReport.ScanTime = (USHORT) timestamp * 10;
 	PtpReport.IsButtonClicked = (UCHAR) mt_report->Button;
 
-	AmtPtpGetSettings(DeviceContext, &settings);
-
-	if (settings.ButtonDisabled)
-		PtpReport.IsButtonClicked = 0;
-
 	{
 		AMT_MT2_RELEASED_SLOTS releasedSlots;
 		size_t k;
 
 		releasedSlots.Count = 0;
 
+		// Lock order: InputStateLock -> SettingsLock (leaf).
+		// Read the settings snapshot under InputStateLock so concurrent completions
+		// consume a monotonic generation and cannot roll InputSettingsGeneration
+		// backwards or clear newer decoder state.
 		WdfWaitLockAcquire(DeviceContext->InputStateLock, NULL);
 
-		if (DeviceContext->InputSettingsGeneration != settings.Generation)
+		AmtPtpGetSettings(DeviceContext, &settings);
+
+		if (settings.ButtonDisabled)
+			PtpReport.IsButtonClicked = 0;
+
+		if ((LONGLONG)(settings.Generation - DeviceContext->InputSettingsGeneration) > 0)
 		{
 			DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 			DeviceContext->PrevPtpReportAux1.TipSwitch = 0;

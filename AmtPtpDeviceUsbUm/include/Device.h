@@ -43,7 +43,7 @@ typedef struct _DEVICE_CONTEXT
 
 	LARGE_INTEGER				PerfCounter;
 
-	// Guarded by InputStateLock
+	// Guarded by InputStateLock. Lock order: InputStateLock -> SettingsLock.
 	WDFWAITLOCK                 InputStateLock;
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                   InputSettingsGeneration;

@@ -22,6 +22,8 @@ RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
 CONCURRENCY_TARGET := input_concurrency_test
 CONCURRENCY_OBJS   := hid_pool_input.o input_concurrency_test.o
 
+USB_CONCURRENCY_TARGET := usb_input_concurrency_test
+
 TFD_TARGET := test_three_finger_drag
 
 PIPE_TARGET := test_control_panel_pipe
@@ -31,7 +33,7 @@ TSAN_CFLAGS := -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread
 
 .PHONY: all test test-asan tsan clean
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -95,17 +97,23 @@ input_concurrency_test.o: input_concurrency_test.c ../AmtPtpHidFilter/include/Dr
 $(CONCURRENCY_TARGET): $(CONCURRENCY_OBJS)
 	$(CC) $(CFLAGS) -pthread $(CONCURRENCY_OBJS) -o $@
 
+$(USB_CONCURRENCY_TARGET): usb_input_concurrency_test.c ../AmtPtpDeviceUsbUm/InputInterrupt.c \
+	../common/include/Mt2Decoder.h ../common/include/PtpProtocol.h ../common/ThreeFingerDrag.h \
+	mock_win32/driver.h mock_win32/InputInterrupt.tmh
+	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) -Wno-unused-variable -Wno-unused-but-set-variable -pthread -Imock_win32 -I../common/include usb_input_concurrency_test.c -o $@
+
 $(TFD_TARGET): test_three_finger_drag.c ../common/ThreeFingerDrag.h
 	$(CC) $(CFLAGS) -I../common test_three_finger_drag.c -o $@
 
 $(PIPE_TARGET): test_control_panel_pipe.c ../AmtPtpDeviceUsbUm/ControlPanel.c $(PIPE_MOCKS)
 	$(CC) $(CFLAGS) -pthread -Imock_win32 test_control_panel_pipe.c -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
 	./$(CONCURRENCY_TARGET)
+	./$(USB_CONCURRENCY_TARGET)
 	./$(TFD_TARGET)
 	./$(PIPE_TARGET)
 
@@ -119,4 +127,4 @@ tsan:
 	$(MAKE) clean
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(CONCURRENCY_OBJS) $(CONCURRENCY_TARGET) $(CONCURRENCY_TARGET).exe $(TFD_TARGET) $(TFD_TARGET).exe $(PIPE_TARGET) $(PIPE_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(CONCURRENCY_OBJS) $(CONCURRENCY_TARGET) $(CONCURRENCY_TARGET).exe $(USB_CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET).exe $(TFD_TARGET) $(TFD_TARGET).exe $(PIPE_TARGET) $(PIPE_TARGET).exe *.obj

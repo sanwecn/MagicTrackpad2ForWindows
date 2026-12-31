@@ -850,13 +850,13 @@ static void *UsbInterruptWorker(void *arg)
         report.ReportID = REPORTID_MULTITOUCH;
         report.IsButtonClicked = (UCHAR)mt->Button;
 
+        WdfWaitLockAcquire(st->InputStateLock, NULL);
         pthread_mutex_lock(&st->SettingsLock);
         localSettings = st->Settings;
         localGen = st->SettingsGeneration;
         pthread_mutex_unlock(&st->SettingsLock);
 
-        WdfWaitLockAcquire(st->InputStateLock, NULL);
-        if (st->InputSettingsGeneration != localGen) {
+        if ((LONGLONG)(localGen - st->InputSettingsGeneration) > 0) {
             st->PrevAux1.Id = (UINT32)-1;
             st->PrevAux1.TipSwitch = 0;
             st->PrevAux2.Id = (UINT32)-1;
