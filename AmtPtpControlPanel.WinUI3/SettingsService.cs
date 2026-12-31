@@ -31,6 +31,8 @@ namespace AmtPtpControlPanel.WinUI3
         public int PalmRejection = 0;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
+        public int ThreeFingerDrag = 0;
+        public int ThreeFingerDragReleaseDelayMs = 300;
     }
 
     public static class SettingsService
@@ -59,6 +61,8 @@ namespace AmtPtpControlPanel.WinUI3
             "PalmRejection",
             "InvertMovement",
             "AllowNonAdminAccess",
+            "ThreeFingerDrag",
+            "ThreeFingerDragReleaseDelayMs",
         };
 
         public static TrackpadSettings Load()
@@ -85,6 +89,8 @@ namespace AmtPtpControlPanel.WinUI3
                     s.PalmRejection = Get("PalmRejection", s.PalmRejection);
                     s.InvertMovement = Get("InvertMovement", s.InvertMovement);
                     s.AllowNonAdminAccess = Get("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    s.ThreeFingerDrag = Get("ThreeFingerDrag", s.ThreeFingerDrag);
+                    s.ThreeFingerDragReleaseDelayMs = Get("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
                 }
             }
             catch
@@ -269,6 +275,8 @@ namespace AmtPtpControlPanel.WinUI3
                     parameters.SetValue("PalmRejection", s.PalmRejection);
                     parameters.SetValue("InvertMovement", s.InvertMovement);
                     parameters.SetValue("AllowNonAdminAccess", s.AllowNonAdminAccess);
+                    parameters.SetValue("ThreeFingerDrag", s.ThreeFingerDrag);
+                    parameters.SetValue("ThreeFingerDragReleaseDelayMs", s.ThreeFingerDragReleaseDelayMs);
                 }
             }
         }

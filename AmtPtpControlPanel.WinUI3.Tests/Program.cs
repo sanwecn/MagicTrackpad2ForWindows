@@ -1164,6 +1164,7 @@ internal static class Program
 
         public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_battery);
         public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_reload);
+        public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) => Task.FromResult(new UsbPipeResult(false, 0, string.Empty, DeviceIpcFailureKind.Disconnected));
     }
 
     private sealed class FakeBluetoothTransport : IBluetoothDeviceTransport
@@ -1179,6 +1180,7 @@ internal static class Program
 
         public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) => Task.FromResult(_battery);
         public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => Task.FromResult(_reload);
+        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) => Task.FromResult(IoctlResult.CreateDisconnected());
     }
 
     private sealed class FakePnpBackend : IPnpBackend
