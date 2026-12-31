@@ -17,6 +17,15 @@ static class DeviceStatusPollingTests
         VerifyDeviceStatusResolutionAndIntervals();
         Pass("DeviceStatus.ResolutionAndIntervals", ref passed);
 
+        VerifyBluetoothBatteryTargets();
+        Pass("DeviceStatus.WindowsBatteryTargets", ref passed);
+
+        VerifyWindowsBatteryFallback().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.WindowsBatteryFallback", ref passed);
+
+        VerifyWindowsBatteryCancellation().GetAwaiter().GetResult();
+        Pass("DeviceStatusPoller.WindowsBatteryCancellation", ref passed);
+
         VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers().GetAwaiter().GetResult();
         Pass("DeviceStatusPoller.SharedTransportsSurviveTimeoutsAndRecover", ref passed);
 
@@ -212,6 +221,98 @@ static class DeviceStatusPollingTests
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Connected), TimeSpan.FromSeconds(10), "Normal poll interval");
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Unavailable), TimeSpan.FromSeconds(10), "Unavailable poll interval");
         AssertEqual(DeviceStatusResolver.GetPollInterval(DeviceConnectionState.Disconnected), TimeSpan.FromSeconds(10), "Disconnected poll interval");
+    }
+
+    private static void VerifyBluetoothBatteryTargets()
+    {
+        const string id = @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01\TEST";
+        Assert(PnpHardwareIdMatcher.IsBluetoothTrackpad(id), "Bluetooth Lightning");
+        Assert(PnpHardwareIdMatcher.IsBluetoothTrackpad(id.Replace("0265", "0324&REV_0001")), "Bluetooth USB-C");
+        Assert(!PnpHardwareIdMatcher.IsBluetoothTrackpad(id.Replace("Col01", "Col02")), "Skip sibling collection");
+        Assert(!PnpHardwareIdMatcher.IsBluetoothTrackpad(id.Replace("004c", "DEAD")), "Skip other vendor");
+        Assert(!PnpHardwareIdMatcher.IsBluetoothTrackpad(id.Replace("0265", "FFFF")), "Skip other Apple devices");
+        Assert(!PnpHardwareIdMatcher.IsBluetoothTrackpad(@"USB\VID_05AC&PID_0265&MI_01\TEST"), "Skip USB");
+    }
+
+    private static async Task VerifyWindowsBatteryFallback()
+    {
+        var denied = new IoctlResult(false, 0, IoctlResult.ErrorAccessDenied, openFailed: true);
+        var bluetooth = denied;
+        bool usbConnected = false;
+        var options = new DeviceIpcOptions();
+        var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((_, _, _, _) => Task.FromResult(bluetooth)));
+        var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((_, _, _) => usbConnected
+            ? Task.FromResult<Stream>(new FakePipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 55 }))
+            : throw new FileNotFoundException()));
+        DeviceStatusSnapshot current = DeviceStatusSnapshot.Checking;
+        uint? level = 93;
+        int reads = 0;
+        uint? Read(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            reads++;
+            return level == 255 ? throw new IOException() : level;
+        }
+
+        using var poller = new DeviceStatusPoller(bt, usb, status => current = status, readWindowsBattery: Read);
+        await poller.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.Connected, "Windows property resolves denied IOCTL");
+        AssertEqual(current.BatteryLevel, (uint?)93, "Windows battery");
+        AssertEqual(current.Transport, DeviceBatterySource.Bluetooth, "Windows transport");
+        Assert(current.UsesWindowsBattery && !current.BluetoothAccessDenied, "Show Windows source without denial warning");
+
+        usbConnected = true;
+        await poller.RefreshAsync();
+        AssertEqual(current.BatteryLevel, (uint?)55, "USB reading wins over fallback");
+        bluetooth = new IoctlResult(true, 88, 0, false);
+        await poller.RefreshAsync();
+        AssertEqual(current.BatteryLevel, (uint?)88, "Bluetooth driver reading wins");
+        Assert(!current.UsesWindowsBattery, "Driver recovery clears fallback source");
+        usbConnected = false;
+        bluetooth = new IoctlResult(false, 0, IoctlResult.ErrorNotReady, false);
+        await poller.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.WarmingUp, "Keep fast warm-up poll");
+        AssertEqual(reads, 1, "Skip Windows when a driver is ready or warming up");
+
+        bluetooth = denied;
+        foreach (uint? sample in new uint?[] { 0, 100, 101, 255, null })
+        {
+            level = sample;
+            await poller.RefreshAsync();
+            AssertEqual(current.BatteryLevel, sample is <= 100 ? sample : null, "Bounds, missing property or exception");
+            if (sample is not <= 100)
+                Assert(current.State == DeviceConnectionState.Unavailable && current.BluetoothAccessDenied,
+                    "Fallback failure preserves the original failure without stale battery");
+        }
+
+        bluetooth = IoctlResult.CreateDisconnected();
+        using var shared = new DeviceStatusPoller(new DeviceIpcClient(usb, bt), status => current = status, readWindowsBattery: Read);
+        await shared.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.Disconnected, "No property and no driver");
+        level = 72;
+        await shared.RefreshAsync();
+        AssertEqual(current.BatteryLevel, (uint?)72, "Shared IPC path reads Windows property");
+    }
+
+    private static async Task VerifyWindowsBatteryCancellation()
+    {
+        var options = new DeviceIpcOptions();
+        var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((_, _, _, _) =>
+            Task.FromResult(IoctlResult.CreateDisconnected())));
+        var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((_, _, _) => throw new FileNotFoundException()));
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int updates = 0;
+        using var poller = new DeviceStatusPoller(bt, usb, _ => updates++, readWindowsBattery: token =>
+        {
+            started.TrySetResult(true);
+            token.WaitHandle.WaitOne(TimeSpan.FromSeconds(3));
+            return 50;
+        });
+        Task refresh = poller.RefreshAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        poller.Dispose();
+        await refresh.WaitAsync(TimeSpan.FromSeconds(1));
+        AssertEqual(updates, 0, "No update after window close");
     }
 
     private static async Task VerifyPollerWithSharedTransportsSurvivesTimeoutsAndRecovers()

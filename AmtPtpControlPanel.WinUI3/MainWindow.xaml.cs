@@ -169,7 +169,8 @@ namespace AmtPtpControlPanel.WinUI3
                 _bluetoothTransport,
                 _usbTransport,
                 OnDeviceStatusUpdated,
-                DeviceStatusPoller.DefaultQueryDeadline);
+                DeviceStatusPoller.DefaultQueryDeadline,
+                readWindowsBattery: PnpDeviceService.ReadBluetoothBattery);
             AppWindow.Changed += AppWindow_Changed;
 
             InstallMinSizeSubclass();
@@ -1957,7 +1958,7 @@ namespace AmtPtpControlPanel.WinUI3
                     State = ConnectionState.Connected,
                     Transport = snapshot.Transport switch
                     {
-                        DeviceBatterySource.Bluetooth => "Bluetooth",
+                        DeviceBatterySource.Bluetooth => snapshot.UsesWindowsBattery ? "Bluetooth (Windows)" : "Bluetooth",
                         DeviceBatterySource.Usb => "USB",
                         _ => null
                     },
@@ -2028,6 +2029,8 @@ namespace AmtPtpControlPanel.WinUI3
             string summary = _deviceStatus.State switch
             {
                 DeviceConnectionState.Checking => T("Device.Checking", "Checking device status\u2026"),
+                DeviceConnectionState.Connected when _deviceStatus.UsesWindowsBattery =>
+                    $"Windows · {GetTransportDisplayName(_deviceStatus.Transport)} · {_deviceStatus.BatteryLevel}%",
                 DeviceConnectionState.Connected when _deviceStatus.BatteryLevel is uint level =>
                     string.Format(
                         T("Diagnostics.ConnectionConnected", "Live driver probe: Connected via {0} ({1}% battery)."),

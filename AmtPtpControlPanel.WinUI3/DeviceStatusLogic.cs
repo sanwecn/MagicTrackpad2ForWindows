@@ -21,6 +21,7 @@ namespace AmtPtpControlPanel.WinUI3
         DateTime? LastChecked)
     {
         public bool BluetoothAccessDenied { get; init; }
+        public bool UsesWindowsBattery { get; init; }
 
         public static DeviceStatusSnapshot Checking =>
             new DeviceStatusSnapshot(DeviceConnectionState.Checking, DeviceBatterySource.None, null, null);
@@ -151,7 +152,8 @@ namespace AmtPtpControlPanel.WinUI3
             IUsbDeviceTransport usb,
             Action<DeviceStatusSnapshot> onStatusUpdated,
             TimeSpan? queryDeadline = null,
-            Func<DateTime>? clock = null)
+            Func<DateTime>? clock = null,
+            Func<CancellationToken, uint?>? readWindowsBattery = null)
         {
             if (bluetooth == null)
                 throw new ArgumentNullException(nameof(bluetooth));
@@ -180,10 +182,12 @@ namespace AmtPtpControlPanel.WinUI3
 
                 await Task.WhenAll(btTask, usbTask).ConfigureAwait(false);
 
-                return DeviceStatusResolver.Resolve(
+                var status = DeviceStatusResolver.Resolve(
                     await btTask.ConfigureAwait(false),
                     await usbTask.ConfigureAwait(false),
                     resolvedClock());
+                return await WithWindowsBatteryAsync(status, readWindowsBattery, deadline, resolvedClock, shutdownToken)
+                    .ConfigureAwait(false);
             };
         }
 
@@ -191,7 +195,8 @@ namespace AmtPtpControlPanel.WinUI3
             DeviceIpcClient ipcClient,
             Action<DeviceStatusSnapshot> onStatusUpdated,
             TimeSpan? queryDeadline = null,
-            Func<DateTime>? clock = null)
+            Func<DateTime>? clock = null,
+            Func<CancellationToken, uint?>? readWindowsBattery = null)
         {
             if (ipcClient == null)
                 throw new ArgumentNullException(nameof(ipcClient));
@@ -221,8 +226,36 @@ namespace AmtPtpControlPanel.WinUI3
                     deadline,
                     shutdownToken).ConfigureAwait(false);
 
-                return DeviceStatusResolver.Resolve(result, resolvedClock());
+                var status = DeviceStatusResolver.Resolve(result, resolvedClock());
+                return await WithWindowsBatteryAsync(status, readWindowsBattery, deadline, resolvedClock, shutdownToken)
+                    .ConfigureAwait(false);
             };
+        }
+
+        private static async Task<DeviceStatusSnapshot> WithWindowsBatteryAsync(
+            DeviceStatusSnapshot status,
+            Func<CancellationToken, uint?>? readBattery,
+            TimeSpan deadline,
+            Func<DateTime> clock,
+            CancellationToken shutdownToken)
+        {
+            // Preserve live readings and the short warm-up retry interval.
+            if (readBattery == null || status.State is not (DeviceConnectionState.Unavailable or DeviceConnectionState.Disconnected))
+                return status;
+
+            uint? level = await QueryTransportAsync<uint?>(
+                ct => Task.Run(() => readBattery(ct), ct),
+                () => null,
+                _ => null,
+                deadline,
+                shutdownToken).ConfigureAwait(false);
+
+            return level is <= 100
+                ? new DeviceStatusSnapshot(DeviceConnectionState.Connected, DeviceBatterySource.Bluetooth, level, clock())
+                {
+                    UsesWindowsBattery = true
+                }
+                : status;
         }
 
         public bool IsRefreshing

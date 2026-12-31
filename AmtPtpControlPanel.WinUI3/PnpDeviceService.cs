@@ -417,6 +417,9 @@ namespace AmtPtpControlPanel.WinUI3
             @"^HID\\\{00001124-0000-1000-8000-00805F9B34FB\}_VID&0001004C_PID&(?:0265|0324)(?:&REV_[0-9A-F]{4})?&COL01(?:\\[^\\]+)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        internal static bool IsBluetoothTrackpad(string instanceId) =>
+            SupportedBtCollectionRegex.IsMatch(instanceId);
+
         public static bool IsVerifiedMagicTrackpad2(string? instanceId, IEnumerable<string>? hardwareIds)
         {
             if (MatchesSingleId(instanceId))
@@ -601,6 +604,9 @@ namespace AmtPtpControlPanel.WinUI3
         public const uint CR_ACCESS_DENIED = 0x00000033;
 
         private const uint CM_GETIDLIST_FILTER_NONE = 0x00000000;
+        private const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
+        private const uint CM_GETIDLIST_FILTER_PRESENT = 0x00000100;
+        private const uint DEVPROP_TYPE_BYTE = 0x00000003;
         public const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
         private const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
         public const uint CM_DISABLE_POLITE = 0x00000000;
@@ -655,6 +661,8 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly Guid DevicePropertyGuid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
         private static readonly Guid DriverPropertyGuid = new Guid("A8B865DD-2E3D-4094-AD97-E593A70C75D6");
 
+        private static readonly DEVPROPKEY BluetoothBatteryLevel = new DEVPROPKEY(
+            new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5"), 2);
         private static readonly DEVPROPKEY DEVPKEY_Device_DeviceDesc = new DEVPROPKEY(DevicePropertyGuid, 2);
         private static readonly DEVPROPKEY DEVPKEY_Device_HardwareIds = new DEVPROPKEY(DevicePropertyGuid, 3);
         private static readonly DEVPROPKEY DEVPKEY_Device_Service = new DEVPROPKEY(DevicePropertyGuid, 6);
@@ -1021,7 +1029,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static IReadOnlyList<PnpDeviceInfo> EnumerateTrackpadDevices(CancellationToken cancellationToken)
         {
-            List<string> allDeviceIds = GetAllDeviceIds();
+            List<string> allDeviceIds = GetDeviceIds(null, CM_GETIDLIST_FILTER_NONE);
             List<PnpDeviceInfo> matched = new List<PnpDeviceInfo>();
 
             foreach (string instanceId in allDeviceIds)
@@ -1092,17 +1100,55 @@ namespace AmtPtpControlPanel.WinUI3
                 .ToList();
         }
 
-        private static List<string> GetAllDeviceIds()
+        // Older drivers restrict battery IOCTLs to administrators. Windows also exposes
+        // the percentage on the present Bluetooth HID collection, without elevation.
+        internal static uint? ReadBluetoothBattery(CancellationToken cancellationToken)
+        {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var ids = GetDeviceIds("HID", CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT);
+            uint? target = null;
+            foreach (string id in ids)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!PnpHardwareIdMatcher.IsBluetoothTrackpad(id) ||
+                    CM_Locate_DevNodeW(out uint devInst, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+                    CM_Get_DevNode_Status(out uint flags, out uint problem, devInst, 0) != CR_SUCCESS ||
+                    (flags & PnpStatusFormatter.DN_STARTED) == 0 ||
+                    (flags & PnpStatusFormatter.DN_HAS_PROBLEM) != 0 || problem != 0)
+                    continue;
+
+                // The control panel has no device selector. Never guess between two trackpads.
+                if (target.HasValue)
+                    return null;
+                target = devInst;
+            }
+
+            if (!target.HasValue)
+                return null;
+
+            cancellationToken.ThrowIfCancellationRequested();
+            DEVPROPKEY key = BluetoothBatteryLevel;
+            byte[] buffer = new byte[1];
+            uint size = (uint)buffer.Length;
+            uint result = CM_Get_DevNode_PropertyW(target.Value, ref key, out uint type, buffer, ref size, 0);
+            return result == CR_SUCCESS && type == DEVPROP_TYPE_BYTE && size == 1 && buffer[0] <= 100
+                ? buffer[0] : null;
+        }
+
+        private static List<string> GetDeviceIds(string? filter, uint flags)
         {
             List<string> results = new List<string>();
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                if (CM_Get_Device_ID_List_SizeW(out uint length, null, CM_GETIDLIST_FILTER_NONE) != CR_SUCCESS || length == 0)
+                if (CM_Get_Device_ID_List_SizeW(out uint length, filter, flags) != CR_SUCCESS || length == 0)
                     return results;
 
                 char[] buffer = new char[length + 2];
-                uint cr = CM_Get_Device_ID_ListW(null, buffer, (uint)buffer.Length, CM_GETIDLIST_FILTER_NONE);
+                uint cr = CM_Get_Device_ID_ListW(filter, buffer, (uint)buffer.Length, flags);
                 if (cr == CR_BUFFER_SMALL)
                     continue;
 
