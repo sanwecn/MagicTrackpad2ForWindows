@@ -24,6 +24,15 @@ namespace AmtPtpControlPanel.Shared
         DeviceError = 3
     }
 
+    public enum HapticActuationStatus
+    {
+        Succeeded = 0,
+        NoDevice = 1,
+        AccessDenied = 2,
+        Busy = 3,
+        Failed = 4
+    }
+
     public readonly struct BatteryQueryResult
     {
         public BatteryQueryResult(bool success, DeviceBatterySource source, uint level)
@@ -125,17 +134,24 @@ namespace AmtPtpControlPanel.Shared
         }
 
         public UsbPipeResult(bool success, uint payload, string errorMessage, DeviceIpcFailureKind failureKind)
+            : this(success, payload, errorMessage, failureKind, false)
+        {
+        }
+
+        public UsbPipeResult(bool success, uint payload, string errorMessage, DeviceIpcFailureKind failureKind, bool isAccessDenied)
         {
             Success = success;
             Payload = payload;
             ErrorMessage = errorMessage ?? string.Empty;
             FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
+            IsAccessDenied = !success && isAccessDenied;
         }
 
         public bool Success { get; }
         public uint Payload { get; }
         public string ErrorMessage { get; }
         public DeviceIpcFailureKind FailureKind { get; }
+        public bool IsAccessDenied { get; }
         public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
         public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
     }
@@ -151,6 +167,7 @@ namespace AmtPtpControlPanel.Shared
         public const int ErrorGenFailure = 31;
         public const int ErrorBrokenPipe = 109;
         public const int ErrorSemTimeout = 121;
+        public const int ErrorBusy = 170;
         public const int WaitTimeout = 258;
         public const int ErrorNoSuchDevice = 433;
         public const int ErrorOperationAborted = 995;
@@ -177,6 +194,8 @@ namespace AmtPtpControlPanel.Shared
         public DeviceIpcFailureKind FailureKind { get; }
         public bool TimedOut { get { return !Success && FailureKind == DeviceIpcFailureKind.TimedOut; } }
         public bool IsDisconnected { get { return !Success && FailureKind == DeviceIpcFailureKind.Disconnected; } }
+        public bool IsAccessDenied { get { return !Success && Win32Error == ErrorAccessDenied; } }
+        public bool IsBusy { get { return !Success && Win32Error == ErrorBusy; } }
 
         public static IoctlResult CreateTimeout()
         {
@@ -246,18 +265,21 @@ namespace AmtPtpControlPanel.Shared
     public interface IBluetoothIoctlExecutor
     {
         Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken);
+        Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, uint input, bool hasInput, bool expectData, CancellationToken cancellationToken);
     }
 
     public interface IUsbDeviceTransport
     {
         Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
         Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken));
+        Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken));
     }
 
     public interface IBluetoothDeviceTransport
     {
         Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken));
         Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken));
+        Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken));
     }
 
     internal static class BoundedTaskHelper
@@ -363,6 +385,7 @@ namespace AmtPtpControlPanel.Shared
     {
         public const byte CmdReloadSettings = 0x00;
         public const byte CmdGetBattery = 0x01;
+        public const byte CmdActuate = 0x02;
 
         public const byte StatusOk = 0x00;
         public const byte StatusFail = 0xFF;
@@ -554,13 +577,42 @@ namespace AmtPtpControlPanel.Shared
             return primary;
         }
 
+        public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendRequestAsync(_pipeName, BuildActuateRequest(feedbackClick), cancellationToken);
+        }
+
+        public static byte[] BuildActuateRequest(uint feedbackClick)
+        {
+            return new byte[]
+            {
+                CmdActuate,
+                (byte)(feedbackClick & 0xFF),
+                (byte)((feedbackClick >> 8) & 0xFF),
+                (byte)((feedbackClick >> 16) & 0xFF)
+            };
+        }
+
         public Task<UsbPipeResult> SendCommandAsync(byte cmd, CancellationToken cancellationToken = default(CancellationToken))
         {
             return SendCommandAsync(_pipeName, cmd, cancellationToken);
         }
 
-        private async Task<UsbPipeResult> SendCommandAsync(string pipeName, byte cmd, CancellationToken cancellationToken)
+        private Task<UsbPipeResult> SendCommandAsync(string pipeName, byte cmd, CancellationToken cancellationToken)
         {
+            return SendRequestAsync(pipeName, new byte[] { cmd }, cancellationToken);
+        }
+
+        public Task<UsbPipeResult> SendRequestAsync(byte[] request, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendRequestAsync(_pipeName, request, cancellationToken);
+        }
+
+        private async Task<UsbPipeResult> SendRequestAsync(string pipeName, byte[] request, CancellationToken cancellationToken)
+        {
+            if (request == null || request.Length == 0)
+                throw new ArgumentException("Request payload must not be empty.", nameof(request));
+
             cancellationToken.ThrowIfCancellationRequested();
 
             bool connected = false;
@@ -606,9 +658,10 @@ namespace AmtPtpControlPanel.Shared
                         }
                     }))
                     {
-                        byte[] commandBuffer = new byte[] { cmd };
+                        // Send the request in a single write (1 byte for legacy commands,
+                        // 4 bytes for CmdActuate with explicit little-endian 3-byte strength).
                         await BoundedTaskHelper.AwaitBoundedAsync(
-                            pipe.WriteAsync(commandBuffer, 0, 1, ioCts.Token),
+                            pipe.WriteAsync(request, 0, request.Length, ioCts.Token),
                             ioCts.Token).ConfigureAwait(false);
                         await BoundedTaskHelper.AwaitBoundedAsync(
                             pipe.FlushAsync(ioCts.Token),
@@ -632,7 +685,7 @@ namespace AmtPtpControlPanel.Shared
                         switch (status)
                         {
                             case StatusOk:
-                                return new UsbPipeResult(true, cmd == CmdGetBattery ? (uint)payload : 0u, string.Empty, DeviceIpcFailureKind.None);
+                                return new UsbPipeResult(true, request[0] == CmdGetBattery ? (uint)payload : 0u, string.Empty, DeviceIpcFailureKind.None);
                             case StatusFail:
                                 return new UsbPipeResult(false, 0u, "Driver reported failure.", DeviceIpcFailureKind.DeviceError);
                             case StatusUnknown:
@@ -686,6 +739,12 @@ namespace AmtPtpControlPanel.Shared
                 if (ioTimedOut)
                     return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
 
+                if ((ex.HResult & unchecked((int)0xFFFF0000)) == unchecked((int)0x80070000) &&
+                    (ex.HResult & 0xFFFF) == IoctlResult.ErrorAccessDenied)
+                {
+                    return new UsbPipeResult(false, 0u, ex.Message, DeviceIpcFailureKind.DeviceError, true);
+                }
+
                 return new UsbPipeResult(false, 0u, "Error: " + ex.Message, DeviceIpcFailureKind.Disconnected);
             }
             catch (UnauthorizedAccessException ex)
@@ -693,7 +752,7 @@ namespace AmtPtpControlPanel.Shared
                 if (cancellationToken.IsCancellationRequested)
                     throw new OperationCanceledException(cancellationToken);
 
-                return new UsbPipeResult(false, 0u, ex.Message, DeviceIpcFailureKind.DeviceError);
+                return new UsbPipeResult(false, 0u, ex.Message, DeviceIpcFailureKind.DeviceError, true);
             }
             catch (Exception ex)
             {
@@ -713,6 +772,7 @@ namespace AmtPtpControlPanel.Shared
         private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
         private const uint METHOD_BUFFERED = 0;
         private const uint FILE_ANY_ACCESS = 0;
+        private const uint FILE_WRITE_ACCESS = 0x0002;
 
         private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
         {
@@ -724,6 +784,9 @@ namespace AmtPtpControlPanel.Shared
 
         public static readonly uint IOCTL_GET_BATTERY =
             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS);
+
+        public static readonly uint IOCTL_PTPFILTER_ACTUATE =
+            CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS);
 
         private const uint GENERIC_READ = 0x80000000;
         private const uint GENERIC_WRITE = 0x40000000;
@@ -884,6 +947,7 @@ namespace AmtPtpControlPanel.Shared
             private readonly SafeFileHandle _hDevice;
             private readonly ManualResetEvent _waitEvent;
             private readonly IntPtr _pOverlapped;
+            private readonly IntPtr _pInBuffer;
             private readonly IntPtr _pOutBuffer;
             private readonly bool _expectData;
             private readonly CancellationToken _cancellationToken;
@@ -897,6 +961,7 @@ namespace AmtPtpControlPanel.Shared
                 SafeFileHandle hDevice,
                 ManualResetEvent waitEvent,
                 IntPtr pOverlapped,
+                IntPtr pInBuffer,
                 IntPtr pOutBuffer,
                 bool expectData,
                 CancellationToken cancellationToken)
@@ -905,6 +970,7 @@ namespace AmtPtpControlPanel.Shared
                 _hDevice = hDevice;
                 _waitEvent = waitEvent;
                 _pOverlapped = pOverlapped;
+                _pInBuffer = pInBuffer;
                 _pOutBuffer = pOutBuffer;
                 _expectData = expectData;
                 _cancellationToken = cancellationToken;
@@ -1010,6 +1076,9 @@ namespace AmtPtpControlPanel.Shared
                 if (_pOutBuffer != IntPtr.Zero)
                     Marshal.FreeHGlobal(_pOutBuffer);
 
+                if (_pInBuffer != IntPtr.Zero)
+                    Marshal.FreeHGlobal(_pInBuffer);
+
                 if (_pOverlapped != IntPtr.Zero)
                     Marshal.FreeHGlobal(_pOverlapped);
 
@@ -1032,13 +1101,20 @@ namespace AmtPtpControlPanel.Shared
 
             public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
             {
+                return ExecuteAsync(devicePath, controlCode, 0u, false, expectData, cancellationToken);
+            }
+
+            public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, uint input, bool hasInput, bool expectData, CancellationToken cancellationToken)
+            {
                 cancellationToken.ThrowIfCancellationRequested();
-                return Task.Run(() => StartOverlappedIoctlAsync(devicePath, controlCode, expectData, cancellationToken), cancellationToken);
+                return Task.Run(() => StartOverlappedIoctlAsync(devicePath, controlCode, input, hasInput, expectData, cancellationToken), cancellationToken);
             }
 
             private Task<IoctlResult> StartOverlappedIoctlAsync(
                 string devicePath,
                 uint controlCode,
+                uint input,
+                bool hasInput,
                 bool expectData,
                 CancellationToken cancellationToken)
             {
@@ -1069,6 +1145,7 @@ namespace AmtPtpControlPanel.Shared
 
                 ManualResetEvent waitEvent = _nativeApi.CreateWaitEvent();
                 IntPtr pOverlapped = IntPtr.Zero;
+                IntPtr pInBuffer = IntPtr.Zero;
                 IntPtr pOutBuffer = IntPtr.Zero;
                 bool ownershipTransferred = false;
 
@@ -1087,6 +1164,14 @@ namespace AmtPtpControlPanel.Shared
                     };
                     Marshal.StructureToPtr(overlapped, pOverlapped, false);
 
+                    uint inBufferSize = 0;
+                    if (hasInput)
+                    {
+                        inBufferSize = sizeof(uint);
+                        pInBuffer = Marshal.AllocHGlobal((int)inBufferSize);
+                        Marshal.WriteInt32(pInBuffer, unchecked((int)input));
+                    }
+
                     uint outBufferSize = 0;
                     if (expectData)
                     {
@@ -1100,8 +1185,8 @@ namespace AmtPtpControlPanel.Shared
                     bool success = _nativeApi.DeviceIoControl(
                         hDevice,
                         controlCode,
-                        IntPtr.Zero,
-                        0,
+                        pInBuffer,
+                        inBufferSize,
                         pOutBuffer,
                         outBufferSize,
                         out bytesReturned,
@@ -1118,6 +1203,7 @@ namespace AmtPtpControlPanel.Shared
                             hDevice,
                             waitEvent,
                             pOverlapped,
+                            pInBuffer,
                             pOutBuffer,
                             expectData,
                             cancellationToken);
@@ -1141,6 +1227,8 @@ namespace AmtPtpControlPanel.Shared
                     {
                         if (pOutBuffer != IntPtr.Zero)
                             Marshal.FreeHGlobal(pOutBuffer);
+                        if (pInBuffer != IntPtr.Zero)
+                            Marshal.FreeHGlobal(pInBuffer);
                         if (pOverlapped != IntPtr.Zero)
                             Marshal.FreeHGlobal(pOverlapped);
                         waitEvent.Dispose();
@@ -1257,12 +1345,38 @@ namespace AmtPtpControlPanel.Shared
             return primary;
         }
 
-        public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
+        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
         {
-            return SendIoctlAsync(_devicePath, code, expectData, cancellationToken);
+            return SendIoctlAsync(_devicePath, IOCTL_PTPFILTER_ACTUATE, feedbackClick & 0xFFFFFFu, true, false, cancellationToken);
         }
 
-        private async Task<IoctlResult> SendIoctlAsync(string devicePath, uint code, bool expectData, CancellationToken cancellationToken)
+        public Task<IoctlResult> SendIoctlAsync(uint code, bool expectData, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendIoctlAsync(_devicePath, code, 0u, false, expectData, cancellationToken);
+        }
+
+        public Task<IoctlResult> SendIoctlAsync(
+            uint code,
+            uint input,
+            bool hasInput,
+            bool expectData,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            return SendIoctlAsync(_devicePath, code, input, hasInput, expectData, cancellationToken);
+        }
+
+        private Task<IoctlResult> SendIoctlAsync(string devicePath, uint code, bool expectData, CancellationToken cancellationToken)
+        {
+            return SendIoctlAsync(devicePath, code, 0u, false, expectData, cancellationToken);
+        }
+
+        private async Task<IoctlResult> SendIoctlAsync(
+            string devicePath,
+            uint code,
+            uint input,
+            bool hasInput,
+            bool expectData,
+            CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -1272,7 +1386,9 @@ namespace AmtPtpControlPanel.Shared
 
                 try
                 {
-                    Task<IoctlResult> ioctlTask = _executor.ExecuteAsync(devicePath, code, expectData, deadlineCts.Token);
+                    Task<IoctlResult> ioctlTask = hasInput
+                        ? _executor.ExecuteAsync(devicePath, code, input, true, expectData, deadlineCts.Token)
+                        : _executor.ExecuteAsync(devicePath, code, expectData, deadlineCts.Token);
                     IoctlResult result = await BoundedTaskHelper.AwaitBoundedAsync(ioctlTask, deadlineCts.Token).ConfigureAwait(false);
 
                     if (!result.Success &&
@@ -1417,6 +1533,75 @@ namespace AmtPtpControlPanel.Shared
                 combinedFailure,
                 btResult.FailureKind,
                 usbResult.FailureKind);
+        }
+
+        /// <summary>
+        /// Fires a one-shot haptic preview click without persisting settings or reloading drivers.
+        /// Tries Bluetooth first; if Bluetooth reports busy (from the kernel burst/in-progress guard),
+        /// returns Busy immediately as a bounded outcome; otherwise falls back to USB.
+        /// </summary>
+        public async Task<HapticActuationStatus> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            IoctlResult btResult = await _bluetooth.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
+            HapticActuationStatus btStatus = ClassifyBluetoothActuationResult(btResult);
+            if (btStatus == HapticActuationStatus.Succeeded || btStatus == HapticActuationStatus.Busy)
+                return btStatus;
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            UsbPipeResult usbResult = await _usb.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
+            HapticActuationStatus usbStatus = ClassifyUsbActuationResult(usbResult);
+            return CombineActuationStatuses(btStatus, usbStatus);
+        }
+
+        public static HapticActuationStatus ClassifyBluetoothActuationResult(IoctlResult result)
+        {
+            if (result.Success)
+                return HapticActuationStatus.Succeeded;
+
+            if (result.IsAccessDenied)
+                return HapticActuationStatus.AccessDenied;
+
+            if (result.IsBusy)
+                return HapticActuationStatus.Busy;
+
+            if (result.IsDisconnected)
+                return HapticActuationStatus.NoDevice;
+
+            return HapticActuationStatus.Failed;
+        }
+
+        public static HapticActuationStatus ClassifyUsbActuationResult(UsbPipeResult result)
+        {
+            if (result.Success)
+                return HapticActuationStatus.Succeeded;
+
+            if (result.IsAccessDenied)
+                return HapticActuationStatus.AccessDenied;
+
+            if (result.IsDisconnected)
+                return HapticActuationStatus.NoDevice;
+
+            return HapticActuationStatus.Failed;
+        }
+
+        public static HapticActuationStatus CombineActuationStatuses(HapticActuationStatus btStatus, HapticActuationStatus usbStatus)
+        {
+            if (btStatus == HapticActuationStatus.Succeeded || usbStatus == HapticActuationStatus.Succeeded)
+                return HapticActuationStatus.Succeeded;
+
+            if (btStatus == HapticActuationStatus.AccessDenied || usbStatus == HapticActuationStatus.AccessDenied)
+                return HapticActuationStatus.AccessDenied;
+
+            if (btStatus == HapticActuationStatus.Busy || usbStatus == HapticActuationStatus.Busy)
+                return HapticActuationStatus.Busy;
+
+            if (btStatus == HapticActuationStatus.Failed || usbStatus == HapticActuationStatus.Failed)
+                return HapticActuationStatus.Failed;
+
+            return HapticActuationStatus.NoDevice;
         }
     }
 }

@@ -217,6 +217,9 @@ static class ApplyOutcomeTests
 
         public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
+
+        public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
     }
 
     private sealed class FakeBluetoothTransport : IBluetoothDeviceTransport
@@ -228,6 +231,9 @@ static class ApplyOutcomeTests
         public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default) => _reload(cancellationToken);
 
         public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default) =>
+            Task.FromResult(IoctlResult.CreateDisconnected());
+
+        public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default) =>
             Task.FromResult(IoctlResult.CreateDisconnected());
     }
 
