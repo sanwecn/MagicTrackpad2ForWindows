@@ -31,6 +31,9 @@ internal static class DiagnosticsTests
         await RunAsync("Fake PnP backend: transient CM_Enable_DevNode failure re-locates exact instance and recovers", TestFakePnpTransientEnableFailureRecovers);
         await RunAsync("Fake PnP backend: transient locate + enable failure recovers within bounded retries", TestFakePnpTransientLocateAndEnableRecovers);
         await RunAsync("Fake PnP backend: persistent CM_Enable_DevNode failure stops at retry bound and returns actionable recovery", TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance);
+        await RunAsync("Fake PnP backend: CM_Enable_DevNode returning CR_NEED_RESTART succeeds on attempt 1 as reboot-required", TestFakePnpEnableNeedRestartSucceedsWithoutRetries);
+        await RunAsync("Fake PnP backend: post-retry GetDevNodeStatus returning Code 14 reports reboot-required instead of disabled", TestFakePnpPostRetryCode14ReportsRebootRequired);
+        await RunAsync("Fake PnP backend: CM_Disable_DevNode CR_NEED_RESTART followed by CR_ACCESS_DENIED and Code 22 still reports ConfirmedDisabled", TestFakePnpDisableNeedRestartThenEnableAccessDeniedRemainsDisabled);
         await RunAsync("Fake PnP backend: CM_Disable_DevNode failure does not retry enable or mark device disabled", TestFakePnpDisableFailureDoesNotRetryEnable);
         await RunAsync("Fake PnP backend: delayed disable reports Unknown (not ConfirmedDisabled), holds guard, and recovers when disable finishes", TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit);
         await RunAsync("Fake PnP backend: cancellation after confirmed disable does not stop bounded enable retry", TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery);
@@ -586,6 +589,177 @@ internal static class DiagnosticsTests
         AssertTrue(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "Recovery guidance must include pnputil /enable-device command.");
         AssertTrue(outcome.RecoveryGuidance.Contains(target.InstanceId, StringComparison.Ordinal), "Recovery guidance must include exact disabled instance ID.");
         AssertTrue(outcome.RecoveryGuidance.Contains("USB", StringComparison.OrdinalIgnoreCase), "Recovery guidance should include USB reconnect advice.");
+    }
+
+    private static async Task TestFakePnpEnableNeedRestartSucceedsWithoutRetries()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 310u),
+                (PnpDeviceService.CR_SUCCESS, 311u),
+                (PnpDeviceService.CR_SUCCESS, 312u),
+                (PnpDeviceService.CR_SUCCESS, 313u),
+                (PnpDeviceService.CR_SUCCESS, 313u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_NEED_RESTART,
+                PnpDeviceService.CR_NEED_RESTART,
+                PnpDeviceService.CR_NEED_RESTART,
+                PnpDeviceService.CR_NEED_RESTART
+            },
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 14u));
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(result.AllSucceeded, "CR_NEED_RESTART result must report AllSucceeded = true.");
+        AssertTrue(result.AnyRequiresReboot, "CR_NEED_RESTART result must set AnyRequiresReboot = true.");
+        AssertFalse(result.AnyRemainsDisabled, "CR_NEED_RESTART result must not set AnyRemainsDisabled.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertEqual(1, outcome.EnableAttempts, "CR_NEED_RESTART must stop immediately on attempt 1 without extra retries.");
+        AssertEqual(1, fake.EnabledDevInsts.Count, "EnableDevNode must be called only once on CR_NEED_RESTART.");
+        AssertTrue(outcome.Succeeded, "CR_NEED_RESTART outcome must report Succeeded = true.");
+        AssertTrue(outcome.RequiresReboot, "CR_NEED_RESTART outcome must report RequiresReboot = true.");
+        AssertFalse(outcome.RemainsDisabled, "CR_NEED_RESTART outcome must not report RemainsDisabled.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, outcome.DisabledState, "CR_NEED_RESTART outcome must report DisabledState.NotDisabled.");
+        AssertFalse(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "Reboot-required guidance must not suggest pnputil /enable-device.");
+        AssertTrue(outcome.RecoveryGuidance.Contains("restart", StringComparison.OrdinalIgnoreCase), "Reboot-required guidance must instruct restarting Windows.");
+    }
+
+    private static async Task TestFakePnpPostRetryCode14ReportsRebootRequired()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01\8&33333333&0&0000",
+            FriendlyName = "Apple Multi-touch Trackpad HID Filter",
+            Transport = "Bluetooth",
+            Service = "AmtPtpHidFilter",
+            IsPresent = true,
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 320u),
+                (PnpDeviceService.CR_SUCCESS, 321u),
+                (PnpDeviceService.CR_SUCCESS, 322u),
+                (PnpDeviceService.CR_SUCCESS, 323u),
+                (PnpDeviceService.CR_SUCCESS, 323u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_INVALID_DEVNODE,
+                PnpDeviceService.CR_INVALID_DEVNODE,
+                PnpDeviceService.CR_INVALID_DEVNODE,
+                PnpDeviceService.CR_INVALID_DEVNODE
+            },
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, PnpDeviceService.CM_PROB_NEED_RESTART));
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertTrue(result.AllSucceeded, "Post-retry Code 14 result must report AllSucceeded = true.");
+        AssertTrue(result.AnyRequiresReboot, "Post-retry Code 14 result must set AnyRequiresReboot = true.");
+        AssertFalse(result.AnyRemainsDisabled, "Post-retry Code 14 result must not set AnyRemainsDisabled.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertTrue(outcome.Succeeded, "Post-retry Code 14 status must report Succeeded = true.");
+        AssertTrue(outcome.RequiresReboot, "Post-retry Code 14 status must report RequiresReboot = true.");
+        AssertFalse(outcome.RemainsDisabled, "Post-retry Code 14 status must not report RemainsDisabled.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, outcome.DisabledState, "Post-retry Code 14 status must report DisabledState.NotDisabled.");
+        AssertFalse(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "Code 14 guidance must not suggest pnputil /enable-device.");
+        AssertTrue(outcome.RecoveryGuidance.Contains("restart", StringComparison.OrdinalIgnoreCase), "Code 14 guidance must instruct restarting Windows.");
+    }
+
+    private static async Task TestFakePnpDisableNeedRestartThenEnableAccessDeniedRemainsDisabled()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0265&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[]
+            {
+                (PnpDeviceService.CR_SUCCESS, 330u),
+                (PnpDeviceService.CR_SUCCESS, 331u),
+                (PnpDeviceService.CR_SUCCESS, 332u),
+                (PnpDeviceService.CR_SUCCESS, 333u),
+                (PnpDeviceService.CR_SUCCESS, 333u)
+            },
+            disableResults: new[] { PnpDeviceService.CR_NEED_RESTART },
+            enableResults: new[]
+            {
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED,
+                PnpDeviceService.CR_ACCESS_DENIED
+            },
+            statusResult: (PnpDeviceService.CR_SUCCESS, PnpStatusFormatter.DN_HAS_PROBLEM, 22u));
+
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 3,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(5),
+            fake,
+            options);
+
+        AssertFalse(result.AllSucceeded, "Real enable failure after CR_NEED_RESTART disable must not succeed.");
+        AssertTrue(result.AnyRemainsDisabled, "Real enable failure with Code 22 must set AnyRemainsDisabled.");
+        AssertFalse(result.AnyRequiresReboot, "ConfirmedDisabled outcome must not set AnyRequiresReboot.");
+        PnpDeviceRestartOutcome outcome = result.Outcomes[0];
+        AssertTrue(outcome.RemainsDisabled, "Outcome must report RemainsDisabled.");
+        AssertFalse(outcome.RequiresReboot, "Outcome must not report RequiresReboot when ConfirmedDisabled.");
+        AssertEqual(PnpDeviceDisabledState.ConfirmedDisabled, outcome.DisabledState, "Outcome must report ConfirmedDisabled.");
+        AssertEqual(4, outcome.EnableAttempts, "Expected 4 enable attempts before confirming disabled.");
+        AssertTrue(outcome.RecoveryGuidance.Contains("pnputil /enable-device", StringComparison.OrdinalIgnoreCase), "ConfirmedDisabled guidance must retain pnputil /enable-device.");
     }
 
     private static async Task TestFakePnpDisableFailureDoesNotRetryEnable()
