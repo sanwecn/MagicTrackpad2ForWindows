@@ -43,6 +43,7 @@ typedef struct _DEVICE_CONTEXT
 	UCHAR                       PrevIsButtonClicked;
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;
+	BOOLEAN                     SettingsInitialized;
 
 	//
 	// Battery-level named-pipe server
@@ -139,9 +140,10 @@ ULONG ReadSettingValue(
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
-VOID
+NTSTATUS
 AmtPtpLoadSettings(
-	_Inout_ PDEVICE_CONTEXT DeviceContext
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN UseDefaultsOnOpenFailure
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)

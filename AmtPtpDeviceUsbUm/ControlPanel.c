@@ -337,12 +337,14 @@ AmtPtpControlPanelPipeThread(
             PTP_SETTINGS settings;
             NTSTATUS st;
 
-            AmtPtpLoadSettings(devCtx);
-            AmtPtpGetSettings(devCtx, &settings);
-            st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
-
+            st = AmtPtpLoadSettings(devCtx, FALSE);
             if (NT_SUCCESS(st)) {
-                InterlockedExchange(&devCtx->PrevPtpReportAuxInited, 0);
+                AmtPtpGetSettings(devCtx, &settings);
+                st = AmtPtpSetHapticFeedback(devCtx, settings.FeedbackClick, settings.FeedbackRelease);
+
+                if (NT_SUCCESS(st)) {
+                    InterlockedExchange(&devCtx->PrevPtpReportAuxInited, 0);
+                }
             }
 
             response[0] = NT_SUCCESS(st)

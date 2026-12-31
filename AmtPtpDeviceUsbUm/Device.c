@@ -21,6 +21,32 @@ AmtPtpGetDeviceConfig(
 	return NULL;
 }
 
+#define PTP_DEFAULT_BUTTON_DISABLED       0UL
+#define PTP_DEFAULT_STOP_PRESSURE         0xffffffffUL
+#define PTP_DEFAULT_STOP_SIZE             0xffffffffUL
+#define PTP_DEFAULT_IGNORE_BUTTON_FINGER  0UL
+#define PTP_DEFAULT_IGNORE_NEAR_FINGERS   1UL
+#define PTP_DEFAULT_PALM_REJECTION        0UL
+#define PTP_DEFAULT_INVERT_MOVEMENT       0UL
+#define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL
+#define PTP_DEFAULT_FEEDBACK_RELEASE      0x020218UL
+
+static VOID
+AmtPtpInitDefaultSettings(
+	_Out_ PPTP_SETTINGS Settings
+)
+{
+	Settings->ButtonDisabled = PTP_DEFAULT_BUTTON_DISABLED ? TRUE : FALSE;
+	Settings->StopPressure = PTP_DEFAULT_STOP_PRESSURE;
+	Settings->StopSize = PTP_DEFAULT_STOP_SIZE;
+	Settings->IgnoreButtonFinger = PTP_DEFAULT_IGNORE_BUTTON_FINGER ? TRUE : FALSE;
+	Settings->IgnoreNearFingers = PTP_DEFAULT_IGNORE_NEAR_FINGERS ? TRUE : FALSE;
+	Settings->PalmRejection = PTP_DEFAULT_PALM_REJECTION ? TRUE : FALSE;
+	Settings->InvertMovement = PTP_DEFAULT_INVERT_MOVEMENT ? TRUE : FALSE;
+	Settings->FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
+	Settings->FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+}
+
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpCreateDevice(
@@ -79,6 +105,7 @@ AmtPtpCreateDevice(
 	//
 	deviceContext = DeviceGetContext(device);
 	InitializeSRWLock(&deviceContext->SettingsLock);
+	AmtPtpInitDefaultSettings(&deviceContext->Settings);
 
 	//
 	// Tell the framework to set the SurpriseRemovalOK in the DeviceCaps so
@@ -372,7 +399,7 @@ cleanup:
 _IRQL_requires_(PASSIVE_LEVEL)
 static ULONG
 ReadSettingValueFromKey(
-	_In_opt_ WDFKEY Key,
+	_In_ WDFKEY Key,
 	_In_ PCWSTR SettingName,
 	_In_ ULONG DefaultValue
 )
@@ -380,11 +407,6 @@ ReadSettingValueFromKey(
 	NTSTATUS				status;
 	ULONG					value = DefaultValue;
 	UNICODE_STRING			valueName;
-
-	if (Key == NULL)
-	{
-		return DefaultValue;
-	}
 
 	RtlInitUnicodeString(&valueName, SettingName);
 
@@ -466,9 +488,10 @@ cleanup:
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-VOID
+NTSTATUS
 AmtPtpLoadSettings(
-	_Inout_ PDEVICE_CONTEXT DeviceContext
+	_Inout_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN UseDefaultsOnOpenFailure
 )
 {
 	WDFKEY					key = NULL;
@@ -489,29 +512,41 @@ AmtPtpLoadSettings(
 
 	if (!NT_SUCCESS(status))
 	{
-		key = NULL;
 		TraceEvents(
 			TRACE_LEVEL_ERROR,
 			TRACE_DEVICE,
 			"%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS!",
 			status
 		);
+
+		if (UseDefaultsOnOpenFailure)
+		{
+			AmtPtpInitDefaultSettings(&settings);
+			AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+			DeviceContext->Settings = settings;
+			ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
+		}
+
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Exit: %!STATUS!",
+			status
+		);
+		return status;
 	}
 
-	settings.ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", 0) ? TRUE : FALSE;
-	settings.StopPressure = ReadSettingValueFromKey(key, L"StopPressure", 0xffffffff);
-	settings.StopSize = ReadSettingValueFromKey(key, L"StopSize", 0xffffffff);
-	settings.IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	settings.IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	settings.PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", 0) ? TRUE : FALSE;
-	settings.InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", 0) ? TRUE : FALSE;
-	settings.FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", 0x08081E);
-	settings.FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", 0x020218);
+	settings.ButtonDisabled = ReadSettingValueFromKey(key, L"ButtonDisabled", PTP_DEFAULT_BUTTON_DISABLED) ? TRUE : FALSE;
+	settings.StopPressure = ReadSettingValueFromKey(key, L"StopPressure", PTP_DEFAULT_STOP_PRESSURE);
+	settings.StopSize = ReadSettingValueFromKey(key, L"StopSize", PTP_DEFAULT_STOP_SIZE);
+	settings.IgnoreButtonFinger = ReadSettingValueFromKey(key, L"IgnoreButtonFinger", PTP_DEFAULT_IGNORE_BUTTON_FINGER) ? TRUE : FALSE;
+	settings.IgnoreNearFingers = ReadSettingValueFromKey(key, L"IgnoreNearFingers", PTP_DEFAULT_IGNORE_NEAR_FINGERS) ? TRUE : FALSE;
+	settings.PalmRejection = ReadSettingValueFromKey(key, L"PalmRejection", PTP_DEFAULT_PALM_REJECTION) ? TRUE : FALSE;
+	settings.InvertMovement = ReadSettingValueFromKey(key, L"InvertMovement", PTP_DEFAULT_INVERT_MOVEMENT) ? TRUE : FALSE;
+	settings.FeedbackClick = ReadSettingValueFromKey(key, L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
+	settings.FeedbackRelease = ReadSettingValueFromKey(key, L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
 
-	if (key != NULL)
-	{
-		WdfRegistryClose(key);
-	}
+	WdfRegistryClose(key);
 
 	AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
 	DeviceContext->Settings = settings;
@@ -520,8 +555,10 @@ AmtPtpLoadSettings(
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,
-		"%!FUNC! Exit"
+		"%!FUNC! Exit: %!STATUS!",
+		STATUS_SUCCESS
 	);
+	return STATUS_SUCCESS;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -874,7 +911,18 @@ AmtPtpEvtDeviceD0Entry(
 	);
 
 	// Load and cache all driver settings once before entering Wellspring mode or starting I/O.
-	AmtPtpLoadSettings(pDeviceContext);
+	// Allow explicit defaults on first initialization; subsequent D0 entries preserve
+	// last-known settings if the registry key cannot be opened.
+	status = AmtPtpLoadSettings(pDeviceContext, !pDeviceContext->SettingsInitialized);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DRIVER,
+			"%!FUNC! <--AmtPtpDeviceEvtDeviceD0Entry - AmtPtpLoadSettings failed with %!STATUS!",
+			status
+		);
+	}
+	pDeviceContext->SettingsInitialized = TRUE;
 
 	// Check wellspring mode
 	if (pDeviceContext->IsButtonReportOn || pDeviceContext->IsWellspringModeOn) {
