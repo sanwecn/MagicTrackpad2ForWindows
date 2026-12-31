@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -367,18 +368,86 @@ namespace AmtPtpControlPanel.Shared
         {
             public static readonly NamedPipeConnector Instance = new NamedPipeConnector();
 
+            private const uint SE_KERNEL_OBJECT = 6;
+            private const uint OWNER_SECURITY_INFORMATION = 0x00000001;
+            private const uint ERROR_SUCCESS = 0;
+
+            // WELL_KNOWN_SID_TYPE values from winnt.h
+            private const int WinLocalSystemSid = 22;
+            private const int WinLocalServiceSid = 23;
+            private const int WinBuiltinAdministratorsSid = 26;
+
+            [DllImport("advapi32.dll", SetLastError = false)]
+            private static extern uint GetSecurityInfo(
+                SafeHandle handle,
+                uint objectType,
+                uint securityInfo,
+                out IntPtr ppsidOwner,
+                IntPtr ppsidGroup,
+                IntPtr ppDacl,
+                IntPtr ppSacl,
+                out IntPtr ppSecurityDescriptor);
+
+            [DllImport("advapi32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool IsWellKnownSid(IntPtr pSid, int wellKnownSidType);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern IntPtr LocalFree(IntPtr hMem);
+
+            internal static bool IsTrustedPipeServer(SafePipeHandle pipeHandle)
+            {
+                if (pipeHandle == null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+                    return false;
+
+                IntPtr pSecurityDescriptor = IntPtr.Zero;
+                try
+                {
+                    IntPtr pSidOwner;
+                    uint err = GetSecurityInfo(
+                        pipeHandle,
+                        SE_KERNEL_OBJECT,
+                        OWNER_SECURITY_INFORMATION,
+                        out pSidOwner,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        out pSecurityDescriptor);
+
+                    if (err != ERROR_SUCCESS || pSidOwner == IntPtr.Zero)
+                        return false;
+
+                    return IsWellKnownSid(pSidOwner, WinLocalServiceSid)
+                        || IsWellKnownSid(pSidOwner, WinLocalSystemSid)
+                        || IsWellKnownSid(pSidOwner, WinBuiltinAdministratorsSid);
+                }
+                finally
+                {
+                    if (pSecurityDescriptor != IntPtr.Zero)
+                        LocalFree(pSecurityDescriptor);
+                }
+            }
+
             public async Task<Stream> ConnectAsync(string pipeName, TimeSpan connectTimeout, CancellationToken cancellationToken)
             {
                 int connectTimeoutMs = Math.Max(1, (int)Math.Ceiling(connectTimeout.TotalMilliseconds));
+                // Identification allows the UMDF server to verify Admin/SYSTEM group membership
+                // via ImpersonateNamedPipeClient + CheckTokenMembership while preventing any
+                // server from using the client token to access securable objects.
                 NamedPipeClientStream pipe = new NamedPipeClientStream(
                     ".",
                     pipeName,
                     PipeDirection.InOut,
-                    PipeOptions.Asynchronous);
+                    PipeOptions.Asynchronous,
+                    TokenImpersonationLevel.Identification);
 
                 try
                 {
                     await pipe.ConnectAsync(connectTimeoutMs, cancellationToken).ConfigureAwait(false);
+
+                    if (Environment.OSVersion.Platform == PlatformID.Win32NT && !IsTrustedPipeServer(pipe.SafePipeHandle))
+                        throw new UnauthorizedAccessException("Untrusted pipe server.");
+
                     return pipe;
                 }
                 catch
@@ -561,6 +630,13 @@ namespace AmtPtpControlPanel.Shared
                     return new UsbPipeResult(false, 0u, "Timed out waiting for driver pipe response.", DeviceIpcFailureKind.TimedOut);
 
                 return new UsbPipeResult(false, 0u, "Error: " + ex.Message, DeviceIpcFailureKind.Disconnected);
+            }
+            catch (UnauthorizedAccessException ex)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellationToken);
+
+                return new UsbPipeResult(false, 0u, ex.Message, DeviceIpcFailureKind.DeviceError);
             }
             catch (Exception ex)
             {
