@@ -1,5 +1,6 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
+ASAN_CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined
 WDK_HDR_FLAGS := -Wno-unknown-pragmas -Wno-missing-braces
 POOL_WDK_FLAGS := $(WDK_HDR_FLAGS) -Wno-multichar -Wno-unused-variable
 
@@ -23,9 +24,14 @@ USB_INT_TARGET := usb_input_interrupt_test
 USB_INT_OBJS   := usb_input_interrupt.o usb_input_interrupt_test.o
 USB_INT_SHIMS  := $(wildcard usb_wdf_shims/*.h) $(wildcard usb_wdf_shims/*.tmh)
 
-.PHONY: all test clean
+TFD_TARGET := test_three_finger_drag
 
-all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET)
+PIPE_TARGET := test_control_panel_pipe
+PIPE_MOCKS  := $(wildcard mock_win32/*.h) $(wildcard mock_win32/*.tmh)
+
+.PHONY: all test test-asan clean
+
+all: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 
 usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
 	../AmtPtpDeviceUsbUm/include/Hid.h ../AmtPtpDeviceUsbUm/include/StaticHidRegistry.h \
@@ -96,11 +102,23 @@ usb_input_interrupt_test.o: usb_input_interrupt_test.c \
 $(USB_INT_TARGET): $(USB_INT_OBJS)
 	$(CC) $(CFLAGS) $(USB_INT_OBJS) -o $@
 
-test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET)
+$(TFD_TARGET): test_three_finger_drag.c ../common/ThreeFingerDrag.h
+	$(CC) $(CFLAGS) -I../common test_three_finger_drag.c -o $@
+
+$(PIPE_TARGET): test_control_panel_pipe.c ../AmtPtpDeviceUsbUm/ControlPanel.c $(PIPE_MOCKS)
+	$(CC) $(CFLAGS) -pthread -Imock_win32 test_control_panel_pipe.c -o $@
+
+test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(USB_INT_TARGET) $(TFD_TARGET) $(PIPE_TARGET)
 	./$(TARGET)
 	./$(POOL_TARGET)
 	./$(RELOAD_TARGET)
 	./$(USB_INT_TARGET)
+	./$(TFD_TARGET)
+	./$(PIPE_TARGET)
+
+test-asan:
+	$(MAKE) clean
+	$(MAKE) CC="$(CC)" CFLAGS="$(ASAN_CFLAGS)" test
 
 clean:
-	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(USB_INT_OBJS) $(USB_INT_TARGET) $(USB_INT_TARGET).exe *.obj
+	rm -f $(OBJS) $(TARGET) $(TARGET).exe $(POOL_OBJS) $(POOL_TARGET) $(POOL_TARGET).exe $(RELOAD_OBJS) $(RELOAD_TARGET) $(RELOAD_TARGET).exe $(USB_INT_OBJS) $(USB_INT_TARGET) $(USB_INT_TARGET).exe $(TFD_TARGET) $(TFD_TARGET).exe $(PIPE_TARGET) $(PIPE_TARGET).exe *.obj

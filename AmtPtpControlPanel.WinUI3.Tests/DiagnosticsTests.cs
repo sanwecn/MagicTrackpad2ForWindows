@@ -10,48 +10,13 @@ using System.Xml.Linq;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
 using AmtPtpControlPanel.WinUI3.Tests;
+using Xunit;
 
-internal static class DiagnosticsTests
+[Collection("TempPath")]
+public sealed class DiagnosticsTests
 {
-    private static int _passed;
-    private static int _failed;
-
-    internal static async Task<int> RunAllAsync()
-    {
-        Run("Matches exact supported USB 0265 and 0324 MI_01 IDs", TestSupportedUsbIds);
-        Run("Matches exact supported Bluetooth 0265 and 0324 Col01 IDs", TestSupportedBluetoothIds);
-        Run("Rejects composite parent/sibling/child nodes for 0265 and 0324", TestRejectsCompositeSiblings);
-        Run("Rejects unrelated HID and non-MT2 Apple devices", TestRejectsUnrelatedHidDevices);
-        await RunAsync("RestartTrackpadDriversAsync selects only 0265/0324 exact targets without touching hardware", TestRestartOrchestrationWithoutHardware);
-        Run("FormatRestartTargetsPreview shows exact target transport, name, and instance ID", TestRestartTargetPreviewFormatting);
-        Run("SetupApiLogExtractor captures both 0265 and 0324 sections", TestSetupApiExtractor0265And0324);
-        Run("Snapshot preserves USB precedence and falls back on read errors without writes", TestSettingsSnapshot);
-        Run("Shipping INF files stay in sync with PnpHardwareIdMatcher", TestShippingInfAlignment);
-        Run("Localization XML has complete key parity across all 10 languages", TestLocalizationParity);
-        await RunAsync("Fake PnP backend: transient CM_Enable_DevNode failure re-locates exact instance and recovers", TestFakePnpTransientEnableFailureRecovers);
-        await RunAsync("Fake PnP backend: transient locate + enable failure recovers within bounded retries", TestFakePnpTransientLocateAndEnableRecovers);
-        await RunAsync("Fake PnP backend: persistent CM_Enable_DevNode failure stops at retry bound and returns actionable recovery", TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance);
-        await RunAsync("Fake PnP backend: CM_Disable_DevNode failure does not retry enable or mark device disabled", TestFakePnpDisableFailureDoesNotRetryEnable);
-        await RunAsync("Fake PnP backend: delayed disable reports Unknown (not ConfirmedDisabled), holds guard, and recovers when disable finishes", TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit);
-        await RunAsync("Fake PnP backend: cancellation after confirmed disable does not stop bounded enable retry", TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery);
-        await RunAsync("Fake PnP backend: post-disable recovery stops at its own bounded RecoveryBudget and reports ConfirmedDisabled", TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled);
-        await RunAsync("Fake PnP backend: second click is rejected while hung worker is running and allowed after worker exits", TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit);
-        Run("DiagnosticRedactor redacts device-specific suffixes and profile segments including spaces", TestDiagnosticRedactorSyntheticData);
-        await RunAsync("Diagnostics TXT/JSON/ZIP exports redact fake device suffixes and spaced profile paths while local matching keeps full IDs", TestDiagnosticsExportsRedactFakeIdentifiers);
-        await RunAsync("Diagnostics ZIP export filters mixed System event records and excludes account identifiers", TestMixedSystemEventRecordsZipExport);
-        await RunAsync("TrackpadDeviceProbe delegates battery and reload probes to shared DeviceIpcClient", TestTrackpadDeviceProbeUsesSharedIpcClient);
-        Run("Reload warning stays open on partial timeout or failure and clears only on clean reload", TestReloadWarningRetainsPartialFailure);
-        await RunAsync("Unelevated PnP restart is gated before invoking backend and never disables a device", TestUnelevatedRestartNeverDisablesDevice);
-        Run("WinUI3 app.manifest keeps asInvoker execution level", TestAppManifestRemainsAsInvoker);
-
-        Console.WriteLine();
-        Console.WriteLine($"Diagnostics/PnP summary: {_passed} passed, {_failed} failed.");
-        Console.WriteLine();
-
-        return _failed == 0 ? 0 : 1;
-    }
-
-    private static void TestSupportedUsbIds()
+    [Fact]
+    public void TestSupportedUsbIds()
     {
         string[] acceptedUsb =
         {
@@ -73,7 +38,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static void TestSupportedBluetoothIds()
+    [Fact]
+    public void TestSupportedBluetoothIds()
     {
         string[] acceptedBt =
         {
@@ -93,7 +59,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static void TestRejectsCompositeSiblings()
+    [Fact]
+    public void TestRejectsCompositeSiblings()
     {
         string[] rejectedComposite =
         {
@@ -128,7 +95,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static void TestRejectsUnrelatedHidDevices()
+    [Fact]
+    public void TestRejectsUnrelatedHidDevices()
     {
         string[] rejectedUnrelated =
         {
@@ -153,7 +121,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static async Task TestRestartOrchestrationWithoutHardware()
+    [Fact]
+    public async Task TestRestartOrchestrationWithoutHardware()
     {
         var usb0265 = new PnpDeviceInfo
         {
@@ -278,7 +247,8 @@ internal static class DiagnosticsTests
         AssertFalse(invokedInstanceIds.Contains(unrelatedHid.InstanceId), "Unrelated HID device must never be restarted.");
     }
 
-    private static void TestRestartTargetPreviewFormatting()
+    [Fact]
+    public void TestRestartTargetPreviewFormatting()
     {
         var targets = new[]
         {
@@ -298,7 +268,8 @@ internal static class DiagnosticsTests
         AssertTrue(preview.Contains(@"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001"), "Preview must show exact instance ID.");
     }
 
-    private static void TestSettingsSnapshot()
+    [Fact]
+    public void TestSettingsSnapshot()
     {
         var registry = new InMemoryRegistry();
         var usb = registry.EnsurePath(SettingsService.UmdfParametersPath);
@@ -321,7 +292,8 @@ internal static class DiagnosticsTests
         AssertEqual(120, usb.Values["ThreeFingerDragReleaseDelayMs"], "Read failure must not trigger sync.");
     }
 
-    private static void TestSetupApiExtractor0265And0324()
+    [Fact]
+    public void TestSetupApiExtractor0265And0324()
     {
         string sampleLog = string.Join("\n", new[]
         {
@@ -362,7 +334,8 @@ internal static class DiagnosticsTests
         AssertTrue(excerpt.Contains(@"USB#VID_05AC&PID_0324&MI_01#<REDACTED>#", StringComparison.Ordinal), "SetupAPI excerpt should redact # interface path suffix.");
     }
 
-    private static void TestShippingInfAlignment()
+    [Fact]
+    public void TestShippingInfAlignment()
     {
         string repoRoot = FindRepoRoot();
         string[] infPaths =
@@ -413,7 +386,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static void TestLocalizationParity()
+    [Fact]
+    public void TestLocalizationParity()
     {
         string repoRoot = FindRepoRoot();
         string xmlPath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3", "AmtPtpControlPanel.Localization.xml");
@@ -434,7 +408,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static async Task TestFakePnpTransientEnableFailureRecovers()
+    [Fact]
+    public async Task TestFakePnpTransientEnableFailureRecovers()
     {
         var target = new PnpDeviceInfo
         {
@@ -484,7 +459,8 @@ internal static class DiagnosticsTests
         AssertEqual(101u, fake.EnabledDevInsts[1], "Retry enable must use re-located devInst.");
     }
 
-    private static async Task TestFakePnpTransientLocateAndEnableRecovers()
+    [Fact]
+    public async Task TestFakePnpTransientLocateAndEnableRecovers()
     {
         var target = new PnpDeviceInfo
         {
@@ -531,7 +507,8 @@ internal static class DiagnosticsTests
         AssertEqual(202u, fake.EnabledDevInsts.Last(), "Final enable must use the newly re-located devInst.");
     }
 
-    private static async Task TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance()
+    [Fact]
+    public async Task TestFakePnpPersistentEnableFailureRemainsDisabledWithGuidance()
     {
         var target = new PnpDeviceInfo
         {
@@ -588,7 +565,8 @@ internal static class DiagnosticsTests
         AssertTrue(outcome.RecoveryGuidance.Contains("USB", StringComparison.OrdinalIgnoreCase), "Recovery guidance should include USB reconnect advice.");
     }
 
-    private static async Task TestFakePnpDisableFailureDoesNotRetryEnable()
+    [Fact]
+    public async Task TestFakePnpDisableFailureDoesNotRetryEnable()
     {
         var target = new PnpDeviceInfo
         {
@@ -626,7 +604,8 @@ internal static class DiagnosticsTests
         AssertEqual(0, fake.EnabledDevInsts.Count, "Fake backend should record 0 enable calls.");
     }
 
-    private static async Task TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit()
+    [Fact]
+    public async Task TestFakePnpDelayedDisableReportsUnknownAndHoldsGuardUntilExit()
     {
         var target = new PnpDeviceInfo
         {
@@ -687,7 +666,8 @@ internal static class DiagnosticsTests
         AssertEqual(1, fake.GetEnabledCount(), "Worker must still re-enable the device after a delayed disable eventually succeeds.");
     }
 
-    private static async Task TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery()
+    [Fact]
+    public async Task TestFakePnpTimeoutAfterDisableStillRunsBoundedRecovery()
     {
         var target = new PnpDeviceInfo
         {
@@ -743,7 +723,8 @@ internal static class DiagnosticsTests
         AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once recovery finishes.");
     }
 
-    private static async Task TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled()
+    [Fact]
+    public async Task TestFakePnpTimeoutAfterDisableRespectsBoundedRecoveryBudgetAndConfirmedDisabled()
     {
         var target = new PnpDeviceInfo
         {
@@ -792,7 +773,8 @@ internal static class DiagnosticsTests
         AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released after bounded recovery exits.");
     }
 
-    private static async Task TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit()
+    [Fact]
+    public async Task TestFakePnpSecondClickRejectedWhileWorkerRunningAndAllowedAfterExit()
     {
         var target = new PnpDeviceInfo
         {
@@ -887,7 +869,8 @@ internal static class DiagnosticsTests
         AssertEqual(2, fake.GetDisabledCount(), "Third click should execute a fresh PnP disable/enable cycle.");
     }
 
-    private static void TestDiagnosticRedactorSyntheticData()
+    [Fact]
+    public void TestDiagnosticRedactorSyntheticData()
     {
         string usbId = @"USB\VID_05AC&PID_0324&MI_01\DEMO123456";
         string redactedUsb = DiagnosticRedactor.Redact(usbId, userName: "Example User", machineName: "DEMO-HOST");
@@ -960,7 +943,8 @@ internal static class DiagnosticsTests
         AssertEqual(redactedApostrophe, DiagnosticRedactor.Redact(redactedApostrophe, userName: "DifferentCurrentUser", machineName: "DEMO-HOST"), "Redaction must be idempotent for punctuation profile paths.");
     }
 
-    private static async Task TestDiagnosticsExportsRedactFakeIdentifiers()
+    [Fact]
+    public async Task TestDiagnosticsExportsRedactFakeIdentifiers()
     {
         const string fakeUsbSuffix = "DEMO123456";
         const string fakeBtSuffix = "8&FAKEBT9988&0&0000";
@@ -1139,7 +1123,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static async Task TestMixedSystemEventRecordsZipExport()
+    [Fact]
+    public async Task TestMixedSystemEventRecordsZipExport()
     {
         string mixedEvents = string.Join("\r\n", new[]
         {
@@ -1310,7 +1295,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static void TestReloadWarningRetainsPartialFailure()
+    [Fact]
+    public void TestReloadWarningRetainsPartialFailure()
     {
         // USB succeeded but Bluetooth timed out -> warning MUST stay open.
         var usbOkBtTimeout = new DeviceReloadResult(
@@ -1360,7 +1346,8 @@ internal static class DiagnosticsTests
         AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(bothClean), "Warning should clear when both transports succeed.");
     }
 
-    private static async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
+    [Fact]
+    public async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
     {
         // 1. Bluetooth connected (preferred over USB)
         var btConnectedClient = new DeviceIpcClient(
@@ -1582,7 +1569,8 @@ internal static class DiagnosticsTests
         }
     }
 
-    private static async Task TestUnelevatedRestartNeverDisablesDevice()
+    [Fact]
+    public async Task TestUnelevatedRestartNeverDisablesDevice()
     {
         var usbTarget = new PnpDeviceInfo
         {
@@ -1652,7 +1640,8 @@ internal static class DiagnosticsTests
         AssertEqual(1, fakeBackend.GetEnabledCount(), "Expected elevated restart to re-enable the target once.");
     }
 
-    private static void TestAppManifestRemainsAsInvoker()
+    [Fact]
+    public void TestAppManifestRemainsAsInvoker()
     {
         string repoRoot = FindRepoRoot();
         string manifestPath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3", "app.manifest");
@@ -1679,36 +1668,6 @@ internal static class DiagnosticsTests
         }
 
         throw new InvalidOperationException("Could not locate repository root.");
-    }
-
-    private static void Run(string name, Action test)
-    {
-        try
-        {
-            test();
-            _passed++;
-            Console.WriteLine($"[PASS] {name}");
-        }
-        catch (Exception ex)
-        {
-            _failed++;
-            Console.WriteLine($"[FAIL] {name}: {ex.Message}");
-        }
-    }
-
-    private static async Task RunAsync(string name, Func<Task> test)
-    {
-        try
-        {
-            await test();
-            _passed++;
-            Console.WriteLine($"[PASS] {name}");
-        }
-        catch (Exception ex)
-        {
-            _failed++;
-            Console.WriteLine($"[FAIL] {name}: {ex.Message}");
-        }
     }
 
     private static void AssertTrue(bool condition, string message)

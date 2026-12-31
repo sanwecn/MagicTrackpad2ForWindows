@@ -2598,8 +2598,12 @@ namespace AmtPtpControlPanel.WinUI3
             s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
             s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
             s.ThreeFingerDrag = ThreeFingerDrag.IsChecked == true ? 1 : 0;
-            if (!TryReadInt(ThreeFingerDragDelayValue, out s.ThreeFingerDragReleaseDelayMs) ||
-                !SettingsUiLogic.IsValidThreeFingerDragDelay(s.ThreeFingerDragReleaseDelayMs))
+            int fallbackThreeFingerDragDelayMs = _savedSettings?.ThreeFingerDragReleaseDelayMs ?? s.ThreeFingerDragReleaseDelayMs;
+            if (!SettingsUiLogic.TryResolveThreeFingerDragDelay(
+                s.ThreeFingerDrag != 0,
+                ThreeFingerDragDelayValue.Value,
+                fallbackThreeFingerDragDelayMs,
+                out s.ThreeFingerDragReleaseDelayMs))
             {
                 validationError = SettingsValidationError.ThreeFingerDragDelayInvalid;
                 return false;
