@@ -20,6 +20,21 @@ permissions:
   contents: read
 
 jobs:
+  test-host-c-driver:
+    name: Test Host C Driver Suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Run Host C Driver Tests
+        run: make -C tests CC=gcc test
+
+      - name: Run Host C Driver Tests (ASan/UBSan)
+        run: make -C tests CC=gcc test-asan
+
   source-tarball:
     name: Create Source Tarball
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
