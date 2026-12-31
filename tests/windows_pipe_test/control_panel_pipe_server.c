@@ -53,6 +53,20 @@ ULONG ReadSettingValue(_In_ PCWSTR SettingName, _In_ ULONG DefaultValue)
     return DefaultValue;
 }
 
+NTSTATUS AmtPtpLoadSettings(_Inout_ PDEVICE_CONTEXT DeviceContext, _In_ BOOLEAN UseDefaultsOnOpenFailure)
+{
+    (void)UseDefaultsOnOpenFailure;
+    DeviceContext->Settings.FeedbackClick = 0x08081E;
+    DeviceContext->Settings.FeedbackRelease = 0x020218;
+    DeviceContext->Settings.Generation++;
+    return STATUS_SUCCESS;
+}
+
+VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS Settings)
+{
+    *Settings = DeviceContext->Settings;
+}
+
 NTSTATUS AmtPtpSetHapticFeedback(
     _In_ PDEVICE_CONTEXT DeviceContext,
     _In_ ULONG FeedbackClick,
@@ -82,6 +96,9 @@ __declspec(dllexport) BOOL __cdecl PipeTest_StartServer(ULONG allowNonAdminAcces
     DWORD waitedMs = 0;
 
     ZeroMemory(&g_devCtx, sizeof(g_devCtx));
+    g_devCtx.Settings.FeedbackClick = 0x08081E;
+    g_devCtx.Settings.FeedbackRelease = 0x020218;
+    g_devCtx.Settings.Generation = 1;
     InterlockedExchange(&g_allowNonAdminAccess, (LONG)allowNonAdminAccess);
     InterlockedExchange(&g_batteryLevel, (LONG)batteryLevel);
     InterlockedExchange(&g_reloadCount, 0);
