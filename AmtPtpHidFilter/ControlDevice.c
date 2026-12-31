@@ -92,20 +92,20 @@ PtpFilterEvtIoDeviceControl(
 
         WdfWaitLockAcquire(driverContext->HapticLock, NULL);
         targetDevice = driverContext->HapticTrackpad;
+        if (targetDevice != NULL) {
+            WdfObjectReference(targetDevice);
+        }
+        WdfWaitLockRelease(driverContext->HapticLock);
+
         if (targetDevice == NULL) {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
             status = STATUS_DEVICE_NOT_CONNECTED;
         } else {
-            WdfObjectReference(targetDevice);
             status = PtpFilterSetHapticFeedback(
                 targetDevice,
                 feedbackClick,
                 feedbackRelease
             );
-        }
-        WdfWaitLockRelease(driverContext->HapticLock);
-
-        if (targetDevice != NULL) {
             WdfObjectDereference(targetDevice);
         }
         break;
@@ -466,7 +466,8 @@ PtpFilterHapticTrackpadStopped(
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
 
-    // Waits for any in-flight control IOCTL (actuation or settings reload) on this trackpad to finish.
+    // Waits for any in-flight actuation on this trackpad to finish and prevents new
+    // control IOCTLs (actuation, battery, or settings reload) from targeting it.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
