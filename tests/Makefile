@@ -12,8 +12,8 @@ TARGET := mt2_protocol_test
 OBJS   := usb_descriptor_tu.o bt_descriptor_tu.o mt2_protocol_test.o
 
 POOL_TARGET := hid_read_pool_test
-POOL_OBJS   := hid_pool_device.o hid_pool_input.o hid_read_pool_test.o
-POOL_SHIMS  := $(wildcard wdf_shims/*.h)
+POOL_OBJS   := hid_pool_device.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o hid_read_pool_test.o
+POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 
 .PHONY: all test clean
 
@@ -47,8 +47,16 @@ hid_pool_input.o: ../AmtPtpHidFilter/Input.c ../AmtPtpHidFilter/include/Device.h
 	../AmtPtpHidFilter/include/Input.h ../common/include/Mt2Decoder.h $(POOL_SHIMS)
 	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Input.c -o $@
 
+hid_pool_control.o: ../AmtPtpHidFilter/ControlDevice.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/Device.h ../AmtPtpHidFilter/include/ControlDevice.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/ControlDevice.c -o $@
+
+hid_pool_battery.o: ../AmtPtpHidFilter/Battery.c ../AmtPtpHidFilter/include/Driver.h \
+	../AmtPtpHidFilter/include/Device.h $(POOL_SHIMS)
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Battery.c -o $@
+
 hid_read_pool_test.o: hid_read_pool_test.c ../AmtPtpHidFilter/include/Device.h \
-	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS)
+	../AmtPtpHidFilter/include/Input.h ../AmtPtpHidFilter/include/ControlDevice.h $(POOL_SHIMS)
 	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -pthread -c hid_read_pool_test.c -o $@
 
 $(POOL_TARGET): $(POOL_OBJS)

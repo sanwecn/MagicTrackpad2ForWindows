@@ -16,8 +16,9 @@ PtpFilterControlActuate(
 	NTSTATUS status;
 	PULONG pInputBuffer = NULL;
 	ULONG feedback;
-	ULONGLONG elapsed;
-	LARGE_INTEGER delay;
+	ULONGLONG now;
+	WDFDEVICE trackpad = NULL;
+	PDEVICE_CONTEXT deviceContext = NULL;
 
 	// The input is optional: without it the actuator fires with the current FeedbackClick setting.
 	feedback = DriverContext->FeedbackClick;
@@ -30,27 +31,47 @@ PtpFilterControlActuate(
 		feedback = *pInputBuffer & 0xFFFFFF;
 	}
 
-	// The lock keeps the trackpad from being torn down during the send and serializes
-	// actuations from both control devices.
+	// HapticLock guards only quick pointer/state updates so admin battery reads and PnP
+	// teardown never block behind haptic HID I/O.
 	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
 
 	if (DriverContext->HapticTrackpad == NULL) {
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! No trackpad started");
-		status = STATUS_DEVICE_NOT_CONNECTED;
-		goto Exit;
+		WdfWaitLockRelease(DriverContext->HapticLock);
+		return STATUS_DEVICE_NOT_CONNECTED;
 	}
 
-	elapsed = KeQueryInterruptTime() - DriverContext->LastActuateTime;
-	if (elapsed < ACTUATE_MIN_GAP) {
-		delay.QuadPart = -(LONGLONG)(ACTUATE_MIN_GAP - elapsed);
-		KeDelayExecutionThread(KernelMode, FALSE, &delay);
+	now = KeQueryInterruptTime();
+	if (DriverContext->HapticActuateInProgress ||
+		(DriverContext->LastActuateTime != 0 && (now - DriverContext->LastActuateTime) < ACTUATE_MIN_GAP)) {
+		WdfWaitLockRelease(DriverContext->HapticLock);
+		return STATUS_DEVICE_BUSY;
 	}
-	DriverContext->LastActuateTime = KeQueryInterruptTime();
 
-	status = PtpFilterActuate(DriverContext->HapticTrackpad, feedback);
+	trackpad = DriverContext->HapticTrackpad;
+	deviceContext = PtpFilterGetContext(trackpad);
+	if (!ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Trackpad stopping");
+		WdfWaitLockRelease(DriverContext->HapticLock);
+		return STATUS_DEVICE_NOT_CONNECTED;
+	}
 
-Exit:
+	WdfObjectReference(trackpad);
+	DriverContext->HapticActuateInProgress = TRUE;
+	DriverContext->LastActuateTime = now;
+
 	WdfWaitLockRelease(DriverContext->HapticLock);
+
+	status = PtpFilterActuate(trackpad, feedback);
+
+	WdfWaitLockAcquire(DriverContext->HapticLock, NULL);
+	DriverContext->LastActuateTime = KeQueryInterruptTime();
+	DriverContext->HapticActuateInProgress = FALSE;
+	WdfWaitLockRelease(DriverContext->HapticLock);
+
+	ExReleaseRundownProtection(&deviceContext->HapticRundown);
+	WdfObjectDereference(trackpad);
+
 	return status;
 }
 
@@ -93,8 +114,8 @@ PtpFilterEvtIoDeviceControl(
     case IOCTL_PTPFILTER_GET_BATTERY:
         WdfWaitLockAcquire(driverContext->HapticLock, NULL);
         status = STATUS_DEVICE_NOT_CONNECTED;
-        if (driverContext->HapticTrackpad != NULL) {
-            BATTERY_CONTEXT* battery = &PtpFilterGetContext(driverContext->HapticTrackpad)->Battery;
+        if (driverContext->BatteryTrackpad != NULL) {
+            BATTERY_CONTEXT* battery = &PtpFilterGetContext(driverContext->BatteryTrackpad)->Battery;
             LONG64 sample = InterlockedCompareExchange64(&battery->Cached, 0, 0);
             LONG epoch = battery->Epoch;
             status = STATUS_DEVICE_NOT_READY;
@@ -430,12 +451,36 @@ PtpFilterHapticTrackpadStarted(
 )
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
 
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (InterlockedExchange(&deviceContext->HapticStopped, 0) != 0) {
+        ExReInitializeRundownProtection(&deviceContext->HapticRundown);
+    }
     if (driverContext->HapticTrackpad == NULL) {
         driverContext->HapticTrackpad = Device;
     }
     WdfWaitLockRelease(driverContext->HapticLock);
+}
+
+static VOID
+PtpFilterHapticTrackpadQuiesce(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+
+    if (InterlockedExchange(&deviceContext->HapticStopped, 1) != 0) {
+        return;
+    }
+
+    // Cancel any in-flight actuation on this device's dedicated target before waiting for
+    // rundown release, so an unresponsive Bluetooth send cannot stall PnP teardown.
+    if (deviceContext->HapticIoTarget != NULL) {
+        WdfIoTargetPurge(deviceContext->HapticIoTarget, WdfIoTargetPurgeIo);
+    }
+
+    ExWaitForRundownProtectionRelease(&deviceContext->HapticRundown);
 }
 
 VOID
@@ -445,12 +490,14 @@ PtpFilterHapticTrackpadStopped(
 {
     PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
 
-    // Waits for an actuation in flight on this trackpad to finish.
     WdfWaitLockAcquire(driverContext->HapticLock, NULL);
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
     }
     WdfWaitLockRelease(driverContext->HapticLock);
+
+    // Purge and wait outside HapticLock to avoid deadlocking with in-flight actuations.
+    PtpFilterHapticTrackpadQuiesce(Device);
 }
 
 VOID
@@ -464,8 +511,41 @@ PtpFilterHapticTrackpadRemoved(
     if (driverContext->HapticTrackpad == Device) {
         driverContext->HapticTrackpad = NULL;
     }
+    if (driverContext->BatteryTrackpad == Device) {
+        driverContext->BatteryTrackpad = NULL;
+    }
     driverContext->Trackpads--;
     // With a handle still open the device stays, and the last close deletes it.
     PtpFilterDeleteHapticDeviceIfUnused(driverContext);
+    WdfWaitLockRelease(driverContext->HapticLock);
+
+    PtpFilterHapticTrackpadQuiesce(Device);
+}
+
+VOID
+PtpFilterBatteryTrackpadStarted(
+    _In_ WDFDEVICE Device
+)
+{
+    PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (driverContext->BatteryTrackpad == NULL) {
+        driverContext->BatteryTrackpad = Device;
+    }
+    WdfWaitLockRelease(driverContext->HapticLock);
+}
+
+VOID
+PtpFilterBatteryTrackpadStopped(
+    _In_ WDFDEVICE Device
+)
+{
+    PDRIVER_CONTEXT driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
+
+    WdfWaitLockAcquire(driverContext->HapticLock, NULL);
+    if (driverContext->BatteryTrackpad == Device) {
+        driverContext->BatteryTrackpad = NULL;
+    }
     WdfWaitLockRelease(driverContext->HapticLock);
 }

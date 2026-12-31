@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
-using System.IO.Pipes;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -16,8 +15,8 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using AmtPtpControlPanel.Shared;
 using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
 
 namespace AmtPtpControlPanel
 {
@@ -29,11 +28,23 @@ namespace AmtPtpControlPanel
         private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
         private readonly bool _isAdmin;
+        private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
+        private bool _isClosing;
+        private bool _loadStarted;
+        private bool _isApplying;
+        private bool _isUpdatingBattery;
 
         public Main()
         {
             InitializeComponent();
             _isAdmin = ElevatedApplyHelper.IsRunningAsAdministrator();
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            _isClosing = true;
+            _closeCts.Cancel();
+            base.OnFormClosing(e);
         }
 
         private void ctlTouchpadSettings_Click(object sender, EventArgs e)
@@ -47,35 +58,57 @@ namespace AmtPtpControlPanel
             }
         }
 
-        private void ctlApply_Click(object sender, EventArgs e)
+        private async void ctlApply_Click(object sender, EventArgs e)
         {
-            using (new ButtonWait((Button)sender))
-            {
-                WinFormsTrackpadSettings settings;
-                if (!TryBuildSettings(out settings))
-                    return;
+            if (_isApplying || _isClosing)
+                return;
 
-                if (_isAdmin)
+            _isApplying = true;
+            CancellationToken ct = _closeCts.Token;
+
+            try
+            {
+                using (new ButtonWait((Button)sender))
                 {
-                    WinFormsApplyResult result = ElevatedApplyHelper.ApplyInProcess(settings);
-                    if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
+                    WinFormsTrackpadSettings settings;
+                    if (!TryBuildSettings(out settings))
+                        return;
+
+                    if (_isAdmin)
                     {
-                        MessageBox.Show(
-                            string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage),
-                            LocalizationManager.GetString("Message.Error", "Error"),
-                            MessageBoxButtons.OK,
-                            MessageBoxIcon.Error);
+                        WinFormsApplyResult result = await ElevatedApplyHelper.ApplyInProcessAsync(settings, ct);
+                        if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                            return;
+
+                        if (result.Outcome == ApplyOutcome.Failed && !result.SettingsSaved && !string.IsNullOrEmpty(result.ErrorMessage))
+                        {
+                            MessageBox.Show(
+                                string.Format(LocalizationManager.GetString("Message.RegistryWriteError", "Error writing to the registry: {0}"), result.ErrorMessage),
+                                LocalizationManager.GetString("Message.Error", "Error"),
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Error);
+                        }
+                        else
+                        {
+                            ShowApplyFeedback(result);
+                        }
                     }
                     else
                     {
+                        WinFormsApplyResult result = await Task.Run(() => ElevatedApplyHelper.ApplyElevated(settings));
+                        if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                            return;
+
                         ShowApplyFeedback(result);
                     }
                 }
-                else
-                {
-                    WinFormsApplyResult result = ElevatedApplyHelper.ApplyElevated(settings);
-                    ShowApplyFeedback(result);
-                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                _isApplying = false;
             }
         }
 
@@ -136,39 +169,65 @@ namespace AmtPtpControlPanel
                 ctlStopSize.Checked = true;
         }
 
-        private void ctlBatteryUpdate_Click(object sender, EventArgs e)
+        private async void ctlBatteryUpdate_Click(object sender, EventArgs e)
         {
-            uint level = 101;
+            if (_isUpdatingBattery || _isClosing)
+                return;
 
-            Action<string> show = (string source) =>
+            _isUpdatingBattery = true;
+            ctlBatteryUpdate.Enabled = false;
+            CancellationToken ct = _closeCts.Token;
+
+            try
             {
-                if (level <= 100)
-                {
-                    ctlBatteryProgressBar.DisplayType = ProgressBarWithPercentage.TextDisplayType.Percent;
-                    ctlBatteryProgressBar.Value = (int)level;
-                    ctlBatteryGroupBox.Text = string.Format(
-                        LocalizationManager.GetString("Battery.LastUpdated", "Battery ({0}): --- LAST UPDATED: {1}"),
-                        source,
-                        DateTime.Now.ToString());
-                }
-            };
+                BatteryQueryResult result = await DeviceIpcClient.Default.GetBatteryAsync(ct);
+                if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                    return;
 
-            if (BtDevice.SendIoctl(BtDevice.IOCTL_GET_BATTERY, out level))
-                show("Bluetooth");
-            else if (UsbDevice.GetBattery(out level))
-                show("USB");
-            else
-                MessageBox.Show(
-                    LocalizationManager.GetString("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found."),
-                    LocalizationManager.GetString("Message.Error", "Error"),
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
+                if (result.Success)
+                {
+                    if (result.Level <= 100)
+                    {
+                        ctlBatteryProgressBar.DisplayType = ProgressBarWithPercentage.TextDisplayType.Percent;
+                        ctlBatteryProgressBar.Value = (int)result.Level;
+                        ctlBatteryGroupBox.Text = string.Format(
+                            LocalizationManager.GetString("Battery.LastUpdated", "Battery ({0}): --- LAST UPDATED: {1}"),
+                            result.SourceName,
+                            DateTime.Now.ToString());
+                    }
+                }
+                else
+                {
+                    string message = result.TimedOut
+                        ? LocalizationManager.GetString("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
+                        : LocalizationManager.GetString("Message.NoDevice", "No Magic Trackpad 2 connected via USB or Bluetooth found.");
+                    MessageBox.Show(
+                        message,
+                        LocalizationManager.GetString("Message.Error", "Error"),
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                _isUpdatingBattery = false;
+                if (!_isClosing && !IsDisposed)
+                    ctlBatteryUpdate.Enabled = true;
+            }
         }
 
         private delegate void delStringRefInt32Void(string _1, ref Int32 _2);
 
-        private void Main_Load(object sender, EventArgs e)
+        private async void Main_Load(object sender, EventArgs e)
         {
+            if (_loadStarted || _isClosing)
+                return;
+
+            _loadStarted = true;
+
             LocalizationManager.Apply(this);
 
             if (!_isAdmin)
@@ -183,14 +242,31 @@ namespace AmtPtpControlPanel
             ctlStopSizeValue.Location = new Point(ctlStopSize.Right, ctlStopSizeValue.Location.Y);
             ctlStopSizeLabel.Location = new Point(ctlStopSizeValue.Right, ctlStopSizeLabel.Location.Y);
 
-            Int32 buttonDisabled = 0;
-            Int32 feedbackClick = 0x060617;
-            Int32 feedbackRelease = 0x000014;
-            Int32 stopPressure = -1;
-            Int32 stopSize = -1;
-            Int32 ignoreButtonFinger = 0;
-            Int32 ignoreNearFingers = 1;
-            Int32 palmRejection = 1;
+            CancellationToken ct = _closeCts.Token;
+            ctlApply.Enabled = false;
+            try
+            {
+                WinFormsTrackpadSettings s = await Task.Run(() => LoadSettingsFromRegistry(ct), ct);
+                if (_isClosing || IsDisposed || ct.IsCancellationRequested)
+                    return;
+
+                ApplySettingsToControls(s);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (!_isClosing && !IsDisposed)
+                    ctlApply.Enabled = true;
+            }
+        }
+
+        private static WinFormsTrackpadSettings LoadSettingsFromRegistry(CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            WinFormsTrackpadSettings s = new WinFormsTrackpadSettings();
 
             try
             {
@@ -207,108 +283,105 @@ namespace AmtPtpControlPanel
                         }
                     };
 
-                    get("ButtonDisabled", ref buttonDisabled);
-                    get("FeedbackClick", ref feedbackClick);
-                    get("FeedbackRelease", ref feedbackRelease);
-                    get("StopPressure", ref stopPressure);
-                    get("StopSize", ref stopSize);
-                    get("IgnoreButtonFinger", ref ignoreButtonFinger);
-                    get("IgnoreNearFingers", ref ignoreNearFingers);
-                    get("PalmRejection", ref palmRejection);
+                    get("ButtonDisabled", ref s.ButtonDisabled);
+                    get("FeedbackClick", ref s.FeedbackClick);
+                    get("FeedbackRelease", ref s.FeedbackRelease);
+                    get("StopPressure", ref s.StopPressure);
+                    get("StopSize", ref s.StopSize);
+                    get("IgnoreButtonFinger", ref s.IgnoreButtonFinger);
+                    get("IgnoreNearFingers", ref s.IgnoreNearFingers);
+                    get("PalmRejection", ref s.PalmRejection);
                 }
             }
             catch
             {
             }
 
-            if (buttonDisabled != 0)
+            return s;
+        }
+
+        private void ApplySettingsToControls(WinFormsTrackpadSettings s)
+        {
+            if (s.ButtonDisabled != 0)
                 ctlDisableFeedback.Checked = true;
-            else if (feedbackClick == 0xffffff && feedbackRelease == 0xffffff)
+            else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
                 ctlMaximumFeedback.Checked = true;
             else
             {
                 ctlMacOSClickOptions.Checked = true;
 
-                if ((feedbackClick & 0xffff00) == 0 && (feedbackRelease & 0xffff00) == 0)
+                if ((s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0)
                     ctlSilentClicking.Checked = true;
 
-                if ((feedbackClick & 0x0000ff) == 0x15 && (feedbackRelease & 0x0000ff) == 0x10)
+                if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
                     ctlFeedback.Value = 0;
-                else if ((feedbackClick & 0x0000ff) == 0x1e && (feedbackRelease & 0x0000ff) == 0x18)
+                else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
                     ctlFeedback.Value = 2;
             }
 
-            if (stopPressure == -1 && stopSize == -1)
+            if (s.StopPressure == -1 && s.StopSize == -1)
                 ctlStopDoNothing.Checked = true;
-            else if (stopPressure != -1)
+            else if (s.StopPressure != -1)
             {
                 ctlStopPressure.Checked = true;
-                ctlStopPressureValue.Text = stopPressure.ToString();
+                ctlStopPressureValue.Text = s.StopPressure.ToString();
             }
             else
             {
                 ctlStopSize.Checked = true;
-                ctlStopSizeValue.Text = stopSize.ToString();
+                ctlStopSizeValue.Text = s.StopSize.ToString();
             }
 
-            if (ignoreButtonFinger != 0)
+            if (s.IgnoreButtonFinger != 0)
                 ctlIgnoreButtonFinger.Checked = true;
 
-            if (ignoreNearFingers != 0)
+            if (s.IgnoreNearFingers != 0)
                 ctlIgnoreNearFingers.Checked = true;
 
-            if (palmRejection != 0)
+            if (s.PalmRejection != 0)
                 ctlPalmRejection.Checked = true;
         }
 
         private bool TryBuildSettings(out WinFormsTrackpadSettings settings)
         {
-            settings = new WinFormsTrackpadSettings();
-
-            Int32 buttonDisabled = 0;
-            Int32 feedbackClick = 0x060617;
-            Int32 feedbackRelease = 0x000014;
-            Int32 stopPressure = -1;
-            Int32 stopSize = -1;
-            Int32 ignoreButtonFinger = 0;
-            Int32 ignoreNearFingers = 1;
-            Int32 palmRejection = 1;
+            WinFormsTrackpadSettings s = new WinFormsTrackpadSettings();
+            settings = s;
 
             if (ctlDisableFeedback.Checked)
             {
-                buttonDisabled = 1;
-                feedbackClick = 0;
-                feedbackRelease = 0;
+                s.ButtonDisabled = 1;
+                s.FeedbackClick = 0;
+                s.FeedbackRelease = 0;
             }
             else if (ctlMaximumFeedback.Checked)
             {
-                buttonDisabled = 0;
-                feedbackClick = 0xffffff;
-                feedbackRelease = 0xffffff;
+                s.ButtonDisabled = 0;
+                s.FeedbackClick = 0xffffff;
+                s.FeedbackRelease = 0xffffff;
             }
             else
             {
-                buttonDisabled = 0;
-                feedbackClick = ctlFeedback.Value == 0 ? 0x040415 : ctlFeedback.Value == 1 ? 0x060617 : 0x08081e;
-                feedbackRelease = ctlFeedback.Value == 0 ? 0x000010 : ctlFeedback.Value == 1 ? 0x000014 : 0x020218;
+                s.ButtonDisabled = 0;
+                s.FeedbackClick = ctlFeedback.Value == 0 ? 0x040415 : ctlFeedback.Value == 1 ? 0x060617 : 0x08081e;
+                s.FeedbackRelease = ctlFeedback.Value == 0 ? 0x000010 : ctlFeedback.Value == 1 ? 0x000014 : 0x020218;
 
                 if (ctlSilentClicking.Checked)
                 {
-                    feedbackClick = feedbackClick & 0x0000ff;
-                    feedbackRelease = feedbackRelease & 0x0000ff;
+                    s.FeedbackClick = s.FeedbackClick & 0x0000ff;
+                    s.FeedbackRelease = s.FeedbackRelease & 0x0000ff;
                 }
             }
 
             if (ctlStopDoNothing.Checked)
             {
-                stopPressure = -1;
-                stopSize = -1;
+                s.StopPressure = -1;
+                s.StopSize = -1;
             }
             else if (ctlStopPressure.Checked)
             {
-                stopSize = -1;
+                s.StopSize = -1;
 
-                if (!Int32.TryParse(ctlStopPressureValue.Text, out stopPressure) || stopPressure < 0)
+                if (!Int32.TryParse(ctlStopPressureValue.Text, out s.StopPressure) || s.StopPressure < 0)
                 {
                     MessageBox.Show(
                         LocalizationManager.GetString("Message.PressureInvalid", "Pressure must be greater than or equal to 0."),
@@ -320,9 +393,9 @@ namespace AmtPtpControlPanel
             }
             else
             {
-                stopPressure = -1;
+                s.StopPressure = -1;
 
-                if (!Int32.TryParse(ctlStopSizeValue.Text, out stopSize) || stopSize < 0)
+                if (!Int32.TryParse(ctlStopSizeValue.Text, out s.StopSize) || s.StopSize < 0)
                 {
                     MessageBox.Show(
                         LocalizationManager.GetString("Message.SizeInvalid", "Size must be greater than or equal to 0."),
@@ -333,18 +406,10 @@ namespace AmtPtpControlPanel
                 }
             }
 
-            ignoreButtonFinger = ctlIgnoreButtonFinger.Checked ? 1 : 0;
-            ignoreNearFingers = ctlIgnoreNearFingers.Checked ? 1 : 0;
-            palmRejection = ctlPalmRejection.Checked ? 1 : 0;
+            s.IgnoreButtonFinger = ctlIgnoreButtonFinger.Checked ? 1 : 0;
+            s.IgnoreNearFingers = ctlIgnoreNearFingers.Checked ? 1 : 0;
+            s.PalmRejection = ctlPalmRejection.Checked ? 1 : 0;
 
-            settings.ButtonDisabled = buttonDisabled;
-            settings.FeedbackClick = feedbackClick;
-            settings.FeedbackRelease = feedbackRelease;
-            settings.StopPressure = stopPressure;
-            settings.StopSize = stopSize;
-            settings.IgnoreButtonFinger = ignoreButtonFinger;
-            settings.IgnoreNearFingers = ignoreNearFingers;
-            settings.PalmRejection = palmRejection;
             return true;
         }
     }
@@ -577,11 +642,56 @@ namespace AmtPtpControlPanel
 
         public static WinFormsApplyResult ApplyInProcess(WinFormsTrackpadSettings settings)
         {
-            return ApplyInProcess(
+            return ApplyInProcessAsync(settings, CancellationToken.None).GetAwaiter().GetResult();
+        }
+
+        public static Task<WinFormsApplyResult> ApplyInProcessAsync(
+            WinFormsTrackpadSettings settings,
+            CancellationToken cancellationToken)
+        {
+            return ApplyInProcessAsync(
                 settings,
-                SaveToRegistry,
-                UsbDevice.ReloadSettingsWithResult,
-                BtDevice.ReloadSettingsWithResult);
+                (s, ct) => Task.Run(() =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    SaveToRegistry(s);
+                }, ct),
+                ct => DeviceIpcClient.Default.ReloadSettingsAsync(ct),
+                cancellationToken);
+        }
+
+        internal static async Task<WinFormsApplyResult> ApplyInProcessAsync(
+            WinFormsTrackpadSettings settings,
+            Func<WinFormsTrackpadSettings, CancellationToken, Task> saveActionAsync,
+            Func<CancellationToken, Task<DeviceReloadResult>> reloadAsync,
+            CancellationToken cancellationToken)
+        {
+            if (!IsValid(settings))
+                return WinFormsApplyResult.Failed("Invalid trackpad settings.");
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                await saveActionAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return WinFormsApplyResult.Failed(ex.Message);
+            }
+
+            DeviceReloadResult reloadResult = await reloadAsync(cancellationToken).ConfigureAwait(false);
+            TransportReloadResult usbResult = TransportReloadResult.FromIpc(
+                reloadResult.UsbSucceeded,
+                reloadResult.UsbFailureKind);
+            TransportReloadResult btResult = TransportReloadResult.FromIpc(
+                reloadResult.BluetoothSucceeded,
+                reloadResult.BluetoothFailureKind);
+            return WinFormsApplyResult.FromReloadResults(usbResult, btResult);
         }
 
         internal static WinFormsApplyResult ApplyInProcess(
@@ -1122,529 +1232,24 @@ namespace AmtPtpControlPanel
             _btn = btn;
             Cursor.Current = Cursors.WaitCursor;
             Application.UseWaitCursor = true;
-            _btn.FindForm().Controls["ctlFocusHack"].Focus();
+            Form form = _btn.FindForm();
+            if (form != null && form.Controls["ctlFocusHack"] != null)
+                form.Controls["ctlFocusHack"].Focus();
             _btn.Enabled = false;
-            Application.DoEvents();
         }
 
         public void Dispose()
         {
             Cursor.Current = Cursors.Default;
             Application.UseWaitCursor = false;
-            _btn.Enabled = true;
-            _btn.Focus();
+            if (!_btn.IsDisposed)
+            {
+                _btn.Enabled = true;
+                if (_btn.CanFocus)
+                    _btn.Focus();
+            }
         }
 
         private Button _btn;
-    }
-
-    //=================
-    // Low level stuff
-    //=================
-
-    class BtDevice
-    {
-        private const uint FILE_DEVICE_UNKNOWN = 0x00000022;
-        private const uint METHOD_BUFFERED = 0;
-        private const uint FILE_ANY_ACCESS = 0;
-
-        private static uint CTL_CODE(uint deviceType, uint function, uint method, uint access)
-        {
-            return (deviceType << 16) | (access << 14) | (function << 2) | method;
-        }
-
-        public static readonly uint IOCTL_RELOAD_SETTINGS = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS);
-        public static readonly uint IOCTL_GET_BATTERY = CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS);
-
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint GENERIC_WRITE = 0x40000000;
-        private const uint OPEN_EXISTING = 3;
-        private const uint FILE_SHARE_READ = 0x00000001;
-        private const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint FILE_FLAG_OVERLAPPED = 0x40000000;
-
-        internal static readonly TimeSpan DefaultReloadTimeout = TimeSpan.FromSeconds(3);
-        private const int CancelWaitTimeoutMs = 250;
-
-        private static int _activeOverlappedAllocations;
-        private static int _activeEventHandleReferences;
-
-        internal static int ActiveOverlappedAllocations
-        {
-            get { return Volatile.Read(ref _activeOverlappedAllocations); }
-        }
-
-        internal static int ActiveEventHandleReferences
-        {
-            get { return Volatile.Read(ref _activeEventHandleReferences); }
-        }
-
-        private sealed class OverlappedOperationState
-        {
-            private readonly ManualResetEvent _waitEvent;
-            private readonly bool _eventRefAdded;
-            private readonly object _registrationLock = new object();
-            private IntPtr _overlapped;
-            private RegisteredWaitHandle _registeredWait;
-            private bool _callbackInvoked;
-            private int _cleanedUp;
-
-            public ManualResetEvent WaitEvent
-            {
-                get { return _waitEvent; }
-            }
-
-            public IntPtr OverlappedPtr
-            {
-                get { return _overlapped; }
-            }
-
-            public OverlappedOperationState()
-            {
-                ManualResetEvent waitEvent = null;
-                bool eventRefAdded = false;
-                IntPtr overlappedPtr = IntPtr.Zero;
-
-                try
-                {
-                    waitEvent = new ManualResetEvent(false);
-                    waitEvent.SafeWaitHandle.DangerousAddRef(ref eventRefAdded);
-                    if (eventRefAdded)
-                        Interlocked.Increment(ref _activeEventHandleReferences);
-
-                    int overlappedSize = Marshal.SizeOf(typeof(NativeOverlapped));
-                    overlappedPtr = Marshal.AllocHGlobal(overlappedSize);
-                    Interlocked.Increment(ref _activeOverlappedAllocations);
-
-                    NativeOverlapped overlapped = new NativeOverlapped
-                    {
-                        EventHandle = waitEvent.SafeWaitHandle.DangerousGetHandle()
-                    };
-                    Marshal.StructureToPtr(overlapped, overlappedPtr, false);
-
-                    _waitEvent = waitEvent;
-                    _eventRefAdded = eventRefAdded;
-                    _overlapped = overlappedPtr;
-                }
-                catch
-                {
-                    if (overlappedPtr != IntPtr.Zero)
-                    {
-                        Marshal.FreeHGlobal(overlappedPtr);
-                        Interlocked.Decrement(ref _activeOverlappedAllocations);
-                    }
-
-                    if (waitEvent != null)
-                    {
-                        if (eventRefAdded)
-                        {
-                            waitEvent.SafeWaitHandle.DangerousRelease();
-                            Interlocked.Decrement(ref _activeEventHandleReferences);
-                        }
-
-                        waitEvent.Dispose();
-                    }
-
-                    throw;
-                }
-            }
-
-            public void CleanupOnce()
-            {
-                if (Interlocked.Exchange(ref _cleanedUp, 1) != 0)
-                    return;
-
-                IntPtr ptr = Interlocked.Exchange(ref _overlapped, IntPtr.Zero);
-                if (ptr != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(ptr);
-                    Interlocked.Decrement(ref _activeOverlappedAllocations);
-                }
-
-                if (_eventRefAdded)
-                {
-                    _waitEvent.SafeWaitHandle.DangerousRelease();
-                    Interlocked.Decrement(ref _activeEventHandleReferences);
-                }
-
-                _waitEvent.Dispose();
-            }
-
-            public void TransferToLateCompletion()
-            {
-                RegisteredWaitHandle waitToUnregister = null;
-                bool shouldCleanupNow = false;
-
-                lock (_registrationLock)
-                {
-                    _registeredWait = ThreadPool.RegisterWaitForSingleObject(
-                        _waitEvent,
-                        OnLateCompletion,
-                        null,
-                        Timeout.Infinite,
-                        true);
-
-                    if (_callbackInvoked)
-                    {
-                        waitToUnregister = _registeredWait;
-                        _registeredWait = null;
-                        shouldCleanupNow = true;
-                    }
-                }
-
-                if (waitToUnregister != null)
-                    waitToUnregister.Unregister(null);
-
-                if (shouldCleanupNow)
-                    CleanupOnce();
-            }
-
-            private void OnLateCompletion(object state, bool timedOut)
-            {
-                RegisteredWaitHandle waitToUnregister;
-
-                lock (_registrationLock)
-                {
-                    _callbackInvoked = true;
-                    waitToUnregister = _registeredWait;
-                    _registeredWait = null;
-                }
-
-                if (waitToUnregister != null)
-                {
-                    waitToUnregister.Unregister(null);
-                    CleanupOnce();
-                }
-            }
-        }
-
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-        private static extern SafeFileHandle CreateFile(
-            string lpFileName,
-            uint dwDesiredAccess,
-            uint dwShareMode,
-            IntPtr lpSecurityAttributes,
-            uint dwCreationDisposition,
-            uint dwFlagsAndAttributes,
-            IntPtr hTemplateFile
-        );
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(
-            SafeFileHandle hDevice,
-            uint dwIoControlCode,
-            IntPtr lpInBuffer,
-            uint nInBufferSize,
-            IntPtr lpOutBuffer,
-            uint nOutBufferSize,
-            out uint lpBytesReturned,
-            IntPtr lpOverlapped
-        );
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool GetOverlappedResult(
-            SafeFileHandle hFile,
-            IntPtr lpOverlapped,
-            out uint lpNumberOfBytesTransferred,
-            bool bWait
-        );
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool CancelIoEx(
-            SafeFileHandle hFile,
-            IntPtr lpOverlapped
-        );
-
-        private const int ERROR_FILE_NOT_FOUND = 2;
-        private const int ERROR_PATH_NOT_FOUND = 3;
-        private const int ERROR_ACCESS_DENIED = 5;
-        internal const int ERROR_IO_PENDING = 997;
-        internal const int ERROR_TIMEOUT = 1460;
-
-        internal interface IBtOverlappedIoctlTransport
-        {
-            bool TryOpen(out IDisposable handle, out int openError);
-            bool TryStartIoctl(IDisposable handle, uint code, IntPtr overlapped, out int ioctlError);
-            bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout);
-            bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError);
-            void CancelIo(IDisposable handle, IntPtr overlapped);
-        }
-
-        private sealed class Win32BtOverlappedIoctlTransport : IBtOverlappedIoctlTransport
-        {
-            public static readonly Win32BtOverlappedIoctlTransport Instance = new Win32BtOverlappedIoctlTransport();
-
-            public bool TryOpen(out IDisposable handle, out int openError)
-            {
-                SafeFileHandle hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    IntPtr.Zero
-                );
-
-                if (hDevice.IsInvalid)
-                {
-                    openError = Marshal.GetLastWin32Error();
-                    hDevice.Dispose();
-                    handle = null;
-                    return false;
-                }
-
-                openError = 0;
-                handle = hDevice;
-                return true;
-            }
-
-            public bool TryStartIoctl(IDisposable handle, uint code, IntPtr overlapped, out int ioctlError)
-            {
-                bool success = DeviceIoControl(
-                    (SafeFileHandle)handle,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    IntPtr.Zero,
-                    0,
-                    out _,
-                    overlapped
-                );
-
-                ioctlError = success ? 0 : Marshal.GetLastWin32Error();
-                return success;
-            }
-
-            public bool WaitForCompletion(WaitHandle waitHandle, TimeSpan timeout)
-            {
-                return waitHandle.WaitOne(timeout);
-            }
-
-            public bool TryGetOverlappedResult(IDisposable handle, IntPtr overlapped, out int resultError)
-            {
-                bool success = GetOverlappedResult(
-                    (SafeFileHandle)handle,
-                    overlapped,
-                    out _,
-                    false
-                );
-
-                resultError = success ? 0 : Marshal.GetLastWin32Error();
-                return success;
-            }
-
-            public void CancelIo(IDisposable handle, IntPtr overlapped)
-            {
-                CancelIoEx((SafeFileHandle)handle, overlapped);
-            }
-        }
-
-        public static bool SendIoctl(uint code, bool showMessageBox = false)
-        {
-            return ExecuteIoctl(code, out _, false, showMessageBox);
-        }
-
-        public static bool SendIoctl(uint code, out uint result, bool showMessageBox = false)
-        {
-            return ExecuteIoctl(code, out result, true, showMessageBox);
-        }
-
-        internal static TransportReloadResult ReloadSettingsWithResult()
-        {
-            return SendIoctlWithResult(IOCTL_RELOAD_SETTINGS, DefaultReloadTimeout);
-        }
-
-        internal static TransportReloadResult SendIoctlWithResult(uint code)
-        {
-            return SendIoctlWithResult(code, DefaultReloadTimeout);
-        }
-
-        internal static TransportReloadResult SendIoctlWithResult(uint code, TimeSpan timeout)
-        {
-            return SendIoctlWithResult(code, timeout, Win32BtOverlappedIoctlTransport.Instance);
-        }
-
-        internal static TransportReloadResult SendIoctlWithResult(
-            uint code,
-            TimeSpan timeout,
-            IBtOverlappedIoctlTransport transport)
-        {
-            return SendIoctlWithResult(code, timeout, TimeSpan.FromMilliseconds(CancelWaitTimeoutMs), transport);
-        }
-
-        internal static TransportReloadResult SendIoctlWithResult(
-            uint code,
-            TimeSpan timeout,
-            TimeSpan cancelGraceTimeout,
-            IBtOverlappedIoctlTransport transport)
-        {
-            if (timeout <= TimeSpan.Zero)
-                return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
-
-            IDisposable handle = null;
-            OverlappedOperationState operationState = null;
-            bool ioPending = false;
-            bool ownershipTransferred = false;
-
-            try
-            {
-                int openError;
-                if (!transport.TryOpen(out handle, out openError) || handle == null)
-                    return ClassifyOpenError(openError);
-
-                operationState = new OverlappedOperationState();
-
-                int ioctlError;
-                if (transport.TryStartIoctl(handle, code, operationState.OverlappedPtr, out ioctlError))
-                    return TransportReloadResult.Succeeded();
-
-                if (ioctlError != ERROR_IO_PENDING)
-                    return ClassifyIoctlError(ioctlError);
-
-                ioPending = true;
-
-                if (transport.WaitForCompletion(operationState.WaitEvent, timeout))
-                {
-                    ioPending = false;
-                    int resultError;
-                    if (transport.TryGetOverlappedResult(handle, operationState.OverlappedPtr, out resultError))
-                        return TransportReloadResult.Succeeded();
-
-                    return ClassifyIoctlError(resultError);
-                }
-
-                transport.CancelIo(handle, operationState.OverlappedPtr);
-                if (transport.WaitForCompletion(operationState.WaitEvent, cancelGraceTimeout))
-                {
-                    ioPending = false;
-                }
-                else
-                {
-                    // Driver has not yet completed the cancelled IRP within the grace period.
-                    // Hand off ownership so the OVERLAPPED buffer and event handle are cleaned
-                    // up exactly once when the kernel signals late completion.
-                    ownershipTransferred = true;
-                    operationState.TransferToLateCompletion();
-                }
-
-                return TransportReloadResult.Failed("Timed out waiting for Bluetooth driver reload.", ERROR_TIMEOUT);
-            }
-            catch (Exception ex)
-            {
-                return TransportReloadResult.Failed($"Bluetooth IOCTL failed: {ex.Message}");
-            }
-            finally
-            {
-                if (handle != null)
-                    handle.Dispose();
-
-                if (operationState != null && !ownershipTransferred)
-                {
-                    if (!ioPending)
-                    {
-                        operationState.CleanupOnce();
-                    }
-                    else
-                    {
-                        try
-                        {
-                            operationState.TransferToLateCompletion();
-                        }
-                        catch
-                        {
-                            // Keep OVERLAPPED and event handle pinned rather than risking kernel UAF.
-                        }
-                    }
-                }
-            }
-        }
-
-        internal static TransportReloadResult ClassifyOpenError(int win32Error)
-        {
-            if (win32Error == ERROR_FILE_NOT_FOUND || win32Error == ERROR_PATH_NOT_FOUND)
-                return TransportReloadResult.NotPresent("Bluetooth control device not present.", win32Error);
-
-            if (win32Error == ERROR_ACCESS_DENIED)
-                return TransportReloadResult.Failed("Access denied to Bluetooth control device.", win32Error);
-
-            return TransportReloadResult.Failed($"Failed to open Bluetooth control device (Win32 error {win32Error}).", win32Error);
-        }
-
-        internal static TransportReloadResult ClassifyIoctlError(int win32Error)
-        {
-            return TransportReloadResult.Failed($"Bluetooth driver rejected command (Win32 error {win32Error}).", win32Error);
-        }
-
-        private static bool ExecuteIoctl(uint code, out uint result, bool expectData, bool showMessageBox)
-        {
-            result = 0;
-            SafeFileHandle hDevice = null;
-            IntPtr pOutBuffer = IntPtr.Zero;
-
-            try
-            {
-                hDevice = CreateFile(
-                    @"\\.\AmtPtpControlDeviceUm",
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    0,
-                    IntPtr.Zero
-                );
-
-                if (hDevice.IsInvalid)
-                {
-                    if (showMessageBox)
-                    {
-                        MessageBox.Show(string.Format(
-                            LocalizationManager.GetString("Message.OpenDeviceFailed", "Failed to open device. Error: {0}"),
-                            Marshal.GetLastWin32Error()));
-                    }
-                    return false;
-                }
-
-                uint outBufferSize = 0;
-                if (expectData)
-                {
-                    outBufferSize = sizeof(uint);
-                    pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
-                }
-
-                bool success = DeviceIoControl(
-                    hDevice,
-                    code,
-                    IntPtr.Zero,
-                    0,
-                    pOutBuffer,
-                    outBufferSize,
-                    out _,
-                    IntPtr.Zero
-                );
-
-                if (success && expectData)
-                {
-                    result = (uint)Marshal.ReadInt32(pOutBuffer);
-                }
-
-                if (!success && showMessageBox)
-                {
-                    MessageBox.Show(string.Format(
-                        LocalizationManager.GetString("Message.DeviceIoControlFailed", "DeviceIoControl failed. Error: {0}"),
-                        Marshal.GetLastWin32Error()));
-                }
-
-                return success;
-            }
-            finally
-            {
-                if (pOutBuffer != IntPtr.Zero)
-                {
-                    Marshal.FreeHGlobal(pOutBuffer);
-                }
-                hDevice?.Dispose();
-            }
-        }
     }
 }

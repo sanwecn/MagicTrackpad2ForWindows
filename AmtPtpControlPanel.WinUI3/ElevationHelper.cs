@@ -5,6 +5,7 @@ using System.IO;
 using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 
 namespace AmtPtpControlPanel.WinUI3
 {
@@ -182,11 +183,52 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static ApplyResult ApplySettingsInProcess(TrackpadSettings settings)
         {
-            return ApplySettingsInProcess(
+            return ApplySettingsInProcessAsync(settings).GetAwaiter().GetResult();
+        }
+
+        public static Task<ApplyResult> ApplySettingsInProcessAsync(
+            TrackpadSettings settings,
+            CancellationToken cancellationToken = default)
+        {
+            return ApplySettingsInProcessAsync(
                 settings,
-                SettingsService.Save,
-                UsbDevice.ReloadSettingsWithResult,
-                BtDevice.ReloadSettingsWithResult);
+                SettingsService.SaveAsync,
+                ct => DeviceIpcClient.Default.ReloadSettingsAsync(ct),
+                cancellationToken);
+        }
+
+        internal static async Task<ApplyResult> ApplySettingsInProcessAsync(
+            TrackpadSettings settings,
+            Func<TrackpadSettings, CancellationToken, Task> saveActionAsync,
+            Func<CancellationToken, Task<DeviceReloadResult>> reloadAsync,
+            CancellationToken cancellationToken = default)
+        {
+            if (!SettingsService.TryValidate(settings, out string? validationError))
+                return ApplyResult.Failed(validationError ?? "Invalid trackpad settings.");
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                await saveActionAsync(settings, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                return ApplyResult.Failed(ex.Message);
+            }
+
+            DeviceReloadResult reloadResult = await reloadAsync(cancellationToken).ConfigureAwait(false);
+            TransportReloadResult usbResult = TransportReloadResult.FromIpc(
+                reloadResult.UsbSucceeded,
+                reloadResult.UsbFailureKind);
+            TransportReloadResult btResult = TransportReloadResult.FromIpc(
+                reloadResult.BluetoothSucceeded,
+                reloadResult.BluetoothFailureKind);
+            return ApplyResult.FromReloadResults(usbResult, btResult);
         }
 
         internal static ApplyResult ApplySettingsInProcess(
