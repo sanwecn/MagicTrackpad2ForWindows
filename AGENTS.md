@@ -9,7 +9,7 @@ Guidance for contributors and coding agents building, linting, and verifying `Ma
 - `AmtPtpControlPanel.WinUI3/AmtPtpControlPanel.WinUI3.csproj` — WinUI 3 Control Panel application (`net8.0-windows10.0.19041.0`) published via `win-x64` and `win-arm64` profiles.
 - `build/build.ps1` — Shared PowerShell build, packaging, and signing entrypoint used by both local maintainer workflows and `.github/workflows/build.yml`.
 - `build/make.bat` and `build/make_win10.bat` — Thin compatibility wrappers delegating to `build/build.ps1`.
-- `build/AmtPtpDevice_AMD64.inf` and `build/AmtPtpDevice_ARM64.inf` — Driver INF definitions staged for release and CAB packaging.
+- `build/` INF tooling — Single-source INF template (`AmtPtpDevice.inf.in`), standalone generator/validator (`generate_inf.ps1`), test script (`test_generate_inf.ps1`), and synced pre-build flat manifests (`AmtPtpDevice_AMD64.inf`, `AmtPtpDevice_ARM64.inf`) validated and used by `build/build.ps1`, CI, and pre-build `DriverVer`/hardware-ID consumers.
 
 ## Local Windows Build Prerequisites
 
@@ -31,7 +31,7 @@ All commands below are run from the repository root and stage artifacts into `re
 
 ### 1. Local Unsigned Build
 
-Restores NuGet packages (pinned in `AmtPtpDeviceUsbUm/packages.config` and `AmtPtpHidFilter/packages.config` into `packages/`), builds `Release` drivers for `x64` and `ARM64`, publishes `AmtPtpControlPanel.WinUI3` for `win-x64` and `win-arm64`, and stages binaries, INFs, and PDBs in `result/`:
+Restores NuGet packages (pinned in `AmtPtpDeviceUsbUm/packages.config` and `AmtPtpHidFilter/packages.config` into `packages/`), validates the checked-in flat INF files (`build/generate_inf.ps1 -Flat -ValidateOnly`), generates per-architecture `AmtPtpDevice.inf` files from `build/AmtPtpDevice.inf.in`, builds `Release` drivers for `x64` and `ARM64`, publishes `AmtPtpControlPanel.WinUI3` for `win-x64` and `win-arm64`, and stages binaries, generated INFs, and PDBs in `result/`:
 
 ```powershell
 .\build\build.ps1
@@ -39,7 +39,21 @@ Restores NuGet packages (pinned in `AmtPtpDeviceUsbUm/packages.config` and `AmtP
 
 Pass `-SkipRestore` if NuGet packages are already restored in `packages\`.
 
-### 2. CI-Parity Build (Unsigned + CAB Archives)
+### 2. Generate and Validate Driver INF Files (Standalone / Diagnostics)
+
+To generate and validate `build/result/AMD64/AmtPtpDevice.inf` and `build/result/ARM64/AmtPtpDevice.inf` from `build/AmtPtpDevice.inf.in` (verifying full template expansion modulo line endings, architecture sections, matching `DriverVer`, and no unexpanded `@...@` tokens) without running MSBuild or signing:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/generate_inf.ps1
+```
+
+Additional modes:
+- `-ValidateOnly` validates existing generated INF files without rewriting them.
+- `-OutputDir <path>` targets a custom directory.
+- `-Flat` regenerates (or with `-ValidateOnly`, validates) the checked-in `build/AmtPtpDevice_AMD64.inf` and `build/AmtPtpDevice_ARM64.inf` copies used by pre-build `DriverVer`/hardware-ID consumers.
+- Run `powershell -NoProfile -ExecutionPolicy Bypass -File build/test_generate_inf.ps1` and `pwsh -NoProfile -File build/test_generate_inf.ps1` to execute positive, line-ending, and negative drift tests under both Windows PowerShell and PowerShell 7+.
+
+### 3. CI-Parity Build (Unsigned + CAB Archives)
 
 Matches `.github/workflows/build.yml`: builds all four driver targets (`AmtPtpDeviceUsbUm` and `AmtPtpHidFilter` for `x64` and `ARM64`) with WDK `ApiValidator` enabled, publishes both WinUI 3 executables, and creates `result/drivers_x64.cab` and `result/drivers_arm64.cab`:
 
@@ -56,9 +70,9 @@ To build a single component or architecture (as used by the parallel CI matrix j
 
 `ApiValidator_Enable` **must remain enabled** (its default state in both `.vcxproj` files) during both local and CI driver builds. Do not disable `ApiValidator_Enable` via MSBuild properties or `.vcxproj` edits; if ApiValidator reports a Universal DDI violation, replace the non-Universal API call or library dependency with a Universal-compliant equivalent so local and CI builds remain consistent.
 
-### 3. Local Signed Windows 11 Release
+### 4. Local Signed Windows 11 Release
 
-Builds all binaries, signs `result/AmtPtpControlPanel.WinUI3-amd64.exe` and `result/AmtPtpControlPanel.WinUI3-arm64.exe` using SHA-256 digests and RFC 3161 SHA-256 timestamps (`/tr http://timestamp.digicert.com /td sha256`), signs all four driver binaries, generates AMD64 and ARM64 `.cat` files via `inf2cat.exe`, and signs both catalogs:
+Builds all binaries (generating and validating per-architecture `AmtPtpDevice.inf` files from `build/AmtPtpDevice.inf.in`), signs `result/AmtPtpControlPanel.WinUI3-amd64.exe` and `result/AmtPtpControlPanel.WinUI3-arm64.exe` using SHA-256 digests and RFC 3161 SHA-256 timestamps (`/tr http://timestamp.digicert.com /td sha256`), signs all four driver binaries, generates AMD64 and ARM64 `.cat` files via `inf2cat.exe`, and signs both catalogs:
 
 ```powershell
 .\build\build.ps1 -Sign `
@@ -73,7 +87,7 @@ Thumbprints and `inf2cat.exe` can also be omitted to use auto-detection or inter
 build\make.bat
 ```
 
-### 4. Windows 10 AMD64 Repackaging
+### 5. Windows 10 AMD64 Repackaging
 
 Combines a Windows 10 INF and certificate (`-Win10SourceDir`) with signed driver binaries and `AmtPtpControlPanel.WinUI3-amd64.exe` (`-SignedSourceDir`), generates `result/AMD64/AmtPtpDevice.cat`, and signs the catalog:
 
@@ -136,8 +150,9 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 
 - **Triggers**: `pull_request` targeting `master`, `push` to `master`, and manual `workflow_dispatch`.
 - **Concurrency**: Keyed by workflow, event name, and pull request number (or ref), keeping `pull_request`, `push`, and `workflow_dispatch` in separate concurrency groups. Superseded in-progress `pull_request` runs are cancelled automatically, while `push` and `workflow_dispatch` runs use `cancel-in-progress: false` and cannot displace each other's queued builds.
-- **Parallel Compilation, Tests & Caching**: Runs `build-drivers` (`x64`, `ARM64` via `.\build\build.ps1 -Component Drivers -Platform <platform>` with 64-bit MSBuild `msbuild-architecture: x64` and WDK `ApiValidator` enabled), `build-control-panel` (`win-x64`, `win-arm64` via `.\build\build.ps1 -Component ControlPanel -Platform <platform>`), and `test-windows-pipe` (`tests/windows_pipe_test/WindowsPipeContractTests.csproj`) in parallel on `windows-2022` with `fail-fast: false` on every trigger, compiling all four targets and running pipe contract tests on PRs as well as `master`/manual builds. Caches native NuGet packages (`packages/`, passing `-SkipRestore` on cache hit) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full 40-character commit SHAs.
-- **Packaging, Checksums, Provenance & Artifact Uploads**: Source tarball creation with `.sha256` checksum (`source-tarball` -> `source-code-<sha>`), driver CAB packaging (`-CreateCabs`) and upload (`drivers-x64`, `drivers-arm64`), Control Panel upload (`control-panel-amd64`, `control-panel-arm64`), the `ubuntu-latest` `package-result` aggregation job (`result` containing `drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`, and `SHA256SUMS.txt`), and the least-privilege `release` job (checksum verification and `actions/attest-build-provenance` on trusted `master`/`v*`/`release/*` refs) run only on `push` to `master` and `workflow_dispatch` — PR builds compile all four targets and run pipe contract tests without publishing artifacts.
+- **INF Generation & Validation**: Runs `build/generate_inf.ps1`, `build/generate_inf.ps1 -Flat -ValidateOnly`, and `build/test_generate_inf.ps1` under both Windows PowerShell (`powershell`) and PowerShell 7 (`pwsh`) before MSBuild and CAB packaging in both `build-drivers` matrix jobs (`x64` and `ARM64`).
+- **Parallel Compilation, Tests & Caching**: Runs `build-drivers` (`x64`, `ARM64` via `.\build\build.ps1 -Component Drivers -Platform <platform>` with 64-bit MSBuild `msbuild-architecture: x64`, WDK `ApiValidator` enabled, and generated INF inputs from `build/generate_inf.ps1`), `build-control-panel` (`win-x64`, `win-arm64` via `.\build\build.ps1 -Component ControlPanel -Platform <platform>`), and `test-windows-pipe` (`tests/windows_pipe_test/WindowsPipeContractTests.csproj`) in parallel on `windows-2022` with `fail-fast: false` on every trigger, compiling all four targets and running INF generator and pipe contract tests on PRs as well as `master`/manual builds. Caches native NuGet packages (`packages/`, passing `-SkipRestore` on cache hit) keyed on `**/packages.config` and `.NET` NuGet packages (`~/.nuget/packages`) keyed per publish profile on `**/*.csproj`, with all GitHub Actions pinned to full 40-character commit SHAs.
+- **Packaging, Checksums, Provenance & Artifact Uploads**: Source tarball creation and upload from the visible `source-artifact/` directory with `.sha256` checksum and `if-no-files-found: error` (`source-tarball` -> `source-code-<sha>`), driver CAB packaging (`-CreateCabs` using generated `AmtPtpDevice.inf`) and upload (`drivers-x64`, `drivers-arm64`), Control Panel upload (`control-panel-amd64`, `control-panel-arm64`), the `ubuntu-latest` `package-result` aggregation job (`result` containing `drivers_x64.cab`, `drivers_arm64.cab`, `AmtPtpControlPanel.WinUI3-amd64.exe`, `AmtPtpControlPanel.WinUI3-arm64.exe`, and `SHA256SUMS.txt`), and the least-privilege `release` job (checksum verification and `actions/attest-build-provenance` on trusted `master`/`v*`/`release/*` refs) run only on `push` to `master` and `workflow_dispatch` — PR builds compile all four targets and run INF and pipe contract tests without publishing artifacts.
 
 `.github/workflows/lint.yml` (`Lint`):
 
@@ -151,3 +166,4 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 - Never reference or package the legacy WinForms `AmtPtpControlPanel.exe`; always publish and stage `AmtPtpControlPanel.WinUI3`.
 - Keep WDK `ApiValidator` enabled (`ApiValidator_Enable` default) in both local and CI driver builds using 64-bit MSBuild (`MSBuild\Current\Bin\amd64`); do not disable it in CI or modify `.vcxproj` files on disk.
 - Never recursively delete `-OutputDir` in `build/build.ps1`; always reject unsafe destinations (filesystem roots, repository root/ancestors, protected repo directories, overlapping inputs) and stage into a fresh owned temporary directory before publishing artifacts.
+- Edit driver INF changes only in `build/AmtPtpDevice.inf.in` and keep the checked-in flat manifests (`build/AmtPtpDevice_AMD64.inf`, `build/AmtPtpDevice_ARM64.inf`) synchronized via `build/generate_inf.ps1 -Flat`.
