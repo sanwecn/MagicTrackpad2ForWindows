@@ -1,44 +1,11 @@
 using System;
 using System.Collections.Generic;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
-static class SettingsUiLogicTests
+public sealed class SettingsUiLogicTests
 {
     private static readonly Func<string, string, string> Fallback = (_, fallback) => fallback;
-
-    public static int RunAll()
-    {
-        int passed = 0;
-
-        VerifyThresholdClamping();
-        Pass("SettingsUiLogic.ThresholdClamping", ref passed);
-
-        VerifyThresholdValidation();
-        Pass("SettingsUiLogic.ThresholdValidation", ref passed);
-
-        VerifyThreeFingerDragDelayValidation();
-        Pass("SettingsUiLogic.ThreeFingerDragDelayValidation", ref passed);
-
-        VerifyReconnectNotice();
-        Pass("SettingsUiLogic.ReconnectNotice", ref passed);
-
-        VerifyClickStrengthFormatting();
-        Pass("SettingsUiLogic.ClickStrengthFormatting", ref passed);
-
-        VerifyClickFeedbackSummaries();
-        Pass("SettingsUiLogic.ClickFeedbackSummaries", ref passed);
-
-        VerifyLiftFingerSummaries();
-        Pass("SettingsUiLogic.LiftFingerSummaries", ref passed);
-
-        VerifyAdvancedOptionsSummaries();
-        Pass("SettingsUiLogic.AdvancedOptionsSummaries", ref passed);
-
-        VerifyLocalizationDelegateUsage();
-        Pass("SettingsUiLogic.LocalizationDelegateUsage", ref passed);
-
-        return passed;
-    }
 
     private static void AssertEqual<T>(T actual, T expected, string message)
     {
@@ -46,13 +13,8 @@ static class SettingsUiLogicTests
             throw new Exception($"Assertion failed ({message}): expected '{expected}', got '{actual}'");
     }
 
-    private static void Pass(string name, ref int passed)
-    {
-        passed++;
-        Console.WriteLine($"[PASS] {name}");
-    }
-
-    private static void VerifyThresholdClamping()
+    [Fact]
+    public void VerifyThresholdClamping()
     {
         AssertEqual(SettingsUiLogic.MinThreshold, 0, "MinThreshold constant");
         AssertEqual(SettingsUiLogic.MaxThreshold, 255, "MaxThreshold constant");
@@ -63,7 +25,8 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.ClampThreshold(300), 255, "Clamp overflow threshold to 255");
     }
 
-    private static void VerifyThresholdValidation()
+    [Fact]
+    public void VerifyThresholdValidation()
     {
         AssertEqual(SettingsUiLogic.IsValidThreshold(-1), false, "-1 is invalid");
         AssertEqual(SettingsUiLogic.IsValidThreshold(0), true, "0 is valid");
@@ -72,7 +35,8 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.IsValidThreshold(256), false, "256 is invalid");
     }
 
-    private static void VerifyThreeFingerDragDelayValidation()
+    [Fact]
+    public void VerifyThreeFingerDragDelayValidation()
     {
         AssertEqual(SettingsUiLogic.MinThreeFingerDragDelayMs, 0, "MinThreeFingerDragDelayMs constant");
         AssertEqual(SettingsUiLogic.MaxThreeFingerDragDelayMs, 5000, "MaxThreeFingerDragDelayMs constant");
@@ -86,7 +50,8 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.IsValidThreeFingerDragDelay(5001), false, "5001 ms is invalid");
     }
 
-    private static void VerifyReconnectNotice()
+    [Fact]
+    public void VerifyReconnectNotice()
     {
         AssertEqual(SettingsUiLogic.ShouldShowReconnectNotice(0, 0), false, "Unchanged disabled");
         AssertEqual(SettingsUiLogic.ShouldShowReconnectNotice(1, 1), false, "Unchanged enabled");
@@ -94,7 +59,8 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.ShouldShowReconnectNotice(1, 0), true, "Changed enabled -> disabled");
     }
 
-    private static void VerifyClickStrengthFormatting()
+    [Fact]
+    public void VerifyClickStrengthFormatting()
     {
         AssertEqual(SettingsUiLogic.FormatClickStrengthName(-1, Fallback), "Light", "Strength below 0 clamps to Light");
         AssertEqual(SettingsUiLogic.FormatClickStrengthName(0, Fallback), "Light", "Strength 0 is Light");
@@ -103,7 +69,8 @@ static class SettingsUiLogicTests
         AssertEqual(SettingsUiLogic.FormatClickStrengthName(5, Fallback), "Firm", "Strength above 2 clamps to Firm");
     }
 
-    private static void VerifyClickFeedbackSummaries()
+    [Fact]
+    public void VerifyClickFeedbackSummaries()
     {
         AssertEqual(
             SettingsUiLogic.FormatClickFeedbackSummary(ClickMode.StandardMacOS, 0, false, Fallback),
@@ -131,7 +98,8 @@ static class SettingsUiLogicTests
             "Disabled feedback summary");
     }
 
-    private static void VerifyLiftFingerSummaries()
+    [Fact]
+    public void VerifyLiftFingerSummaries()
     {
         AssertEqual(
             SettingsUiLogic.FormatLiftFingerSummary(LiftFingerMode.DoNothing, 0, 7, Fallback),
@@ -159,7 +127,8 @@ static class SettingsUiLogicTests
             "Lift StopSize clamps negative");
     }
 
-    private static void VerifyAdvancedOptionsSummaries()
+    [Fact]
+    public void VerifyAdvancedOptionsSummaries()
     {
         AssertEqual(
             SettingsUiLogic.FormatAdvancedOptionsSummary(true, false, false, false, false, Fallback),
@@ -192,7 +161,8 @@ static class SettingsUiLogicTests
             "All advanced options including three-finger drag on summary");
     }
 
-    private static void VerifyLocalizationDelegateUsage()
+    [Fact]
+    public void VerifyLocalizationDelegateUsage()
     {
         Dictionary<string, string> localized = new Dictionary<string, string>
         {

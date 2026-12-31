@@ -4,38 +4,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using AmtPtpControlPanel.Shared;
 using AmtPtpControlPanel.WinUI3;
+using Xunit;
 
-static class ApplyOutcomeTests
+public sealed class ApplyOutcomeTests
 {
     private static readonly Func<string, string, string> Fallback = (_, fallback) => fallback;
-
-    public static int RunAll()
-    {
-        int passed = 0;
-
-        VerifyRegistrySaveError();
-        Pass("ApplyOutcome.RegistrySaveError", ref passed);
-
-        VerifyAllReloadSuccessAndOfflineScenarios();
-        Pass("ApplyOutcome.ReloadSuccessAndOffline", ref passed);
-
-        VerifyPartialSuccessAndFailureScenarios();
-        Pass("ApplyOutcome.PartialSuccessAndFailures", ref passed);
-
-        VerifyAllowNonAdminReconnectWarnings();
-        Pass("ApplyOutcome.AllowNonAdminReconnectWarnings", ref passed);
-
-        VerifyPartialApplyRetryFlowWithSharedDeviceIpcClient().GetAwaiter().GetResult();
-        Pass("ApplyOutcome.PartialApplyRetryFlowWithSharedClient", ref passed);
-
-        VerifyThreeFingerDragCloneAndNormalizedSnapshot();
-        Pass("ApplyOutcome.ThreeFingerDragCloneAndNormalizedSnapshot", ref passed);
-
-        VerifyThreeFingerDragDirtyStateSaveAndRevert();
-        Pass("ApplyOutcome.ThreeFingerDragDirtyStateSaveAndRevert", ref passed);
-
-        return passed;
-    }
 
     private static void Assert(bool condition, string message)
     {
@@ -49,13 +22,8 @@ static class ApplyOutcomeTests
             throw new Exception($"Assertion failed ({message}): expected '{expected}', got '{actual}'");
     }
 
-    private static void Pass(string name, ref int passed)
-    {
-        passed++;
-        Console.WriteLine($"[PASS] {name}");
-    }
-
-    private static void VerifyRegistrySaveError()
+    [Fact]
+    public void VerifyRegistrySaveError()
     {
         ApplyFeedback regErr = ApplyOutcomeEvaluator.EvaluateRegistrySaveError("Access denied", Fallback);
         AssertEqual(regErr.Severity, ApplyStatusSeverity.Error, "Registry save error severity");
@@ -68,7 +36,8 @@ static class ApplyOutcomeTests
         AssertEqual(blankErr.Detail, (string?)null, "Blank registry error detail should be null");
     }
 
-    private static void VerifyAllReloadSuccessAndOfflineScenarios()
+    [Fact]
+    public void VerifyAllReloadSuccessAndOfflineScenarios()
     {
         ApplyFeedback bothOk = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
             new DeviceReloadResult(usbSucceeded: true, bluetoothSucceeded: true),
@@ -103,7 +72,8 @@ static class ApplyOutcomeTests
         AssertEqual(offline.Detail, (string?)null, "Offline reload detail");
     }
 
-    private static void VerifyPartialSuccessAndFailureScenarios()
+    [Fact]
+    public void VerifyPartialSuccessAndFailureScenarios()
     {
         ApplyFeedback usbOkBtErr = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
             new DeviceReloadResult(
@@ -164,7 +134,8 @@ static class ApplyOutcomeTests
             "Disconnected transport is omitted from error detail");
     }
 
-    private static void VerifyAllowNonAdminReconnectWarnings()
+    [Fact]
+    public void VerifyAllowNonAdminReconnectWarnings()
     {
         ApplyFeedback usbWarn = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
             new DeviceReloadResult(usbSucceeded: true, bluetoothSucceeded: false),
@@ -237,7 +208,8 @@ static class ApplyOutcomeTests
             Task.FromResult(IoctlResult.CreateDisconnected());
     }
 
-    private static async Task VerifyPartialApplyRetryFlowWithSharedDeviceIpcClient()
+    [Fact]
+    public async Task VerifyPartialApplyRetryFlowWithSharedDeviceIpcClient()
     {
         int btAttempt = 0;
         DeviceIpcClient client = new DeviceIpcClient(
@@ -273,7 +245,8 @@ static class ApplyOutcomeTests
         AssertEqual(retryFeedback.RetryAction, ApplyRetryAction.None, "Retry success must clear RetryAction");
     }
 
-    private static void VerifyThreeFingerDragCloneAndNormalizedSnapshot()
+    [Fact]
+    public void VerifyThreeFingerDragCloneAndNormalizedSnapshot()
     {
         TrackpadSettings raw = new TrackpadSettings
         {
@@ -308,7 +281,8 @@ static class ApplyOutcomeTests
         AssertEqual(negativeDelay.ThreeFingerDragReleaseDelayMs, 0, "Normalized snapshot clamps negative delay to 0 ms");
     }
 
-    private static void VerifyThreeFingerDragDirtyStateSaveAndRevert()
+    [Fact]
+    public void VerifyThreeFingerDragDirtyStateSaveAndRevert()
     {
         TrackpadSettings saved = new TrackpadSettings
         {
