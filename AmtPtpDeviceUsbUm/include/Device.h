@@ -38,8 +38,16 @@ typedef struct _DEVICE_CONTEXT
 	UCHAR						MuContactSizeQualLevel;
 
 	BOOL                        IsWellspringModeOn;
-	BOOL                        IsSurfaceReportOn;
-	BOOL                        IsButtonReportOn;
+	// Accessed via interlocked operations; SurfaceReportGeneration increments on
+	// every surface-off transition so an in-flight report that sampled
+	// IsSurfaceReportOn == TRUE before surface-off cannot re-arm TFD even if
+	// surface reporting is re-enabled before it reaches ThreeFingerDragLock.
+	// ButtonReportGeneration increments on every button-off transition so an
+	// in-flight report cannot emit a stale physical button press after button-off.
+	volatile LONG               IsSurfaceReportOn;
+	volatile LONG               IsButtonReportOn;
+	volatile LONG               SurfaceReportGeneration;
+	volatile LONG               ButtonReportGeneration;
 	volatile LONG               RequestedCollection;
 	// Serializes Wellspring mode queries/writes and RequestedCollection transitions
 	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.

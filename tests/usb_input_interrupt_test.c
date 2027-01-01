@@ -789,6 +789,103 @@ static void TestType5ButtonReportGating(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Surface=0 still enters ThreeFingerDragLock and drains PendingRelease
+// ---------------------------------------------------------------------------
+
+static void TestType5SurfaceOffDrainsPendingRelease(void)
+{
+	DEVICE_CONTEXT ctx;
+	MOCK_REQUEST req;
+	NTSTATUS st;
+	const PTP_REPORT_MT2* report;
+
+	// 6a. Mid-frame race: PendingRelease becomes TRUE after pre-check while
+	//     IsSurfaceReportOn == FALSE. Must still acquire ThreeFingerDragLock and
+	//     deliver the clean button-up release!
+	ResetMockState();
+	InitDeviceContext(&ctx, &g_type5Config);
+	ctx.IsSurfaceReportOn = FALSE;
+	InitMockRequest(&req, 50);
+	EnqueueMockRequest(&req);
+	g_setPendingReleaseOnAcquire = 2; // 1st acquire: TryDeliverPendingRelease; 2nd: TFD block
+	UCHAR* pkt = AllocType5Packet(sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5), 0x31, 1, 25, NULL, 0);
+	st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5));
+	free(pkt);
+
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "surface=0 deliverPendingNow: status");
+	CHECK_EQ_INT(req.CompletedCount, 1, "surface=0 deliverPendingNow: completed once");
+	CHECK_EQ_INT(g_doubleCompleteCount, 0, "surface=0 deliverPendingNow: zero double completions");
+	CHECK_EQ_INT(TfdHasPendingRelease(&ctx.ThreeFingerDragState), TFD_FALSE, "surface=0 deliverPendingNow: cleared PendingRelease");
+	report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+	CHECK_EQ_INT(report->IsButtonClicked, 0, "surface=0 deliverPendingNow: button up delivered");
+	CHECK_EQ_INT(report->ContactCount, 0, "surface=0 deliverPendingNow: 0 contacts");
+	CHECK_EQ_INT(report->ScanTime, 77, "surface=0 deliverPendingNow: pending release scan time");
+
+	// 6b. Mid-frame race: ReleaseInProgress becomes TRUE while IsSurfaceReportOn == FALSE ->
+	//     must defer/requeue the request instead of overtaking the in-flight button-up.
+	ResetMockState();
+	InitDeviceContext(&ctx, &g_type5Config);
+	ctx.IsSurfaceReportOn = FALSE;
+	InitMockRequest(&req, 51);
+	EnqueueMockRequest(&req);
+	g_setReleaseInProgressOnAcquire = 2;
+	pkt = AllocType5Packet(sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5), 0x31, 1, 26, NULL, 0);
+	st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5));
+	free(pkt);
+
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "surface=0 deferFrame: status");
+	CHECK_EQ_INT(req.RequeuedCount, 1, "surface=0 deferFrame: request requeued");
+	CHECK_EQ_INT(req.CompletedCount, 0, "surface=0 deferFrame: not completed");
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Malformed packet length synchronously resets ThreeFingerDragState
+// ---------------------------------------------------------------------------
+
+static void TestMalformedPacketResetsThreeFingerDrag(void)
+{
+	DEVICE_CONTEXT ctx;
+	MOCK_REQUEST req;
+	MOCK_MEMORY inputMem;
+	const PTP_REPORT_MT2* report;
+
+	// 7a. Active drag with queued read: malformed packet resets TFD to IDLE,
+	//     stops timer, and immediately delivers button-up release.
+	ResetMockState();
+	InitDeviceContext(&ctx, &g_type5Config);
+	ctx.ThreeFingerDragState.Phase = TFD_STATE_DRAGGING;
+	ctx.ThreeFingerDragState.LastScanTime = 500;
+	InitMockRequest(&req, 60);
+	EnqueueMockRequest(&req);
+
+	memset(&inputMem, 0, sizeof(inputMem));
+	inputMem.Size = HEADER_TYPE5 + 3; // malformed: (len - header) % FSIZE_TYPE5 != 0
+
+	AmtPtpEvtUsbInterruptPipeReadComplete(NULL, (WDFMEMORY)&inputMem, inputMem.Size, (WDFCONTEXT)&ctx);
+
+	CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "malformed: TFD reset to IDLE");
+	CHECK(g_timerStopCalls >= 1, "malformed: TFD timer stopped");
+	CHECK_EQ_INT(req.CompletedCount, 1, "malformed: pending button-up delivered immediately");
+	report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+	CHECK_EQ_INT(report->IsButtonClicked, 0, "malformed: button up");
+	CHECK_EQ_INT(report->ContactCount, 0, "malformed: 0 contacts");
+	CHECK_EQ_INT(g_workItemEnqueueCalls, 1, "malformed: emergency reset still enqueued");
+
+	// 7b. Active drag with empty queue: malformed packet resets TFD to IDLE and
+	//     keeps PendingRelease queued for next read.
+	ResetMockState();
+	InitDeviceContext(&ctx, &g_type5Config);
+	ctx.ThreeFingerDragState.Phase = TFD_STATE_LIFT_DELAY;
+	ctx.ThreeFingerDragState.LastScanTime = 600;
+
+	AmtPtpEvtUsbInterruptPipeReadComplete(NULL, (WDFMEMORY)&inputMem, inputMem.Size, (WDFCONTEXT)&ctx);
+
+	CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "malformed empty queue: TFD reset to IDLE");
+	CHECK(g_timerStopCalls >= 1, "malformed empty queue: TFD timer stopped");
+	CHECK_EQ_INT(TfdHasPendingRelease(&ctx.ThreeFingerDragState), TFD_TRUE, "malformed empty queue: PendingRelease queued");
+}
+
 int main(void)
 {
 	TestLegacyRequestCompletionPaths();
@@ -796,6 +893,8 @@ int main(void)
 	TestType5PreDequeueValidation();
 	TestType5RawNBoundsAndAsan();
 	TestType5ButtonReportGating();
+	TestType5SurfaceOffDrainsPendingRelease();
+	TestMalformedPacketResetsThreeFingerDrag();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d of %d checks failed.\n", g_failures, g_checks);

@@ -127,6 +127,8 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 			NumBytesTransferred
 		);
 
+		AmtPtpResetThreeFingerDrag(pDeviceContext);
+
 		LONG generation = InterlockedCompareExchange(&pDeviceContext->EmergResetGeneration, 0, 0);
 
 		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
@@ -310,7 +312,7 @@ AmtPtpServiceTouchInputInterrupt(
 	}
 
 	// Type 2 touchpad surface report
-	if (DeviceContext->IsSurfaceReportOn) {
+	if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE) {
 		// Handles trackpad surface report here.
 		raw_n = (NumBytesTransferred - headerSize) / fingerprintSize;
 		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
@@ -365,7 +367,7 @@ AmtPtpServiceTouchInputInterrupt(
 	}
 
 	// Type 2 touchpad contains integrated trackpad buttons
-	if (DeviceContext->IsButtonReportOn) {
+	if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) != FALSE) {
 		// Handles trackpad button input here.
 		if (Buffer[DeviceContext->DeviceInfo->tp_button]) {
 			PtpReport.IsButtonClicked = TRUE;
@@ -431,20 +433,39 @@ AmtPtpGetMonotonicMs(VOID)
 }
 
 static BOOLEAN
-AmtPtpCompleteButtonUpRequest(
+AmtPtpCompleteSynthReportRequest(
 	_In_ WDFREQUEST Request,
+	_In_ const TFD_SYNTH_REPORT* SynthReport,
 	_In_ USHORT ScanTime
 )
 {
 	NTSTATUS status;
 	WDFMEMORY requestMemory;
 	PTP_REPORT_MT2 ptpReport;
+	UCHAR c;
 
 	RtlZeroMemory(&ptpReport, sizeof(ptpReport));
 	ptpReport.ReportID = REPORTID_MULTITOUCH;
 	ptpReport.ScanTime = ScanTime;
-	ptpReport.ContactCount = 0;
-	ptpReport.IsButtonClicked = 0;
+	if (SynthReport != NULL) {
+		UCHAR count = SynthReport->ContactCount;
+		if (count > PTP_MAX_CONTACT_POINTS) {
+			count = PTP_MAX_CONTACT_POINTS;
+		}
+		ptpReport.ContactCount = count;
+		ptpReport.IsButtonClicked = SynthReport->IsButtonClicked;
+		ptpReport.MechanicalForce = SynthReport->MechanicalForce;
+		for (c = 0; c < count; c++) {
+			ptpReport.Contacts[c].ContactID = SynthReport->Contacts[c].ContactId;
+			ptpReport.Contacts[c].TipSwitch = SynthReport->Contacts[c].TipSwitch;
+			ptpReport.Contacts[c].Confidence = SynthReport->Contacts[c].Confidence;
+			ptpReport.Contacts[c].X = SynthReport->Contacts[c].X;
+			ptpReport.Contacts[c].Y = SynthReport->Contacts[c].Y;
+			ptpReport.Contacts[c].Width = SynthReport->Contacts[c].Width;
+			ptpReport.Contacts[c].Height = SynthReport->Contacts[c].Height;
+			ptpReport.Contacts[c].Pressure = SynthReport->Contacts[c].Pressure;
+		}
+	}
 
 	status = WdfRequestRetrieveOutputMemory(Request, &requestMemory);
 	if (!NT_SUCCESS(status)) {
@@ -463,9 +484,18 @@ AmtPtpCompleteButtonUpRequest(
 	return TRUE;
 }
 
-// Returns TRUE if no pending release remains pending or in-progress (safe to
-// emit a new hardware report), or FALSE if a release is still waiting for a
-// queued read request or is currently being completed by another thread.
+static BOOLEAN
+AmtPtpCompleteButtonUpRequest(
+	_In_ WDFREQUEST Request,
+	_In_ USHORT ScanTime
+)
+{
+	return AmtPtpCompleteSynthReportRequest(Request, NULL, ScanTime);
+}
+
+// Returns TRUE if no pending release or follow-up remains pending or in-progress
+// (safe to emit a new hardware report), or FALSE if a release/follow-up is still
+// waiting for a queued read request or is currently being completed by another thread.
 _IRQL_requires_(PASSIVE_LEVEL)
 BOOLEAN
 AmtPtpTryDeliverPendingRelease(
@@ -476,6 +506,8 @@ AmtPtpTryDeliverPendingRelease(
 	WDFREQUEST request;
 	TFD_U16 scanTime;
 	BOOLEAN delivered;
+	BOOLEAN deliveringRelease;
+	TFD_SYNTH_REPORT followUpReport;
 
 	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragLock == NULL) {
 		return TRUE;
@@ -484,6 +516,8 @@ AmtPtpTryDeliverPendingRelease(
 	for (;;) {
 		request = NULL;
 		scanTime = 0;
+		deliveringRelease = FALSE;
+		RtlZeroMemory(&followUpReport, sizeof(followUpReport));
 
 		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
@@ -491,7 +525,9 @@ AmtPtpTryDeliverPendingRelease(
 			WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 			return FALSE;
 		}
-		if (!TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
+		if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
+			deliveringRelease = TRUE;
+		} else if (!TfdHasPendingFollowUp(&DeviceContext->ThreeFingerDragState)) {
 			WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 			return TRUE;
 		}
@@ -502,17 +538,34 @@ AmtPtpTryDeliverPendingRelease(
 			return FALSE;
 		}
 
-		TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &scanTime);
+		if (deliveringRelease) {
+			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &scanTime);
+		} else {
+			TfdBeginPendingFollowUpDelivery(&DeviceContext->ThreeFingerDragState, &followUpReport, &scanTime);
+		}
 		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 
-		delivered = AmtPtpCompleteButtonUpRequest(request, scanTime);
+		if (deliveringRelease) {
+			delivered = AmtPtpCompleteButtonUpRequest(request, scanTime);
+		} else {
+			delivered = AmtPtpCompleteSynthReportRequest(request, &followUpReport, scanTime);
+		}
 
 		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
-		TfdFinishPendingReleaseDelivery(
-			&DeviceContext->ThreeFingerDragState,
-			delivered ? TFD_TRUE : TFD_FALSE,
-			scanTime
-		);
+		if (deliveringRelease) {
+			TfdFinishPendingReleaseDelivery(
+				&DeviceContext->ThreeFingerDragState,
+				delivered ? TFD_TRUE : TFD_FALSE,
+				scanTime
+			);
+		} else {
+			TfdFinishPendingFollowUpDelivery(
+				&DeviceContext->ThreeFingerDragState,
+				delivered ? TFD_TRUE : TFD_FALSE,
+				&followUpReport,
+				scanTime
+			);
+		}
 		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 	}
 }
@@ -523,14 +576,15 @@ AmtPtpFinishSyntheticDown(
 	_In_ PDEVICE_CONTEXT DeviceContext
 )
 {
-	BOOLEAN hasPendingRelease;
+	BOOLEAN hasPending;
 
 	WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
 	TfdFinishSyntheticDown(&DeviceContext->ThreeFingerDragState);
-	hasPendingRelease = TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState) ? TRUE : FALSE;
+	hasPending = (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState) ||
+		TfdHasPendingFollowUp(&DeviceContext->ThreeFingerDragState)) ? TRUE : FALSE;
 	WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 
-	if (hasPendingRelease) {
+	if (hasPending) {
 		AmtPtpTryDeliverPendingRelease(DeviceContext);
 	}
 }
@@ -596,6 +650,9 @@ AmtPtpServiceTouchInputInterruptType5(
 	PTP_REPORT_MT2 PtpReport;
 	PTP_SETTINGS settings;
 	BOOLEAN syntheticDownInFlight = FALSE;
+	BOOLEAN isSurfaceReportOn = FALSE;
+	LONG surfaceReportGeneration = 0;
+	LONG buttonReportGeneration = 0;
 
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
 	const struct TRACKPAD_COMBINED_REPORT_TYPE5* full_report;
@@ -697,7 +754,11 @@ AmtPtpServiceTouchInputInterruptType5(
 
 		AmtPtpGetSettings(DeviceContext, &settings);
 
-		if (!DeviceContext->IsButtonReportOn || settings.ButtonDisabled)
+		// Sample ButtonReportGeneration before IsButtonReportOn so a concurrent
+		// button-off (which clears IsButtonReportOn before incrementing
+		// ButtonReportGeneration) cannot be paired with a pre-off TRUE flag.
+		buttonReportGeneration = InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0);
+		if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE || settings.ButtonDisabled)
 			PtpReport.IsButtonClicked = 0;
 
 		if ((LONGLONG)(settings.Generation - DeviceContext->InputSettingsGeneration) > 0)
@@ -710,8 +771,12 @@ AmtPtpServiceTouchInputInterruptType5(
 			DeviceContext->InputSettingsGeneration = settings.Generation;
 		}
 
-		// Type 5 finger report
-		if (DeviceContext->IsSurfaceReportOn) {
+		// Type 5 finger report: sample SurfaceReportGeneration before
+		// IsSurfaceReportOn so a concurrent surface-off cannot be paired with a
+		// pre-off TRUE flag.
+		surfaceReportGeneration = InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0);
+		isSurfaceReportOn = (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE);
+		if (isSurfaceReportOn) {
 			AMT_MT2_AXIS_BOUNDS bounds;
 			AMT_MT2_DECODER_SETTINGS decoderSettings;
 
@@ -747,7 +812,7 @@ AmtPtpServiceTouchInputInterruptType5(
 
 		WdfWaitLockRelease(DeviceContext->InputStateLock);
 
-		if (DeviceContext->IsSurfaceReportOn) {
+		if (isSurfaceReportOn) {
 			for (k = 0; k < releasedSlots.Count; k++) {
 				UINT32 releasedId = releasedSlots.ReleasedIds[k];
 				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
@@ -788,105 +853,161 @@ AmtPtpServiceTouchInputInterruptType5(
 		}
 	}
 
-	// Run shared three-finger drag state machine.
-	if (DeviceContext->IsSurfaceReportOn) {
+	// Run shared three-finger drag state machine and drain pending releases
+	// under ThreeFingerDragLock for all MT2 reports (including when Surface=0).
+	{
 		TFD_CONFIG tfdConfig;
 		TFD_INPUT_FRAME tfdInput;
 		TFD_ACTION tfdAction;
-		UCHAR c;
+		BOOLEAN deferFrame = FALSE;
+		BOOLEAN deliverPendingNow = FALSE;
+		BOOLEAN deliverFollowUpNow = FALSE;
+		BOOLEAN surfaceSuppressed = FALSE;
+		BOOLEAN buttonSuppressed = FALSE;
+		TFD_U16 pendingScanTime = 0;
+		TFD_SYNTH_REPORT pendingFollowUpReport;
 
-		tfdConfig.Enabled = settings.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
-		tfdConfig.ReleaseDelayMs = settings.ThreeFingerDragReleaseDelayMs;
-		tfdConfig.MaxX = (TFD_U16)(DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min);
-		tfdConfig.MaxY = (TFD_U16)(DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min);
-
+		RtlZeroMemory(&tfdConfig, sizeof(tfdConfig));
 		RtlZeroMemory(&tfdInput, sizeof(tfdInput));
-		tfdInput.NowMs = AmtPtpGetMonotonicMs();
-		tfdInput.ScanTime = PtpReport.ScanTime;
-		tfdInput.PhysicalButton = PtpReport.IsButtonClicked;
-		tfdInput.ContactCount = PtpReport.ContactCount;
-		for (c = 0; c < PtpReport.ContactCount && c < PTP_MAX_CONTACT_POINTS; c++) {
-			tfdInput.Contacts[c].ContactId = PtpReport.Contacts[c].ContactID;
-			tfdInput.Contacts[c].X = PtpReport.Contacts[c].X;
-			tfdInput.Contacts[c].Y = PtpReport.Contacts[c].Y;
-			tfdInput.Contacts[c].Width = PtpReport.Contacts[c].Width;
-			tfdInput.Contacts[c].Height = PtpReport.Contacts[c].Height;
-			tfdInput.Contacts[c].Pressure = PtpReport.Contacts[c].Pressure;
-			tfdInput.Contacts[c].TipSwitch = PtpReport.Contacts[c].TipSwitch;
-			tfdInput.Contacts[c].Confidence = PtpReport.Contacts[c].Confidence;
-		}
-
 		RtlZeroMemory(&tfdAction, sizeof(tfdAction));
+		RtlZeroMemory(&pendingFollowUpReport, sizeof(pendingFollowUpReport));
 		tfdAction.ReportAction = TFD_ACTION_PASSTHROUGH;
 		tfdAction.TimerAction = TFD_TIMER_NONE;
 
-		{
-			BOOLEAN deferFrame = FALSE;
-			BOOLEAN deliverPendingNow = FALSE;
-			TFD_U16 pendingScanTime = 0;
+		if (isSurfaceReportOn) {
+			UCHAR c;
 
+			tfdConfig.Enabled = settings.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+			tfdConfig.ReleaseDelayMs = settings.ThreeFingerDragReleaseDelayMs;
+			tfdConfig.MaxX = (TFD_U16)(DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min);
+			tfdConfig.MaxY = (TFD_U16)(DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min);
+
+			tfdInput.NowMs = AmtPtpGetMonotonicMs();
+			tfdInput.ScanTime = PtpReport.ScanTime;
+			tfdInput.PhysicalButton = PtpReport.IsButtonClicked;
+			tfdInput.ContactCount = PtpReport.ContactCount;
+			for (c = 0; c < PtpReport.ContactCount && c < PTP_MAX_CONTACT_POINTS; c++) {
+				tfdInput.Contacts[c].ContactId = PtpReport.Contacts[c].ContactID;
+				tfdInput.Contacts[c].X = PtpReport.Contacts[c].X;
+				tfdInput.Contacts[c].Y = PtpReport.Contacts[c].Y;
+				tfdInput.Contacts[c].Width = PtpReport.Contacts[c].Width;
+				tfdInput.Contacts[c].Height = PtpReport.Contacts[c].Height;
+				tfdInput.Contacts[c].Pressure = PtpReport.Contacts[c].Pressure;
+				tfdInput.Contacts[c].TipSwitch = PtpReport.Contacts[c].TipSwitch;
+				tfdInput.Contacts[c].Confidence = PtpReport.Contacts[c].Confidence;
+			}
+		}
+
+		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
+			TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
+			deferFrame = TRUE;
+		} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
+			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
+			deliverPendingNow = TRUE;
+		} else if (TfdHasPendingFollowUp(&DeviceContext->ThreeFingerDragState)) {
+			TfdBeginPendingFollowUpDelivery(&DeviceContext->ThreeFingerDragState, &pendingFollowUpReport, &pendingScanTime);
+			deliverFollowUpNow = TRUE;
+		} else {
+			if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
+				InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0) != buttonReportGeneration) {
+				buttonSuppressed = TRUE;
+				tfdInput.PhysicalButton = 0;
+			}
+
+			if (isSurfaceReportOn) {
+				if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) == FALSE ||
+					InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0) != surfaceReportGeneration) {
+					surfaceSuppressed = TRUE;
+				} else {
+					TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
+					if (TfdActionIsSyntheticDown(&tfdAction) ||
+						TfdHasPendingFollowUp(&DeviceContext->ThreeFingerDragState)) {
+						TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
+						syntheticDownInFlight = TRUE;
+					}
+					if (DeviceContext->ThreeFingerDragTimer != NULL) {
+						if (tfdAction.TimerAction == TFD_TIMER_STOP) {
+							WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+						} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+							WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
+						}
+					}
+				}
+			}
+		}
+		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+
+		if (deferFrame) {
+			Status = WdfRequestRequeue(Request);
+			if (!NT_SUCCESS(Status)) {
+				WdfRequestComplete(Request, Status);
+			}
+			Request = NULL;
+			goto exit;
+		} else if (deliverPendingNow) {
+			BOOLEAN delivered = AmtPtpCompleteButtonUpRequest(Request, pendingScanTime);
+			Request = NULL;
 			WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
-			if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
-				TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
-				deferFrame = TRUE;
-			} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
-				TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
-				deliverPendingNow = TRUE;
-			} else {
-				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
-				if (TfdActionIsSyntheticDown(&tfdAction)) {
-					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
-					syntheticDownInFlight = TRUE;
-				}
-				if (DeviceContext->ThreeFingerDragTimer != NULL) {
-					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
-						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-					} else if (tfdAction.TimerAction == TFD_TIMER_START) {
-						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
-					}
-				}
-			}
+			TfdFinishPendingReleaseDelivery(
+				&DeviceContext->ThreeFingerDragState,
+				delivered ? TFD_TRUE : TFD_FALSE,
+				pendingScanTime
+			);
 			WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
-
-			if (deferFrame) {
-				Status = WdfRequestRequeue(Request);
-				if (!NT_SUCCESS(Status)) {
-					WdfRequestComplete(Request, Status);
-				}
-				Request = NULL;
-				goto exit;
-			} else if (deliverPendingNow) {
-				BOOLEAN delivered = AmtPtpCompleteButtonUpRequest(Request, pendingScanTime);
-				Request = NULL;
-				WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
-				TfdFinishPendingReleaseDelivery(
-					&DeviceContext->ThreeFingerDragState,
-					delivered ? TFD_TRUE : TFD_FALSE,
-					pendingScanTime
-				);
-				WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
-				if (!delivered) {
-					AmtPtpTryDeliverPendingRelease(DeviceContext);
-				}
-				goto exit;
-			} else {
-				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
-					RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
-					PtpReport.ContactCount = tfdAction.Report.ContactCount;
-					PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
-					PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
-					if (tfdAction.Report.ContactCount == 1) {
-						PtpReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
-						PtpReport.Contacts[0].TipSwitch = tfdAction.Report.Contact.TipSwitch;
-						PtpReport.Contacts[0].Confidence = tfdAction.Report.Contact.Confidence;
-						PtpReport.Contacts[0].X = tfdAction.Report.Contact.X;
-						PtpReport.Contacts[0].Y = tfdAction.Report.Contact.Y;
-						PtpReport.Contacts[0].Width = tfdAction.Report.Contact.Width;
-						PtpReport.Contacts[0].Height = tfdAction.Report.Contact.Height;
-						PtpReport.Contacts[0].Pressure = tfdAction.Report.Contact.Pressure;
-					}
-				}
+			if (!delivered) {
+				AmtPtpTryDeliverPendingRelease(DeviceContext);
 			}
+			goto exit;
+		} else if (deliverFollowUpNow) {
+			BOOLEAN delivered = AmtPtpCompleteSynthReportRequest(Request, &pendingFollowUpReport, pendingScanTime);
+			Request = NULL;
+			WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+			TfdFinishPendingFollowUpDelivery(
+				&DeviceContext->ThreeFingerDragState,
+				delivered ? TFD_TRUE : TFD_FALSE,
+				&pendingFollowUpReport,
+				pendingScanTime
+			);
+			WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+			if (!delivered) {
+				AmtPtpTryDeliverPendingRelease(DeviceContext);
+			}
+			goto exit;
+		} else if (surfaceSuppressed) {
+			// Surface reporting was turned off (and three-finger drag reset)
+			// after this frame sampled IsSurfaceReportOn. Suppress decoded
+			// contacts so this pre-switch frame neither emits stale contacts
+			// nor re-arms three-finger drag.
+			RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
+			PtpReport.ContactCount = 0;
+			if (buttonSuppressed) {
+				PtpReport.IsButtonClicked = 0;
+			}
+		} else if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
+			UCHAR c;
+			UCHAR count = tfdAction.Report.ContactCount;
+			if (count > PTP_MAX_CONTACT_POINTS) {
+				count = PTP_MAX_CONTACT_POINTS;
+			}
+			RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
+			PtpReport.ContactCount = count;
+			PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+			PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
+			for (c = 0; c < count; c++) {
+				PtpReport.Contacts[c].ContactID = tfdAction.Report.Contacts[c].ContactId;
+				PtpReport.Contacts[c].TipSwitch = tfdAction.Report.Contacts[c].TipSwitch;
+				PtpReport.Contacts[c].Confidence = tfdAction.Report.Contacts[c].Confidence;
+				PtpReport.Contacts[c].X = tfdAction.Report.Contacts[c].X;
+				PtpReport.Contacts[c].Y = tfdAction.Report.Contacts[c].Y;
+				PtpReport.Contacts[c].Width = tfdAction.Report.Contacts[c].Width;
+				PtpReport.Contacts[c].Height = tfdAction.Report.Contacts[c].Height;
+				PtpReport.Contacts[c].Pressure = tfdAction.Report.Contacts[c].Pressure;
+			}
+		} else if (buttonSuppressed) {
+			// Physical button reporting was turned off after this frame sampled
+			// IsButtonReportOn (including frames started in button-only mode).
+			PtpReport.IsButtonClicked = 0;
 		}
 	}
 

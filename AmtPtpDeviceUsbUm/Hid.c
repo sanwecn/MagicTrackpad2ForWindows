@@ -975,11 +975,16 @@ AmtPtpSetFeatures(
 			}
 
 			PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT secInput = (PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT) packet.reportBuffer;
+			BOOLEAN buttonReportOn = secInput->ButtonReport ? TRUE : FALSE;
+			BOOLEAN surfaceReportOn = secInput->SurfaceReport ? TRUE : FALSE;
 
-			deviceContext->IsButtonReportOn = secInput->ButtonReport;
-			deviceContext->IsSurfaceReportOn = secInput->SurfaceReport;
-
-			if (!deviceContext->IsSurfaceReportOn) {
+			InterlockedExchange(&deviceContext->IsButtonReportOn, buttonReportOn ? TRUE : FALSE);
+			if (!buttonReportOn) {
+				InterlockedIncrement(&deviceContext->ButtonReportGeneration);
+			}
+			InterlockedExchange(&deviceContext->IsSurfaceReportOn, surfaceReportOn ? TRUE : FALSE);
+			if (!surfaceReportOn) {
+				InterlockedIncrement(&deviceContext->SurfaceReportGeneration);
 				AmtPtpResetThreeFingerDrag(deviceContext);
 			}
 
