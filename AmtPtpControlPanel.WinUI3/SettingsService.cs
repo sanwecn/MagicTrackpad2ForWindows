@@ -33,7 +33,7 @@ namespace AmtPtpControlPanel.WinUI3
         public int StopSize = -1;
         public int IgnoreButtonFinger;
         public int IgnoreNearFingers = 1;
-        public int PalmRejection = 0;
+        public int PalmRejection = 1;
         public int InvertMovement = 0;
         public int AllowNonAdminAccess = 0;
         public int ThreeFingerDrag = 0;

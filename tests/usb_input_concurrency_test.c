@@ -31,6 +31,7 @@
 #define _In_
 #define _Out_
 #define _Inout_
+#define _Inout_opt_
 #define _Out_opt_
 #define _In_reads_(x)
 #define _IRQL_requires_(x)
@@ -266,6 +267,7 @@ typedef struct _DEVICE_CONTEXT {
 	PTP_REPORT_AUX               PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                    InputSettingsGeneration;
 	UCHAR                        PrevIsButtonClicked;
+	USHORT                       ConfidenceRejectedMask;
 
 	pthread_rwlock_t             SettingsLock;
 	PTP_SETTINGS                 Settings;
@@ -769,6 +771,7 @@ static VOID TestDeterministicGenerationWraparound(VOID)
 	ctx.PrevPtpReportAux1.Id = AmtPtpMt2SetMsb(5);
 	ctx.PrevPtpReportAux1.TipSwitch = 1;
 	ctx.PrevIsButtonClicked = 1;
+	ctx.ConfidenceRejectedMask = (USHORT)(1u << 7);
 
 	InitMockRequest(&req1);
 	InitMockRequest(&req2);
@@ -807,10 +810,11 @@ static VOID TestDeterministicGenerationWraparound(VOID)
 		comp2Args.Ctx, comp2Args.Packet, comp2Args.PacketLen);
 	CHECK(NT_SUCCESS(comp2Args.Result));
 
-	/* Generation 0 must have cleared old Id=5, installed Id=7, and masked button. */
+	/* Generation 0 must have cleared old Id=5, installed Id=7, cleared ConfidenceRejectedMask, and masked button. */
 	CHECK(ctx.InputSettingsGeneration == 0ULL);
 	CHECK(ctx.PrevPtpReportAux1.Id == 7);
 	CHECK(ctx.PrevIsButtonClicked == 0);
+	CHECK(ctx.ConfidenceRejectedMask == 0);
 
 	/* Release Completion 1. */
 	PauseGateRelease(&gBeforeInputLockGate);

@@ -218,6 +218,7 @@ PtpFilterCreateDevice(
 	deviceContext->ButtonReportGeneration = 0;
 	deviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
 	deviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
+	deviceContext->ConfidenceRejectedMask = 0;
 	deviceContext->InputSettingsGeneration = 0;
 
 	WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);

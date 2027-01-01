@@ -254,6 +254,18 @@ namespace AmtPtpControlPanel.WinUI3.Tests
         }
 
         [Fact]
+        public void Load_DefaultsPalmRejectionToEnabledWhenMissing()
+        {
+            InMemoryRegistry reg = new InMemoryRegistry();
+
+            SettingsLoadResult result = SettingsService.Load(reg);
+
+            Assert(!result.HasErrors, "Expected no load errors.");
+            Assert(!result.HasConflicts, "Expected no conflicts.");
+            AssertEqual(1, result.Settings.PalmRejection, "Expected default PalmRejection to be enabled (1).");
+        }
+
+        [Fact]
         public void Load_ReportsConflictingUsbAndBluetoothValues()
         {
             InMemoryRegistry reg = new InMemoryRegistry();

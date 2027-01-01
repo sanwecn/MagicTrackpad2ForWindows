@@ -54,6 +54,9 @@ typedef size_t   SIZE_T;
 #ifndef _Inout_
 #define _Inout_
 #endif
+#ifndef _Inout_opt_
+#define _Inout_opt_
+#endif
 #ifndef _In_reads_
 #define _In_reads_(n)
 #endif

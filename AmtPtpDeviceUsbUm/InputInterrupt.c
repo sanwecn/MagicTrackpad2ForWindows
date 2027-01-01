@@ -707,6 +707,7 @@ AmtPtpServiceTouchInputInterruptType5(
 			DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
 			DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
 			DeviceContext->PrevIsButtonClicked = 0;
+			DeviceContext->ConfidenceRejectedMask = 0;
 			DeviceContext->InputSettingsGeneration = settings.Generation;
 		}
 
@@ -737,6 +738,7 @@ AmtPtpServiceTouchInputInterruptType5(
 				&DeviceContext->PrevPtpReportAux1,
 				&DeviceContext->PrevPtpReportAux2,
 				DeviceContext->PrevIsButtonClicked,
+				&DeviceContext->ConfidenceRejectedMask,
 				&PtpReport,
 				&releasedSlots
 			);

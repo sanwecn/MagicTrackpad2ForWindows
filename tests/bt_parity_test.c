@@ -867,7 +867,29 @@ static VOID TestSettingsReloadResetsPointerLock(VOID)
 	CHECK_EQ_U32(rep.Contacts[0].Y, 5065 - 1000, "Post-reload Y uses fresh inverted coordinate (not stale 1000)");
 	CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, (UINT32)-1, "PrevAux1 reset on settings reload");
 	CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux2.Id, (UINT32)-1, "PrevAux2 reset on settings reload");
+	CHECK_EQ_U32(g_DeviceCtx.ConfidenceRejectedMask, 0, "ConfidenceRejectedMask reset on settings reload");
 	CHECK_EQ_U32(g_DeviceCtx.InputSettingsGeneration, g_DriverCtx.SettingsPublishedSequence, "InputSettingsGeneration synced");
+
+	// Verify PalmRejection latch is populated on Finger=6 and cleared when settings reload
+	g_DriverCtx.PalmRejection = TRUE;
+	PublishSettings(TRUE, 30, FALSE);
+	g_DriverCtx.PalmRejection = TRUE;
+
+	TRACKPAD_FINGER_TYPE5 palmFrame[1] = { MakeFinger(-2678, 1479, 4, 4, 80) };
+	palmFrame[0].Finger = 6;
+	CHECK(FeedBtMt2Frame(0x130, 0, palmFrame, 1, &rep), "Reload palm frame");
+	CHECK_EQ_U32(rep.Contacts[0].Confidence, 0, "Palm frame Confidence=0");
+	CHECK_EQ_U32(g_DeviceCtx.ConfidenceRejectedMask, (USHORT)(1u << 4), "ConfidenceRejectedMask latched for id=4");
+
+	// Reload settings (even with PalmRejection still TRUE) must clear ConfidenceRejectedMask
+	PublishSettings(FALSE, 30, FALSE);
+	g_DriverCtx.PalmRejection = TRUE;
+
+	TRACKPAD_FINGER_TYPE5 normalAfterReload[1] = { MakeFinger(-2678, 1479, 4, 4, 80) };
+	normalAfterReload[0].Finger = 2;
+	CHECK(FeedBtMt2Frame(0x140, 0, normalAfterReload, 1, &rep), "Post-reload normal frame");
+	CHECK_EQ_U32(rep.Contacts[0].Confidence, 1, "Post-reload id=4 Confidence=1 after latch reset");
+	CHECK_EQ_U32(g_DeviceCtx.ConfidenceRejectedMask, 0, "ConfidenceRejectedMask cleared on settings reload");
 }
 
 static VOID TestHidFeaturePacketValidation(VOID)
