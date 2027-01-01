@@ -16,7 +16,7 @@ controls).
 ## Build & run
 
 1. Open `AmtPtpControlPanel.WinUI3.csproj` in Visual Studio 2022.
-2. Select an **x64** configuration (the driver talks to x64 system services).
+2. Select the **x64** or **ARM64** configuration matching your target device.
 3. Build and run.
 
 The app is configured as an **unpackaged, self-contained Windows App SDK**
@@ -70,10 +70,24 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 | --- | --- |
 | `App.xaml` / `App.xaml.cs` | WinUI 3 application entry point |
 | `MainWindow.xaml` / `MainWindow.xaml.cs` | Main settings window and UI logic |
-| `SettingsService.cs` | Reads/writes the UMDF + HID filter registry parameters |
-| `../AmtPtpControlPanel.Shared/DeviceIpcClient.cs` | Shared async named-pipe (USB) and `DeviceIoControl` (Bluetooth) IPC client |
+| `ApplyOutcome.cs` | Evaluates registry save and driver reload results into user-facing feedback and retry actions |
+| `DeviceChangeWatcher.cs` | Subclasses the window to listen for `WM_DEVICECHANGE` arrival/removal notifications for USB and Bluetooth devices |
+| `DeviceStatusLogic.cs` | Tracks device connection state snapshots, battery source, and status transitions |
+| `DiagnosticsService.cs` | Collects OS, PnP device, registry settings, event log, and SetupAPI excerpts into a diagnostics bundle |
 | `ElevationHelper.cs` | Detects admin status and runs on-demand elevated Apply via CLI payload |
+| `HapticPreviewController.cs` | Serializes and coalesces haptic feedback preview actuations with cancellation support |
+| `LiveViewLifecycle.cs` | Coordinates starting and stopping the live view across window activation and tab changes |
+| `LiveViewSettings.cs` | Persists Live View display preferences (`DarkPad`, `ShowHover`, `ShowDetails`) in `HKCU\Software\AmtPtpControlPanel` |
 | `LocalizationManager.cs` | Loads embedded translations and persists the UI language in the registry |
+| `PnpDeviceService.cs` | Queries and manages Magic Trackpad 2 PnP device state, driver metadata, and device restarts |
+| `SettingsService.cs` | Reads/writes the UMDF + HID filter registry parameters |
+| `SettingsUiLogic.cs` | Pure UI formatting, clamping, and validation helpers for Control Panel settings cards |
+| `TouchpadReader.cs` | Reads raw Precision Touchpad HID input reports and decodes finger contacts and ellipses |
+| `TrackpadDeviceProbe.cs` | Probes USB/Bluetooth trackpad connection state, battery level, and triggers driver reloads via shared IPC |
+| `TrackpadLiveView.cs` | Renders the interactive live trackpad surface, contact ellipses, palm indicators, and click feedback |
+| `UpdateService.cs` | Checks GitHub Releases for updates on the build's `UpdateChannel`, parses SemVer tags, and persists update preferences |
+| `WindowMinSizeSubclass.cs` | Subclasses the window for DPI-aware sizing, clamping, and minimum window dimensions |
+| `../AmtPtpControlPanel.Shared/DeviceIpcClient.cs` | Shared async named-pipe (USB) and `DeviceIoControl` (Bluetooth) IPC client |
 | `app.manifest` | `asInvoker` execution level and DPI settings |
 
 ## Notes

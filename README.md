@@ -8,7 +8,7 @@ This is a fork of the excellent [imbushuo](https://github.com/imbushuo/mac-preci
 - various options for controlling pointer precision
 - a control panel:
 
-![Control Panel](https://raw.githubusercontent.com/vitoplantamura/MagicTrackpad2ForWindows/master/assets/ControlPanel.png)
+![Control Panel](assets/ControlPanel.png)
 
 The previous version of this project used a hack to install itself in the DriverStore and couldn't support Bluetooth. At the beginning of this year, I decided to purchase an EV certificate to properly sign the driver: I paid 485 euros for it, including taxes that I have no way of recovering as an individual (btw, only organizations can request an EV certificate). I was tired of seeing people resorting to the wildest hacks to get the MT2 to work via Bluetooth 😀 (you can get a glimpse of this in the issues of this repo). **Windows drivers signing requirements and costs are unfair to open-source developers**.
 
@@ -16,7 +16,7 @@ The previous version of this project used a hack to install itself in the Driver
 
 0) Uninstall any previous versions of this driver, imbushuo or `official 2021 Apple driver`. Personally I use [DriverStore Explorer](https://github.com/lostindark/DriverStoreExplorer) for that, alternatively you can use Windows Device Manager. Also, **it's especially important to uninstall `Magic Utilities` and `Trackpad++`** before continuing with the installation!
 
-1) Select your architecture (AMD64 or ARM64) and download the corresponding zip file from the [Releases](https://github.com/vitoplantamura/MagicTrackpad2ForWindows/releases) of this repo and unzip it.
+1) Select your architecture (AMD64 or ARM64) and download the corresponding zip file from the [Releases](https://github.com/sanwecn/MagicTrackpad2ForWindows/releases) of this repo and unzip it.
 
 2) Right-click on the INF file and click "Install".
 
