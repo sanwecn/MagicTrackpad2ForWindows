@@ -113,11 +113,15 @@ static VOID RefDecodeMt2Contacts(
 	PPTP_REPORT_AUX prevAux1,
 	PPTP_REPORT_AUX prevAux2,
 	UCHAR prevIsButtonClicked,
+	USHORT* prevActiveTipMask,
 	PPTP_REPORT_MT2 ptpReport,
 	PAMT_MT2_RELEASED_SLOTS releasedSlots
 )
 {
 	size_t i;
+	size_t out_n = 0;
+	USHORT prevActive = (prevActiveTipMask != NULL) ? *prevActiveTipMask : 0;
+	USHORT nextActive = 0;
 
 	if (releasedSlots != NULL) {
 		releasedSlots->Count = 0;
@@ -142,11 +146,15 @@ static VOID RefDecodeMt2Contacts(
 		}
 	}
 
-	if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
-	ptpReport->ContactCount = (UCHAR)raw_n;
-
-	for (i = 0; i < raw_n; i++) {
+	for (i = 0; i < raw_n && out_n < PTP_MAX_CONTACT_POINTS; i++) {
 		const TRACKPAD_FINGER_TYPE5* f = &fingers[i];
+		USHORT slotBit = (USHORT)(1u << (f->Id & 0xF));
+		UCHAR tipSwitch = (settings->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5)) ? 1 : 0;
+
+		if (!tipSwitch && (prevActive & slotBit) == 0) {
+			continue;
+		}
+
 		INT x = (SHORT)(f->AbsoluteX << 3) >> 3;
 		INT y = -(SHORT)(f->AbsoluteY << 3) >> 3;
 
@@ -160,9 +168,9 @@ static VOID RefDecodeMt2Contacts(
 			if (y < 0) y = 0;
 		}
 
-		ptpReport->Contacts[i].ContactID = f->Id;
-		ptpReport->Contacts[i].TipSwitch = (settings->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5)) ? 1 : 0;
-		ptpReport->Contacts[i].Confidence = (settings->PalmRejection == FALSE ? TRUE : f->Finger != 6) ? 1 : 0;
+		ptpReport->Contacts[out_n].ContactID = f->Id;
+		ptpReport->Contacts[out_n].TipSwitch = tipSwitch;
+		ptpReport->Contacts[out_n].Confidence = (settings->PalmRejection == FALSE ? TRUE : f->Finger != 6) ? 1 : 0;
 
 		PPTP_REPORT_AUX prev_contact = NULL;
 		if (
@@ -181,12 +189,12 @@ static VOID RefDecodeMt2Contacts(
 			contact->X = (USHORT)x;
 			contact->Y = (USHORT)y;
 			contact->Id = f->Id;
-			contact->TipSwitch = ptpReport->Contacts[i].TipSwitch;
+			contact->TipSwitch = tipSwitch;
 		} else {
 			for (size_t j = 0; j < 2; j++) {
 				PPTP_REPORT_AUX contact = !j ? prevAux1 : prevAux2;
 				if (contact->Id == f->Id || contact->Id == RefSetMsb(f->Id)) {
-					contact->TipSwitch = ptpReport->Contacts[i].TipSwitch;
+					contact->TipSwitch = tipSwitch;
 					if (contact->TipSwitch) {
 						prev_contact = contact;
 						contact->Id = RefSetMsb(contact->Id);
@@ -197,23 +205,34 @@ static VOID RefDecodeMt2Contacts(
 			}
 		}
 
-		ptpReport->Contacts[i].X = prev_contact ? prev_contact->X : (USHORT)x;
-		ptpReport->Contacts[i].Y = prev_contact ? prev_contact->Y : (USHORT)y;
+		ptpReport->Contacts[out_n].X = prev_contact ? prev_contact->X : (USHORT)x;
+		ptpReport->Contacts[out_n].Y = prev_contact ? prev_contact->Y : (USHORT)y;
 
-		if (ptpReport->Contacts[i].TipSwitch) {
+		if (tipSwitch) {
 			USHORT width, height;
 			RefContactBox(f->TouchMajor, f->TouchMinor, (UCHAR)f->Orientation, &width, &height);
-			ptpReport->Contacts[i].Width = width;
-			ptpReport->Contacts[i].Height = height;
+			ptpReport->Contacts[out_n].Width = width;
+			ptpReport->Contacts[out_n].Height = height;
+			ptpReport->Contacts[out_n].Pressure = f->Pressure;
+			ptpReport->MechanicalForce = (USHORT)(ptpReport->MechanicalForce + f->Pressure);
+			nextActive |= slotBit;
+		} else {
+			ptpReport->Contacts[out_n].Width = 0;
+			ptpReport->Contacts[out_n].Height = 0;
+			ptpReport->Contacts[out_n].Pressure = 0;
 		}
-		ptpReport->Contacts[i].Pressure = f->Pressure;
-		ptpReport->MechanicalForce = (USHORT)(ptpReport->MechanicalForce + f->Pressure);
-		ptpReport->Contacts[i].Size = f->Size;
-		ptpReport->Contacts[i].TouchMajor = f->TouchMajor;
-		ptpReport->Contacts[i].TouchMinor = f->TouchMinor;
-		ptpReport->Contacts[i].Orientation = (UCHAR)f->Orientation;
-		ptpReport->Contacts[i].Finger = (UCHAR)f->Finger;
-		ptpReport->Contacts[i].State = (UCHAR)f->State;
+		ptpReport->Contacts[out_n].Size = f->Size;
+		ptpReport->Contacts[out_n].TouchMajor = f->TouchMajor;
+		ptpReport->Contacts[out_n].TouchMinor = f->TouchMinor;
+		ptpReport->Contacts[out_n].Orientation = (UCHAR)f->Orientation;
+		ptpReport->Contacts[out_n].Finger = (UCHAR)f->Finger;
+		ptpReport->Contacts[out_n].State = (UCHAR)f->State;
+		out_n++;
+	}
+
+	ptpReport->ContactCount = (UCHAR)out_n;
+	if (prevActiveTipMask != NULL) {
+		*prevActiveTipMask = nextActive;
 	}
 }
 
@@ -226,6 +245,7 @@ typedef struct _TRANSPORT_STATE {
 	PTP_REPORT_AUX PrevAux1;
 	PTP_REPORT_AUX PrevAux2;
 	UCHAR          PrevIsButtonClicked;
+	USHORT         PrevActiveTipMask;
 	BOOLEAN        ButtonDisabled;
 	BOOLEAN        IsSurfaceReportOn; // Used by USB transport
 	AMT_MT2_DECODER_SETTINGS Settings;
@@ -355,11 +375,15 @@ static VOID RunUsbTransport(
 	if (state->IsSurfaceReportOn) {
 		if (useReference) {
 			RefDecodeMt2Contacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+				&state->PrevActiveTipMask, outReport, outReleased);
 		} else {
 			AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+				&state->PrevActiveTipMask, outReport, outReleased);
 		}
+	} else {
+		state->PrevActiveTipMask = 0;
 	}
 
 	state->PrevIsButtonClicked = outReport->IsButtonClicked;
@@ -400,10 +424,12 @@ static BOOLEAN RunBtTransport(
 
 	if (useReference) {
 		RefDecodeMt2Contacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+			&state->PrevActiveTipMask, outReport, outReleased);
 	} else {
 		AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+			&state->PrevActiveTipMask, outReport, outReleased);
 	}
 
 	state->PrevIsButtonClicked = outReport->IsButtonClicked;
@@ -618,8 +644,9 @@ static VOID TestCoordinatesPressureAndExtras(void)
 	CHECK_EQ_U32(rep.ReportID, REPORTID_MULTITOUCH, "ReportID");
 	CHECK_EQ_U32(rep.ScanTime, (USHORT)(0x1234 * 10), "ScanTime");
 	CHECK_EQ_U32(rep.IsButtonClicked, 1, "IsButtonClicked");
-	CHECK_EQ_U32(rep.ContactCount, 4, "ContactCount");
-	CHECK_EQ_U32(rep.MechanicalForce, 120 + 255 + 10 + 5, "MechanicalForce sum");
+	// f3 (State=2 pure hover without prior touch) is filtered out per Windows PTP lifecycle
+	CHECK_EQ_U32(rep.ContactCount, 3, "ContactCount (pure hover filtered)");
+	CHECK_EQ_U32(rep.MechanicalForce, 120 + 255 + 10, "MechanicalForce sum (touching only)");
 
 	CHECK_EQ_U32(rep.Contacts[0].X, 0, "f0 X");
 	CHECK_EQ_U32(rep.Contacts[0].Y, 0, "f0 Y");
@@ -643,11 +670,12 @@ static VOID TestCoordinatesPressureAndExtras(void)
 	CHECK_EQ_U32(rep.Contacts[2].X, 0, "f2 clamped X");
 	CHECK_EQ_U32(rep.Contacts[2].Y, 0, "f2 clamped Y");
 
-	CHECK_EQ_U32(rep.Contacts[3].X, 3678, "f3 X");
-	CHECK_EQ_U32(rep.Contacts[3].Y, 2479, "f3 Y");
-	CHECK_EQ_U32(rep.Contacts[3].TipSwitch, 0, "f3 TipSwitch");
-	CHECK_EQ_U32(rep.Contacts[3].Width, 0, "f3 Width on up report");
-	CHECK_EQ_U32(rep.Contacts[3].Height, 0, "f3 Height on up report");
+	// Slot 3 in report remains zeroed because f3 was filtered out
+	CHECK_EQ_U32(rep.Contacts[3].ContactID, 0, "filtered slot 3 zeroed ContactID");
+	CHECK_EQ_U32(rep.Contacts[3].TipSwitch, 0, "filtered slot 3 zeroed TipSwitch");
+	CHECK_EQ_U32(rep.Contacts[3].Width, 0, "filtered slot 3 zeroed Width");
+	CHECK_EQ_U32(rep.Contacts[3].Height, 0, "filtered slot 3 zeroed Height");
+	CHECK_EQ_U32(rep.Contacts[3].Pressure, 0, "filtered slot 3 zeroed Pressure");
 }
 
 // ============================================================================
@@ -1008,16 +1036,17 @@ static VOID TestUpperCoordinateClamping(void)
 		TRACKPAD_FINGER_TYPE5 f[1] = { MakeFinger(500, -500, 1, 4, 2, 80, 20, 30, 15, 4) };
 		PTP_REPORT_AUX aux1 = { 0, 0, (UINT32)-1, 0 };
 		PTP_REPORT_AUX aux2 = { 0, 0, (UINT32)-1, 0 };
+		USHORT prevMask = 0;
 		PTP_REPORT_MT2 rep;
 
 		memset(&rep, 0, sizeof(rep));
-		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &prevMask, &rep, NULL);
 		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds normal X clamped to 0");
 		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds normal Y clamped to 0");
 
 		cfg.InvertMovement = TRUE;
 		memset(&rep, 0, sizeof(rep));
-		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &prevMask, &rep, NULL);
 		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds inverted X clamped to 0");
 		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds inverted Y clamped to 0");
 	}
@@ -1140,6 +1169,151 @@ static VOID TestPointerLockProtectionOnThirdFinger(void)
 	}
 }
 
+// ============================================================================
+// Test 10: Windows PTP contact lifecycle & pure-hover filtering
+// ============================================================================
+
+static VOID TestHoverFilteringAndContactLifecycle(void)
+{
+	// 10a. Pure hover frames (State=0x2 and State=0x6 without prior contact, IgnoreNearFingers=TRUE)
+	// must output ContactCount == 0 and MechanicalForce == 0 across both USB and BT transports.
+	{
+		TRANSPORT_STATE uS, uR, bS, bR;
+		TransportStateInit(&uS); TransportStateInit(&uR);
+		TransportStateInit(&bS); TransportStateInit(&bR);
+
+		TRACKPAD_FINGER_TYPE5 hover2[2] = {
+			MakeFinger(0, 0, 1, 2, 2, 25, 10, 30, 15, 4),
+			MakeFinger(500, -500, 2, 6, 2, 40, 12, 35, 18, 2),
+		};
+		PTP_REPORT_MT2 rep;
+		AMT_MT2_RELEASED_SLOTS rel;
+		StepAndCompareBothTransports(10, 0, hover2, 2, &uS, &uR, &bS, &bR, &rep, &rel, "PureHover0x2_0x6");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Pure hover ContactCount == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Pure hover MechanicalForce == 0");
+		CHECK_EQ_U32(uS.PrevActiveTipMask, 0, "Pure hover PrevActiveTipMask == 0");
+	}
+
+	// 10b. Full lifecycle sequence:
+	// hover 0x2 -> touch 0x4 -> lift near 0x6 (single closing frame) -> sustained near 0x6 -> slot absent
+	{
+		TRANSPORT_STATE uS, uR, bS, bR;
+		TransportStateInit(&uS); TransportStateInit(&uR);
+		TransportStateInit(&bS); TransportStateInit(&bR);
+
+		PTP_REPORT_MT2 rep;
+		AMT_MT2_RELEASED_SLOTS rel;
+
+		// Frame 1: Hover 0x2 (never touched) -> skipped
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(-1000, 500, 5, 2, 2, 18, 8, 25, 12, 4) };
+		StepAndCompareBothTransports(100, 0, f1, 1, &uS, &uR, &bS, &bR, &rep, &rel, "Lifecycle Hover0x2");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Lifecycle frame1 hover ContactCount == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Lifecycle frame1 hover MechanicalForce == 0");
+
+		// Frame 2: Touch 0x4 -> TipSwitch=1, non-zero Width/Height/Pressure/MechanicalForce
+		TRACKPAD_FINGER_TYPE5 f2[1] = { MakeFinger(-1000, 500, 5, 4, 2, 110, 22, 50, 20, 4) };
+		StepAndCompareBothTransports(110, 0, f2, 1, &uS, &uR, &bS, &bR, &rep, &rel, "Lifecycle Touch0x4");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Lifecycle frame2 touch ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].ContactID, 5, "Lifecycle frame2 ContactID");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 1, "Lifecycle frame2 TipSwitch == 1");
+		CHECK_EQ_U32(rep.Contacts[0].Width, 80, "Lifecycle frame2 Width");
+		CHECK_EQ_U32(rep.Contacts[0].Height, 200, "Lifecycle frame2 Height");
+		CHECK_EQ_U32(rep.Contacts[0].Pressure, 110, "Lifecycle frame2 Pressure == 110");
+		CHECK_EQ_U32(rep.MechanicalForce, 110, "Lifecycle frame2 MechanicalForce == 110");
+		CHECK_EQ_U32(uS.PrevActiveTipMask, (USHORT)(1u << 5), "Lifecycle frame2 PrevActiveTipMask bit 5 set");
+
+		// Frame 3: First lift into near-field 0x6 -> single closing frame with TipSwitch=0 & zero box/pressure/force
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(-1000, 500, 5, 6, 2, 35, 14, 40, 18, 4) };
+		StepAndCompareBothTransports(120, 0, f3, 1, &uS, &uR, &bS, &bR, &rep, &rel, "Lifecycle LiftNear0x6");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Lifecycle frame3 closing lift ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].ContactID, 5, "Lifecycle frame3 ContactID == 5");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 0, "Lifecycle frame3 TipSwitch == 0");
+		CHECK_EQ_U32(rep.Contacts[0].Width, 0, "Lifecycle frame3 Width == 0");
+		CHECK_EQ_U32(rep.Contacts[0].Height, 0, "Lifecycle frame3 Height == 0");
+		CHECK_EQ_U32(rep.Contacts[0].Pressure, 0, "Lifecycle frame3 Pressure == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Lifecycle frame3 MechanicalForce == 0");
+		CHECK_EQ_U32(uS.PrevActiveTipMask, 0, "Lifecycle frame3 PrevActiveTipMask cleared");
+
+		// Frame 4: Sustained near-field 0x6 -> immediately suppressed (ContactCount == 0)
+		TRACKPAD_FINGER_TYPE5 f4[1] = { MakeFinger(-950, 480, 5, 6, 2, 30, 12, 35, 16, 4) };
+		StepAndCompareBothTransports(130, 0, f4, 1, &uS, &uR, &bS, &bR, &rep, &rel, "Lifecycle SustainedNear0x6");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Lifecycle frame4 sustained near ContactCount == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Lifecycle frame4 sustained near MechanicalForce == 0");
+
+		// Frame 5: Slot disappears -> ContactCount == 0
+		StepAndCompareBothTransports(140, 0, NULL, 0, &uS, &uR, &bS, &bR, &rep, &rel, "Lifecycle SlotGone");
+		CHECK_EQ_U32(rep.ContactCount, 0, "Lifecycle frame5 slot gone ContactCount == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Lifecycle frame5 slot gone MechanicalForce == 0");
+	}
+
+	// 10c. Multi-finger mixed scene: 1 hovering + 1 touching -> ContactCount == 1,
+	// touching finger compacted into Contacts[0], MechanicalForce == touching pressure only.
+	{
+		TRANSPORT_STATE uS, uR, bS, bR;
+		TransportStateInit(&uS); TransportStateInit(&uR);
+		TransportStateInit(&bS); TransportStateInit(&bR);
+
+		TRACKPAD_FINGER_TYPE5 mixed[2] = {
+			MakeFinger(-2000, 1000, 2, 2, 2, 45, 15, 30, 15, 4), // pure hover -> skipped
+			MakeFinger(1000, -500,  7, 4, 2, 95, 25, 50, 20, 0), // touching -> compacted to Contacts[0]
+		};
+		PTP_REPORT_MT2 rep;
+		AMT_MT2_RELEASED_SLOTS rel;
+		StepAndCompareBothTransports(200, 0, mixed, 2, &uS, &uR, &bS, &bR, &rep, &rel, "MixedHoverAndTouch");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Mixed ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].ContactID, 7, "Mixed Contacts[0] is touching id=7");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 1, "Mixed Contacts[0] TipSwitch == 1");
+		CHECK_EQ_U32(rep.Contacts[0].Pressure, 95, "Mixed Contacts[0] Pressure == 95");
+		CHECK_EQ_U32(rep.MechanicalForce, 95, "Mixed MechanicalForce == 95 (hover pressure excluded)");
+	}
+
+	// 10d. IgnoreNearFingers == FALSE preserves (State & 0x4) != 0 semantics, closing lift frame,
+	// pointer-lock unlock on lift, and absent-slot release.
+	{
+		TRANSPORT_STATE uS, uR, bS, bR;
+		TransportStateInit(&uS); TransportStateInit(&uR);
+		TransportStateInit(&bS); TransportStateInit(&bR);
+		uS.Settings.IgnoreNearFingers = uR.Settings.IgnoreNearFingers = FALSE;
+		bS.Settings.IgnoreNearFingers = bR.Settings.IgnoreNearFingers = FALSE;
+		uS.Settings.StopPressure = uR.Settings.StopPressure = 30;
+		bS.Settings.StopPressure = bR.Settings.StopPressure = 30;
+
+		PTP_REPORT_MT2 rep;
+		AMT_MT2_RELEASED_SLOTS rel;
+
+		// State=2 has bit 0x4 clear -> pure hover, skipped
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(-1000, 500, 4, 2, 2, 20, 10, 30, 15, 4) };
+		StepAndCompareBothTransports(300, 0, f1, 1, &uS, &uR, &bS, &bR, &rep, &rel, "NearOff Hover0x2");
+		CHECK_EQ_U32(rep.ContactCount, 0, "NearOff State=2 skipped");
+
+		// State=6 has bit 0x4 set -> treated as touching when IgnoreNearFingers == FALSE
+		TRACKPAD_FINGER_TYPE5 f2[1] = { MakeFinger(-2678, 1479, 4, 6, 2, 80, 20, 30, 15, 4) }; // (1000, 1000)
+		StepAndCompareBothTransports(310, 0, f2, 1, &uS, &uR, &bS, &bR, &rep, &rel, "NearOff Touch0x6");
+		CHECK_EQ_U32(rep.ContactCount, 1, "NearOff State=6 active ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 1, "NearOff State=6 TipSwitch == 1");
+		CHECK_EQ_U32(rep.MechanicalForce, 80, "NearOff State=6 MechanicalForce == 80");
+
+		// Drop below StopPressure -> locks at (1000, 1000)
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(-2000, 1000, 4, 6, 2, 10, 20, 30, 15, 4) };
+		StepAndCompareBothTransports(320, 0, f3, 1, &uS, &uR, &bS, &bR, &rep, &rel, "NearOff Lock");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1000, "NearOff locked X");
+		CHECK_EQ_U32(uS.PrevAux1.Id, 4u | (1u << 31), "NearOff locked MSB");
+
+		// Transition to State=2 -> single closing lift frame + unlocks PrevAux1
+		TRACKPAD_FINGER_TYPE5 f4[1] = { MakeFinger(-1500, 800, 4, 2, 2, 10, 20, 30, 15, 4) };
+		StepAndCompareBothTransports(330, 0, f4, 1, &uS, &uR, &bS, &bR, &rep, &rel, "NearOff ClosingLift");
+		CHECK_EQ_U32(rep.ContactCount, 1, "NearOff closing lift ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 0, "NearOff closing lift TipSwitch == 0");
+		CHECK_EQ_U32(rep.Contacts[0].Pressure, 0, "NearOff closing lift Pressure == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "NearOff closing lift MechanicalForce == 0");
+		CHECK_EQ_U32(uS.PrevAux1.Id, (UINT32)-1, "NearOff lock released on closing lift");
+
+		// Sustained State=2 -> filtered out
+		StepAndCompareBothTransports(340, 0, f4, 1, &uS, &uR, &bS, &bR, &rep, &rel, "NearOff SustainedHover");
+		CHECK_EQ_U32(rep.ContactCount, 0, "NearOff sustained State=2 filtered out");
+	}
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -1151,6 +1325,7 @@ int main(void)
 	TestTransportSpecificsAndSettingsMatrix();
 	TestUpperCoordinateClamping();
 	TestPointerLockProtectionOnThirdFinger();
+	TestHoverFilteringAndContactLifecycle();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

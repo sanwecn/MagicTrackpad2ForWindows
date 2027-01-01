@@ -238,10 +238,14 @@ TestLiftDelayAndTimerRelease(void)
     assert(scanTime == 1310);
 
     // Driver consumes pending release once a HID read request is retrieved
-    scanTime = 0;
-    assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
-    assert(scanTime == 1310);
-    assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+    {
+        TFD_PENDING_RELEASE_INFO relInfo;
+        memset(&relInfo, 0, sizeof(relInfo));
+        assert(TfdConsumePendingRelease(&state, &relInfo) == TFD_TRUE);
+        assert(relInfo.ScanTime == 1310);
+        assert(relInfo.HasLiftContact == TFD_FALSE);
+        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+    }
 }
 
 static void
@@ -412,7 +416,14 @@ TestZeroDelayAndReset(void)
     TfdProcessFrame(&state, &cfg, &f, &act);
     assert(state.Phase == TFD_STATE_IDLE);
     assert(act.Report.IsButtonClicked == 0);
-    assert(act.Report.ContactCount == 0);
+    assert(act.Report.ContactCount == 1);
+    assert(act.Report.Contact.ContactId == 0);
+    assert(act.Report.Contact.TipSwitch == 0);
+    assert(act.Report.Contact.Confidence == 1);
+    assert(act.Report.Contact.Width == 0);
+    assert(act.Report.Contact.Height == 0);
+    assert(act.Report.Contact.Pressure == 0);
+    assert(act.Report.MechanicalForce == 0);
     assert(act.TimerAction == TFD_TIMER_STOP);
 
     // Reset while IDLE -> needButtonUp == FALSE
@@ -454,13 +465,20 @@ TestDisableMidDrag(void)
     TfdProcessFrame(&state, &cfgOn, &f, &act);
     assert(state.Phase == TFD_STATE_DRAGGING);
 
-    // Disable toggle mid-drag -> emits clean button-up and stops timer
+    // Disable toggle mid-drag -> emits closing lift + button-up and stops timer
     f.NowMs = 120;
     TfdProcessFrame(&state, &cfgOff, &f, &act);
     assert(state.Phase == TFD_STATE_IDLE);
     assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
     assert(act.Report.IsButtonClicked == 0);
-    assert(act.Report.ContactCount == 0);
+    assert(act.Report.ContactCount == 1);
+    assert(act.Report.Contact.ContactId == 0);
+    assert(act.Report.Contact.TipSwitch == 0);
+    assert(act.Report.Contact.Confidence == 1);
+    assert(act.Report.Contact.Width == 0);
+    assert(act.Report.Contact.Height == 0);
+    assert(act.Report.Contact.Pressure == 0);
+    assert(act.Report.MechanicalForce == 0);
     assert(act.TimerAction == TFD_TIMER_STOP);
 
     // Subsequent frame -> normal passthrough
@@ -475,6 +493,7 @@ typedef struct _SIM_REPORT {
     TFD_U16 ScanTime;
     TFD_U8  IsButtonClicked;
     TFD_U8  ContactCount;
+    TFD_U32 FirstContactId;
     TFD_U16 FirstX;
     TFD_U16 FirstY;
     TFD_U8  FirstTip;
@@ -486,20 +505,20 @@ typedef enum _SIM_TRANSPORT {
 } SIM_TRANSPORT;
 
 typedef struct _SIM_DRIVER {
-    SIM_TRANSPORT Transport;
-    TFD_STATE     State;
-    int           QueuedReads;
-    int           FailNextComplete;
-    int           PauseNextComplete;
-    int           Paused;
-    TFD_U16       PausedScanTime;
-    int           PauseNextSyntheticDown;
-    int           PausedSyntheticDown;
-    SIM_REPORT    PausedSyntheticDownReport;
-    int           ReplenishCalls;
-    int           RequeuedReads;
-    int           DeliveredCount;
-    SIM_REPORT    Delivered[32];
+    SIM_TRANSPORT            Transport;
+    TFD_STATE                State;
+    int                      QueuedReads;
+    int                      FailNextComplete;
+    int                      PauseNextComplete;
+    int                      Paused;
+    TFD_PENDING_RELEASE_INFO PausedReleaseInfo;
+    int                      PauseNextSyntheticDown;
+    int                      PausedSyntheticDown;
+    SIM_REPORT               PausedSyntheticDownReport;
+    int                      ReplenishCalls;
+    int                      RequeuedReads;
+    int                      DeliveredCount;
+    SIM_REPORT               Delivered[32];
 } SIM_DRIVER;
 
 static void
@@ -517,7 +536,7 @@ SimInit(SIM_DRIVER* drv)
 }
 
 static TFD_BOOL
-SimCompleteButtonUp(SIM_DRIVER* drv, TFD_U16 scanTime)
+SimCompleteButtonUp(SIM_DRIVER* drv, const TFD_PENDING_RELEASE_INFO* relInfo)
 {
     SIM_REPORT* r;
     if (drv->FailNextComplete) {
@@ -527,9 +546,17 @@ SimCompleteButtonUp(SIM_DRIVER* drv, TFD_U16 scanTime)
     assert(drv->DeliveredCount < 32);
     r = &drv->Delivered[drv->DeliveredCount++];
     memset(r, 0, sizeof(*r));
-    r->ScanTime = scanTime;
+    r->ScanTime = relInfo->ScanTime;
     r->IsButtonClicked = 0;
-    r->ContactCount = 0;
+    if (relInfo->HasLiftContact) {
+        r->ContactCount = 1;
+        r->FirstContactId = relInfo->ContactId;
+        r->FirstX = relInfo->X;
+        r->FirstY = relInfo->Y;
+        r->FirstTip = 0;
+    } else {
+        r->ContactCount = 0;
+    }
     return TFD_TRUE;
 }
 
@@ -540,8 +567,10 @@ static TFD_BOOL
 SimTryDeliverPendingRelease(SIM_DRIVER* drv)
 {
     for (;;) {
-        TFD_U16 scanTime = 0;
+        TFD_PENDING_RELEASE_INFO relInfo;
         TFD_BOOL delivered;
+
+        memset(&relInfo, 0, sizeof(relInfo));
 
         if (TfdIsReleaseInProgress(&drv->State) ||
             TfdHasInFlightSyntheticDown(&drv->State)) {
@@ -555,36 +584,36 @@ SimTryDeliverPendingRelease(SIM_DRIVER* drv)
         }
 
         drv->QueuedReads--;
-        assert(TfdBeginPendingReleaseDelivery(&drv->State, &scanTime) == TFD_TRUE);
+        assert(TfdBeginPendingReleaseDelivery(&drv->State, &relInfo) == TFD_TRUE);
 
         if (drv->PauseNextComplete) {
             drv->PauseNextComplete = 0;
             drv->Paused = 1;
-            drv->PausedScanTime = scanTime;
+            drv->PausedReleaseInfo = relInfo;
             return TFD_FALSE;
         }
 
-        delivered = SimCompleteButtonUp(drv, scanTime);
-        TfdFinishPendingReleaseDelivery(&drv->State, delivered, scanTime);
+        delivered = SimCompleteButtonUp(drv, &relInfo);
+        TfdFinishPendingReleaseDelivery(&drv->State, delivered, &relInfo);
     }
 }
 
 static void
 SimResumePausedRelease(SIM_DRIVER* drv, TFD_BOOL succeed)
 {
-    TFD_U16 scanTime;
+    TFD_PENDING_RELEASE_INFO relInfo;
     TFD_BOOL delivered;
 
     assert(drv->Paused == 1);
     assert(TfdIsReleaseInProgress(&drv->State) == TFD_TRUE);
     drv->Paused = 0;
-    scanTime = drv->PausedScanTime;
+    relInfo = drv->PausedReleaseInfo;
 
     if (!succeed) {
         drv->FailNextComplete = 1;
     }
-    delivered = SimCompleteButtonUp(drv, scanTime);
-    TfdFinishPendingReleaseDelivery(&drv->State, delivered, scanTime);
+    delivered = SimCompleteButtonUp(drv, &relInfo);
+    TfdFinishPendingReleaseDelivery(&drv->State, delivered, &relInfo);
 
     // Mirror the loop continuation in TryDeliverPendingRelease: if delivery
     // failed and another read is already queued, retry immediately.
@@ -679,11 +708,12 @@ SimHardwareFrameEx(
     }
 
     if (TfdHasPendingRelease(&drv->State)) {
-        TFD_U16 pendingScanTime = 0;
+        TFD_PENDING_RELEASE_INFO relInfo;
         TFD_BOOL delivered;
-        assert(TfdBeginPendingReleaseDelivery(&drv->State, &pendingScanTime) == TFD_TRUE);
-        delivered = SimCompleteButtonUp(drv, pendingScanTime);
-        TfdFinishPendingReleaseDelivery(&drv->State, delivered, pendingScanTime);
+        memset(&relInfo, 0, sizeof(relInfo));
+        assert(TfdBeginPendingReleaseDelivery(&drv->State, &relInfo) == TFD_TRUE);
+        delivered = SimCompleteButtonUp(drv, &relInfo);
+        TfdFinishPendingReleaseDelivery(&drv->State, delivered, &relInfo);
         if (!delivered) {
             SimTryDeliverPendingRelease(drv);
         }
@@ -911,8 +941,13 @@ TestPendingReleaseOrderedAgainstNewContacts(void)
         assert(state.Phase == TFD_STATE_ARMED);
 
         // Also test physical button press while PendingRelease is set
-        state.Phase = TFD_STATE_IDLE;
-        TfdRequeuePendingRelease(&state, 4410);
+        {
+            TFD_PENDING_RELEASE_INFO requeueInfo;
+            memset(&requeueInfo, 0, sizeof(requeueInfo));
+            requeueInfo.ScanTime = 4410;
+            state.Phase = TFD_STATE_IDLE;
+            TfdRequeuePendingRelease(&state, &requeueInfo);
+        }
         assert(TfdHasPendingRelease(&state) == TFD_TRUE);
         f = MakeFrame(450, 4500, 1, 1);
         f.Contacts[0] = MakeContact(7, 3000, 3000, 1, 1);
@@ -948,12 +983,13 @@ TestReconnectDuringActiveDrag(void)
     assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
     assert(drv.DeliveredCount == beforeCount);
 
-    // Reconnect: HIDCLASS queues the first read -> clean button-up delivered immediately!
+    // Reconnect: HIDCLASS queues the first read -> closing lift + button-up delivered immediately!
     SimEnqueueHidRead(&drv);
     assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
     assert(drv.DeliveredCount == beforeCount + 1);
     assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-    assert(drv.Delivered[beforeCount].ContactCount == 0);
+    assert(drv.Delivered[beforeCount].ContactCount == 1);
+    assert(drv.Delivered[beforeCount].FirstTip == 0);
 
     // Subsequent single-finger contact after reconnect passes through normally
     SimEnqueueHidRead(&drv);
@@ -985,12 +1021,13 @@ TestDisableDuringActiveDragNoQueuedRead(void)
         assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
         assert(drv.DeliveredCount == beforeCount);
 
-        // Next HID read arrives -> delivers button-up immediately
+        // Next HID read arrives -> delivers closing lift + button-up immediately
         SimEnqueueHidRead(&drv);
         assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].FirstTip == 0);
     }
 
     // Subtest B: Disable via reload with empty queue, then hardware frame arrives
@@ -1026,7 +1063,13 @@ TestDisableDuringActiveDragNoQueuedRead(void)
         assert(TfdHasPendingRelease(&state) == TFD_FALSE);
         assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
         assert(act.Report.IsButtonClicked == 0);
-        assert(act.Report.ContactCount == 0);
+        assert(act.Report.ContactCount == 1);
+        assert(act.Report.Contact.ContactId == 0);
+        assert(act.Report.Contact.TipSwitch == 0);
+        assert(act.Report.Contact.Width == 0);
+        assert(act.Report.Contact.Height == 0);
+        assert(act.Report.Contact.Pressure == 0);
+        assert(act.Report.MechanicalForce == 0);
 
         // Following frame passes through normally
         f.NowMs = 130;
@@ -1289,7 +1332,8 @@ RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
         assert(drv.Delivered[beforeCount].ContactCount == 1);
         assert(drv.Delivered[beforeCount].ScanTime == 1100);
         assert(drv.Delivered[beforeCount + 1].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount + 1].ContactCount == 0);
+        assert(drv.Delivered[beforeCount + 1].ContactCount == 1);
+        assert(drv.Delivered[beforeCount + 1].FirstTip == 0);
         assert(drv.Delivered[beforeCount + 1].ScanTime == 1110);
 
         // Subsequent 1-finger input works cleanly
@@ -1345,7 +1389,8 @@ RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
         assert(drv.QueuedReads == 0);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].FirstTip == 0);
         assert(drv.Delivered[beforeCount].ScanTime == 1110);
 
         // Subcase 5b: Continuation DRAGGING -> DRAGGING down fails with NO 2nd
@@ -1382,7 +1427,8 @@ RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
         assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].FirstTip == 0);
         assert(drv.Delivered[beforeCount].ScanTime == 1210);
 
         // Subcase 5c: Synthetic down fails with NO concurrent reset -> in-flight
@@ -1414,7 +1460,8 @@ RunPausedCompletionSuiteForTransport(SIM_TRANSPORT transport)
         assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].FirstTip == 0);
     }
 }
 
@@ -1499,11 +1546,18 @@ TestUsbModeSwitchAndSurfaceOffReset(void)
         assert(TfdHasPendingRelease(&state) == TFD_TRUE);
         assert(scanTime == 1110);
 
-        // Deliver the queued synthetic button-up release
-        scanTime = 0;
-        assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
-        assert(scanTime == 1110);
-        assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        // Deliver the queued synthetic closing lift + button-up release
+        {
+            TFD_PENDING_RELEASE_INFO relInfo;
+            memset(&relInfo, 0, sizeof(relInfo));
+            assert(TfdConsumePendingRelease(&state, &relInfo) == TFD_TRUE);
+            assert(relInfo.ScanTime == 1110);
+            assert(relInfo.HasLiftContact == TFD_TRUE);
+            assert(relInfo.ContactId == 0);
+            assert(relInfo.X == 1300);
+            assert(relInfo.Y == 1000);
+            assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        }
 
         // Resume with 1-finger touch -> clean passthrough with button up
         f = MakeFrame(500, 5000, 0, 1);
@@ -1532,12 +1586,13 @@ TestUsbModeSwitchAndSurfaceOffReset(void)
         assert(TfdHasPendingRelease(&drv.State) == TFD_TRUE);
         assert(drv.DeliveredCount == beforeCount);
 
-        // Next HID read flushes the synthetic button-up
+        // Next HID read flushes the synthetic closing lift + button-up
         SimEnqueueHidRead(&drv);
         assert(TfdHasPendingRelease(&drv.State) == TFD_FALSE);
         assert(drv.DeliveredCount == beforeCount + 1);
         assert(drv.Delivered[beforeCount].IsButtonClicked == 0);
-        assert(drv.Delivered[beforeCount].ContactCount == 0);
+        assert(drv.Delivered[beforeCount].ContactCount == 1);
+        assert(drv.Delivered[beforeCount].FirstTip == 0);
 
         // Resumed 1-finger touch passes through cleanly
         SimEnqueueHidRead(&drv);
@@ -1550,6 +1605,258 @@ TestUsbModeSwitchAndSurfaceOffReset(void)
         assert(drv.Delivered[beforeCount + 1].FirstX == 2400);
         assert(drv.Delivered[beforeCount + 1].FirstY == 1600);
     }
+}
+
+static void
+TestDraggingAllExitPathsEmitClosingLift(void)
+{
+    TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+    TFD_CONFIG cfgZero = MakeConfig(TFD_TRUE, 0);
+    TFD_CONFIG cfgOff = MakeConfig(TFD_FALSE, 300);
+    TFD_STATE state;
+    TFD_INPUT_FRAME f;
+    TFD_ACTION act;
+
+    // Path 1: Config->Enabled becomes FALSE mid-drag
+    TfdInit(&state);
+    f = MakeFrame(100, 1000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 110;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_DRAGGING);
+    assert(state.SyntheticContactActive == TFD_TRUE);
+
+    f.NowMs = 120;
+    TfdProcessFrame(&state, &cfgOff, &f, &act);
+    assert(state.Phase == TFD_STATE_IDLE);
+    assert(state.SyntheticContactActive == TFD_FALSE);
+    assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+    assert(act.Report.ContactCount == 1);
+    assert(act.Report.Contact.ContactId == 0);
+    assert(act.Report.Contact.TipSwitch == 0);
+    assert(act.Report.Contact.Confidence == 1);
+    assert(act.Report.Contact.X == 1300);
+    assert(act.Report.Contact.Y == 1000);
+    assert(act.Report.Contact.Width == 0);
+    assert(act.Report.Contact.Height == 0);
+    assert(act.Report.Contact.Pressure == 0);
+    assert(act.Report.MechanicalForce == 0);
+    assert(act.Report.IsButtonClicked == 0);
+
+    // Path 2: 4-finger interrupt during TFD_STATE_DRAGGING
+    TfdInit(&state);
+    f = MakeFrame(200, 2000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 210;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_DRAGGING);
+
+    f = MakeFrame(220, 2200, 0, 4);
+    f.Contacts[0] = MakeContact(1, 1100, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1300, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1500, 1000, 1, 1);
+    f.Contacts[3] = MakeContact(4, 1700, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_IDLE);
+    assert(state.SyntheticContactActive == TFD_FALSE);
+    assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+    assert(act.Report.ContactCount == 1);
+    assert(act.Report.Contact.ContactId == 0);
+    assert(act.Report.Contact.TipSwitch == 0);
+    assert(act.Report.Contact.Confidence == 1);
+    assert(act.Report.Contact.X == 1300);
+    assert(act.Report.Contact.Y == 1000);
+    assert(act.Report.Contact.Width == 0);
+    assert(act.Report.Contact.Height == 0);
+    assert(act.Report.Contact.Pressure == 0);
+    assert(act.Report.MechanicalForce == 0);
+    assert(act.Report.IsButtonClicked == 0);
+    assert(act.TimerAction == TFD_TIMER_STOP);
+
+    // Next 4-finger frame passes through immediately with no swallowed frame
+    f.NowMs = 230;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(act.ReportAction == TFD_ACTION_PASSTHROUGH);
+
+    // Path 3: releaseDelayMs == 0 all fingers lifted
+    TfdInit(&state);
+    f = MakeFrame(300, 3000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfgZero, &f, &act);
+    f.NowMs = 310;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfgZero, &f, &act);
+    assert(state.Phase == TFD_STATE_DRAGGING);
+
+    f = MakeFrame(320, 3200, 0, 0);
+    TfdProcessFrame(&state, &cfgZero, &f, &act);
+    assert(state.Phase == TFD_STATE_IDLE);
+    assert(state.SyntheticContactActive == TFD_FALSE);
+    assert(act.ReportAction == TFD_ACTION_OVERRIDE_REPORT);
+    assert(act.Report.ContactCount == 1);
+    assert(act.Report.Contact.ContactId == 0);
+    assert(act.Report.Contact.TipSwitch == 0);
+    assert(act.Report.Contact.Confidence == 1);
+    assert(act.Report.Contact.X == 1300);
+    assert(act.Report.Contact.Y == 1000);
+    assert(act.Report.Contact.Width == 0);
+    assert(act.Report.Contact.Height == 0);
+    assert(act.Report.Contact.Pressure == 0);
+    assert(act.Report.MechanicalForce == 0);
+    assert(act.Report.IsButtonClicked == 0);
+    assert(act.TimerAction == TFD_TIMER_STOP);
+
+    // Path 4: TfdReset during TFD_STATE_DRAGGING preserves closing lift across
+    // back-to-back reset and failed delivery retry
+    {
+        TFD_U16 scanTime = 0;
+        TFD_PENDING_RELEASE_INFO relInfo;
+
+        TfdInit(&state);
+        f = MakeFrame(400, 4000, 0, 3);
+        f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+        f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+        f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        f.NowMs = 410;
+        f.ScanTime = 4100;
+        f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+        TfdProcessFrame(&state, &cfg, &f, &act);
+        assert(state.Phase == TFD_STATE_DRAGGING);
+
+        assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+        // Second reset before delivery must preserve HasLiftContact/ContactId/X/Y
+        assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+
+        memset(&relInfo, 0, sizeof(relInfo));
+        assert(TfdBeginPendingReleaseDelivery(&state, &relInfo) == TFD_TRUE);
+        assert(relInfo.ScanTime == 4110);
+        assert(relInfo.HasLiftContact == TFD_TRUE);
+        assert(relInfo.ContactId == 0);
+        assert(relInfo.X == 1300);
+        assert(relInfo.Y == 1000);
+
+        // Simulate failed completion -> must restore closing lift info
+        TfdFinishPendingReleaseDelivery(&state, TFD_FALSE, &relInfo);
+        assert(TfdHasPendingRelease(&state) == TFD_TRUE);
+
+        memset(&relInfo, 0, sizeof(relInfo));
+        assert(TfdConsumePendingRelease(&state, &relInfo) == TFD_TRUE);
+        assert(relInfo.HasLiftContact == TFD_TRUE);
+        assert(relInfo.ContactId == 0);
+        assert(relInfo.X == 1300);
+        assert(relInfo.Y == 1000);
+    }
+}
+
+static void
+TestLiftDelayAndRetouchExitNoDuplicateLift(void)
+{
+    TFD_CONFIG cfg = MakeConfig(TFD_TRUE, 300);
+    TFD_CONFIG cfgOff = MakeConfig(TFD_FALSE, 300);
+    TFD_STATE state;
+    TFD_INPUT_FRAME f;
+    TFD_ACTION act;
+    TFD_U16 scanTime = 0;
+    TFD_PENDING_RELEASE_INFO relInfo;
+
+    // 1. Disable while in TFD_STATE_LIFT_DELAY -> ContactCount == 0 (no duplicate lift)
+    TfdInit(&state);
+    f = MakeFrame(100, 1000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 110;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(120, 1200, 0, 0);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_LIFT_DELAY);
+    assert(state.SyntheticContactActive == TFD_FALSE);
+    assert(act.Report.ContactCount == 1 && act.Report.Contact.TipSwitch == 0);
+
+    f = MakeFrame(130, 1300, 0, 0);
+    TfdProcessFrame(&state, &cfgOff, &f, &act);
+    assert(state.Phase == TFD_STATE_IDLE);
+    assert(act.Report.IsButtonClicked == 0);
+    assert(act.Report.ContactCount == 0);
+
+    // 2. TfdReset while in TFD_STATE_LIFT_DELAY -> HasLiftContact == TFD_FALSE
+    TfdInit(&state);
+    f = MakeFrame(200, 2000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 210;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(220, 2200, 0, 0);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_LIFT_DELAY);
+
+    assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+    memset(&relInfo, 0, sizeof(relInfo));
+    assert(TfdConsumePendingRelease(&state, &relInfo) == TFD_TRUE);
+    assert(relInfo.HasLiftContact == TFD_FALSE);
+
+    // 3. Disable and TfdReset while in TFD_STATE_RETOUCH_PENDING -> ContactCount == 0 / HasLiftContact == TFD_FALSE
+    TfdInit(&state);
+    f = MakeFrame(300, 3000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 310;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(320, 3200, 0, 0);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(340, 3400, 0, 1);
+    f.Contacts[0] = MakeContact(4, 2000, 2000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_RETOUCH_PENDING);
+    assert(state.SyntheticContactActive == TFD_FALSE);
+
+    // Disable during RETOUCH_PENDING -> ContactCount == 0
+    f.NowMs = 350;
+    TfdProcessFrame(&state, &cfgOff, &f, &act);
+    assert(state.Phase == TFD_STATE_IDLE);
+    assert(act.Report.IsButtonClicked == 0);
+    assert(act.Report.ContactCount == 0);
+
+    // TfdReset during RETOUCH_PENDING -> HasLiftContact == TFD_FALSE
+    TfdInit(&state);
+    f = MakeFrame(400, 4000, 0, 3);
+    f.Contacts[0] = MakeContact(1, 1000, 1000, 1, 1);
+    f.Contacts[1] = MakeContact(2, 1200, 1000, 1, 1);
+    f.Contacts[2] = MakeContact(3, 1400, 1000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f.NowMs = 410;
+    f.Contacts[0].X += 100; f.Contacts[1].X += 100; f.Contacts[2].X += 100;
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(420, 4200, 0, 0);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    f = MakeFrame(440, 4400, 0, 1);
+    f.Contacts[0] = MakeContact(4, 2000, 2000, 1, 1);
+    TfdProcessFrame(&state, &cfg, &f, &act);
+    assert(state.Phase == TFD_STATE_RETOUCH_PENDING);
+
+    assert(TfdReset(&state, &scanTime) == TFD_TRUE);
+    memset(&relInfo, 0, sizeof(relInfo));
+    assert(TfdConsumePendingRelease(&state, &relInfo) == TFD_TRUE);
+    assert(relInfo.HasLiftContact == TFD_FALSE);
 }
 
 int
@@ -1569,6 +1876,8 @@ main(void)
     TestDisableDuringActiveDragNoQueuedRead();
     TestPausedCompletionAndConcurrentInputOnBothTransports();
     TestUsbModeSwitchAndSurfaceOffReset();
+    TestDraggingAllExitPathsEmitClosingLift();
+    TestLiftDelayAndRetouchExitNoDuplicateLift();
     printf("All three-finger drag state machine tests passed!\n");
     return 0;
 }

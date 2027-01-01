@@ -118,6 +118,14 @@ typedef struct _TFD_TRACKED_FINGER {
     TFD_U16 Y;
 } TFD_TRACKED_FINGER;
 
+typedef struct _TFD_PENDING_RELEASE_INFO {
+    TFD_U16  ScanTime;
+    TFD_BOOL HasLiftContact;
+    TFD_U32  ContactId;
+    TFD_U16  X;
+    TFD_U16  Y;
+} TFD_PENDING_RELEASE_INFO;
+
 typedef struct _TFD_STATE {
     TFD_PHASE          Phase;
     TFD_I32            AnchorX;
@@ -125,6 +133,7 @@ typedef struct _TFD_STATE {
     TFD_I32            SynthX;
     TFD_I32            SynthY;
     TFD_U32            SyntheticContactId;
+    TFD_BOOL           SyntheticContactActive;
     TFD_U64            LiftStartMs;
     TFD_U64            RetouchStartMs;
     TFD_I32            RetouchAnchorX;
@@ -136,6 +145,10 @@ typedef struct _TFD_STATE {
     TFD_BOOL           PendingReleaseInProgress;
     TFD_U32            SyntheticDownInFlight;
     TFD_U16            PendingReleaseScanTime;
+    TFD_BOOL           PendingReleaseHasLift;
+    TFD_U32            PendingReleaseContactId;
+    TFD_U16            PendingReleaseX;
+    TFD_U16            PendingReleaseY;
     TFD_U8             PrevFingerCount;
     TFD_TRACKED_FINGER PrevFingers[TFD_MAX_CONTACTS];
 } TFD_STATE;
@@ -259,7 +272,7 @@ TfdFinishSyntheticDown(
 TFD_INLINE TFD_BOOL
 TfdBeginPendingReleaseDelivery(
     TFD_STATE* State,
-    TFD_U16* OutScanTime
+    TFD_PENDING_RELEASE_INFO* OutInfo
 )
 {
     if (!State->PendingRelease ||
@@ -267,28 +280,41 @@ TfdBeginPendingReleaseDelivery(
         State->SyntheticDownInFlight > 0) {
         return TFD_FALSE;
     }
-    State->PendingRelease = TFD_FALSE;
-    State->PendingReleaseInProgress = TFD_TRUE;
-    if (OutScanTime != 0) {
-        *OutScanTime = State->PendingReleaseScanTime;
+    if (OutInfo != 0) {
+        OutInfo->ScanTime = State->PendingReleaseScanTime;
+        OutInfo->HasLiftContact = State->PendingReleaseHasLift ? TFD_TRUE : TFD_FALSE;
+        OutInfo->ContactId = State->PendingReleaseContactId;
+        OutInfo->X = State->PendingReleaseX;
+        OutInfo->Y = State->PendingReleaseY;
     }
+    State->PendingRelease = TFD_FALSE;
+    State->PendingReleaseHasLift = TFD_FALSE;
+    State->PendingReleaseContactId = 0;
+    State->PendingReleaseX = 0;
+    State->PendingReleaseY = 0;
+    State->PendingReleaseInProgress = TFD_TRUE;
     return TFD_TRUE;
 }
 
 // Finishes an in-progress synthetic button-up delivery after WdfRequestComplete
 // returns. Clears PendingReleaseInProgress and, if completion failed, restores
-// PendingRelease so a subsequent read request will retry delivery.
+// PendingRelease (including any closing synthetic lift contact) so a subsequent
+// read request will retry delivery.
 TFD_INLINE void
 TfdFinishPendingReleaseDelivery(
     TFD_STATE* State,
     TFD_BOOL Succeeded,
-    TFD_U16 ScanTime
+    const TFD_PENDING_RELEASE_INFO* ReleaseInfo
 )
 {
     State->PendingReleaseInProgress = TFD_FALSE;
-    if (!Succeeded && State->Phase == TFD_STATE_IDLE) {
+    if (!Succeeded && State->Phase == TFD_STATE_IDLE && ReleaseInfo != 0) {
         State->PendingRelease = TFD_TRUE;
-        State->PendingReleaseScanTime = ScanTime;
+        State->PendingReleaseScanTime = ReleaseInfo->ScanTime;
+        State->PendingReleaseHasLift = ReleaseInfo->HasLiftContact ? TFD_TRUE : TFD_FALSE;
+        State->PendingReleaseContactId = ReleaseInfo->ContactId;
+        State->PendingReleaseX = ReleaseInfo->X;
+        State->PendingReleaseY = ReleaseInfo->Y;
     }
 }
 
@@ -297,7 +323,7 @@ TfdFinishPendingReleaseDelivery(
 TFD_INLINE TFD_BOOL
 TfdConsumePendingRelease(
     TFD_STATE* State,
-    TFD_U16* OutScanTime
+    TFD_PENDING_RELEASE_INFO* OutInfo
 )
 {
     if (!State->PendingRelease ||
@@ -305,10 +331,18 @@ TfdConsumePendingRelease(
         State->SyntheticDownInFlight > 0) {
         return TFD_FALSE;
     }
-    State->PendingRelease = TFD_FALSE;
-    if (OutScanTime != 0) {
-        *OutScanTime = State->PendingReleaseScanTime;
+    if (OutInfo != 0) {
+        OutInfo->ScanTime = State->PendingReleaseScanTime;
+        OutInfo->HasLiftContact = State->PendingReleaseHasLift ? TFD_TRUE : TFD_FALSE;
+        OutInfo->ContactId = State->PendingReleaseContactId;
+        OutInfo->X = State->PendingReleaseX;
+        OutInfo->Y = State->PendingReleaseY;
     }
+    State->PendingRelease = TFD_FALSE;
+    State->PendingReleaseHasLift = TFD_FALSE;
+    State->PendingReleaseContactId = 0;
+    State->PendingReleaseX = 0;
+    State->PendingReleaseY = 0;
     return TFD_TRUE;
 }
 
@@ -316,22 +350,27 @@ TfdConsumePendingRelease(
 TFD_INLINE void
 TfdRequeuePendingRelease(
     TFD_STATE* State,
-    TFD_U16 ScanTime
+    const TFD_PENDING_RELEASE_INFO* ReleaseInfo
 )
 {
-    if (State->Phase == TFD_STATE_IDLE) {
+    if (State->Phase == TFD_STATE_IDLE && ReleaseInfo != 0) {
         State->PendingRelease = TFD_TRUE;
-        State->PendingReleaseScanTime = ScanTime;
+        State->PendingReleaseScanTime = ReleaseInfo->ScanTime;
+        State->PendingReleaseHasLift = ReleaseInfo->HasLiftContact ? TFD_TRUE : TFD_FALSE;
+        State->PendingReleaseContactId = ReleaseInfo->ContactId;
+        State->PendingReleaseX = ReleaseInfo->X;
+        State->PendingReleaseY = ReleaseInfo->Y;
     }
 }
 
 // Resets the state machine to IDLE (e.g., on D0Exit, disconnect, disable, or
 // malformed input recovery). If a synthetic left button was held down (or a
 // release was already pending), marks PendingRelease = TFD_TRUE so the release
-// is kept until a HID read request is available to deliver it. Preserves
-// PendingReleaseInProgress and SyntheticDownInFlight so a concurrent reset
-// cannot allow new input to overtake an in-flight button-up or allow a
-// button-up to overtake an in-flight synthetic down.
+// is kept until a HID read request is available to deliver it. If a synthetic
+// contact was still down (SyntheticContactActive == TFD_TRUE) or an existing
+// pending release already carried a closing lift frame, snapshots the contact
+// ID and clamped coordinates so the delivered release closes the contact with
+// TipSwitch = 0. Preserves PendingReleaseInProgress and SyntheticDownInFlight.
 TFD_INLINE TFD_BOOL
 TfdReset(
     TFD_STATE* State,
@@ -348,6 +387,22 @@ TfdReset(
     TFD_U16 scanTime = State->PendingRelease
                        ? State->PendingReleaseScanTime
                        : (TFD_U16)(State->LastScanTime + 10U);
+    TFD_BOOL pendingHasLift = TFD_FALSE;
+    TFD_U32 pendingContactId = 0;
+    TFD_U16 pendingX = 0;
+    TFD_U16 pendingY = 0;
+
+    if (State->SyntheticContactActive) {
+        pendingHasLift = TFD_TRUE;
+        pendingContactId = State->SyntheticContactId;
+        pendingX = TfdClampCoord(State->SynthX, 0);
+        pendingY = TfdClampCoord(State->SynthY, 0);
+    } else if (State->PendingRelease && State->PendingReleaseHasLift) {
+        pendingHasLift = TFD_TRUE;
+        pendingContactId = State->PendingReleaseContactId;
+        pendingX = State->PendingReleaseX;
+        pendingY = State->PendingReleaseY;
+    }
 
     TfdZeroMemory(State, (TFD_U32)sizeof(*State));
     State->Phase = TFD_STATE_IDLE;
@@ -357,6 +412,10 @@ TfdReset(
     if (needButtonUp) {
         State->PendingRelease = TFD_TRUE;
         State->PendingReleaseScanTime = scanTime;
+        State->PendingReleaseHasLift = pendingHasLift;
+        State->PendingReleaseContactId = pendingContactId;
+        State->PendingReleaseX = pendingX;
+        State->PendingReleaseY = pendingY;
     }
 
     if (OutScanTime != 0) {
@@ -377,6 +436,56 @@ TfdFillButtonUpAction(
     Action->Report.IsButtonClicked = 0;
     Action->Report.ContactCount = 0;
     Action->Report.MechanicalForce = 0;
+}
+
+TFD_INLINE void
+TfdFillButtonUpLiftAction(
+    TFD_U32 ContactId,
+    TFD_U16 X,
+    TFD_U16 Y,
+    TFD_TIMER_ACTION TimerAction,
+    TFD_ACTION* Action
+)
+{
+    TfdZeroMemory(Action, (TFD_U32)sizeof(*Action));
+    Action->ReportAction = TFD_ACTION_OVERRIDE_REPORT;
+    Action->TimerAction = TimerAction;
+    Action->Report.IsButtonClicked = 0;
+    Action->Report.ContactCount = 1;
+    Action->Report.MechanicalForce = 0;
+    Action->Report.Contact.ContactId = ContactId;
+    Action->Report.Contact.TipSwitch = 0;
+    Action->Report.Contact.Confidence = 1;
+    Action->Report.Contact.X = X;
+    Action->Report.Contact.Y = Y;
+    Action->Report.Contact.Width = 0;
+    Action->Report.Contact.Height = 0;
+    Action->Report.Contact.Pressure = 0;
+}
+
+// Emits either a single-frame closing synthetic lift + button-up (if the
+// synthetic contact is currently down) or an empty button-up (if the closing
+// lift was already sent on entry to LIFT_DELAY).
+TFD_INLINE void
+TfdFillReleaseAction(
+    TFD_STATE* State,
+    const TFD_CONFIG* Config,
+    TFD_TIMER_ACTION TimerAction,
+    TFD_ACTION* Action
+)
+{
+    if (State->SyntheticContactActive) {
+        State->SyntheticContactActive = TFD_FALSE;
+        TfdFillButtonUpLiftAction(
+            State->SyntheticContactId,
+            TfdClampCoord(State->SynthX, Config->MaxX),
+            TfdClampCoord(State->SynthY, Config->MaxY),
+            TimerAction,
+            Action
+        );
+    } else {
+        TfdFillButtonUpAction(Action, TimerAction);
+    }
 }
 
 TFD_INLINE void
@@ -484,10 +593,24 @@ TfdProcessFrame(
     // device reset/disabled while no HID read was queued), deliver it first so
     // it is strictly ordered ahead of any new contacts or passthrough frames.
     if (State->PendingRelease) {
+        TFD_BOOL hasLift = State->PendingReleaseHasLift ? TFD_TRUE : TFD_FALSE;
+        TFD_U32 contactId = State->PendingReleaseContactId;
+        TFD_U16 liftX = State->PendingReleaseX;
+        TFD_U16 liftY = State->PendingReleaseY;
+
         State->PendingRelease = TFD_FALSE;
+        State->PendingReleaseHasLift = TFD_FALSE;
+        State->PendingReleaseContactId = 0;
+        State->PendingReleaseX = 0;
+        State->PendingReleaseY = 0;
+        State->SyntheticContactActive = TFD_FALSE;
         State->Phase = TFD_STATE_IDLE;
         State->PrevFingerCount = 0;
-        TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+        if (hasLift) {
+            TfdFillButtonUpLiftAction(contactId, liftX, liftY, TFD_TIMER_STOP, Action);
+        } else {
+            TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+        }
         return;
     }
 
@@ -500,7 +623,9 @@ TfdProcessFrame(
         State->Phase = TFD_STATE_IDLE;
         State->PrevFingerCount = 0;
         if (wasHolding) {
-            TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+            TfdFillReleaseAction(State, Config, TFD_TIMER_STOP, Action);
+        } else {
+            State->SyntheticContactActive = TFD_FALSE;
         }
         return;
     }
@@ -558,6 +683,7 @@ TfdProcessFrame(
                 State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
                 State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
                 State->SyntheticContactId = 0;
+                State->SyntheticContactActive = TFD_TRUE;
                 TfdSavePrevFingers(State, valid, validCount);
                 TfdFillDragContactAction(State, Config, 1, avgW, avgH, avgP,
                                          TFD_TIMER_STOP, 0, Action);
@@ -572,16 +698,17 @@ TfdProcessFrame(
         if (Input->PhysicalButton) {
             // Physical button pressed: immediately hand off to physical click/drag.
             State->Phase = TFD_STATE_IDLE;
+            State->SyntheticContactActive = TFD_FALSE;
             State->PrevFingerCount = 0;
             Action->ReportAction = TFD_ACTION_PASSTHROUGH;
             Action->TimerAction = TFD_TIMER_STOP;
             break;
         }
         if (validCount >= 4) {
-            // Different finger count added (4+ fingers): release cleanly.
+            // Different finger count added (4+ fingers): release cleanly with closing lift frame.
             State->Phase = TFD_STATE_IDLE;
             State->PrevFingerCount = 0;
-            TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+            TfdFillReleaseAction(State, Config, TFD_TIMER_STOP, Action);
             break;
         }
         if (validCount == 0) {
@@ -589,9 +716,10 @@ TfdProcessFrame(
             State->PrevFingerCount = 0;
             if (releaseDelayMs == 0) {
                 State->Phase = TFD_STATE_IDLE;
-                TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+                TfdFillReleaseAction(State, Config, TFD_TIMER_STOP, Action);
             } else {
                 State->Phase = TFD_STATE_LIFT_DELAY;
+                State->SyntheticContactActive = TFD_FALSE;
                 State->LiftStartMs = Input->NowMs;
                 State->ActiveReleaseDelayMs = releaseDelayMs;
                 // Emit synthetic finger-up with button still held so re-touching
@@ -630,6 +758,7 @@ TfdProcessFrame(
             TfdSavePrevFingers(State, valid, validCount);
         }
 
+        State->SyntheticContactActive = TFD_TRUE;
         TfdFillDragContactAction(State, Config, 1, avgW, avgH, avgP,
                                  TFD_TIMER_NONE, 0, Action);
         break;
@@ -659,6 +788,7 @@ TfdProcessFrame(
             // Re-touched with 3 fingers within delay window: continue long drag!
             State->Phase = TFD_STATE_DRAGGING;
             State->SyntheticContactId = (State->SyntheticContactId + 1U) & 0x0FU;
+            State->SyntheticContactActive = TFD_TRUE;
             State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
             State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
             TfdSavePrevFingers(State, valid, validCount);
@@ -696,6 +826,7 @@ TfdProcessFrame(
             // 3rd finger landed within grace window: continue long drag!
             State->Phase = TFD_STATE_DRAGGING;
             State->SyntheticContactId = (State->SyntheticContactId + 1U) & 0x0FU;
+            State->SyntheticContactActive = TFD_TRUE;
             State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
             State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
             TfdSavePrevFingers(State, valid, validCount);
@@ -774,10 +905,15 @@ TfdOnTimeout(
     }
 
     State->Phase = TFD_STATE_IDLE;
+    State->SyntheticContactActive = TFD_FALSE;
     State->PrevFingerCount = 0;
     State->LastScanTime = (TFD_U16)(State->LastScanTime + 10U);
     State->PendingRelease = TFD_TRUE;
     State->PendingReleaseScanTime = State->LastScanTime;
+    State->PendingReleaseHasLift = TFD_FALSE;
+    State->PendingReleaseContactId = 0;
+    State->PendingReleaseX = 0;
+    State->PendingReleaseY = 0;
     if (OutScanTime != 0) {
         *OutScanTime = State->PendingReleaseScanTime;
     }

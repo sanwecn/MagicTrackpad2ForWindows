@@ -53,6 +53,7 @@ typedef struct _DEVICE_CONTEXT
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                   InputSettingsGeneration;
 	UCHAR                       PrevIsButtonClicked;
+	USHORT                      PrevActiveTipMask;
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;
 	BOOLEAN                     SettingsInitialized;

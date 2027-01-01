@@ -991,7 +991,12 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest A: pending release immediately delivered");
 		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest A: queued read completed with button-up");
 		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest A: delivered release has IsButtonClicked == 0");
-		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest A: delivered release has ContactCount == 0");
+		CHECK_EQ_U32(releaseRep.ContactCount, 1, "Subtest A: delivered release closes active synthetic contact");
+		CHECK_EQ_U32(releaseRep.Contacts[0].TipSwitch, 0, "Subtest A: delivered release TipSwitch == 0");
+		CHECK_EQ_U32(releaseRep.Contacts[0].Width, 0, "Subtest A: delivered release Width == 0");
+		CHECK_EQ_U32(releaseRep.Contacts[0].Height, 0, "Subtest A: delivered release Height == 0");
+		CHECK_EQ_U32(releaseRep.Contacts[0].Pressure, 0, "Subtest A: delivered release Pressure == 0");
+		CHECK_EQ_U32(releaseRep.MechanicalForce, 0, "Subtest A: delivered release MechanicalForce == 0");
 
 		// Re-enable surface and send a 1-finger frame
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest A: Surface ON");
@@ -1030,7 +1035,9 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest B: pending release flushed on next HID read");
 		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest B: next HID read completed with button-up");
 		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest B: flushed release IsButtonClicked == 0");
-		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest B: flushed release ContactCount == 0");
+		CHECK_EQ_U32(releaseRep.ContactCount, 1, "Subtest B: flushed release closes active synthetic contact");
+		CHECK_EQ_U32(releaseRep.Contacts[0].TipSwitch, 0, "Subtest B: flushed release TipSwitch == 0");
+		CHECK_EQ_U32(releaseRep.MechanicalForce, 0, "Subtest B: flushed release MechanicalForce == 0");
 
 		// Re-enable surface and send a 1-finger frame
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest B: Surface ON");
@@ -1065,7 +1072,9 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest C: first frame delivers queued release");
 		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest C: pending release cleared");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest C: queued release IsButtonClicked == 0");
-		CHECK_EQ_U32(rep.ContactCount, 0, "Subtest C: queued release ContactCount == 0");
+		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest C: queued release closes active synthetic contact");
+		CHECK_EQ_U32(rep.Contacts[0].TipSwitch, 0, "Subtest C: queued release TipSwitch == 0");
+		CHECK_EQ_U32(rep.MechanicalForce, 0, "Subtest C: queued release MechanicalForce == 0");
 
 		g_MockNowMs = 510ULL;
 		CHECK(FeedBtMt2Frame(0x510, 0, oneFinger, 1, &rep), "Subtest C: subsequent 1-finger frame passes through");
@@ -1446,7 +1455,9 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK(args.Completed, "Paused pending release: resumed frame delivered pending release");
 		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Paused pending release: pending release cleared");
 		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused pending release: delivered button-up IsButtonClicked == 0");
-		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused pending release: delivered button-up ContactCount == 0");
+		CHECK_EQ_U32(args.OutReport.ContactCount, 1, "Paused pending release: delivered button-up closes active synthetic contact");
+		CHECK_EQ_U32(args.OutReport.Contacts[0].TipSwitch, 0, "Paused pending release: delivered button-up TipSwitch == 0");
+		CHECK_EQ_U32(args.OutReport.MechanicalForce, 0, "Paused pending release: delivered button-up MechanicalForce == 0");
 
 		// Re-enable and verify fresh physical click & release work cleanly
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused pending release: SendFuncSwitch(1, 1)");

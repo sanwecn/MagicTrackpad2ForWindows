@@ -2735,7 +2735,12 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
     CHECK(gMock.CapturedPtpReportCount == 3);
     CHECK(gMock.CapturedPtpReports[2].ReportID == REPORTID_MULTITOUCH);
-    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].TipSwitch == 0);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].Width == 0);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].Height == 0);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].Pressure == 0);
+    CHECK(gMock.CapturedPtpReports[2].MechanicalForce == 0);
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
     CHECK(gMock.QueuedUpstreamReads == 0);
     CheckPoolIdle(ctx);
@@ -2785,7 +2790,8 @@ static VOID TestThreeFingerDragResetOnTransportRecovery(VOID)
     PtpFilterInputProcessRequest(dev, &dummyUpstreamReq);
     CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
     CHECK(gMock.CapturedPtpReportCount == 3);
-    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].TipSwitch == 0);
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
 
     /* Sub-case C: Simulate concurrent drag state present right before PtpFilterRecoveryTimerCallback
@@ -3629,7 +3635,8 @@ static VOID TestConsecutiveSpuriousBackoffResetsThreeFingerDrag(VOID)
     CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
     CHECK(gMock.CapturedPtpReportCount == 3);
     CHECK(gMock.CapturedPtpReports[2].ReportID == REPORTID_MULTITOUCH);
-    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].TipSwitch == 0);
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
     CHECK(gMock.QueuedUpstreamReads == 0);
     CheckPoolIdle(ctx);
@@ -3701,7 +3708,8 @@ static VOID TestConsecutiveSpuriousBackoffResetsThreeFingerDrag(VOID)
     CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
     CHECK(gMock.CapturedPtpReportCount == 3);
     CHECK(gMock.CapturedPtpReports[2].ReportID == REPORTID_MULTITOUCH);
-    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].TipSwitch == 0);
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
     CHECK(gMock.QueuedUpstreamReads == 0);
     CheckPoolIdle(ctx);
@@ -3812,7 +3820,8 @@ static VOID TestConsecutiveSpuriousBackoffResetsThreeFingerDrag(VOID)
     CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
     CHECK(ctx->ThreeFingerDragState.PendingRelease == TFD_FALSE);
     CHECK(gMock.CapturedPtpReportCount == 3);
-    CHECK(gMock.CapturedPtpReports[2].ContactCount == 0);
+    CHECK(gMock.CapturedPtpReports[2].ContactCount == 1);
+    CHECK(gMock.CapturedPtpReports[2].Contacts[0].TipSwitch == 0);
     CHECK(gMock.CapturedPtpReports[2].IsButtonClicked == 0);
     CHECK(gMock.QueuedUpstreamReads == 2);
 

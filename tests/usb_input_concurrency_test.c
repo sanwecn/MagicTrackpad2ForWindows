@@ -266,6 +266,7 @@ typedef struct _DEVICE_CONTEXT {
 	PTP_REPORT_AUX               PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                    InputSettingsGeneration;
 	UCHAR                        PrevIsButtonClicked;
+	USHORT                       PrevActiveTipMask;
 
 	pthread_rwlock_t             SettingsLock;
 	PTP_SETTINGS                 Settings;
