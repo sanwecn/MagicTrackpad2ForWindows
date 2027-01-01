@@ -2,6 +2,9 @@ on:
   push:
     branches:
       - master
+      - 'release/*'
+    tags:
+      - 'v*'
   pull_request:
     branches:
       - master
@@ -37,7 +40,9 @@ jobs:
 
   source-tarball:
     name: Create Source Tarball
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/')))
     outputs:
       commit_sha: ${{ steps.create_tarball.outputs.commit_sha }}
     runs-on: windows-2022
@@ -118,7 +123,8 @@ jobs:
         env:
           TARGET_PLATFORM: ${{ matrix.platform }}
           CACHE_HIT: ${{ steps.cache-nuget.outputs.cache-hit }}
-          CREATE_CABS: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+          CREATE_CABS: >-
+            ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/'))) }}
         run: |
           $buildArgs = @{
             Component = 'Drivers'
@@ -133,7 +139,9 @@ jobs:
           .\build\build.ps1 @buildArgs
 
       - name: Upload Driver Package
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/')))
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact_name }}
@@ -190,7 +198,9 @@ jobs:
           .\build\build.ps1 @buildArgs
 
       - name: Upload Control Panel Artifact
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/')))
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact_name }}
@@ -274,8 +284,17 @@ jobs:
 
   package-result:
     name: Package Result Archive
-    needs: [build-drivers, build-control-panel]
-    if: success() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master'))
+    needs:
+      - build-drivers
+      - build-control-panel
+      - test-host-c-driver
+      - test-windows-pipe
+      - test-shared-ipc
+      - test-winui3-unit
+    if: >-
+      success() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/'))))
     runs-on: ubuntu-latest
     steps:
       - name: Download x64 Driver Package
