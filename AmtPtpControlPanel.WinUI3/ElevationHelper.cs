@@ -129,10 +129,49 @@ namespace AmtPtpControlPanel.WinUI3
                 errorMessage);
     }
 
+    public enum ElevatedRestartDriverOutcome
+    {
+        Succeeded = 0,
+        NoTargets = 1,
+        RequiresReboot = 2,
+        RemainsDisabled = 3,
+        DisabledStateUnknown = 4,
+        PartialFailure = 5,
+        AlreadyInProgress = 6,
+        TimedOut = 7,
+        Cancelled = 8,
+        NotElevated = 9,
+        Failed = 10
+    }
+
+    public sealed class ElevatedRestartDriverResult
+    {
+        public ElevatedRestartDriverOutcome Outcome { get; }
+        public int ExitCode { get; }
+        public string? ErrorMessage { get; }
+
+        public ElevatedRestartDriverResult(
+            ElevatedRestartDriverOutcome outcome,
+            int exitCode = 0,
+            string? errorMessage = null)
+        {
+            Outcome = outcome;
+            ExitCode = exitCode;
+            ErrorMessage = errorMessage;
+        }
+
+        public static ElevatedRestartDriverResult Cancelled() =>
+            new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.Cancelled);
+
+        public static ElevatedRestartDriverResult Failed(string? errorMessage = null, int exitCode = ElevationHelper.ExitCodeRestartFailed) =>
+            new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.Failed, exitCode, errorMessage);
+    }
+
     public static class ElevationHelper
     {
         public const string ApplySettingsFlag = "--apply-settings-data";
         public const string ReloadSettingsFlag = "--reload-settings";
+        public const string RestartDriverFlag = "--restart-driver";
         private const int ErrorCancelled = 1223;
         private const int MaxPayloadBytes = 4096;
         private const int MaxEncodedPayloadChars = 6144;
@@ -143,7 +182,19 @@ namespace AmtPtpControlPanel.WinUI3
         internal const int ExitCodeTimedOut = 4;
         internal const int ExitCodeSavedMask = 0x100;
 
+        internal const int ExitCodeRestartMask = 0x200;
+        internal const int ExitCodeRestartSucceeded = ExitCodeRestartMask | 0x00;
+        internal const int ExitCodeRestartNoTargets = ExitCodeRestartMask | 0x01;
+        internal const int ExitCodeRestartRequiresReboot = ExitCodeRestartMask | 0x02;
+        internal const int ExitCodeRestartRemainsDisabled = ExitCodeRestartMask | 0x03;
+        internal const int ExitCodeRestartDisabledStateUnknown = ExitCodeRestartMask | 0x04;
+        internal const int ExitCodeRestartPartialFailure = ExitCodeRestartMask | 0x05;
+        internal const int ExitCodeRestartAlreadyInProgress = ExitCodeRestartMask | 0x06;
+        internal const int ExitCodeRestartFailed = ExitCodeRestartMask | 0x07;
+
         internal static readonly TimeSpan DefaultElevatedProcessTimeout = TimeSpan.FromSeconds(15);
+        internal static readonly TimeSpan DefaultRestartDriverProcessTimeout = TimeSpan.FromSeconds(30);
+        internal static readonly TimeSpan DefaultElevatedRestartPnpTimeout = TimeSpan.FromSeconds(15);
 
         public static bool IsRunningAsAdministrator()
         {
@@ -170,6 +221,23 @@ namespace AmtPtpControlPanel.WinUI3
         /// </summary>
         public static bool TryRunElevatedApplyFromArgs(string[] args, out int exitCode)
         {
+            return TryRunElevatedApplyFromArgs(
+                args,
+                out exitCode,
+                IsRunningAsAdministrator,
+                ApplySettingsInProcess,
+                () => DeviceIpcClient.Default.ReloadSettingsAsync().GetAwaiter().GetResult(),
+                () => PnpDeviceService.RestartTrackpadDriversAsync(DefaultElevatedRestartPnpTimeout).GetAwaiter().GetResult());
+        }
+
+        internal static bool TryRunElevatedApplyFromArgs(
+            string[] args,
+            out int exitCode,
+            Func<bool> isAdministrator,
+            Func<TrackpadSettings, ApplyResult> applyFunc,
+            Func<DeviceReloadResult> reloadFunc,
+            Func<PnpRestartResult> restartFunc)
+        {
             exitCode = 0;
 
             if (TryExtractApplyPayload(args, out string? encodedPayload))
@@ -182,16 +250,24 @@ namespace AmtPtpControlPanel.WinUI3
 
                 exitCode = RunElevatedApply(
                     encodedPayload,
-                    IsRunningAsAdministrator,
-                    ApplySettingsInProcess);
+                    isAdministrator,
+                    applyFunc);
                 return true;
             }
 
             if (HasReloadFlag(args))
             {
                 exitCode = RunElevatedReload(
-                    IsRunningAsAdministrator,
-                    () => DeviceIpcClient.Default.ReloadSettingsAsync().GetAwaiter().GetResult());
+                    isAdministrator,
+                    reloadFunc);
+                return true;
+            }
+
+            if (HasRestartDriverFlag(args))
+            {
+                exitCode = RunElevatedRestartDriver(
+                    isAdministrator,
+                    restartFunc);
                 return true;
             }
 
@@ -292,6 +368,20 @@ namespace AmtPtpControlPanel.WinUI3
             for (int i = 1; i < args.Length; i++)
             {
                 if (string.Equals(args[i], ReloadSettingsFlag, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+
+            return false;
+        }
+
+        internal static bool HasRestartDriverFlag(string[] args)
+        {
+            if (args == null || args.Length < 2)
+                return false;
+
+            for (int i = 1; i < args.Length; i++)
+            {
+                if (string.Equals(args[i], RestartDriverFlag, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
 
@@ -426,6 +516,74 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        internal static int RunElevatedRestartDriver(
+            Func<bool> isAdministrator,
+            Func<PnpRestartResult> restartFunc)
+        {
+            if (!isAdministrator())
+                return ExitCodeNotElevated;
+
+            try
+            {
+                PnpRestartResult restartResult = restartFunc();
+                return EncodeRestartDriverExitCode(restartResult);
+            }
+            catch
+            {
+                return ExitCodeRestartFailed;
+            }
+        }
+
+        internal static int EncodeRestartDriverExitCode(PnpRestartResult? result)
+        {
+            if (result == null)
+                return ExitCodeRestartFailed;
+
+            if (result.RequiresElevation)
+                return ExitCodeNotElevated;
+
+            if (result.AlreadyInProgress)
+                return ExitCodeRestartAlreadyInProgress;
+
+            if (result.MatchedCount == 0)
+                return ExitCodeRestartNoTargets;
+
+            if (result.AnyRemainsDisabled)
+                return ExitCodeRestartRemainsDisabled;
+
+            if (result.AnyDisabledStateUnknown)
+                return ExitCodeRestartDisabledStateUnknown;
+
+            if (result.AnyRequiresReboot)
+                return ExitCodeRestartRequiresReboot;
+
+            if (result.TimedOut)
+                return ExitCodeTimedOut;
+
+            if (result.AllSucceeded)
+                return ExitCodeRestartSucceeded;
+
+            return ExitCodeRestartPartialFailure;
+        }
+
+        internal static ElevatedRestartDriverResult DecodeRestartDriverExitCode(int exitCode)
+        {
+            return exitCode switch
+            {
+                ExitCodeRestartSucceeded => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.Succeeded, exitCode),
+                ExitCodeRestartNoTargets => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.NoTargets, exitCode),
+                ExitCodeRestartRequiresReboot => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.RequiresReboot, exitCode),
+                ExitCodeRestartRemainsDisabled => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.RemainsDisabled, exitCode),
+                ExitCodeRestartDisabledStateUnknown => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.DisabledStateUnknown, exitCode),
+                ExitCodeRestartPartialFailure => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.PartialFailure, exitCode),
+                ExitCodeRestartAlreadyInProgress => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.AlreadyInProgress, exitCode),
+                ExitCodeTimedOut => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.TimedOut, exitCode, "Timed out waiting for elevated driver restart helper."),
+                ExitCodeNotElevated => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.NotElevated, exitCode, "Elevated driver restart helper did not receive administrator privileges."),
+                ExitCodeRestartFailed => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.Failed, exitCode, "Elevated driver restart helper failed."),
+                _ => new ElevatedRestartDriverResult(ElevatedRestartDriverOutcome.Failed, exitCode, $"Elevated driver restart failed with exit code {exitCode}.")
+            };
+        }
+
         internal static int EncodeReloadExitCode(DeviceReloadResult reloadResult)
         {
             int usbBits = ((int)(reloadResult.UsbSucceeded ? DeviceIpcFailureKind.None : reloadResult.UsbFailureKind)) & 0x03;
@@ -550,6 +708,17 @@ namespace AmtPtpControlPanel.WinUI3
                 DefaultElevatedProcessTimeout);
         }
 
+        public static Task<ElevatedRestartDriverResult> RestartDriverElevatedAsync()
+        {
+            string? exePath = ResolveExecutablePath();
+            if (string.IsNullOrWhiteSpace(exePath))
+                return Task.FromResult(ElevatedRestartDriverResult.Failed("Unable to determine executable path."));
+
+            return RestartDriverElevatedAsync(
+                () => RunElevatedProcessAsync(exePath, RestartDriverFlag, DefaultRestartDriverProcessTimeout),
+                DefaultRestartDriverProcessTimeout);
+        }
+
         internal static Task<ApplyResult> ApplySettingsElevatedAsync(
             TrackpadSettings settings,
             Func<string, Task<int>> runElevatedProcess)
@@ -628,6 +797,42 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        internal static Task<ElevatedRestartDriverResult> RestartDriverElevatedAsync(
+            Func<Task<int>> runElevatedProcess)
+        {
+            return RestartDriverElevatedAsync(runElevatedProcess, DefaultRestartDriverProcessTimeout);
+        }
+
+        internal static async Task<ElevatedRestartDriverResult> RestartDriverElevatedAsync(
+            Func<Task<int>> runElevatedProcess,
+            TimeSpan processTimeout)
+        {
+            try
+            {
+                Task<int> processTask = runElevatedProcess();
+                int exitCode;
+                try
+                {
+                    exitCode = await processTask.WaitAsync(processTimeout);
+                }
+                catch (TimeoutException)
+                {
+                    ObserveFault(processTask);
+                    return DecodeRestartDriverExitCode(ExitCodeTimedOut);
+                }
+
+                return DecodeRestartDriverExitCode(exitCode);
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
+            {
+                return ElevatedRestartDriverResult.Cancelled();
+            }
+            catch (Exception ex)
+            {
+                return ElevatedRestartDriverResult.Failed(ex.Message);
+            }
+        }
+
         private static string? ResolveExecutablePath()
         {
             string? exePath = Environment.ProcessPath;
@@ -636,7 +841,10 @@ namespace AmtPtpControlPanel.WinUI3
             return exePath;
         }
 
-        private static async Task<int> RunElevatedProcessAsync(string exePath, string arguments)
+        private static async Task<int> RunElevatedProcessAsync(
+            string exePath,
+            string arguments,
+            TimeSpan? processTimeout = null)
         {
             ProcessStartInfo startInfo = new ProcessStartInfo
             {
@@ -650,7 +858,7 @@ namespace AmtPtpControlPanel.WinUI3
             if (process == null)
                 return ExitCodeSaveFailed;
 
-            using CancellationTokenSource cts = new CancellationTokenSource(DefaultElevatedProcessTimeout);
+            using CancellationTokenSource cts = new CancellationTokenSource(processTimeout ?? DefaultElevatedProcessTimeout);
             try
             {
                 await process.WaitForExitAsync(cts.Token);

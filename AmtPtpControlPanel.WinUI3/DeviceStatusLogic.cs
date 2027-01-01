@@ -33,14 +33,112 @@ namespace AmtPtpControlPanel.WinUI3
             new DeviceStatusSnapshot(DeviceConnectionState.Unavailable, DeviceBatterySource.None, null, null);
     }
 
+    public enum DriverBindingStatus
+    {
+        NotApplicable = 0,
+        Matched = 1,
+        Mismatched = 2,
+        MissingDriver = 3
+    }
+
+    public readonly record struct DriverBindingAssessment(
+        DriverBindingStatus Status,
+        string ExpectedService,
+        string ActualService,
+        string Transport,
+        string GuidanceLocalizationKey)
+    {
+        public bool HasIssue =>
+            Status == DriverBindingStatus.Mismatched ||
+            Status == DriverBindingStatus.MissingDriver;
+
+        public static DriverBindingAssessment NotApplicable =>
+            new DriverBindingAssessment(DriverBindingStatus.NotApplicable, "", "", "", "");
+    }
+
     /// <summary>
-    /// Pure resolution rules for device status and polling cadence
+    /// Pure resolution rules for device status, driver service binding health, and polling cadence
     /// built on top of <see cref="AmtPtpControlPanel.Shared"/> IPC results.
     /// </summary>
     public static class DeviceStatusResolver
     {
+        public const string ExpectedBluetoothService = "AmtPtpHidFilter";
+        public const string ExpectedUsbService = "WUDFRd";
+        public const uint ProblemCodeDriversNotInstalled = 28;
+        public const string BindingMismatchGuidanceKey = "Diagnostics.BindingMismatchGuidance";
+        public const string BindingMissingGuidanceKey = "Diagnostics.BindingMissingGuidance";
+
         public static readonly TimeSpan WarmUpPollInterval = TimeSpan.FromSeconds(1);
         public static readonly TimeSpan NormalPollInterval = TimeSpan.FromSeconds(10);
+
+        public static DriverBindingAssessment EvaluateDriverBinding(PnpDeviceInfo? device)
+        {
+            if (device == null || !device.IsPresent)
+                return DriverBindingAssessment.NotApplicable;
+
+            string expectedService;
+            string transport;
+            if (PnpHardwareIdMatcher.IsVerifiedBluetoothTrackpad(device.InstanceId, device.HardwareIds))
+            {
+                expectedService = ExpectedBluetoothService;
+                transport = "Bluetooth";
+            }
+            else if (PnpHardwareIdMatcher.IsVerifiedUsbTrackpad(device.InstanceId, device.HardwareIds))
+            {
+                expectedService = ExpectedUsbService;
+                transport = "USB";
+            }
+            else
+            {
+                return DriverBindingAssessment.NotApplicable;
+            }
+
+            string actualService = device.Service?.Trim() ?? "";
+            if (device.ProblemCode == ProblemCodeDriversNotInstalled || string.IsNullOrEmpty(actualService))
+            {
+                return new DriverBindingAssessment(
+                    DriverBindingStatus.MissingDriver,
+                    expectedService,
+                    actualService,
+                    transport,
+                    BindingMissingGuidanceKey);
+            }
+
+            if (string.Equals(actualService, expectedService, StringComparison.OrdinalIgnoreCase))
+            {
+                return new DriverBindingAssessment(
+                    DriverBindingStatus.Matched,
+                    expectedService,
+                    actualService,
+                    transport,
+                    "");
+            }
+
+            return new DriverBindingAssessment(
+                DriverBindingStatus.Mismatched,
+                expectedService,
+                actualService,
+                transport,
+                BindingMismatchGuidanceKey);
+        }
+
+        public static string FormatDriverBindingDiagnosticSummary(DriverBindingAssessment assessment)
+        {
+            string actualDisplay = string.IsNullOrWhiteSpace(assessment.ActualService)
+                ? "(none)"
+                : assessment.ActualService;
+
+            return assessment.Status switch
+            {
+                DriverBindingStatus.Matched =>
+                    $"OK (expected {assessment.ExpectedService}, actual {actualDisplay})",
+                DriverBindingStatus.Mismatched =>
+                    $"MISMATCH (expected {assessment.ExpectedService}, actual {actualDisplay}) - Uninstall conflicting drivers (e.g., legacy Apple driver, imbushuo, Magic Utilities, Trackpad++) and reinstall the matching AmtPtpDevice INF.",
+                DriverBindingStatus.MissingDriver =>
+                    $"MISSING (expected {assessment.ExpectedService}, actual {actualDisplay}) - Install or reinstall the matching AmtPtpDevice INF for your architecture.",
+                _ => ""
+            };
+        }
 
         public static bool IsBluetoothWarmingUp(IoctlResult btResult)
         {

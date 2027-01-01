@@ -422,6 +422,40 @@ namespace AmtPtpControlPanel.WinUI3
         internal static bool IsBluetoothTrackpad(string instanceId) =>
             SupportedBtCollectionRegex.IsMatch(instanceId);
 
+        internal static bool IsVerifiedBluetoothTrackpad(string? instanceId, IEnumerable<string>? hardwareIds)
+        {
+            if (!string.IsNullOrWhiteSpace(instanceId) && SupportedBtCollectionRegex.IsMatch(instanceId.Trim()))
+                return true;
+
+            if (hardwareIds != null)
+            {
+                foreach (string id in hardwareIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(id) && SupportedBtCollectionRegex.IsMatch(id.Trim()))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        internal static bool IsVerifiedUsbTrackpad(string? instanceId, IEnumerable<string>? hardwareIds)
+        {
+            if (!string.IsNullOrWhiteSpace(instanceId) && SupportedUsbInterfaceRegex.IsMatch(instanceId.Trim()))
+                return true;
+
+            if (hardwareIds != null)
+            {
+                foreach (string id in hardwareIds)
+                {
+                    if (!string.IsNullOrWhiteSpace(id) && SupportedUsbInterfaceRegex.IsMatch(id.Trim()))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
         public static bool IsVerifiedMagicTrackpad2(string? instanceId, IEnumerable<string>? hardwareIds)
         {
             if (MatchesSingleId(instanceId))

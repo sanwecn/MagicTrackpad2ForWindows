@@ -639,6 +639,265 @@ public sealed class ElevationAndReloadTests
         Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"Outer process timeout should return promptly, took {sw.ElapsedMilliseconds}ms");
     }
 
+    [Fact]
+    public void VerifyRestartDriverFlagParsingAndRoutingPriority()
+    {
+        // Case variants and missing/empty args
+        Assert(ElevationHelper.HasRestartDriverFlag(new[] { "app.exe", "--restart-driver" }), "Exact restart flag should match");
+        Assert(ElevationHelper.HasRestartDriverFlag(new[] { "app.exe", "--RESTART-DRIVER" }), "Uppercase restart flag should match");
+        Assert(ElevationHelper.HasRestartDriverFlag(new[] { "app.exe", "--Restart-Driver" }), "Mixed-case restart flag should match");
+        Assert(!ElevationHelper.HasRestartDriverFlag(new[] { "app.exe" }), "Missing args should not match");
+        Assert(!ElevationHelper.HasRestartDriverFlag(Array.Empty<string>()), "Empty args should not match");
+        Assert(!ElevationHelper.HasRestartDriverFlag(new[] { "--restart-driver" }), "Executable slot args[0] must not match flag");
+        Assert(!ElevationHelper.HasRestartDriverFlag(new[] { "app.exe", "--reload-settings" }), "Unrelated flag should not match");
+
+        // Routing priority: --apply-settings-data > --reload-settings > --restart-driver
+        string encoded = ElevationHelper.EncodePayload(CreateValidSettings());
+        string routeCalled = "";
+        bool handledApply = ElevationHelper.TryRunElevatedApplyFromArgs(
+            new[] { "app.exe", ElevationHelper.ApplySettingsFlag, encoded, ElevationHelper.RestartDriverFlag },
+            out int applyExit,
+            () => true,
+            _ =>
+            {
+                routeCalled = "apply";
+                return ApplyResult.FromReloadResult(new DeviceReloadResult(true, true), settingsSaved: true);
+            },
+            () =>
+            {
+                routeCalled = "reload";
+                return new DeviceReloadResult(true, true);
+            },
+            () =>
+            {
+                routeCalled = "restart";
+                return new PnpRestartResult();
+            });
+        Assert(handledApply, "Apply + restart args should be handled");
+        AssertEqual(routeCalled, "apply", "--apply-settings-data must take priority over --restart-driver");
+        AssertEqual(ElevationHelper.DecodeExitCode(applyExit).Outcome, ApplyOutcome.Succeeded, "Apply route exit code");
+
+        routeCalled = "";
+        bool handledReload = ElevationHelper.TryRunElevatedApplyFromArgs(
+            new[] { "app.exe", ElevationHelper.ReloadSettingsFlag, ElevationHelper.RestartDriverFlag },
+            out int reloadExit,
+            () => true,
+            _ => throw new InvalidOperationException("Apply must not run"),
+            () =>
+            {
+                routeCalled = "reload";
+                return new DeviceReloadResult(true, true);
+            },
+            () =>
+            {
+                routeCalled = "restart";
+                return new PnpRestartResult();
+            });
+        Assert(handledReload, "Reload + restart args should be handled");
+        AssertEqual(routeCalled, "reload", "--reload-settings must take priority over --restart-driver");
+        AssertEqual(ElevationHelper.DecodeReloadExitCode(reloadExit).Outcome, ApplyOutcome.Succeeded, "Reload route exit code");
+
+        routeCalled = "";
+        bool handledRestart = ElevationHelper.TryRunElevatedApplyFromArgs(
+            new[] { "app.exe", ElevationHelper.RestartDriverFlag },
+            out int restartExit,
+            () => true,
+            _ => throw new InvalidOperationException("Apply must not run"),
+            () => throw new InvalidOperationException("Reload must not run"),
+            () =>
+            {
+                routeCalled = "restart";
+                return new PnpRestartResult
+                {
+                    Outcomes = new[]
+                    {
+                        new PnpDeviceRestartOutcome { InstanceId = "USB\\VID_05AC&PID_0324&MI_01\\1", Succeeded = true }
+                    }
+                };
+            });
+        Assert(handledRestart, "Restart-only args should be handled");
+        AssertEqual(routeCalled, "restart", "--restart-driver must route to restart delegate");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(restartExit).Outcome, ElevatedRestartDriverOutcome.Succeeded, "Restart route exit code");
+
+        bool handledNone = ElevationHelper.TryRunElevatedApplyFromArgs(
+            new[] { "app.exe" },
+            out _,
+            () => true,
+            _ => throw new InvalidOperationException("Apply must not run"),
+            () => throw new InvalidOperationException("Reload must not run"),
+            () => throw new InvalidOperationException("Restart must not run"));
+        Assert(!handledNone, "Normal launch args must not be intercepted");
+    }
+
+    [Fact]
+    public void VerifyRunElevatedRestartDriverRequiresAdminAndEncodesMatrix()
+    {
+        // Non-admin must return ExitCodeNotElevated without invoking restart delegate.
+        bool restartInvoked = false;
+        int nonAdminExit = ElevationHelper.RunElevatedRestartDriver(
+            () => false,
+            () =>
+            {
+                restartInvoked = true;
+                return new PnpRestartResult();
+            });
+        AssertEqual(nonAdminExit, ElevationHelper.ExitCodeNotElevated, "Non-admin restart helper must return ExitCodeNotElevated");
+        Assert(!restartInvoked, "Non-admin restart helper must never invoke restart delegate");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(nonAdminExit).Outcome, ElevatedRestartDriverOutcome.NotElevated, "Decode ExitCodeNotElevated");
+
+        // AllSucceeded
+        PnpRestartResult allOk = new PnpRestartResult
+        {
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome { InstanceId = "bt", Succeeded = true }
+            }
+        };
+        int allOkExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => allOk);
+        AssertEqual(allOkExit, ElevationHelper.ExitCodeRestartSucceeded, "Encode AllSucceeded");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(allOkExit).Outcome, ElevatedRestartDriverOutcome.Succeeded, "Decode AllSucceeded");
+
+        // No matched targets
+        int noTargetsExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => new PnpRestartResult());
+        AssertEqual(noTargetsExit, ElevationHelper.ExitCodeRestartNoTargets, "Encode NoTargets");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(noTargetsExit).Outcome, ElevatedRestartDriverOutcome.NoTargets, "Decode NoTargets");
+
+        // RequiresReboot
+        PnpRestartResult rebootReq = new PnpRestartResult
+        {
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome { InstanceId = "usb", Succeeded = false, RequiresReboot = true }
+            }
+        };
+        int rebootExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => rebootReq);
+        AssertEqual(rebootExit, ElevationHelper.ExitCodeRestartRequiresReboot, "Encode RequiresReboot");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(rebootExit).Outcome, ElevatedRestartDriverOutcome.RequiresReboot, "Decode RequiresReboot");
+
+        // RemainsDisabled (must take priority even when TimedOut is also true)
+        PnpRestartResult remainsDisabled = new PnpRestartResult
+        {
+            TimedOut = true,
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome
+                {
+                    InstanceId = "usb",
+                    Succeeded = false,
+                    TimedOut = true,
+                    DisabledState = PnpDeviceDisabledState.ConfirmedDisabled
+                }
+            }
+        };
+        int disabledExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => remainsDisabled);
+        AssertEqual(disabledExit, ElevationHelper.ExitCodeRestartRemainsDisabled, "Encode RemainsDisabled");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(disabledExit).Outcome, ElevatedRestartDriverOutcome.RemainsDisabled, "Decode RemainsDisabled");
+
+        // DisabledStateUnknown (must take priority even when TimedOut is also true)
+        PnpRestartResult unknownState = new PnpRestartResult
+        {
+            TimedOut = true,
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome
+                {
+                    InstanceId = "bt",
+                    Succeeded = false,
+                    TimedOut = true,
+                    DisabledState = PnpDeviceDisabledState.Unknown
+                }
+            }
+        };
+        int unknownExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => unknownState);
+        AssertEqual(unknownExit, ElevationHelper.ExitCodeRestartDisabledStateUnknown, "Encode DisabledStateUnknown");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(unknownExit).Outcome, ElevatedRestartDriverOutcome.DisabledStateUnknown, "Decode DisabledStateUnknown");
+
+        // TimedOut (without disabled/unknown)
+        PnpRestartResult timedOut = new PnpRestartResult
+        {
+            TimedOut = true,
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome { InstanceId = "bt", Succeeded = false, TimedOut = true }
+            }
+        };
+        int timedOutExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => timedOut);
+        AssertEqual(timedOutExit, ElevationHelper.ExitCodeTimedOut, "Encode TimedOut");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(timedOutExit).Outcome, ElevatedRestartDriverOutcome.TimedOut, "Decode TimedOut");
+
+        // PartialFailure
+        PnpRestartResult partialFail = new PnpRestartResult
+        {
+            Outcomes = new[]
+            {
+                new PnpDeviceRestartOutcome { InstanceId = "usb", Succeeded = true },
+                new PnpDeviceRestartOutcome { InstanceId = "bt", Succeeded = false }
+            }
+        };
+        int partialExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => partialFail);
+        AssertEqual(partialExit, ElevationHelper.ExitCodeRestartPartialFailure, "Encode PartialFailure");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(partialExit).Outcome, ElevatedRestartDriverOutcome.PartialFailure, "Decode PartialFailure");
+
+        // AlreadyInProgress
+        PnpRestartResult busy = new PnpRestartResult { AlreadyInProgress = true };
+        int busyExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => busy);
+        AssertEqual(busyExit, ElevationHelper.ExitCodeRestartAlreadyInProgress, "Encode AlreadyInProgress");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(busyExit).Outcome, ElevatedRestartDriverOutcome.AlreadyInProgress, "Decode AlreadyInProgress");
+
+        // RequiresElevation inside result
+        PnpRestartResult reqElev = new PnpRestartResult { RequiresElevation = true };
+        int reqElevExit = ElevationHelper.RunElevatedRestartDriver(() => true, () => reqElev);
+        AssertEqual(reqElevExit, ElevationHelper.ExitCodeNotElevated, "Encode RequiresElevation");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(reqElevExit).Outcome, ElevatedRestartDriverOutcome.NotElevated, "Decode RequiresElevation");
+
+        // Exception thrown inside delegate -> ExitCodeRestartFailed -> Failed
+        int exceptionExit = ElevationHelper.RunElevatedRestartDriver(
+            () => true,
+            () => throw new InvalidOperationException("Simulated PnP crash"));
+        AssertEqual(exceptionExit, ElevationHelper.ExitCodeRestartFailed, "Exception in restart delegate returns ExitCodeRestartFailed");
+        AssertEqual(ElevationHelper.DecodeRestartDriverExitCode(exceptionExit).Outcome, ElevatedRestartDriverOutcome.Failed, "Decode ExitCodeRestartFailed");
+    }
+
+    [Fact]
+    public async Task VerifyRestartDriverElevatedAsyncCancelTimeoutAndRoundTrip()
+    {
+        // 1. UAC cancellation (Win32Exception 1223) maps to Cancelled.
+        ElevatedRestartDriverResult cancelled = await ElevationHelper.RestartDriverElevatedAsync(
+            () => throw new Win32Exception(1223, "The operation was canceled by the user."));
+        AssertEqual(cancelled.Outcome, ElevatedRestartDriverOutcome.Cancelled, "Win32Exception 1223 maps to Cancelled");
+
+        // 2. Timeout maps to TimedOut and observes faults if the underlying task later fails.
+        TaskCompletionSource<int> hungProcess = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Stopwatch sw = Stopwatch.StartNew();
+        ElevatedRestartDriverResult timedOut = await ElevationHelper.RestartDriverElevatedAsync(
+            () => hungProcess.Task,
+            TimeSpan.FromMilliseconds(120));
+        sw.Stop();
+        hungProcess.TrySetException(new InvalidOperationException("Late fault after timeout"));
+
+        AssertEqual(timedOut.Outcome, ElevatedRestartDriverOutcome.TimedOut, "Timeout maps to TimedOut");
+        AssertEqual(timedOut.ExitCode, ElevationHelper.ExitCodeTimedOut, "Timeout exit code");
+        Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"Timeout should return promptly, took {sw.ElapsedMilliseconds}ms");
+
+        // 3. Successful round-trip via RunElevatedRestartDriver.
+        ElevatedRestartDriverResult succeeded = await ElevationHelper.RestartDriverElevatedAsync(
+            () => Task.FromResult(ElevationHelper.RunElevatedRestartDriver(
+                () => true,
+                () => new PnpRestartResult
+                {
+                    Outcomes = new[]
+                    {
+                        new PnpDeviceRestartOutcome { InstanceId = "USB\\VID_05AC&PID_0324&MI_01\\1", Succeeded = true }
+                    }
+                })));
+        AssertEqual(succeeded.Outcome, ElevatedRestartDriverOutcome.Succeeded, "Elevated restart round-trip succeeded");
+
+        // 4. Restart timeout budget is larger than default apply timeout budget.
+        Assert(
+            ElevationHelper.DefaultRestartDriverProcessTimeout > ElevationHelper.DefaultElevatedProcessTimeout,
+            "Restart driver process timeout budget should exceed default settings apply timeout");
+    }
+
     private sealed class FakeUsbTransport : IUsbDeviceTransport
     {
         private readonly UsbPipeResult _result;
