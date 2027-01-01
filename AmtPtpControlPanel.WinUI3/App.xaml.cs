@@ -8,6 +8,7 @@ namespace AmtPtpControlPanel.WinUI3
     public partial class App : Application
     {
         private Window? _window;
+        private SingleInstanceCoordinator? _singleInstance;
 
         public App()
         {
@@ -17,13 +18,30 @@ namespace AmtPtpControlPanel.WinUI3
 
         protected override void OnLaunched(LaunchActivatedEventArgs args)
         {
-            if (ElevationHelper.TryRunElevatedApplyFromArgs(Environment.GetCommandLineArgs(), out int exitCode))
+            string[] commandLineArgs = Environment.GetCommandLineArgs();
+            if (ElevationHelper.TryRunElevatedApplyFromArgs(commandLineArgs, out int exitCode))
             {
                 Environment.Exit(exitCode);
                 return;
             }
 
-            var window = new MainWindow();
+            bool startMinimized = StartupRegistryPolicy.HasMinimizedArgument(commandLineArgs);
+
+            _singleInstance = SingleInstanceCoordinator.TryAcquire();
+            if (!_singleInstance.IsPrimaryInstance)
+            {
+                if (!startMinimized)
+                {
+                    SingleInstanceCoordinator.SignalExistingInstanceToActivate();
+                }
+
+                _singleInstance.Dispose();
+                _singleInstance = null;
+                Environment.Exit(0);
+                return;
+            }
+
+            var window = new MainWindow(startMinimized);
 
             // Set the size before activation so the window does not visibly
             // resize shortly after it appears. Under PerMonitorV2 awareness,
@@ -51,9 +69,22 @@ namespace AmtPtpControlPanel.WinUI3
                 workAreaHeight);
 
             window.AppWindow.Resize(new SizeInt32(width, height));
+            window.Closed += (_, _) =>
+            {
+                _singleInstance?.Dispose();
+                _singleInstance = null;
+            };
 
             _window = window;
-            window.Activate();
+            if (startMinimized)
+            {
+                window.StartMinimizedToTray();
+            }
+            else
+            {
+                window.EnsureBackgroundServicesStarted();
+                window.Activate();
+            }
         }
     }
 }

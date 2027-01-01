@@ -41,6 +41,7 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public static readonly TimeSpan WarmUpPollInterval = TimeSpan.FromSeconds(1);
         public static readonly TimeSpan NormalPollInterval = TimeSpan.FromSeconds(10);
+        public static readonly TimeSpan BackgroundPollInterval = TimeSpan.FromSeconds(60);
 
         public static bool IsBluetoothWarmingUp(IoctlResult btResult)
         {
@@ -126,6 +127,46 @@ namespace AmtPtpControlPanel.WinUI3
             return state == DeviceConnectionState.WarmingUp
                 ? WarmUpPollInterval
                 : NormalPollInterval;
+        }
+    }
+
+    public readonly record struct PollingCadenceDecision(
+        bool ShouldPoll,
+        TimeSpan Interval,
+        bool AllowDeviceChangeRefresh);
+
+    /// <summary>
+    /// Pure polling cadence policy separating foreground visibility (1s warm-up / 10s normal),
+    /// background tray/alert residency (60s low-frequency + device-change refresh),
+    /// and fully paused minimized state when background monitoring is disabled.
+    /// </summary>
+    public static class PollingCadencePolicy
+    {
+        public static PollingCadenceDecision Evaluate(
+            DeviceConnectionState state,
+            bool isWindowForegroundVisible,
+            bool backgroundMonitoringEnabled)
+        {
+            if (isWindowForegroundVisible)
+            {
+                return new PollingCadenceDecision(
+                    ShouldPoll: true,
+                    Interval: DeviceStatusResolver.GetPollInterval(state),
+                    AllowDeviceChangeRefresh: true);
+            }
+
+            if (backgroundMonitoringEnabled)
+            {
+                return new PollingCadenceDecision(
+                    ShouldPoll: true,
+                    Interval: DeviceStatusResolver.BackgroundPollInterval,
+                    AllowDeviceChangeRefresh: true);
+            }
+
+            return new PollingCadenceDecision(
+                ShouldPoll: false,
+                Interval: TimeSpan.Zero,
+                AllowDeviceChangeRefresh: false);
         }
     }
 

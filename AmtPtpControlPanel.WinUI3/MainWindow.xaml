@@ -1202,6 +1202,107 @@
                                             SelectionChanged="LanguageComboBox_SelectionChanged" />
                                     </StackPanel>
                                 </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                <FontIcon
+                                                    Glyph="&#xE7E8;"
+                                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock
+                                                x:Name="TrayStartupSettingsTitle"
+                                                Margin="0"
+                                                Style="{StaticResource CardTitleStyle}"
+                                                VerticalAlignment="Center"
+                                                Text="Tray &amp; startup" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <CheckBox
+                                                x:Name="StartWithWindowsCheckBox"
+                                                Click="StartWithWindowsCheckBox_Click"
+                                                Content="Start automatically when Windows starts (minimized to system tray)" />
+                                            <TextBlock
+                                                x:Name="StartWithWindowsDescriptionText"
+                                                Margin="28,0,0,0"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="Runs quietly in the background after you sign in to Windows without opening the main window."
+                                                TextWrapping="Wrap" />
+                                            <TextBlock
+                                                x:Name="StartupRegistryErrorText"
+                                                Margin="28,4,0,0"
+                                                Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                TextWrapping="Wrap"
+                                                Visibility="Collapsed" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <CheckBox
+                                                x:Name="MinimizeToTrayCheckBox"
+                                                Click="MinimizeToTrayCheckBox_Click"
+                                                Content="Minimize to system tray when closing window" />
+                                            <TextBlock
+                                                x:Name="MinimizeToTrayDescriptionText"
+                                                Margin="28,0,0,0"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="Clicking the window close button hides the Control Panel to the system tray so battery monitoring keeps running. Use Exit in the tray menu to quit completely."
+                                                TextWrapping="Wrap" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Border Style="{StaticResource CardStyle}">
+                                    <StackPanel Spacing="12">
+                                        <StackPanel Orientation="Horizontal" Spacing="12">
+                                            <Border Style="{StaticResource SettingsIconTileStyle}">
+                                                <FontIcon
+                                                    Glyph="&#xE851;"
+                                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock
+                                                x:Name="LowBatterySettingsTitle"
+                                                Margin="0"
+                                                Style="{StaticResource CardTitleStyle}"
+                                                VerticalAlignment="Center"
+                                                Text="Low battery alerts" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <CheckBox
+                                                x:Name="LowBatteryAlertCheckBox"
+                                                Click="LowBatteryAlertCheckBox_Click"
+                                                Content="Notify when Bluetooth battery is low" />
+                                            <TextBlock
+                                                x:Name="LowBatteryAlertDescriptionText"
+                                                Margin="28,0,0,0"
+                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                Style="{StaticResource CaptionTextBlockStyle}"
+                                                Text="Shows a Windows notification when Bluetooth battery drops below the chosen threshold and again at 10%. Automatically resets when charging via USB."
+                                                TextWrapping="Wrap" />
+                                        </StackPanel>
+
+                                        <StackPanel Spacing="4">
+                                            <TextBlock
+                                                x:Name="LowBatteryThresholdLabel"
+                                                Style="{StaticResource BodyTextBlockStyle}"
+                                                Text="Low battery alert threshold" />
+                                            <ComboBox
+                                                x:Name="LowBatteryThresholdComboBox"
+                                                HorizontalAlignment="Left"
+                                                MinWidth="200"
+                                                SelectionChanged="LowBatteryThresholdComboBox_SelectionChanged" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
                             </StackPanel>
                         </ScrollViewer>
                     </Grid>
