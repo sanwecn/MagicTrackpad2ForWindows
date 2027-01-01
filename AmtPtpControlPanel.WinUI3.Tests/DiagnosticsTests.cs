@@ -1580,6 +1580,221 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public async Task TestXmlSystemEventRecordsZipExport()
+    {
+        string xmlEvents = string.Join("\r\n", new[]
+        {
+            // 1. Positive Kernel-PnP 410 event with non-English <Data>, <RenderingInfo>, <Computer>, <Security UserID>, and user path
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                @"<System>" +
+                    @"<Provider Name='Microsoft-Windows-Kernel-PnP' Guid='{9c205a39-1250-487d-abd7-e831c6290539}'/>" +
+                    @"<EventID>410</EventID>" +
+                    @"<Level>4</Level>" +
+                    @"<TimeCreated SystemTime='2026-12-31T01:00:00.0000000Z'/>" +
+                    @"<Computer>WORKSTATION-99</Computer>" +
+                    @"<Security UserID='S-1-5-21-1234567890-123456789-987654321-1001'/>" +
+                @"</System>" +
+                @"<EventData>" +
+                    @"<Data Name='DeviceInstanceId'>USB\VID_05AC&amp;PID_0265&amp;MI_01\DEMO123456</Data>" +
+                    @"<Data Name='DriverName'>oem12.inf</Data>" +
+                    @"<Data Name='ServiceName'>WUDFRd</Data>" +
+                    @"<Data Name='Problem'>0x0</Data>" +
+                    @"<Data Name='ProblemStatus'>0x0</Data>" +
+                    @"<Data Name='Status'>0x0</Data>" +
+                    @"<Data Name='LocalizedNote'>设备已启动 / デバイスが開始されました / Gerät gestartet C:\Users\O'Connor\Downloads\driver.zip</Data>" +
+                @"</EventData>" +
+                @"<RenderingInfo Culture='zh-CN'><Message>设备 USB\VID_05AC&amp;PID_0265&amp;MI_01\DEMO123456 已由 DEMODOMAIN\OtherProfile 启动。</Message></RenderingInfo>" +
+            @"</Event>",
+
+            // 2. Positive Kernel-PnP 411 error event for USB-C trackpad (PID_0324) with Service attribute name
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                @"<System>" +
+                    @"<Provider Name='Microsoft-Windows-Kernel-PnP'/>" +
+                    @"<EventID>411</EventID>" +
+                    @"<Level>2</Level>" +
+                    @"<TimeCreated SystemTime='2026-12-31T01:00:30.0000000Z'/>" +
+                    @"<Computer>WORKSTATION-99</Computer>" +
+                    @"<Security UserID='S-1-5-21-1234567890-123456789-987654321-1002'/>" +
+                @"</System>" +
+                @"<EventData>" +
+                    @"<Data Name='DeviceInstanceId'>USB\VID_05AC&amp;PID_0324&amp;MI_01\DEMO654321</Data>" +
+                    @"<Data Name='Service'>AmtPtpDeviceUsbUm</Data>" +
+                    @"<Data Name='Problem'>0x1C</Data>" +
+                    @"<Data Name='ProblemStatus'>0xC00000E5</Data>" +
+                    @"<Data Name='LocalizedError'>起動に失敗しました (DEMODOMAIN\OtherProfile)</Data>" +
+                @"</EventData>" +
+            @"</Event>",
+
+            // 3. Unrelated non-Apple colliding device VID_1234&PID_0324 -> MUST be excluded
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                @"<System>" +
+                    @"<Provider Name='Microsoft-Windows-Kernel-PnP'/>" +
+                    @"<EventID>410</EventID>" +
+                    @"<Level>4</Level>" +
+                    @"<TimeCreated SystemTime='2026-12-31T01:01:00.0000000Z'/>" +
+                    @"<Computer>WORKSTATION-99</Computer>" +
+                @"</System>" +
+                @"<EventData>" +
+                    @"<Data Name='DeviceInstanceId'>USB\VID_1234&amp;PID_0324\PRINTER9999</Data>" +
+                @"</EventData>" +
+            @"</Event>",
+
+            // 4. Unrelated provider -> MUST be excluded
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                @"<System>" +
+                    @"<Provider Name='Microsoft-Windows-Power-Troubleshooter'/>" +
+                    @"<EventID>1</EventID>" +
+                    @"<Level>4</Level>" +
+                    @"<TimeCreated SystemTime='2026-12-31T01:02:00.0000000Z'/>" +
+                    @"<Computer>WORKSTATION-99</Computer>" +
+                @"</System>" +
+                @"<EventData>" +
+                    @"<Data Name='WakeSourceText'>The system has returned from a low power state.</Data>" +
+                @"</EventData>" +
+            @"</Event>",
+
+            // 5. Positive dedicated driver provider record with non-English text and PII -> MUST be preserved (structured fields only)
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                @"<System>" +
+                    @"<Provider Name='AmtPtpHidFilter'/>" +
+                    @"<EventID>100</EventID>" +
+                    @"<Level>3</Level>" +
+                    @"<TimeCreated SystemTime='2026-12-31T01:03:00.0000000Z'/>" +
+                    @"<Computer>WORKSTATION-99</Computer>" +
+                    @"<Security UserID='S-1-5-21-1234567890-123456789-987654321-1003'/>" +
+                @"</System>" +
+                @"<EventData>" +
+                    @"<Data>蓝牙过滤器已重新初始化 DEMODOMAIN\OtherProfile</Data>" +
+                @"</EventData>" +
+            @"</Event>"
+        });
+
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 12, 31, 1, 5, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11 (Build 26100)",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "1.0.0-test",
+            Settings = new DriverSettingsSnapshot(),
+            SystemEventsExcerpt = xmlEvents
+        };
+
+        string zipPath = Path.Combine(Path.GetTempPath(), $"mt2-xml-events-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await DiagnosticsService.ExportZipAsync(bundle, zipPath);
+            AssertTrue(File.Exists(zipPath), "XML-record ZIP export should create ZIP file.");
+
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            ZipArchiveEntry? eventsEntry = archive.GetEntry("system-events.txt");
+            AssertTrue(eventsEntry != null, "ZIP must contain system-events.txt.");
+
+            string exportedEvents;
+            using (StreamReader reader = new StreamReader(eventsEntry!.Open()))
+                exportedEvents = reader.ReadToEnd();
+
+            // Positive Event[0]: Kernel-PnP 410
+            AssertTrue(exportedEvents.Contains("Event[0]:", StringComparison.Ordinal), "First XML Kernel-PnP event must be exported as Event[0].");
+            AssertTrue(exportedEvents.Contains("Source: Microsoft-Windows-Kernel-PnP", StringComparison.Ordinal), "XML event Source must be preserved.");
+            AssertTrue(exportedEvents.Contains("Date: 2026-12-31T01:00:00.0000000Z", StringComparison.Ordinal), "XML event SystemTime must be preserved as Date.");
+            AssertTrue(exportedEvents.Contains("Event ID: 410", StringComparison.Ordinal), "XML event ID 410 must be preserved.");
+            AssertTrue(exportedEvents.Contains("Level: Information", StringComparison.Ordinal), "XML Level 4 must normalize to Information.");
+            AssertTrue(exportedEvents.Contains(@"Device: USB\VID_05AC&PID_0265&MI_01\<REDACTED>", StringComparison.Ordinal), "XML USB 0265 device ID must be projected with redacted suffix.");
+            AssertTrue(exportedEvents.Contains("Driver Name: oem12.inf", StringComparison.Ordinal), "XML DriverName must be projected.");
+            AssertTrue(exportedEvents.Contains("Service: WUDFRd", StringComparison.Ordinal), "XML ServiceName must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem: 0x0", StringComparison.Ordinal), "XML Problem must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem Status: 0x0", StringComparison.Ordinal), "XML ProblemStatus must be projected.");
+            AssertTrue(exportedEvents.Contains("Status: 0x0", StringComparison.Ordinal), "XML Status must be projected.");
+
+            // Positive Event[1]: Kernel-PnP 411
+            AssertTrue(exportedEvents.Contains("Event[1]:", StringComparison.Ordinal), "Second XML Kernel-PnP event must be exported as Event[1].");
+            AssertTrue(exportedEvents.Contains("Event ID: 411", StringComparison.Ordinal), "XML event ID 411 must be preserved.");
+            AssertTrue(exportedEvents.Contains("Level: Error", StringComparison.Ordinal), "XML Level 2 must normalize to Error.");
+            AssertTrue(exportedEvents.Contains(@"Device: USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "XML USB 0324 device ID must be projected with redacted suffix.");
+            AssertTrue(exportedEvents.Contains("Service: AmtPtpDeviceUsbUm", StringComparison.Ordinal), "XML Service attribute must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem: 0x1C", StringComparison.Ordinal), "XML error Problem must be projected.");
+            AssertTrue(exportedEvents.Contains("Problem Status: 0xC00000E5", StringComparison.Ordinal), "XML error ProblemStatus must be projected.");
+
+            // Positive Event[2]: Dedicated AmtPtpHidFilter provider
+            AssertTrue(exportedEvents.Contains("Event[2]:", StringComparison.Ordinal), "Dedicated AmtPtpHidFilter XML event must be exported as Event[2].");
+            AssertTrue(exportedEvents.Contains("Source: AmtPtpHidFilter", StringComparison.Ordinal), "AmtPtpHidFilter Source must be preserved.");
+            AssertTrue(exportedEvents.Contains("Event ID: 100", StringComparison.Ordinal), "AmtPtpHidFilter Event ID must be preserved.");
+            AssertTrue(exportedEvents.Contains("Level: Warning", StringComparison.Ordinal), "XML Level 3 must normalize to Warning.");
+            AssertFalse(exportedEvents.Contains("Event[3]:", StringComparison.Ordinal), "Only the 3 relevant XML records should be exported.");
+
+            // Non-Apple colliding device and unrelated provider must be filtered out
+            AssertFalse(exportedEvents.Contains("VID_1234", StringComparison.OrdinalIgnoreCase), "Non-Apple VID_1234 device sharing PID_0324 must not be exported.");
+            AssertFalse(exportedEvents.Contains("PRINTER9999", StringComparison.OrdinalIgnoreCase), "Colliding-PID printer serial must not be exported.");
+            AssertFalse(exportedEvents.Contains("Power-Troubleshooter", StringComparison.OrdinalIgnoreCase), "Unrelated Power-Troubleshooter event must not be exported.");
+
+            // Sensitive fields and arbitrary free text must not leak
+            AssertFalse(exportedEvents.Contains("WORKSTATION-99", StringComparison.OrdinalIgnoreCase), "<Computer> value must not leak.");
+            AssertFalse(exportedEvents.Contains("S-1-5-21-", StringComparison.OrdinalIgnoreCase), "<Security UserID> SID must not leak.");
+            AssertFalse(exportedEvents.Contains("O'Connor", StringComparison.OrdinalIgnoreCase), "User profile path in <Data> must not leak.");
+            AssertFalse(exportedEvents.Contains("DEMODOMAIN", StringComparison.OrdinalIgnoreCase), "Account domain in <Data> or <RenderingInfo> must not leak.");
+            AssertFalse(exportedEvents.Contains("OtherProfile", StringComparison.OrdinalIgnoreCase), "Account name in <Data> or <RenderingInfo> must not leak.");
+            AssertFalse(exportedEvents.Contains("DEMO123456", StringComparison.OrdinalIgnoreCase), "USB 0265 serial suffix must not leak.");
+            AssertFalse(exportedEvents.Contains("DEMO654321", StringComparison.OrdinalIgnoreCase), "USB 0324 serial suffix must not leak.");
+            AssertFalse(exportedEvents.Contains("设备已启动", StringComparison.Ordinal), "Non-English free text in <Data> or <RenderingInfo> must not leak.");
+            AssertFalse(exportedEvents.Contains("起動に失敗しました", StringComparison.Ordinal), "Japanese free text in <Data> must not leak.");
+            AssertFalse(exportedEvents.Contains("蓝牙过滤器", StringComparison.Ordinal), "Chinese free text in unnamed <Data> must not leak.");
+
+            // Sanitizer must remain idempotent on the formatted Event[N]: output
+            AssertEqual(exportedEvents, SystemEventLogSanitizer.Sanitize(exportedEvents), "SystemEventLogSanitizer.Sanitize must be idempotent for XML-derived output.");
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+        }
+    }
+
+    [Fact]
+    public void TestXmlSystemEventLevelsAndMalformedFallback()
+    {
+        // Adjacent <Event> fragments with UTF-8 BOM and all remaining numeric levels (0, 1, 5)
+        string adjacentEvents = "\uFEFF" +
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                "<System><Provider Name='AmtPtpHidFilter'/><EventID>10</EventID><Level>0</Level><TimeCreated SystemTime='2026-12-31T02:00:00Z'/></System>" +
+            "</Event>" +
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                "<System><Provider Name='AmtPtpDeviceUsbUm'/><EventID>11</EventID><Level>1</Level><TimeCreated SystemTime='2026-12-31T02:01:00Z'/></System>" +
+            "</Event>" +
+            "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+                "<System><Provider Name='AmtPtpHidFilter'/><EventID>12</EventID><Level>5</Level><TimeCreated SystemTime='2026-12-31T02:02:00Z'/></System>" +
+            "</Event>";
+
+        string sanitizedAdjacent = SystemEventLogSanitizer.Sanitize(adjacentEvents);
+        AssertTrue(sanitizedAdjacent.Contains("Event[0]:", StringComparison.Ordinal), "First adjacent XML event must be parsed.");
+        AssertTrue(sanitizedAdjacent.Contains("Level: LogAlways", StringComparison.Ordinal), "XML Level 0 must normalize to LogAlways.");
+        AssertTrue(sanitizedAdjacent.Contains("Event[1]:", StringComparison.Ordinal), "Second adjacent XML event must not be skipped.");
+        AssertTrue(sanitizedAdjacent.Contains("Level: Critical", StringComparison.Ordinal), "XML Level 1 must normalize to Critical.");
+        AssertTrue(sanitizedAdjacent.Contains("Event[2]:", StringComparison.Ordinal), "Third adjacent XML event must be parsed.");
+        AssertTrue(sanitizedAdjacent.Contains("Level: Verbose", StringComparison.Ordinal), "XML Level 5 must normalize to Verbose.");
+        AssertEqual(sanitizedAdjacent, SystemEventLogSanitizer.Sanitize(sanitizedAdjacent), "Adjacent XML output must be idempotent.");
+
+        // Truncated/corrupted XML must not throw and must safely fall back to redacted Device:/Provider: projection
+        string truncatedXml =
+            @"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
+            @"<System><Provider Name='AmtPtpHidFilter'/><Computer>SECRET-HOST</Computer></System>" +
+            @"<EventData><Data Name='DeviceInstanceId'>USB\VID_05AC&amp;PID_0324&amp;MI_01\TRUNCATEDSERIAL99</Data>";
+
+        string truncatedResult = SystemEventLogSanitizer.Sanitize(truncatedXml);
+        AssertTrue(truncatedResult.Contains(@"Device: USB\VID_05AC&PID_0324&MI_01\<REDACTED>", StringComparison.Ordinal), "Truncated XML fallback should still project redacted Apple device ID.");
+        AssertTrue(truncatedResult.Contains("Provider: AmtPtpHidFilter", StringComparison.Ordinal), "Truncated XML fallback should still project dedicated provider.");
+        AssertFalse(truncatedResult.Contains("TRUNCATEDSERIAL99", StringComparison.OrdinalIgnoreCase), "Truncated XML fallback must not leak device serial suffix.");
+        AssertFalse(truncatedResult.Contains("SECRET-HOST", StringComparison.OrdinalIgnoreCase), "Truncated XML fallback must not leak <Computer> hostname.");
+
+        // Prohibited DTD/XXE payload must not throw and must not expand or leak entities
+        string dtdXml =
+            "<!DOCTYPE Event [ <!ENTITY xxe SYSTEM \"file:///etc/passwd\"> ]>" +
+            "<Event><System><Provider Name='Microsoft-Windows-Kernel-PnP'/></System><EventData><Data>&xxe;</Data></EventData></Event>";
+
+        string dtdResult = SystemEventLogSanitizer.Sanitize(dtdXml);
+        AssertEqual(SystemEventLogSanitizer.NoMatchingEventsMessage, dtdResult, "Prohibited DTD XML without matching Apple signals must safely return NoMatchingEventsMessage.");
+    }
+
+    [Fact]
     public void TestReloadWarningRetainsPartialFailure()
     {
         // USB succeeded but Bluetooth timed out -> warning MUST stay open.
