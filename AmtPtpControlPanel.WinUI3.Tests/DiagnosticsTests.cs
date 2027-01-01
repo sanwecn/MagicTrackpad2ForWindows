@@ -1633,8 +1633,8 @@ public sealed class DiagnosticsTests
     [Fact]
     public async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
     {
-        // 1. Bluetooth connected (preferred over USB)
-        var btConnectedClient = new DeviceIpcClient(
+        // 1. Both connected: USB preferred over Bluetooth
+        var bothConnectedClient = new DeviceIpcClient(
             new FakeUsbTransport(
                 battery: new UsbPipeResult(true, 42u, "", DeviceIpcFailureKind.None),
                 reload: new UsbPipeResult(true, 0u, "", DeviceIpcFailureKind.None)),
@@ -1642,29 +1642,29 @@ public sealed class DiagnosticsTests
                 battery: new IoctlResult(true, 88u, 0, false, DeviceIpcFailureKind.None),
                 reload: new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true, DeviceIpcFailureKind.Disconnected)));
 
-        BatteryProbeResult btProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, btConnectedClient);
-        AssertEqual(ConnectionState.Connected, btProbe.State, "BT probe should report Connected.");
-        AssertEqual("Bluetooth", btProbe.Transport, "BT probe should prefer Bluetooth transport.");
-        AssertEqual(88u, btProbe.BatteryLevel, "BT probe should return Bluetooth battery level.");
+        BatteryProbeResult usbPriorityProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, bothConnectedClient);
+        AssertEqual(ConnectionState.Connected, usbPriorityProbe.State, "Dual-connected probe should report Connected.");
+        AssertEqual("USB", usbPriorityProbe.Transport, "Dual-connected probe should prefer USB transport.");
+        AssertEqual(42u, usbPriorityProbe.BatteryLevel, "Dual-connected probe should return USB battery level.");
 
-        DriverReloadResult reloadResult = await TrackpadDeviceProbe.ReloadDriversAsync(CancellationToken.None, btConnectedClient);
+        DriverReloadResult reloadResult = await TrackpadDeviceProbe.ReloadDriversAsync(CancellationToken.None, bothConnectedClient);
         AssertTrue(reloadResult.UsbReloaded, "ReloadDriversAsync should surface USB reload success.");
         AssertFalse(reloadResult.BluetoothReloaded, "ReloadDriversAsync should surface BT reload failure.");
         AssertTrue(reloadResult.AnyReloaded, "AnyReloaded should be true when USB succeeded.");
 
-        // 2. USB fallback when Bluetooth disconnected
-        var usbFallbackClient = new DeviceIpcClient(
+        // 2. Bluetooth fallback when USB disconnected
+        var btFallbackClient = new DeviceIpcClient(
             new FakeUsbTransport(
-                battery: new UsbPipeResult(true, 65u, "", DeviceIpcFailureKind.None),
+                battery: new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected),
                 reload: new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected)),
             new FakeBluetoothTransport(
-                battery: IoctlResult.CreateDisconnected(),
+                battery: new IoctlResult(true, 65u, 0, false, DeviceIpcFailureKind.None),
                 reload: IoctlResult.CreateDisconnected()));
 
-        BatteryProbeResult usbProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, usbFallbackClient);
-        AssertEqual(ConnectionState.Connected, usbProbe.State, "USB fallback should report Connected.");
-        AssertEqual("USB", usbProbe.Transport, "USB fallback should report USB transport.");
-        AssertEqual(65u, usbProbe.BatteryLevel, "USB fallback should return USB battery level.");
+        BatteryProbeResult btProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, btFallbackClient);
+        AssertEqual(ConnectionState.Connected, btProbe.State, "Bluetooth fallback should report Connected.");
+        AssertEqual("Bluetooth", btProbe.Transport, "Bluetooth fallback should report Bluetooth transport.");
+        AssertEqual(65u, btProbe.BatteryLevel, "Bluetooth fallback should return Bluetooth battery level.");
 
         // 3. Disconnected when both transports report Disconnected
         var disconnectedClient = new DeviceIpcClient(

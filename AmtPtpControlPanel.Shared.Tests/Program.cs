@@ -40,13 +40,15 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("USB: trusted real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
                 ("USB: rejects untrusted pipe server owner before sending commands", TestUsbUntrustedPipeOwnerRejectedAsync),
                 ("Combined ReloadSettings: stalled Bluetooth times out while USB succeeds", TestCombinedReloadWithStalledBluetoothAsync),
-                ("Combined GetBattery: stalled Bluetooth falls back to USB within deadline", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
+                ("Combined GetBattery: stalled Bluetooth does not delay USB success", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
                 ("Combined GetBattery: distinguishes Bluetooth timeout from disconnect", TestCombinedBatteryTimeoutVsDisconnectAsync),
                 ("Combined GetBattery: distinguishes USB timeout from disconnect", TestCombinedBatteryUsbTimeoutVsDisconnectAsync),
-                ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync),
+                ("Combined GetBattery: prefers USB when both USB and Bluetooth succeed", TestCombinedBatteryUsbPriorityOverBluetoothAsync),
+                ("Combined GetBattery: USB-only, Bluetooth-only, and dual-failure classification with BluetoothAccessDenied", TestCombinedBatteryChannelMatrixAndAccessDeniedAsync),
                 ("Actuate: sends BT IOCTL_PTPFILTER_ACTUATE with 4-byte strength and USB 4-byte CmdActuate frame", TestActuateWirePayloadsAsync),
-                ("Actuate: busy #11 Bluetooth target returns bounded Busy without USB fallback", TestActuateBluetoothBusyBoundedAsync),
-                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync)
+                ("Actuate: prefers USB when both channels are available and falls back to Bluetooth when USB is absent", TestActuateUsbPriorityAndBluetoothFallbackAsync),
+                ("Actuate: busy #11 Bluetooth target returns bounded Busy when USB is absent", TestActuateBluetoothBusyBoundedAsync),
+                ("Actuate: missing #11 Bluetooth target returns bounded NoDevice when USB is also absent", TestActuateBluetoothMissingFallbackAsync)
             };
 
             int passed = 0;
@@ -1301,11 +1303,10 @@ namespace AmtPtpControlPanel.Shared.Tests
             BatteryQueryResult result = await combined.GetBatteryAsync();
             sw.Stop();
 
-            Assert(sw.ElapsedMilliseconds < 600, $"Combined battery refresh hung for {sw.ElapsedMilliseconds}ms");
-            Assert(result.Success, "Expected USB fallback to succeed after BT timeout");
+            Assert(sw.ElapsedMilliseconds < 120, $"USB success should not wait on stalled Bluetooth, took {sw.ElapsedMilliseconds}ms");
+            Assert(result.Success, "Expected USB to succeed promptly while BT is stalled");
             Assert(result.Source == DeviceBatterySource.Usb, $"Expected Usb source, got {result.Source}");
             Assert(result.Level == 64u, $"Expected level 64, got {result.Level}");
-            Assert(result.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut, $"Expected BluetoothFailureKind=TimedOut, got {result.BluetoothFailureKind}");
             Assert(result.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {result.UsbFailureKind}");
         }
 
@@ -1367,7 +1368,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 $"Expected USB TimedOut, got {result.UsbFailureKind}");
         }
 
-        private static async Task TestCombinedBatteryBluetoothPriorityAsync()
+        private static async Task TestCombinedBatteryUsbPriorityOverBluetoothAsync()
         {
             var options = new DeviceIpcOptions
             {
@@ -1376,9 +1377,9 @@ namespace AmtPtpControlPanel.Shared.Tests
                 BluetoothTimeout = TimeSpan.FromMilliseconds(150)
             };
 
-            var usbConnector = new FakeUsbPipeConnector((n, t, ct) =>
-                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 10 })));
-            var usb = new UsbPipeClient(options, usbConnector);
+            // Simulate Bluetooth returning a stale cached reading immediately while USB responds slightly later.
+            var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromMilliseconds(25), new byte[] { UsbPipeClient.StatusOk, 74 }))));
 
             var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
                 Task.FromResult(new IoctlResult(true, 91u, 0, false))));
@@ -1386,9 +1387,62 @@ namespace AmtPtpControlPanel.Shared.Tests
             var combined = new DeviceIpcClient(usb, bt);
             BatteryQueryResult result = await combined.GetBatteryAsync();
 
-            Assert(result.Success && result.Source == DeviceBatterySource.Bluetooth && result.Level == 91u,
-                $"Expected BT 91%, got Success={result.Success}, Source={result.Source}, Level={result.Level}");
-            Assert(usbConnector.CallCount == 0, "Expected USB transport not to be called when Bluetooth succeeds");
+            Assert(result.Success && result.Source == DeviceBatterySource.Usb && result.Level == 74u,
+                $"Expected USB 74% to win over BT 91%, got Success={result.Success}, Source={result.Source}, Level={result.Level}");
+            Assert(result.FailureKind == DeviceIpcFailureKind.None, $"Expected FailureKind=None, got {result.FailureKind}");
+            Assert(result.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {result.UsbFailureKind}");
+        }
+
+        private static async Task TestCombinedBatteryChannelMatrixAndAccessDeniedAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            var disconnectedUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
+            var workingUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 68 }))));
+
+            var disconnectedBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true))));
+            var workingBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 85u, 0, false))));
+            var accessDeniedBt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true))));
+
+            // 1) Bluetooth-only success.
+            BatteryQueryResult btOnly = await new DeviceIpcClient(disconnectedUsb, workingBt).GetBatteryAsync();
+            Assert(btOnly.Success && btOnly.Source == DeviceBatterySource.Bluetooth && btOnly.Level == 85u,
+                $"Expected BT-only 85%, got Success={btOnly.Success}, Source={btOnly.Source}, Level={btOnly.Level}");
+            Assert(btOnly.FailureKind == DeviceIpcFailureKind.None, $"Expected FailureKind=None, got {btOnly.FailureKind}");
+            Assert(btOnly.UsbFailureKind == DeviceIpcFailureKind.Disconnected, $"Expected UsbFailureKind=Disconnected, got {btOnly.UsbFailureKind}");
+            Assert(!btOnly.BluetoothAccessDenied, "Expected BluetoothAccessDenied=false on BT success");
+
+            // 2) USB-only success.
+            BatteryQueryResult usbOnly = await new DeviceIpcClient(workingUsb, disconnectedBt).GetBatteryAsync();
+            Assert(usbOnly.Success && usbOnly.Source == DeviceBatterySource.Usb && usbOnly.Level == 68u,
+                $"Expected USB-only 68%, got Success={usbOnly.Success}, Source={usbOnly.Source}, Level={usbOnly.Level}");
+            Assert(usbOnly.FailureKind == DeviceIpcFailureKind.None, $"Expected FailureKind=None, got {usbOnly.FailureKind}");
+            Assert(usbOnly.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {usbOnly.UsbFailureKind}");
+
+            // 3) Dual failure with BluetoothAccessDenied propagated accurately.
+            BatteryQueryResult denied = await new DeviceIpcClient(disconnectedUsb, accessDeniedBt).GetBatteryAsync();
+            Assert(!denied.Success && denied.Source == DeviceBatterySource.None,
+                $"Expected failure on USB disconnected + BT access denied, got Success={denied.Success}, Source={denied.Source}");
+            Assert(denied.FailureKind == DeviceIpcFailureKind.DeviceError, $"Expected DeviceError, got {denied.FailureKind}");
+            Assert(denied.BluetoothFailureKind == DeviceIpcFailureKind.DeviceError, $"Expected BT DeviceError, got {denied.BluetoothFailureKind}");
+            Assert(denied.UsbFailureKind == DeviceIpcFailureKind.Disconnected, $"Expected USB Disconnected, got {denied.UsbFailureKind}");
+            Assert(denied.BluetoothAccessDenied, "Expected BluetoothAccessDenied=true when BT returns ERROR_ACCESS_DENIED");
+
+            // 4) Dual clean disconnect does not set BluetoothAccessDenied.
+            BatteryQueryResult bothDisconnected = await new DeviceIpcClient(disconnectedUsb, disconnectedBt).GetBatteryAsync();
+            Assert(!bothDisconnected.Success && bothDisconnected.IsDisconnected,
+                $"Expected Disconnected when both channels are absent, got Kind={bothDisconnected.FailureKind}");
+            Assert(!bothDisconnected.BluetoothAccessDenied, "Expected BluetoothAccessDenied=false on clean disconnect");
         }
 
         private static async Task TestActuateWirePayloadsAsync()
@@ -1435,6 +1489,43 @@ namespace AmtPtpControlPanel.Shared.Tests
                 "Expected little-endian 4-byte USB ACTUATE frame [0x02, 0x15, 0x04, 0x04]");
         }
 
+        private static async Task TestActuateUsbPriorityAndBluetoothFallbackAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            // 1) Both USB and Bluetooth available -> routes to USB without invoking Bluetooth.
+            var usbConnector = new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 0 })));
+            var btExecutor = new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 0u, 0, false)));
+
+            HapticActuationStatus bothAvailable = await new DeviceIpcClient(
+                new UsbPipeClient(options, usbConnector),
+                new BluetoothDeviceClient(options, btExecutor)).ActuateAsync(0x060617u);
+
+            Assert(bothAvailable == HapticActuationStatus.Succeeded, $"Expected Succeeded via USB, got {bothAvailable}");
+            Assert(usbConnector.CallCount == 1, $"Expected USB to be called once, got {usbConnector.CallCount}");
+            Assert(btExecutor.CallCount == 0, $"Expected Bluetooth not to be called when USB succeeds, got {btExecutor.CallCount}");
+
+            // 2) USB disconnected + Bluetooth available -> falls back to Bluetooth and succeeds.
+            var absentUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
+            var btFallbackExecutor = new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 0u, 0, false)));
+
+            HapticActuationStatus btFallback = await new DeviceIpcClient(
+                absentUsb,
+                new BluetoothDeviceClient(options, btFallbackExecutor)).ActuateAsync(0x060617u);
+
+            Assert(btFallback == HapticActuationStatus.Succeeded, $"Expected Bluetooth fallback to succeed, got {btFallback}");
+            Assert(btFallbackExecutor.CallCount == 1, $"Expected Bluetooth fallback to be called once, got {btFallbackExecutor.CallCount}");
+        }
+
         private static async Task TestActuateBluetoothBusyBoundedAsync()
         {
             var options = new DeviceIpcOptions
@@ -1444,20 +1535,18 @@ namespace AmtPtpControlPanel.Shared.Tests
                 BluetoothTimeout = TimeSpan.FromMilliseconds(250)
             };
 
-            var usbConnector = new FakeUsbPipeConnector((n, t, ct) =>
-                Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.FromSeconds(5), new byte[] { UsbPipeClient.StatusOk, 0 })));
-            var usb = new UsbPipeClient(options, usbConnector);
+            var absentUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("No USB pipe"))));
 
             var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
                 Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false))));
 
-            var combined = new DeviceIpcClient(usb, bt);
+            var combined = new DeviceIpcClient(absentUsb, bt);
             var sw = Stopwatch.StartNew();
             HapticActuationStatus status = await combined.ActuateAsync(0x060617u);
             sw.Stop();
 
             Assert(status == HapticActuationStatus.Busy, $"Expected Busy for ERROR_BUSY, got {status}");
-            Assert(usbConnector.CallCount == 0, "Expected busy BT target to return immediately without USB fallback");
             Assert(sw.ElapsedMilliseconds < 200, $"Expected fast bounded Busy outcome, took {sw.ElapsedMilliseconds}ms");
         }
 

@@ -771,15 +771,15 @@ public sealed class HapticPreviewTests
 
     /// <summary>
     /// Verifies that a #11 STATUS_DEVICE_BUSY (ERROR_BUSY = 170) response from the Bluetooth
-    /// haptic target produces a fast, bounded Busy preview outcome without falling back to USB
-    /// or triggering any settings reload.
+    /// haptic target produces a fast, bounded Busy preview outcome when USB is absent,
+    /// without triggering any settings reload, and that active USB takes priority over Bluetooth.
     /// </summary>
     [Fact]
     public async Task VerifyBusyBluetoothTargetReturnsBoundedBusyWithoutUsbFallbackOrReload()
     {
-        TrackingUsbTransport usb = new(() => Task.FromResult(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None)));
+        TrackingUsbTransport absentUsb = new(() => Task.FromResult(new UsbPipeResult(false, 0u, "Pipe not found", DeviceIpcFailureKind.Disconnected)));
         TrackingBluetoothTransport bt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false)));
-        DeviceIpcClient ipc = new(usb, bt);
+        DeviceIpcClient ipc = new(absentUsb, bt);
 
         List<HapticActuationStatus> reported = new();
         using HapticPreviewController controller = new(
@@ -800,10 +800,18 @@ public sealed class HapticPreviewTests
         Assert(sw.Elapsed < TimeSpan.FromMilliseconds(500), $"Busy preview must be bounded, took {sw.ElapsedMilliseconds} ms");
         AssertEqual(reported.Count, 1, "Busy preview should report once");
         AssertEqual(reported[0], HapticActuationStatus.Busy, "ERROR_BUSY must map to HapticActuationStatus.Busy");
-        AssertEqual(bt.ActuateCalls, 1, "Bluetooth ActuateAsync should be called once");
-        AssertEqual(usb.ActuateCalls, 0, "Busy Bluetooth target should not fall back to USB");
+        AssertEqual(absentUsb.ActuateCalls, 1, "USB ActuateAsync should be checked first");
+        AssertEqual(bt.ActuateCalls, 1, "Bluetooth ActuateAsync should be called once when USB is absent");
         AssertEqual(bt.ReloadCalls, 0, "Preview must never reload Bluetooth settings");
-        AssertEqual(usb.ReloadCalls, 0, "Preview must never reload USB settings");
+        AssertEqual(absentUsb.ReloadCalls, 0, "Preview must never reload USB settings");
+
+        // When USB is active, actuation routes directly to USB and does not hit a busy Bluetooth target.
+        TrackingUsbTransport activeUsb = new(() => Task.FromResult(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None)));
+        TrackingBluetoothTransport busyBt = new(() => Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false)));
+        HapticActuationStatus usbFirstStatus = await new DeviceIpcClient(activeUsb, busyBt).ActuateAsync(0x060617u);
+        AssertEqual(usbFirstStatus, HapticActuationStatus.Succeeded, "Active USB actuation must succeed over busy Bluetooth");
+        AssertEqual(activeUsb.ActuateCalls, 1, "Active USB should be invoked once");
+        AssertEqual(busyBt.ActuateCalls, 0, "Busy Bluetooth should not be called when USB succeeds");
     }
 
     /// <summary>

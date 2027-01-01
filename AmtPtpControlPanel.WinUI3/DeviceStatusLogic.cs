@@ -60,21 +60,21 @@ namespace AmtPtpControlPanel.WinUI3
             UsbPipeResult usbResult,
             DateTime now)
         {
-            if (btResult.Success && btResult.Value <= 100)
-            {
-                return new DeviceStatusSnapshot(
-                    DeviceConnectionState.Connected,
-                    DeviceBatterySource.Bluetooth,
-                    btResult.Value,
-                    now);
-            }
-
             if (usbResult.Success && usbResult.Payload <= 100)
             {
                 return new DeviceStatusSnapshot(
                     DeviceConnectionState.Connected,
                     DeviceBatterySource.Usb,
                     usbResult.Payload,
+                    now);
+            }
+
+            if (btResult.Success && btResult.Value <= 100)
+            {
+                return new DeviceStatusSnapshot(
+                    DeviceConnectionState.Connected,
+                    DeviceBatterySource.Bluetooth,
+                    btResult.Value,
                     now);
             }
 
@@ -239,9 +239,15 @@ namespace AmtPtpControlPanel.WinUI3
             Func<DateTime> clock,
             CancellationToken shutdownToken)
         {
-            // Preserve live readings and the short warm-up retry interval.
-            if (readBattery == null || status.State is not (DeviceConnectionState.Unavailable or DeviceConnectionState.Disconnected))
+            // Only fall back to the cached Windows PnP battery property when Bluetooth IOCTL
+            // access was explicitly denied (older admin-only drivers). Never overwrite a clean
+            // Disconnected state or non-permission failure with stale PnP battery data.
+            if (readBattery == null ||
+                status.State != DeviceConnectionState.Unavailable ||
+                !status.BluetoothAccessDenied)
+            {
                 return status;
+            }
 
             uint? level = await QueryTransportAsync<uint?>(
                 ct => Task.Run(() => readBattery(ct), ct),

@@ -61,6 +61,14 @@ public sealed class DeviceStatusPollingTests
         AssertEqual(usbOkBtError.Transport, DeviceBatterySource.Usb, "USB transport when BT has driver error");
         AssertEqual(usbOkBtError.BatteryLevel, (uint?)64, "USB battery level when BT has driver error");
 
+        DeviceStatusSnapshot bothOk = DeviceStatusResolver.Resolve(
+            new IoctlResult(true, 91u, 0, false),
+            new UsbPipeResult(true, 64u, string.Empty, DeviceIpcFailureKind.None),
+            now);
+        AssertEqual(bothOk.State, DeviceConnectionState.Connected, "Both connected resolves to Connected");
+        AssertEqual(bothOk.Transport, DeviceBatterySource.Usb, "USB takes priority over Bluetooth when both succeed");
+        AssertEqual(bothOk.BatteryLevel, (uint?)64, "USB battery level takes priority over cached Bluetooth level");
+
         DeviceStatusSnapshot warming = DeviceStatusResolver.Resolve(
             new IoctlResult(false, 0u, IoctlResult.ErrorNotReady, openFailed: false),
             new UsbPipeResult(false, 0u, "Not connected", DeviceIpcFailureKind.Disconnected),
@@ -230,9 +238,13 @@ public sealed class DeviceStatusPollingTests
         AssertEqual(current.BatteryLevel, (uint?)55, "USB reading wins over fallback");
         bluetooth = new IoctlResult(true, 88, 0, false);
         await poller.RefreshAsync();
-        AssertEqual(current.BatteryLevel, (uint?)88, "Bluetooth driver reading wins");
+        AssertEqual(current.Transport, DeviceBatterySource.Usb, "USB wins over Bluetooth when both are connected");
+        AssertEqual(current.BatteryLevel, (uint?)55, "USB reading wins over Bluetooth reading");
         Assert(!current.UsesWindowsBattery, "Driver recovery clears fallback source");
         usbConnected = false;
+        await poller.RefreshAsync();
+        AssertEqual(current.Transport, DeviceBatterySource.Bluetooth, "Bluetooth reading used once USB disconnects");
+        AssertEqual(current.BatteryLevel, (uint?)88, "Bluetooth driver reading reported when USB is absent");
         bluetooth = new IoctlResult(false, 0, IoctlResult.ErrorNotReady, false);
         await poller.RefreshAsync();
         AssertEqual(current.State, DeviceConnectionState.WarmingUp, "Keep fast warm-up poll");
@@ -249,13 +261,125 @@ public sealed class DeviceStatusPollingTests
                     "Fallback failure preserves the original failure without stale battery");
         }
 
+        // Clean Disconnected must never fall back to cached Windows PnP battery even when readWindowsBattery returns a valid level.
+        int readsBeforeDisconnect = reads;
         bluetooth = IoctlResult.CreateDisconnected();
+        level = 80;
         using var shared = new DeviceStatusPoller(new DeviceIpcClient(usb, bt), status => current = status, readWindowsBattery: Read);
         await shared.RefreshAsync();
-        AssertEqual(current.State, DeviceConnectionState.Disconnected, "No property and no driver");
+        AssertEqual(current.State, DeviceConnectionState.Disconnected, "Disconnected must stay Disconnected even when Windows battery property exists");
+        AssertEqual(current.BatteryLevel, (uint?)null, "Disconnected must not populate stale Windows battery");
+        AssertEqual(reads, readsBeforeDisconnect, "Disconnected must not invoke readWindowsBattery");
+
+        // Shared IPC path falls back to Windows property only when Unavailable + BluetoothAccessDenied.
+        bluetooth = denied;
         level = 72;
         await shared.RefreshAsync();
-        AssertEqual(current.BatteryLevel, (uint?)72, "Shared IPC path reads Windows property");
+        AssertEqual(current.State, DeviceConnectionState.Connected, "Shared IPC path resolves denied IOCTL via Windows property");
+        AssertEqual(current.BatteryLevel, (uint?)72, "Shared IPC path reads Windows property on access denial");
+        Assert(current.UsesWindowsBattery, "Shared IPC fallback marks UsesWindowsBattery");
+    }
+
+    [Fact]
+    public async Task VerifyWindowsBatteryFallbackBoundary()
+    {
+        var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(80) };
+        var btResult = IoctlResult.CreateDisconnected();
+        var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((_, _, _, _) => Task.FromResult(btResult)));
+        var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((_, _, _) => throw new FileNotFoundException()));
+
+        DeviceStatusSnapshot current = DeviceStatusSnapshot.Checking;
+        int fallbackReads = 0;
+        uint? ReadWindows(CancellationToken _)
+        {
+            fallbackReads++;
+            return 80u;
+        }
+
+        using var poller = new DeviceStatusPoller(bt, usb, status => current = status, readWindowsBattery: ReadWindows);
+
+        // 1) Clean Disconnected -> stays Disconnected and never calls readWindowsBattery.
+        await poller.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.Disconnected, "Disconnected must not be overwritten by Windows battery");
+        AssertEqual(current.BatteryLevel, (uint?)null, "Disconnected clears battery");
+        AssertEqual(fallbackReads, 0, "Disconnected must not call readWindowsBattery");
+
+        // 2) Generic Unavailable (non-access-denied) -> stays Unavailable and never calls readWindowsBattery.
+        btResult = IoctlResult.CreateTimeout();
+        await poller.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.Unavailable, "Timeout Unavailable stays Unavailable");
+        Assert(!current.BluetoothAccessDenied, "Timeout does not set BluetoothAccessDenied");
+        AssertEqual(fallbackReads, 0, "Non-access-denied Unavailable must not call readWindowsBattery");
+
+        // 3) Unavailable with BluetoothAccessDenied == true -> allowed to read Windows battery fallback.
+        btResult = new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true);
+        await poller.RefreshAsync();
+        AssertEqual(current.State, DeviceConnectionState.Connected, "Access-denied Unavailable falls back to Windows battery");
+        AssertEqual(current.BatteryLevel, (uint?)80, "Fallback battery percentage reported");
+        Assert(current.UsesWindowsBattery, "Fallback marks UsesWindowsBattery");
+        AssertEqual(fallbackReads, 1, "readWindowsBattery called once for access-denied Unavailable");
+    }
+
+    [Fact]
+    public void VerifyDeviceChangeWatcherPowerBroadcastFiltering()
+    {
+        const int PBT_APMSUSPEND = 0x0004;
+        const int PBT_APMPOWERSTATUSCHANGE = 0x000A;
+        const int PBT_POWERSETTINGCHANGE = 0x8013;
+
+        Assert(
+            DeviceChangeWatcher.IsPowerResumeEvent((IntPtr)DeviceChangeWatcher.PBT_APMRESUMEAUTOMATIC),
+            "PBT_APMRESUMEAUTOMATIC should be recognized as a power resume event");
+        Assert(
+            DeviceChangeWatcher.IsPowerResumeEvent((IntPtr)DeviceChangeWatcher.PBT_APMRESUMESUSPEND),
+            "PBT_APMRESUMESUSPEND should be recognized as a power resume event");
+        Assert(
+            !DeviceChangeWatcher.IsPowerResumeEvent((IntPtr)PBT_APMPOWERSTATUSCHANGE),
+            "PBT_APMPOWERSTATUSCHANGE must not trigger wake refresh");
+        Assert(
+            !DeviceChangeWatcher.IsPowerResumeEvent((IntPtr)PBT_APMSUSPEND),
+            "PBT_APMSUSPEND must not trigger wake refresh");
+        Assert(
+            !DeviceChangeWatcher.IsPowerResumeEvent((IntPtr)PBT_POWERSETTINGCHANGE),
+            "PBT_POWERSETTINGCHANGE must not trigger wake refresh");
+
+        Assert(
+            DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_POWERBROADCAST,
+                (IntPtr)DeviceChangeWatcher.PBT_APMRESUMEAUTOMATIC),
+            "WM_POWERBROADCAST + PBT_APMRESUMEAUTOMATIC triggers refresh");
+        Assert(
+            DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_POWERBROADCAST,
+                (IntPtr)DeviceChangeWatcher.PBT_APMRESUMESUSPEND),
+            "WM_POWERBROADCAST + PBT_APMRESUMESUSPEND triggers refresh");
+        Assert(
+            !DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_POWERBROADCAST,
+                (IntPtr)PBT_APMPOWERSTATUSCHANGE),
+            "WM_POWERBROADCAST + battery status broadcast does not trigger refresh");
+
+        // Existing WM_DEVICECHANGE triggers continue to work.
+        Assert(
+            DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_DEVICECHANGE,
+                (IntPtr)DeviceChangeWatcher.DBT_DEVICEARRIVAL),
+            "WM_DEVICECHANGE + DBT_DEVICEARRIVAL triggers refresh");
+        Assert(
+            DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_DEVICECHANGE,
+                (IntPtr)DeviceChangeWatcher.DBT_DEVICEREMOVECOMPLETE),
+            "WM_DEVICECHANGE + DBT_DEVICEREMOVECOMPLETE triggers refresh");
+        Assert(
+            DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_DEVICECHANGE,
+                (IntPtr)DeviceChangeWatcher.DBT_DEVNODES_CHANGED),
+            "WM_DEVICECHANGE + DBT_DEVNODES_CHANGED triggers refresh");
+        Assert(
+            !DeviceChangeWatcher.ShouldTriggerDeviceChanged(
+                DeviceChangeWatcher.WM_NCDESTROY,
+                (IntPtr)DeviceChangeWatcher.PBT_APMRESUMEAUTOMATIC),
+            "Unrelated message must not trigger refresh");
     }
 
     [Fact]
@@ -263,7 +387,7 @@ public sealed class DeviceStatusPollingTests
     {
         var options = new DeviceIpcOptions();
         var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((_, _, _, _) =>
-            Task.FromResult(IoctlResult.CreateDisconnected())));
+            Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true))));
         var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((_, _, _) => throw new FileNotFoundException()));
         var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         int updates = 0;
@@ -371,6 +495,7 @@ public sealed class DeviceStatusPollingTests
     public async Task VerifyPollerWithSharedClientSurvivesTimeoutsCoalescesAndRecovers()
     {
         int pollAttempt = 0;
+        bool usbPresent = true;
         TaskCompletionSource<bool> firstPollStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<bool> releaseFirstPoll = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -379,9 +504,6 @@ public sealed class DeviceStatusPollingTests
             int attempt = Interlocked.Increment(ref pollAttempt);
             if (attempt == 1)
             {
-                firstPollStarted.TrySetResult(true);
-                await releaseFirstPoll.Task.WaitAsync(ct).ConfigureAwait(false);
-                // Simulate timeout on first poll; DeviceIpcClient will fall back to USB.
                 await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
             }
 
@@ -391,10 +513,15 @@ public sealed class DeviceStatusPollingTests
             return new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, openFailed: false);
         });
 
-        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector((_, _, ct) =>
+        FakeUsbPipeConnector usbConnector = new FakeUsbPipeConnector(async (_, _, ct) =>
         {
             ct.ThrowIfCancellationRequested();
-            return Task.FromResult<Stream>(new FakePipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 61 }));
+            if (!Volatile.Read(ref usbPresent))
+                throw new FileNotFoundException("USB pipe absent.");
+
+            firstPollStarted.TrySetResult(true);
+            await releaseFirstPoll.Task.WaitAsync(ct).ConfigureAwait(false);
+            return new FakePipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 61 });
         });
 
         DeviceIpcOptions options = new DeviceIpcOptions
@@ -423,15 +550,17 @@ public sealed class DeviceStatusPollingTests
         await poller.RefreshAsync();
         Assert(poller.IsRefreshQueued, "Overlapping refresh should be coalesced");
 
+        // Disconnect USB for the coalesced follow-up so it exercises Bluetooth fallback.
+        Volatile.Write(ref usbPresent, false);
         releaseFirstPoll.TrySetResult(true);
         await firstRefresh;
 
         Assert(!poller.IsRefreshing, "Poller not stuck after coalesced refresh");
         Assert(!poller.IsRefreshQueued, "Queued flag cleared");
         AssertEqual(updates.Count, 2, "Initial poll + single coalesced follow-up emitted");
-        AssertEqual(updates[0].Transport, DeviceBatterySource.Usb, "First poll fell back to USB after BT timeout");
+        AssertEqual(updates[0].Transport, DeviceBatterySource.Usb, "First poll succeeded via USB while BT stalled");
         AssertEqual(updates[0].BatteryLevel, (uint?)61, "First poll USB battery");
-        AssertEqual(updates[1].Transport, DeviceBatterySource.Bluetooth, "Coalesced follow-up recovered on BT");
+        AssertEqual(updates[1].Transport, DeviceBatterySource.Bluetooth, "Coalesced follow-up recovered on BT after USB unplugged");
         AssertEqual(updates[1].BatteryLevel, (uint?)92, "Coalesced follow-up BT battery");
     }
 

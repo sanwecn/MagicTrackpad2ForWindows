@@ -1647,84 +1647,166 @@ namespace AmtPtpControlPanel.Shared
         }
 
         /// <summary>
-        /// Queries battery level off the UI thread, preferring Bluetooth over USB when both respond.
+        /// Queries battery level off the UI thread by probing USB and Bluetooth in parallel,
+        /// preferring USB over Bluetooth when both respond.
         /// </summary>
         public async Task<BatteryQueryResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            IoctlResult btResult = await _bluetooth.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
-            if (btResult.Success)
+            CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bool disposeLinkedCts = true;
+
+            try
             {
+                Task<UsbPipeResult> usbTask = _usb.GetBatteryAsync(linkedCts.Token);
+                Task<IoctlResult> btTask;
+                try
+                {
+                    btTask = _bluetooth.GetBatteryAsync(linkedCts.Token);
+                }
+                catch
+                {
+                    disposeLinkedCts = false;
+                    CancelAndDisposeWhenComplete(linkedCts, usbTask);
+                    throw;
+                }
+
+                UsbPipeResult usbResult;
+                try
+                {
+                    usbResult = await usbTask.ConfigureAwait(false);
+                }
+                catch
+                {
+                    disposeLinkedCts = false;
+                    CancelAndDisposeWhenComplete(linkedCts, btTask);
+                    throw;
+                }
+
+                if (usbResult.Success)
+                {
+                    DeviceIpcFailureKind btFailureKind = DeviceIpcFailureKind.None;
+                    bool btAccessDeniedOnUsbSuccess = false;
+
+                    if (btTask.Status == TaskStatus.RanToCompletion)
+                    {
+                        IoctlResult completedBt = btTask.Result;
+                        if (!completedBt.Success)
+                        {
+                            btFailureKind = completedBt.FailureKind;
+                            btAccessDeniedOnUsbSuccess = completedBt.IsAccessDenied;
+                        }
+                    }
+                    else
+                    {
+                        disposeLinkedCts = false;
+                        CancelAndDisposeWhenComplete(linkedCts, btTask);
+                    }
+
+                    return new BatteryQueryResult(
+                        true,
+                        DeviceBatterySource.Usb,
+                        usbResult.Payload,
+                        DeviceIpcFailureKind.None,
+                        btFailureKind,
+                        DeviceIpcFailureKind.None,
+                        btAccessDeniedOnUsbSuccess);
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    disposeLinkedCts = false;
+                    CancelAndDisposeWhenComplete(linkedCts, btTask);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+
+                IoctlResult btResult = await btTask.ConfigureAwait(false);
+                if (btResult.Success)
+                {
+                    return new BatteryQueryResult(
+                        true,
+                        DeviceBatterySource.Bluetooth,
+                        btResult.Value,
+                        DeviceIpcFailureKind.None,
+                        DeviceIpcFailureKind.None,
+                        usbResult.FailureKind);
+                }
+
+                bool btAccessDenied = btResult.IsAccessDenied;
+
+                DeviceIpcFailureKind combinedFailure;
+                if (btResult.TimedOut || usbResult.TimedOut)
+                {
+                    combinedFailure = DeviceIpcFailureKind.TimedOut;
+                }
+                else if (btResult.FailureKind == DeviceIpcFailureKind.DeviceError ||
+                         usbResult.FailureKind == DeviceIpcFailureKind.DeviceError)
+                {
+                    combinedFailure = DeviceIpcFailureKind.DeviceError;
+                }
+                else
+                {
+                    combinedFailure = DeviceIpcFailureKind.Disconnected;
+                }
+
                 return new BatteryQueryResult(
-                    true,
-                    DeviceBatterySource.Bluetooth,
-                    btResult.Value,
-                    DeviceIpcFailureKind.None,
-                    DeviceIpcFailureKind.None,
-                    DeviceIpcFailureKind.None);
-            }
-
-            bool btAccessDenied = !btResult.Success && btResult.Win32Error == IoctlResult.ErrorAccessDenied;
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            UsbPipeResult usbResult = await _usb.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
-            if (usbResult.Success)
-            {
-                return new BatteryQueryResult(
-                    true,
-                    DeviceBatterySource.Usb,
-                    usbResult.Payload,
-                    DeviceIpcFailureKind.None,
+                    false,
+                    DeviceBatterySource.None,
+                    0u,
+                    combinedFailure,
                     btResult.FailureKind,
-                    DeviceIpcFailureKind.None,
+                    usbResult.FailureKind,
                     btAccessDenied);
             }
+            finally
+            {
+                if (disposeLinkedCts)
+                    linkedCts.Dispose();
+            }
+        }
 
-            DeviceIpcFailureKind combinedFailure;
-            if (btResult.TimedOut || usbResult.TimedOut)
+        private static void CancelAndDisposeWhenComplete(CancellationTokenSource cts, Task pendingTask)
+        {
+            try
             {
-                combinedFailure = DeviceIpcFailureKind.TimedOut;
+                cts.Cancel();
             }
-            else if (btResult.FailureKind == DeviceIpcFailureKind.DeviceError ||
-                     usbResult.FailureKind == DeviceIpcFailureKind.DeviceError)
+            catch (ObjectDisposedException)
             {
-                combinedFailure = DeviceIpcFailureKind.DeviceError;
-            }
-            else
-            {
-                combinedFailure = DeviceIpcFailureKind.Disconnected;
             }
 
-            return new BatteryQueryResult(
-                false,
-                DeviceBatterySource.None,
-                0u,
-                combinedFailure,
-                btResult.FailureKind,
-                usbResult.FailureKind,
-                btAccessDenied);
+            pendingTask.ContinueWith(
+                t =>
+                {
+                    if (t.Exception != null)
+                        GC.KeepAlive(t.Exception);
+
+                    cts.Dispose();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
 
         /// <summary>
         /// Fires a one-shot haptic preview click without persisting settings or reloading drivers.
-        /// Tries Bluetooth first; if Bluetooth reports busy (from the kernel burst/in-progress guard),
-        /// returns Busy immediately as a bounded outcome; otherwise falls back to USB.
+        /// Tries USB first so wired charging sessions always target the active USB channel;
+        /// falls back to Bluetooth when USB is unavailable or disconnected.
         /// </summary>
         public async Task<HapticActuationStatus> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            IoctlResult btResult = await _bluetooth.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
-            HapticActuationStatus btStatus = ClassifyBluetoothActuationResult(btResult);
-            if (btStatus == HapticActuationStatus.Succeeded || btStatus == HapticActuationStatus.Busy)
-                return btStatus;
+            UsbPipeResult usbResult = await _usb.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
+            HapticActuationStatus usbStatus = ClassifyUsbActuationResult(usbResult);
+            if (usbStatus == HapticActuationStatus.Succeeded)
+                return usbStatus;
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            UsbPipeResult usbResult = await _usb.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
-            HapticActuationStatus usbStatus = ClassifyUsbActuationResult(usbResult);
+            IoctlResult btResult = await _bluetooth.ActuateAsync(feedbackClick, cancellationToken).ConfigureAwait(false);
+            HapticActuationStatus btStatus = ClassifyBluetoothActuationResult(btResult);
             return CombineActuationStatuses(btStatus, usbStatus);
         }
 
