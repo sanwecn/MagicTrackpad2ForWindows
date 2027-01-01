@@ -58,6 +58,11 @@ typedef struct _BATTERY_CONTEXT {
 // from immediate work-item retries to timer-backed recovery.
 #define PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD 4L
 
+// Bounded exponential backoff for deferred Bluetooth haptic configuration retries
+// (500 ms, 1000 ms, 2000 ms; up to 3 retry attempts after initial failure).
+#define PTP_HAPTIC_RETRY_MAX_ATTEMPTS 3L
+#define PTP_HAPTIC_RETRY_BASE_DELAY_MS 500UL
+
 typedef struct _HID_READ_REQUEST_SLOT {
     WDFREQUEST Request;
     WDFMEMORY Memory;
@@ -93,9 +98,11 @@ typedef struct _DEVICE_CONTEXT
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
     WDFWORKITEM HapticFeedbackWorkItem;
+    WDFTIMER    HapticFeedbackRetryTimer;
     // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
-    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem / HapticFeedbackWorkItem
-    // between power transitions and concurrent I/O completions or recovery callbacks.
+    // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem / HapticFeedbackWorkItem /
+    // HapticFeedbackRetryTimer between power transitions and concurrent I/O completions
+    // or recovery callbacks.
     WDFSPINLOCK RecoveryLock;
     // IOCTL_HID_READ_REPORT requests in flight to the HID transport. Incremented
     // right before WdfRequestSend, decremented when the send fails or the request
@@ -114,6 +121,9 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
     volatile LONG HapticFeedbackInProgress;
+    // Bounded haptic recovery retry count and teardown stop guard (guarded by RecoveryLock).
+    LONG HapticFeedbackRetryCount;
+    BOOLEAN HapticFeedbackRetryStopping;
     // Serializes 0xF2 0x22/0x23 haptic configuration writes, AppliedFeedback* state,
     // and the HapticFeedbackEnabled teardown guard on this device.
     WDFWAITLOCK HapticFeedbackLock;
@@ -219,6 +229,7 @@ PtpFilterRecoveryTimerCallback(
 );
 
 EVT_WDF_WORKITEM PtpFilterHapticWorkItemCallback;
+EVT_WDF_TIMER PtpFilterHapticRetryTimerCallback;
 
 FORCEINLINE
 LONG

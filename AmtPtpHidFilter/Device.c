@@ -39,11 +39,43 @@ PtpFilterStartTransportRecovery(
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
+    DeviceContext->HapticFeedbackRetryCount = 0;
+    DeviceContext->HapticFeedbackRetryStopping = FALSE;
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
     }
     WdfSpinLockRelease(DeviceContext->RecoveryLock);
+}
+
+static VOID
+PtpFilterStopHapticFeedbackRetry(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ BOOLEAN WaitForCallbacks
+)
+{
+    WdfSpinLockAcquire(DeviceContext->RecoveryLock);
+    DeviceContext->HapticFeedbackRetryStopping = TRUE;
+    DeviceContext->HapticFeedbackRetryCount = 0;
+    if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+        WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, FALSE);
+    }
+    WdfSpinLockRelease(DeviceContext->RecoveryLock);
+
+    // Blocking waits must run at PASSIVE_LEVEL outside RecoveryLock.
+    // Drain order: stop timer -> flush work item -> stop timer again so a worker
+    // that raced with the stopping flag cannot leave a live retry timer behind.
+    if (WaitForCallbacks) {
+        if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+            WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, TRUE);
+        }
+        if (DeviceContext->HapticFeedbackWorkItem != NULL) {
+            WdfWorkItemFlush(DeviceContext->HapticFeedbackWorkItem);
+        }
+        if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+            WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, TRUE);
+        }
+    }
 }
 
 static VOID
@@ -53,10 +85,11 @@ PtpFilterStopTransportRecovery(
 )
 {
     // Atomically advance PowerEpoch from odd (active) to even (inactive), clear
-    // DeviceConfigured, and cancel any pending recovery timer while holding RecoveryLock.
-    // Any stale completion, timer, or work-item submitter acquiring RecoveryLock
-    // afterwards sees the updated epoch and will neither touch DeviceConfigured nor
-    // arm/stop the timer or enqueue the work item.
+    // DeviceConfigured, and cancel any pending recovery/haptic retry timers while
+    // holding RecoveryLock. Any stale completion, timer, or work-item submitter
+    // acquiring RecoveryLock afterwards sees the updated epoch and stopping flag
+    // and will neither touch DeviceConfigured nor arm/stop the timers or enqueue
+    // the work items.
     WdfSpinLockAcquire(DeviceContext->RecoveryLock);
     if ((InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) != 0) {
         InterlockedIncrement(&DeviceContext->PowerEpoch);
@@ -65,9 +98,14 @@ PtpFilterStopTransportRecovery(
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
     InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
     DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
+    DeviceContext->HapticFeedbackRetryStopping = TRUE;
+    DeviceContext->HapticFeedbackRetryCount = 0;
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, FALSE);
+    }
+    if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+        WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, FALSE);
     }
     WdfSpinLockRelease(DeviceContext->RecoveryLock);
 
@@ -78,6 +116,18 @@ PtpFilterStopTransportRecovery(
 
     if (DeviceContext->HidTransportRecoveryWorkItem != NULL) {
         WdfWorkItemFlush(DeviceContext->HidTransportRecoveryWorkItem);
+    }
+
+    if (WaitForCallbacks) {
+        if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+            WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, TRUE);
+        }
+        if (DeviceContext->HapticFeedbackWorkItem != NULL) {
+            WdfWorkItemFlush(DeviceContext->HapticFeedbackWorkItem);
+        }
+        if (DeviceContext->HapticFeedbackRetryTimer != NULL) {
+            WdfTimerStop(DeviceContext->HapticFeedbackRetryTimer, TRUE);
+        }
     }
 }
 
@@ -304,6 +354,17 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize bounded exponential-backoff haptic feedback retry timer
+    WDF_TIMER_CONFIG_INIT(&timerConfig, PtpFilterHapticRetryTimerCallback);
+    timerConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfTimerCreate(&timerConfig, &deviceAttributes, &deviceContext->HapticFeedbackRetryTimer);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfTimerCreate (haptic retry) failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Initialize haptic feedback state lock
     WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
     deviceAttributes.ParentObject = device;
@@ -325,6 +386,8 @@ PtpFilterCreateDevice(
     deviceContext->AppliedFeedbackClickGeneration = 0;
     deviceContext->AppliedFeedbackReleaseGeneration = 0;
     deviceContext->HapticFeedbackEnabled = FALSE;
+    deviceContext->HapticFeedbackRetryCount = 0;
+    deviceContext->HapticFeedbackRetryStopping = FALSE;
     deviceContext->ThreeFingerDragTimerStopping = FALSE;
 
     // Initialize IO queue
@@ -651,6 +714,10 @@ PtpFilterSelfManagedIoSuspend(
     // before closing the power epoch so no feature write can span a power transition.
     PtpFilterHapticTrackpadStopped(Device);
     PtpFilterStopTransportRecovery(deviceContext, FALSE);
+    // HapticIoTarget is already purged and HapticRundown drained above, so draining
+    // the haptic retry timer and work item completes promptly without waiting on the
+    // 8-second multitouch recovery timer.
+    PtpFilterStopHapticFeedbackRetry(deviceContext, TRUE);
     PtpFilterStopThreeFingerDragTimer(deviceContext, TRUE);
     PtpFilterBatteryTrackpadStopped(Device);
     (void)PtpBatterySuspend(Device);
@@ -687,9 +754,7 @@ PtpFilterSelfManagedIoCleanup(
     deviceContext->HapticFeedbackEnabled = FALSE;
     WdfWaitLockRelease(deviceContext->HapticFeedbackLock);
 
-    if (deviceContext->HapticFeedbackWorkItem != NULL) {
-        WdfWorkItemFlush(deviceContext->HapticFeedbackWorkItem);
-    }
+    PtpFilterStopHapticFeedbackRetry(deviceContext, TRUE);
 }
 
 NTSTATUS
@@ -1231,6 +1296,29 @@ exit:
 }
 
 VOID
+PtpFilterHapticRetryTimerCallback(
+    _In_ WDFTIMER Timer
+)
+{
+    WDFDEVICE device;
+    PDEVICE_CONTEXT deviceContext;
+
+    device = WdfTimerGetParentObject(Timer);
+    deviceContext = PtpFilterGetContext(device);
+
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    if ((deviceContext->PowerEpoch & 1) != 0 &&
+        deviceContext->DeviceConfigured != FALSE &&
+        !deviceContext->HapticFeedbackRetryStopping &&
+        deviceContext->VendorID == HID_VID_APPLE_BT &&
+        deviceContext->HapticFeedbackWorkItem != NULL &&
+        InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
+        WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+    }
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
+}
+
+VOID
 PtpFilterHapticWorkItemCallback(
     _In_ WDFWORKITEM WorkItem
 )
@@ -1238,6 +1326,14 @@ PtpFilterHapticWorkItemCallback(
     WDFDEVICE device;
     PDEVICE_CONTEXT deviceContext;
     WDFIOTARGET target = NULL;
+    NTSTATUS status;
+    LONG epoch;
+    LONG generation;
+    LONG priorRetries = 0;
+    LONG retryAttempt = 0;
+    ULONG delayMs = 0;
+    BOOLEAN scheduledRetry = FALSE;
+    BOOLEAN exhausted = FALSE;
 
     PAGED_CODE();
 
@@ -1248,17 +1344,90 @@ PtpFilterHapticWorkItemCallback(
     // re-enqueue the work item for the new generation.
     InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
 
-    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0 ||
+    epoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
+    if ((epoch & 1) == 0 ||
         InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE ||
         deviceContext->VendorID != HID_VID_APPLE_BT) {
         return;
     }
 
+    generation = InterlockedCompareExchange(&deviceContext->HapticGeneration, 0, 0);
+    UNREFERENCED_PARAMETER(generation);
+
     if (deviceContext->HapticIoTarget != NULL &&
         ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
         target = deviceContext->HapticIoTarget;
-        (void)PtpFilterApplyHapticFeedbackOnTarget(device, target);
+        status = PtpFilterApplyHapticFeedbackOnTarget(device, target);
         ExReleaseRundownProtection(&deviceContext->HapticRundown);
+    }
+    else {
+        status = STATUS_DEVICE_NOT_READY;
+    }
+
+    if (NT_SUCCESS(status)) {
+        WdfSpinLockAcquire(deviceContext->RecoveryLock);
+        if (deviceContext->PowerEpoch == epoch) {
+            priorRetries = deviceContext->HapticFeedbackRetryCount;
+            deviceContext->HapticFeedbackRetryCount = 0;
+            if (!deviceContext->HapticFeedbackRetryStopping &&
+                deviceContext->HapticFeedbackRetryTimer != NULL) {
+                WdfTimerStop(deviceContext->HapticFeedbackRetryTimer, FALSE);
+            }
+        }
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
+
+        if (priorRetries > 0) {
+            TraceEvents(
+                TRACE_LEVEL_INFORMATION,
+                TRACE_DEVICE,
+                "%!FUNC! Haptic recovery converged after %ld retry attempt(s) (gen=%ld)",
+                priorRetries,
+                generation
+            );
+        }
+    }
+    else {
+        WdfSpinLockAcquire(deviceContext->RecoveryLock);
+        if (deviceContext->PowerEpoch == epoch &&
+            (epoch & 1) != 0 &&
+            deviceContext->DeviceConfigured != FALSE &&
+            !deviceContext->HapticFeedbackRetryStopping &&
+            deviceContext->HapticFeedbackRetryTimer != NULL) {
+            if (deviceContext->HapticFeedbackRetryCount < PTP_HAPTIC_RETRY_MAX_ATTEMPTS) {
+                deviceContext->HapticFeedbackRetryCount++;
+                retryAttempt = deviceContext->HapticFeedbackRetryCount;
+                delayMs = PTP_HAPTIC_RETRY_BASE_DELAY_MS << (retryAttempt - 1);
+                WdfTimerStart(deviceContext->HapticFeedbackRetryTimer, WDF_REL_TIMEOUT_IN_MS(delayMs));
+                scheduledRetry = TRUE;
+            }
+            else {
+                exhausted = TRUE;
+            }
+        }
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
+
+        if (scheduledRetry) {
+            TraceEvents(
+                TRACE_LEVEL_WARNING,
+                TRACE_DEVICE,
+                "%!FUNC! Haptic apply failed with %!STATUS! (gen=%ld); scheduling retry %ld/%ld in %lu ms",
+                status,
+                generation,
+                retryAttempt,
+                PTP_HAPTIC_RETRY_MAX_ATTEMPTS,
+                delayMs
+            );
+        }
+        else if (exhausted) {
+            TraceEvents(
+                TRACE_LEVEL_ERROR,
+                TRACE_DEVICE,
+                "%!FUNC! Haptic apply failed with %!STATUS! (gen=%ld); retry limit (%ld) reached, giving up",
+                status,
+                generation,
+                PTP_HAPTIC_RETRY_MAX_ATTEMPTS
+            );
+        }
     }
 }
 
@@ -1390,8 +1559,14 @@ PtpFilterRecoveryTimerCallback(
             WdfSpinLockAcquire(deviceContext->RecoveryLock);
             if (deviceContext->PowerEpoch == epoch &&
                 deviceContext->DeviceConfigured != FALSE &&
-                InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
-                WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+                !deviceContext->HapticFeedbackRetryStopping) {
+                deviceContext->HapticFeedbackRetryCount = 0;
+                if (deviceContext->HapticFeedbackRetryTimer != NULL) {
+                    WdfTimerStop(deviceContext->HapticFeedbackRetryTimer, FALSE);
+                }
+                if (InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
+                    WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+                }
             }
             WdfSpinLockRelease(deviceContext->RecoveryLock);
         }

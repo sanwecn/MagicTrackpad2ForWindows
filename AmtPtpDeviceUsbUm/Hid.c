@@ -829,6 +829,7 @@ AmtPtpSetFeatures(
 
 			PPTP_DEVICE_INPUT_MODE_REPORT devInputMode = (PPTP_DEVICE_INPUT_MODE_REPORT) packet.reportBuffer;
 			BOOLEAN resetThreeFingerDrag = FALSE;
+			BOOLEAN drainHapticRestore = FALSE;
 
 			WdfWaitLockAcquire(deviceContext->WellspringModeLock, NULL);
 
@@ -885,7 +886,9 @@ AmtPtpSetFeatures(
 					if (deviceContext->EmergResetRetryTimer != NULL) {
 						WdfTimerStop(deviceContext->EmergResetRetryTimer, FALSE);
 					}
+					AmtPtpCancelHapticRestore(deviceContext, FALSE, FALSE);
 					resetThreeFingerDrag = TRUE;
+					drainHapticRestore = TRUE;
 
 					break;
 				}
@@ -922,12 +925,17 @@ AmtPtpSetFeatures(
 					if (deviceContext->EmergResetRetryTimer != NULL) {
 						WdfTimerStop(deviceContext->EmergResetRetryTimer, FALSE);
 					}
+					AmtPtpStartPendingHapticRestore(deviceContext);
 
 					break;
 				}
 			}
 
 			WdfWaitLockRelease(deviceContext->WellspringModeLock);
+
+			if (drainHapticRestore) {
+				AmtPtpDrainHapticRestore(deviceContext);
+			}
 
 			if (resetThreeFingerDrag) {
 				AmtPtpResetThreeFingerDrag(deviceContext);
