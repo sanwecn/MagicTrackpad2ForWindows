@@ -273,6 +273,7 @@ typedef struct _DEVICE_CONTEXT {
 	TFD_STATE                    ThreeFingerDragState;
 	WDFWAITLOCK                  ThreeFingerDragLock;
 	WDFTIMER                     ThreeFingerDragTimer;
+	BOOLEAN                      ThreeFingerDragTimerStopping;
 
 	WDFWORKITEM                  EmergResetWorkItem;
 	volatile LONG                EmergResetInProgress;

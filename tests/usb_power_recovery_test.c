@@ -634,23 +634,25 @@ static WDFOBJECT WdfTimerGetParentObject(WDFTIMER t)
 }
 static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 {
-	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(dueTime);
-	PauseGateHitIfArmed(&g_mock.pauseBeforeRetryTimerStart);
-	pthread_mutex_lock(&g_mock.stateLock);
-	g_mock.timerStartCount++;
-	g_mock.timerActive = TRUE;
-	pthread_mutex_unlock(&g_mock.stateLock);
+	if (t == g_mock.ctx.EmergResetRetryTimer) {
+		PauseGateHitIfArmed(&g_mock.pauseBeforeRetryTimerStart);
+		pthread_mutex_lock(&g_mock.stateLock);
+		g_mock.timerStartCount++;
+		g_mock.timerActive = TRUE;
+		pthread_mutex_unlock(&g_mock.stateLock);
+	}
 	return TRUE;
 }
 static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait)
 {
-	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(wait);
-	pthread_mutex_lock(&g_mock.stateLock);
-	g_mock.timerStopCount++;
-	g_mock.timerActive = FALSE;
-	pthread_mutex_unlock(&g_mock.stateLock);
+	if (t == g_mock.ctx.EmergResetRetryTimer) {
+		pthread_mutex_lock(&g_mock.stateLock);
+		g_mock.timerStopCount++;
+		g_mock.timerActive = FALSE;
+		pthread_mutex_unlock(&g_mock.stateLock);
+	}
 	return TRUE;
 }
 
