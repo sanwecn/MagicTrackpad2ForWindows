@@ -545,17 +545,29 @@ AmtPtpThreeFingerDragTimerCallback(
 	TFD_ACTION action;
 	TFD_U16 scanTime = 0;
 	TFD_U64 nowMs;
+	BOOLEAN active;
 
 	device = WdfTimerGetParentObject(Timer);
 	deviceContext = DeviceGetContext(device);
+	if (InterlockedCompareExchange(&deviceContext->IsDeviceActive, 0, 0) == 0) {
+		return;
+	}
 	nowMs = AmtPtpGetMonotonicMs();
 
 	WdfWaitLockAcquire(deviceContext->ThreeFingerDragLock, NULL);
-	TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
-	if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
-		WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
+	active = !deviceContext->ThreeFingerDragTimerStopping &&
+		InterlockedCompareExchange(&deviceContext->IsDeviceActive, 0, 0) != 0;
+	if (active) {
+		TfdOnTimeout(&deviceContext->ThreeFingerDragState, nowMs, &action, &scanTime);
+		if (action.TimerAction == TFD_TIMER_START && deviceContext->ThreeFingerDragTimer != NULL) {
+			WdfTimerStart(deviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
+		}
 	}
 	WdfWaitLockRelease(deviceContext->ThreeFingerDragLock);
+
+	if (!active || InterlockedCompareExchange(&deviceContext->IsDeviceActive, 0, 0) == 0) {
+		return;
+	}
 
 	AmtPtpTryDeliverPendingRelease(deviceContext);
 }
@@ -567,19 +579,25 @@ AmtPtpResetThreeFingerDrag(
 )
 {
 	TFD_U16 scanTime = 0;
+	BOOLEAN deliverRelease;
 
 	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragLock == NULL) {
 		return;
 	}
 
 	WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
-	if (DeviceContext->ThreeFingerDragTimer != NULL) {
+	if (DeviceContext->ThreeFingerDragTimer != NULL &&
+		!DeviceContext->ThreeFingerDragTimerStopping) {
 		WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
 	}
 	TfdReset(&DeviceContext->ThreeFingerDragState, &scanTime);
+	deliverRelease = !DeviceContext->ThreeFingerDragTimerStopping &&
+		InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0;
 	WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
 
-	AmtPtpTryDeliverPendingRelease(DeviceContext);
+	if (deliverRelease && InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0) {
+		AmtPtpTryDeliverPendingRelease(DeviceContext);
+	}
 }
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
@@ -838,10 +856,12 @@ AmtPtpServiceTouchInputInterruptType5(
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
 					syntheticDownInFlight = TRUE;
 				}
-				if (DeviceContext->ThreeFingerDragTimer != NULL) {
+				if (DeviceContext->ThreeFingerDragTimer != NULL &&
+					!DeviceContext->ThreeFingerDragTimerStopping) {
 					if (tfdAction.TimerAction == TFD_TIMER_STOP) {
 						WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
-					} else if (tfdAction.TimerAction == TFD_TIMER_START) {
+					} else if (tfdAction.TimerAction == TFD_TIMER_START &&
+						InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0) {
 						WdfTimerStart(DeviceContext->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(tfdAction.TimerDelayMs));
 					}
 				}

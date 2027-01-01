@@ -1054,6 +1054,66 @@ AmtPtpApplyHapticFeedback(
 	return status;
 }
 
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+AmtPtpReopenThreeFingerDragTimer(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	if (DeviceContext == NULL) {
+		return;
+	}
+
+	if (DeviceContext->ThreeFingerDragLock != NULL) {
+		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+		DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+	}
+	else {
+		DeviceContext->ThreeFingerDragTimerStopping = FALSE;
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID
+AmtPtpStopThreeFingerDragTimer(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN WaitForCallbacks
+)
+{
+	BOOLEAN alreadyStopping = FALSE;
+
+	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragTimer == NULL) {
+		return;
+	}
+
+	// Publish the stopping gate and cancel any armed timer under ThreeFingerDragLock
+	// after IsDeviceActive has been cleared so neither AmtPtpThreeFingerDragTimerCallback,
+	// AmtPtpResetThreeFingerDrag, nor touch input parsing can start or stop the timer
+	// concurrently with the synchronous drain below.
+	if (DeviceContext->ThreeFingerDragLock != NULL) {
+		WdfWaitLockAcquire(DeviceContext->ThreeFingerDragLock, NULL);
+		alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+		DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+		if (!alreadyStopping) {
+			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+		}
+		WdfWaitLockRelease(DeviceContext->ThreeFingerDragLock);
+	}
+	else {
+		alreadyStopping = DeviceContext->ThreeFingerDragTimerStopping;
+		DeviceContext->ThreeFingerDragTimerStopping = TRUE;
+		if (!alreadyStopping) {
+			WdfTimerStop(DeviceContext->ThreeFingerDragTimer, FALSE);
+		}
+	}
+
+	// Blocking waits must run at PASSIVE_LEVEL outside ThreeFingerDragLock.
+	if (WaitForCallbacks) {
+		WdfTimerStop(DeviceContext->ThreeFingerDragTimer, TRUE);
+	}
+}
+
 NTSTATUS
 AmtPtpEvtDeviceD0Entry(
 	_In_ WDFDEVICE Device,
@@ -1143,9 +1203,10 @@ AmtPtpEvtDeviceD0Entry(
 	);
 
 	//
-	// Mark the device active and clear any stale emergency-reset recovery state
-	// before starting the interrupt pipe.
+	// Reopen three-finger drag timer operations, mark the device active, and clear
+	// any stale emergency-reset recovery state before starting the interrupt pipe.
 	//
+	AmtPtpReopenThreeFingerDragTimer(pDeviceContext);
 	InterlockedExchange(&pDeviceContext->EmergResetRecoveryPending, 0);
 	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
 	InterlockedExchange(&pDeviceContext->IsDeviceActive, 1);
@@ -1210,6 +1271,8 @@ End:
 				WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
 			}
 		}
+
+		AmtPtpStopThreeFingerDragTimer(pDeviceContext, TRUE);
 	}
 
 	TraceEvents(
@@ -1257,10 +1320,12 @@ AmtPtpEvtDeviceD0Exit(
 	// across sleep or USB unplug.
 	AmtPtpResetThreeFingerDrag(pDeviceContext);
 
-	// Mark the device inactive to prevent any queued or in-flight emergency reset
-	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
-	// then cancel/drain the timer and flush the work item before power-down.
+	// Mark the device inactive to prevent any queued or in-flight emergency reset,
+	// retry timer, or three-finger drag timer from re-enabling Wellspring mode,
+	// re-arming timers, or accessing InputQueue, then cancel/drain timers and flush
+	// the work item before power-down.
 	InterlockedExchange(&pDeviceContext->IsDeviceActive, 0);
+	AmtPtpStopThreeFingerDragTimer(pDeviceContext, TRUE);
 	if (pDeviceContext->EmergResetRetryTimer != NULL) {
 		WdfTimerStop(pDeviceContext->EmergResetRetryTimer, TRUE);
 	}

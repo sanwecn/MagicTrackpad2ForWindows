@@ -63,6 +63,7 @@ typedef struct _DEVICE_CONTEXT
 	TFD_STATE                   ThreeFingerDragState;
 	WDFWAITLOCK                 ThreeFingerDragLock;
 	WDFTIMER                    ThreeFingerDragTimer;
+	BOOLEAN                     ThreeFingerDragTimerStopping;
 
 	//
 	// Emergency reset work item and delayed retry timer
