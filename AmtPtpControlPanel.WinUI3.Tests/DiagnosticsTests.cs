@@ -1925,6 +1925,121 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public async Task TestDiagnosticsCollectAndExportRespectCancellationToken()
+    {
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DiagnosticsService.CollectAsync(
+                lastProbe: null,
+                devices: Array.Empty<PnpDeviceInfo>(),
+                recoveryLog: null,
+                cancellationToken: canceledCts.Token));
+
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = DateTime.UtcNow,
+            OsVersion = "Windows Test",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "0.0.0-test",
+            Devices = Array.Empty<PnpDeviceInfo>(),
+            Settings = new DriverSettingsSnapshot()
+        };
+
+        string tempDir = Path.Combine(Path.GetTempPath(), $"mt2-diag-cancel-{Guid.NewGuid():N}");
+        string zipPath = Path.Combine(tempDir, "diagnostics.zip");
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                DiagnosticsService.ExportZipAsync(bundle, zipPath, canceledCts.Token));
+
+            AssertFalse(File.Exists(zipPath), "Canceled ExportZipAsync must not leave a residual ZIP file.");
+            AssertFalse(Directory.Exists(tempDir), "Canceled ExportZipAsync must not create target directory.");
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task TestPnpEnumerateAndWaitForRestartRespectCancellationToken()
+    {
+        using var canceledCts = new CancellationTokenSource();
+        canceledCts.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            PnpDeviceService.EnumerateTrackpadDevicesAsync(canceledCts.Token));
+
+        // When no background restart is active, waiting with a canceled token completes immediately.
+        await PnpDeviceService.WaitForActiveRestartToExitAsync(canceledCts.Token);
+
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        using var disableEntered = new ManualResetEventSlim(false);
+        using var releaseDisable = new ManualResetEventSlim(false);
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 600u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            onDisable: () =>
+            {
+                disableEntered.Set();
+                releaseDisable.Wait(TimeSpan.FromSeconds(5));
+            });
+
+        var coordinator = new PnpRestartCoordinator(isElevatedCheck: () => true);
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0,
+            TimeoutGracePeriod = TimeSpan.FromMilliseconds(40),
+            RecoveryBudget = TimeSpan.FromSeconds(1)
+        };
+
+        try
+        {
+            PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+                new[] { target },
+                TimeSpan.FromMilliseconds(60),
+                fake,
+                options);
+
+            AssertTrue(disableEntered.IsSet, "DisableDevNode should have been entered before timing out.");
+            AssertTrue(result.WorkerStillRunning, "Background worker should still be running after timeout.");
+            AssertTrue(coordinator.IsRestartInProgress, "Coordinator should report restart in progress while worker is blocked.");
+
+            using var waitCts = new CancellationTokenSource();
+            Task waitTask = coordinator.WaitForIdleAsync(waitCts.Token);
+            waitCts.Cancel();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask);
+            AssertTrue(coordinator.IsRestartInProgress, "Canceling the waiter must not prematurely clear the active restart guard.");
+        }
+        finally
+        {
+            releaseDisable.Set();
+            await coordinator.WaitForIdleAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+        }
+
+        AssertFalse(coordinator.IsRestartInProgress, "Coordinator should return to idle after the background worker exits.");
+    }
+
+    [Fact]
     public void TestAppManifestRemainsAsInvoker()
     {
         string repoRoot = FindRepoRoot();
