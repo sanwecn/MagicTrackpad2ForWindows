@@ -208,9 +208,11 @@ typedef struct _MOCK_REQUEST {
 	WDFQUEUE OwnerQueue;
 } MOCK_REQUEST, *WDFREQUEST;
 
+#define MOCK_QUEUE_CAPACITY 256
+
 struct _MOCK_QUEUE {
 	pthread_mutex_t Mutex;
-	WDFREQUEST Items[256];
+	WDFREQUEST Items[MOCK_QUEUE_CAPACITY];
 	size_t Head;
 	size_t Tail;
 	size_t Count;
@@ -456,10 +458,31 @@ static VOID MockQueuePush(WDFQUEUE q, WDFREQUEST req)
 {
 	req->OwnerQueue = q;
 	pthread_mutex_lock(&q->Mutex);
-	CHECK(q->Count < 256);
-	q->Items[q->Tail] = req;
-	q->Tail = (q->Tail + 1) % 256;
-	q->Count++;
+	CHECK(q->Count < MOCK_QUEUE_CAPACITY);
+	if (q->Count < MOCK_QUEUE_CAPACITY) {
+		q->Items[q->Tail] = req;
+		q->Tail = (q->Tail + 1) % MOCK_QUEUE_CAPACITY;
+		q->Count++;
+	}
+	pthread_mutex_unlock(&q->Mutex);
+}
+
+static VOID MockQueueEnsureDepth(WDFQUEUE q, size_t minDepth)
+{
+	pthread_mutex_lock(&q->Mutex);
+	while (q->Count < minDepth && q->Count < MOCK_QUEUE_CAPACITY) {
+		MOCK_REQUEST* req = (MOCK_REQUEST*)calloc(1, sizeof(MOCK_REQUEST));
+		CHECK(req != NULL);
+		if (req == NULL) {
+			break;
+		}
+		req->OutputMemory.Size = sizeof(PTP_REPORT_MT2);
+		req->HeapAllocated = 1;
+		req->OwnerQueue = q;
+		q->Items[q->Tail] = req;
+		q->Tail = (q->Tail + 1) % MOCK_QUEUE_CAPACITY;
+		q->Count++;
+	}
 	pthread_mutex_unlock(&q->Mutex);
 }
 
@@ -469,7 +492,7 @@ static NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST* outReq)
 	pthread_mutex_lock(&q->Mutex);
 	if (q->Count > 0) {
 		*outReq = q->Items[q->Head];
-		q->Head = (q->Head + 1) % 256;
+		q->Head = (q->Head + 1) % MOCK_QUEUE_CAPACITY;
 		q->Count--;
 		st = STATUS_SUCCESS;
 	}
@@ -482,9 +505,9 @@ static NTSTATUS WdfRequestRequeue(WDFREQUEST req)
 	if (req != NULL && req->OwnerQueue != NULL) {
 		WDFQUEUE q = req->OwnerQueue;
 		pthread_mutex_lock(&q->Mutex);
-		if (q->Count < 256) {
+		if (q->Count < MOCK_QUEUE_CAPACITY) {
 			q->Items[q->Tail] = req;
-			q->Tail = (q->Tail + 1) % 256;
+			q->Tail = (q->Tail + 1) % MOCK_QUEUE_CAPACITY;
 			q->Count++;
 			pthread_mutex_unlock(&q->Mutex);
 			return STATUS_SUCCESS;
@@ -1477,11 +1500,12 @@ static void* StressTfdInterruptWorker(void* arg)
 	const UCHAR ids[3] = { 1, 2, 3 };
 
 	for (ULONG i = 0; i < 1000; i++) {
-		MOCK_REQUEST* req = (MOCK_REQUEST*)calloc(1, sizeof(MOCK_REQUEST));
-		CHECK(req != NULL);
-		req->OutputMemory.Size = sizeof(PTP_REPORT_MT2);
-		req->HeapAllocated = 1;
-		MockQueuePush(&st->Queue, req);
+		/*
+		 * Keep the shared input queue stocked without unbounded growth:
+		 * when StressFuncSwitchThread disables surface/button reporting,
+		 * frames may return without consuming a request or requeue it.
+		 */
+		MockQueueEnsureDepth(&st->Queue, 16);
 
 		size_t pktLen;
 		if ((i % 3) == 0) {
