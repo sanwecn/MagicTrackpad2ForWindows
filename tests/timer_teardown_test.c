@@ -1,5 +1,6 @@
 // timer_teardown_test.c: Host-side KMDF regression tests verifying synchronous
-// teardown and epoch guards for Battery.Timer and ThreeFingerDragTimer in
+// teardown, purgeable I/O target cancellation, and epoch guards for
+// Battery.Timer, ThreeFingerDragTimer, and HidTransportRecoveryTimer in
 // AmtPtpHidFilter.
 //
 // Compiles AmtPtpHidFilter/Device.c, Input.c, ControlDevice.c, and Battery.c
@@ -21,6 +22,15 @@
 //      release before cancelling queued reads on HidReadQueue
 //   4. Multi-threaded stress racing BatteryTick and
 //      PtpFilterThreeFingerDragTimerCallback against suspend/restart/cleanup
+//   5. HidTransportRecoveryTimer + RecoveryIoTarget racing with suspend,
+//      cleanup, and restart:
+//      - PtpFilterConfigureMultiTouch sends 0xF1 on dedicated RecoveryIoTarget
+//      - PtpFilterSelfManagedIoCleanup and PtpFilterSelfManagedIoSuspend purge
+//        RecoveryIoTarget outside RecoveryLock before WdfTimerStop(..., TRUE),
+//        unblocking in-flight synchronous WdfRequestSend with STATUS_CANCELLED
+//        without touching shared HidIoTarget
+//      - PtpFilterSelfManagedIoRestart restarts (or lazily initializes)
+//        RecoveryIoTarget so the new PowerEpoch completes 0xF1 configuration
 
 #define _POSIX_C_SOURCE 200809L
 #include <Driver.h>
@@ -62,6 +72,11 @@ typedef struct _MOCK_OBJECT {
     volatile LONG RefCount;
     BOOLEAN Deleted;
     BOOLEAN TargetStarted;
+    BOOLEAN TargetPurged;
+    LONG TargetPurgeCalls;
+    LONG TargetStartCalls;
+    pthread_mutex_t TargetLock;
+    pthread_cond_t TargetCond;
     ULONG Ioctl;
     NTSTATUS Status;
     SIZE_T Information;
@@ -188,6 +203,16 @@ static struct {
     WDFTIMER PauseSyncStopTimer;
     PAUSE_GATE SyncStopPause;
     PAUSE_GATE InputCompletionPause;
+    PAUSE_GATE SyncSendReturnPause;
+
+    WDFIOTARGET BlockSyncSetFeatureOnTarget;
+    BOOLEAN SyncSetFeatureBlocked;
+    BOOLEAN ReleaseBlockedSyncSend;
+    BOOLEAN FailTargetOpen;
+    WDFIOTARGET LastSyncFeatureTarget;
+    UCHAR LastSyncFeatureReportId;
+    volatile LONG SyncFeatureSuccessCalls;
+    volatile LONG SyncFeatureCancelledCalls;
 } gMock;
 
 static VOID InitMockOnce(VOID)
@@ -201,6 +226,7 @@ static VOID InitMockOnce(VOID)
         PauseGateInit(&gMock.TfdTimePause);
         PauseGateInit(&gMock.SyncStopPause);
         PauseGateInit(&gMock.InputCompletionPause);
+        PauseGateInit(&gMock.SyncSendReturnPause);
         initialized = TRUE;
     }
 }
@@ -221,6 +247,15 @@ static VOID ResetMockState(VOID)
     PauseGateReset(&gMock.TfdTimePause);
     PauseGateReset(&gMock.SyncStopPause);
     PauseGateReset(&gMock.InputCompletionPause);
+    PauseGateReset(&gMock.SyncSendReturnPause);
+    __atomic_store_n(&gMock.BlockSyncSetFeatureOnTarget, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.SyncSetFeatureBlocked, FALSE, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.ReleaseBlockedSyncSend, FALSE, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.FailTargetOpen, FALSE, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.LastSyncFeatureTarget, NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.LastSyncFeatureReportId, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.SyncFeatureSuccessCalls, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gMock.SyncFeatureCancelledCalls, 0, __ATOMIC_SEQ_CST);
 }
 
 static MOCK_OBJECT *AllocObj(MOCK_OBJ_TYPE type, MOCK_OBJECT *parent, SIZE_T ctxSize)
@@ -238,6 +273,10 @@ static MOCK_OBJECT *AllocObj(MOCK_OBJ_TYPE type, MOCK_OBJECT *parent, SIZE_T ctx
         CHECK(pthread_mutex_init(&o->TimerLock, NULL) == 0);
         CHECK(pthread_cond_init(&o->TimerCond, NULL) == 0);
     }
+    if (type == OBJ_TARGET) {
+        CHECK(pthread_mutex_init(&o->TargetLock, NULL) == 0);
+        CHECK(pthread_cond_init(&o->TargetCond, NULL) == 0);
+    }
     return o;
 }
 
@@ -247,6 +286,15 @@ static VOID FreeTimerObj(WDFTIMER timer)
         pthread_cond_destroy(&timer->TimerCond);
         pthread_mutex_destroy(&timer->TimerLock);
         free(timer);
+    }
+}
+
+static VOID FreeTargetObj(WDFIOTARGET target)
+{
+    if (target != NULL) {
+        pthread_cond_destroy(&target->TargetCond);
+        pthread_mutex_destroy(&target->TargetLock);
+        free(target);
     }
 }
 
@@ -274,6 +322,10 @@ static VOID MockRelease(MOCK_OBJECT *o)
         if (o->Type == OBJ_TIMER) {
             pthread_cond_destroy(&o->TimerCond);
             pthread_mutex_destroy(&o->TimerLock);
+        }
+        if (o->Type == OBJ_TARGET) {
+            pthread_cond_destroy(&o->TargetCond);
+            pthread_mutex_destroy(&o->TargetLock);
         }
         free(o);
     }
@@ -407,10 +459,52 @@ VOID WdfRequestSetCompletionRoutine(
 BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPTIONS opts)
 {
     if (opts && (opts->Flags & WDF_REQUEST_SEND_OPTION_SYNCHRONOUS)) {
+        CHECK(target != NULL && target->Type == OBJ_TARGET);
+        PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)req->Irp.UserBuffer;
+        UCHAR reportId = pkt ? pkt->reportId : 0;
+
+        pthread_mutex_lock(&target->TargetLock);
+        if (!target->TargetStarted || target->TargetPurged) {
+            pthread_mutex_unlock(&target->TargetLock);
+            req->Status = STATUS_CANCELLED;
+            InterlockedIncrement(&gMock.SyncFeatureCancelledCalls);
+            return FALSE;
+        }
+        if (req->Ioctl == IOCTL_HID_SET_FEATURE &&
+            __atomic_load_n(&gMock.BlockSyncSetFeatureOnTarget, __ATOMIC_ACQUIRE) == target) {
+            __atomic_store_n(&gMock.SyncSetFeatureBlocked, TRUE, __ATOMIC_RELEASE);
+            pthread_cond_broadcast(&target->TargetCond);
+            while (target->TargetStarted && !target->TargetPurged &&
+                   !__atomic_load_n(&gMock.ReleaseBlockedSyncSend, __ATOMIC_ACQUIRE)) {
+                pthread_cond_wait(&target->TargetCond, &target->TargetLock);
+            }
+            __atomic_store_n(&gMock.SyncSetFeatureBlocked, FALSE, __ATOMIC_RELEASE);
+            if (!target->TargetStarted || target->TargetPurged) {
+                pthread_mutex_unlock(&target->TargetLock);
+                req->Status = STATUS_CANCELLED;
+                InterlockedIncrement(&gMock.SyncFeatureCancelledCalls);
+                PauseGateHit(&gMock.SyncSendReturnPause);
+                return FALSE;
+            }
+        }
+        pthread_mutex_unlock(&target->TargetLock);
+
+        if (req->Ioctl == IOCTL_HID_SET_FEATURE) {
+            __atomic_store_n(&gMock.LastSyncFeatureTarget, target, __ATOMIC_RELEASE);
+            __atomic_store_n(&gMock.LastSyncFeatureReportId, reportId, __ATOMIC_RELEASE);
+            InterlockedIncrement(&gMock.SyncFeatureSuccessCalls);
+        }
         req->Status = STATUS_SUCCESS;
         return TRUE;
     }
-    if (target == NULL || !__atomic_load_n(&target->TargetStarted, __ATOMIC_ACQUIRE)) {
+    if (target == NULL) {
+        req->Status = STATUS_CANCELLED;
+        return FALSE;
+    }
+    pthread_mutex_lock(&target->TargetLock);
+    BOOLEAN started = target->TargetStarted && !target->TargetPurged;
+    pthread_mutex_unlock(&target->TargetLock);
+    if (!started) {
         req->Status = STATUS_CANCELLED;
         return FALSE;
     }
@@ -716,19 +810,40 @@ NTSTATUS WdfIoTargetCreate(WDFDEVICE d, PWDF_OBJECT_ATTRIBUTES a, WDFIOTARGET *t
 NTSTATUS WdfIoTargetOpen(WDFIOTARGET t, PWDF_IO_TARGET_OPEN_PARAMS p)
 {
     UNREFERENCED_PARAMETER(p);
-    __atomic_store_n(&t->TargetStarted, TRUE, __ATOMIC_RELEASE);
+    CHECK(t != NULL && t->Type == OBJ_TARGET);
+    if (__atomic_load_n(&gMock.FailTargetOpen, __ATOMIC_ACQUIRE)) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    pthread_mutex_lock(&t->TargetLock);
+    t->TargetStarted = TRUE;
+    t->TargetPurged = FALSE;
+    pthread_mutex_unlock(&t->TargetLock);
     return STATUS_SUCCESS;
 }
 NTSTATUS WdfIoTargetStart(WDFIOTARGET t)
 {
-    __atomic_store_n(&t->TargetStarted, TRUE, __ATOMIC_RELEASE);
+    CHECK(t != NULL && t->Type == OBJ_TARGET);
+    pthread_mutex_lock(&t->TargetLock);
+    t->TargetStarted = TRUE;
+    t->TargetPurged = FALSE;
+    t->TargetStartCalls++;
+    pthread_cond_broadcast(&t->TargetCond);
+    pthread_mutex_unlock(&t->TargetLock);
     return STATUS_SUCCESS;
 }
 VOID WdfIoTargetPurge(WDFIOTARGET t, WDF_IO_TARGET_PURGE_IO_ACTION a)
 {
     UNREFERENCED_PARAMETER(a);
+    /* Never call WdfIoTargetPurge while holding any spinlock. */
+    CHECK(tHeldSpinLocks == 0);
     if (t) {
-        __atomic_store_n(&t->TargetStarted, FALSE, __ATOMIC_RELEASE);
+        CHECK(t->Type == OBJ_TARGET);
+        pthread_mutex_lock(&t->TargetLock);
+        t->TargetStarted = FALSE;
+        t->TargetPurged = TRUE;
+        t->TargetPurgeCalls++;
+        pthread_cond_broadcast(&t->TargetCond);
+        pthread_mutex_unlock(&t->TargetLock);
     }
 }
 
@@ -856,7 +971,14 @@ static WDFDEVICE CreateTestDevice(VOID)
     ExInitializeRundownProtection(&ctx->HapticRundown);
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
-    ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
+    {
+        WDF_TIMER_CONFIG tc;
+        WDF_OBJECT_ATTRIBUTES ta;
+        WDF_TIMER_CONFIG_INIT(&tc, PtpFilterRecoveryTimerCallback);
+        WDF_OBJECT_ATTRIBUTES_INIT(&ta);
+        ta.ParentObject = dev;
+        CHECK(NT_SUCCESS(WdfTimerCreate(&tc, &ta, &ctx->HidTransportRecoveryTimer)));
+    }
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     ctx->HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     ctx->HapticGeneration = 1;
@@ -894,9 +1016,10 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
             WdfObjectDelete(ctx->HidReadRequestPool[i].Request);
         }
     }
-    free(ctx->HidIoTarget);
-    free(ctx->HapticIoTarget);
-    free(ctx->Battery.Target);
+    FreeTargetObj(ctx->HidIoTarget);
+    FreeTargetObj(ctx->HapticIoTarget);
+    FreeTargetObj(ctx->RecoveryIoTarget);
+    FreeTargetObj(ctx->Battery.Target);
     FreeTimerObj(ctx->Battery.Timer);
     if (ctx->Battery.Lock) {
         pthread_mutex_destroy(&ctx->Battery.Lock->SpinLock);
@@ -1564,6 +1687,238 @@ static VOID TestConcurrentTimerAndPowerTransitionStress(VOID)
     printf("PASS: TestConcurrentTimerAndPowerTransitionStress\n");
 }
 
+static VOID ReadTargetState(
+    WDFIOTARGET target,
+    BOOLEAN *started,
+    BOOLEAN *purged,
+    LONG *purgeCalls,
+    LONG *startCalls)
+{
+    CHECK(target != NULL && target->Type == OBJ_TARGET);
+    pthread_mutex_lock(&target->TargetLock);
+    if (started) *started = target->TargetStarted;
+    if (purged) *purged = target->TargetPurged;
+    if (purgeCalls) *purgeCalls = target->TargetPurgeCalls;
+    if (startCalls) *startCalls = target->TargetStartCalls;
+    pthread_mutex_unlock(&target->TargetLock);
+}
+
+static VOID WaitUntilSyncSetFeatureBlocked(WDFIOTARGET target)
+{
+    CHECK(target != NULL && target->Type == OBJ_TARGET);
+    pthread_mutex_lock(&target->TargetLock);
+    while (!__atomic_load_n(&gMock.SyncSetFeatureBlocked, __ATOMIC_ACQUIRE)) {
+        pthread_cond_wait(&target->TargetCond, &target->TargetLock);
+    }
+    pthread_mutex_unlock(&target->TargetLock);
+}
+
+/* Test 5a: PtpFilterRecoveryTimerCallback blocked in PtpFilterConfigureMultiTouch's
+ * synchronous WdfRequestSend on RecoveryIoTarget while PtpFilterSelfManagedIoCleanup
+ * runs concurrently. Verifies cleanup purges RecoveryIoTarget outside RecoveryLock
+ * before WdfTimerStop(..., TRUE), unblocking WdfRequestSend with STATUS_CANCELLED
+ * without touching the shared HidIoTarget. */
+static VOID TestRecoveryTimerCleanupPurgesBlockedConfigure(VOID)
+{
+    ResetMockState();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->RecoveryIoTarget != NULL);
+    CHECK(ctx->RecoveryIoTarget != ctx->HidIoTarget);
+    CHECK(ctx->RecoveryIoTarget->Parent == dev);
+
+    BOOLEAN started = FALSE, purged = FALSE;
+    LONG purgeCalls = 0, startCalls = 0;
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCalls, &startCalls);
+    CHECK(started == TRUE && purged == FALSE && purgeCalls == 0);
+
+    /* Arm blocking gate on RecoveryIoTarget for synchronous IOCTL_HID_SET_FEATURE. */
+    __atomic_store_n(&gMock.BlockSyncSetFeatureOnTarget, ctx->RecoveryIoTarget, __ATOMIC_RELEASE);
+
+    pthread_t recoveryThread;
+    CHECK(pthread_create(&recoveryThread, NULL, RunTimerCallbackThread, ctx->HidTransportRecoveryTimer) == 0);
+    WaitUntilSyncSetFeatureBlocked(ctx->RecoveryIoTarget);
+    CHECK(ctx->ConfigurationInProgress == 1);
+
+    /* Concurrently run PtpFilterSelfManagedIoCleanup: it must purge RecoveryIoTarget
+     * (waking the blocked WdfRequestSend with STATUS_CANCELLED) and drain
+     * HidTransportRecoveryTimer via WdfTimerStop(..., TRUE) without hanging. */
+    pthread_t cleanupThread;
+    CHECK(pthread_create(&cleanupThread, NULL, CleanupThread, dev) == 0);
+    CHECK(pthread_join(recoveryThread, NULL) == 0);
+    CHECK(pthread_join(cleanupThread, NULL) == 0);
+
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCalls, &startCalls);
+    CHECK(started == FALSE);
+    CHECK(purged == TRUE);
+    CHECK(purgeCalls == 1);
+
+    /* Shared HidIoTarget must never be purged. */
+    BOOLEAN hidStarted = FALSE, hidPurged = FALSE;
+    LONG hidPurgeCalls = 0;
+    ReadTargetState(ctx->HidIoTarget, &hidStarted, &hidPurged, &hidPurgeCalls, NULL);
+    CHECK(hidStarted == TRUE);
+    CHECK(hidPurged == FALSE);
+    CHECK(hidPurgeCalls == 0);
+
+    CHECK(__atomic_load_n(&gMock.SyncFeatureCancelledCalls, __ATOMIC_SEQ_CST) == 1);
+    CHECK(__atomic_load_n(&gMock.SyncFeatureSuccessCalls, __ATOMIC_SEQ_CST) == 0);
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ConfigurationInProgress == 0);
+    CHECK(ctx->HidTransportRecoveryTimer->Armed == FALSE);
+    CHECK(ctx->HidTransportRecoveryTimer->ActiveCallbacks == 0);
+    CHECK(ctx->HidTransportRecoveryTimer->StopWaitTrueCalls == 1);
+    CHECK(ctx->HidTransportRecoveryTimer->OverlappingStopCalls == 0);
+    CHECK(ctx->HidTransportRecoveryTimer->StartDuringStopCalls == 0);
+
+    DestroyTestDevice(dev);
+    printf("PASS: TestRecoveryTimerCleanupPurgesBlockedConfigure\n");
+}
+
+/* Test 5b: PtpFilterSelfManagedIoSuspend followed by PtpFilterSelfManagedIoCleanup
+ * while PtpFilterRecoveryTimerCallback is in flight. Verifies:
+ *   - Suspend purges RecoveryIoTarget (waking a blocked 0xF1 request with
+ *     STATUS_CANCELLED) without touching HidIoTarget.
+ *   - Subsequent Cleanup while a callback is still active purges RecoveryIoTarget
+ *     again and completes WdfTimerStop(HidTransportRecoveryTimer, TRUE) cleanly
+ *     without deadlock or overlapping stop calls. */
+static VOID TestRecoveryTimerSuspendThenCleanupPurgesAndDrains(VOID)
+{
+    ResetMockState();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->RecoveryIoTarget != NULL);
+
+    /* Part 1: Callback blocked in WdfRequestSend when SelfManagedIoSuspend runs. */
+    __atomic_store_n(&gMock.BlockSyncSetFeatureOnTarget, ctx->RecoveryIoTarget, __ATOMIC_RELEASE);
+
+    pthread_t recoveryThread;
+    CHECK(pthread_create(&recoveryThread, NULL, RunTimerCallbackThread, ctx->HidTransportRecoveryTimer) == 0);
+    WaitUntilSyncSetFeatureBlocked(ctx->RecoveryIoTarget);
+
+    /* Pause the callback right after WdfRequestSend wakes with STATUS_CANCELLED so it
+     * stays active across Suspend until Cleanup begins waiting in WdfTimerStop(..., TRUE). */
+    PauseGateArm(&gMock.SyncSendReturnPause);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    PauseGateWaitUntilPaused(&gMock.SyncSendReturnPause);
+
+    BOOLEAN started = FALSE, purged = FALSE;
+    LONG purgeCallsAfterSuspend = 0;
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCallsAfterSuspend, NULL);
+    CHECK(started == FALSE);
+    CHECK(purged == TRUE);
+    CHECK(purgeCallsAfterSuspend == 1);
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(__atomic_load_n(&gMock.SyncFeatureCancelledCalls, __ATOMIC_SEQ_CST) == 1);
+
+    /* Part 2: Run SelfManagedIoCleanup while recoveryThread is still active. Even though
+     * PowerEpoch is already even, Cleanup must purge RecoveryIoTarget and block in
+     * WdfTimerStop(HidTransportRecoveryTimer, TRUE) until recoveryThread exits. */
+    pthread_t cleanupThread;
+    CHECK(pthread_create(&cleanupThread, NULL, CleanupThread, dev) == 0);
+    WaitUntilTimerWaiterBlocked(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->HidTransportRecoveryTimer->StopWaitTrueCalls == 1);
+
+    LONG purgeCallsDuringCleanup = 0;
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCallsDuringCleanup, NULL);
+    CHECK(started == FALSE && purged == TRUE);
+    CHECK(purgeCallsDuringCleanup == purgeCallsAfterSuspend + 1);
+
+    /* Release recoveryThread and confirm both threads exit cleanly. */
+    PauseGateRelease(&gMock.SyncSendReturnPause);
+    CHECK(pthread_join(recoveryThread, NULL) == 0);
+    CHECK(pthread_join(cleanupThread, NULL) == 0);
+
+    /* Shared HidIoTarget must remain untouched. */
+    BOOLEAN hidStarted = FALSE, hidPurged = FALSE;
+    LONG hidPurgeCalls = 0;
+    ReadTargetState(ctx->HidIoTarget, &hidStarted, &hidPurged, &hidPurgeCalls, NULL);
+    CHECK(hidStarted == TRUE && hidPurged == FALSE && hidPurgeCalls == 0);
+
+    CHECK(ctx->HidTransportRecoveryTimer->Armed == FALSE);
+    CHECK(ctx->HidTransportRecoveryTimer->ActiveCallbacks == 0);
+    CHECK(ctx->ConfigurationInProgress == 0);
+    CHECK(ctx->HidTransportRecoveryTimer->OverlappingStopCalls == 0);
+    CHECK(ctx->HidTransportRecoveryTimer->StartDuringStopCalls == 0);
+
+    DestroyTestDevice(dev);
+    printf("PASS: TestRecoveryTimerSuspendThenCleanupPurgesAndDrains\n");
+}
+
+/* Test 5c: After suspend purges RecoveryIoTarget, PtpFilterSelfManagedIoRestart
+ * restarts RecoveryIoTarget and a recovery callback in the new PowerEpoch succeeds
+ * in sending 0xF1 on RecoveryIoTarget. Also verifies boundary case where initial
+ * RecoveryIoTarget open fails: PtpFilterConfigureMultiTouch returns
+ * STATUS_DEVICE_NOT_CONNECTED without crashing, and restart lazily initializes it. */
+static VOID TestRecoveryTargetRestartResumesMultiTouchConfig(VOID)
+{
+    ResetMockState();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->RecoveryIoTarget != NULL);
+
+    /* Suspend purges RecoveryIoTarget. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    BOOLEAN started = FALSE, purged = FALSE;
+    LONG purgeCalls = 0, startCalls = 0;
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCalls, &startCalls);
+    CHECK(started == FALSE && purged == TRUE && purgeCalls == 1);
+
+    /* Sending while suspended is rejected by the purged target. */
+    CHECK(PtpFilterConfigureMultiTouch(dev) == STATUS_CANCELLED);
+
+    /* Restart brings RecoveryIoTarget back online and activates a new odd PowerEpoch. */
+    LONG epochBeforeRestart = ctx->PowerEpoch;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK((ctx->PowerEpoch & 1) != 0);
+    CHECK(ctx->PowerEpoch == epochBeforeRestart + 1);
+    ReadTargetState(ctx->RecoveryIoTarget, &started, &purged, &purgeCalls, &startCalls);
+    CHECK(started == TRUE && purged == FALSE && startCalls == 1);
+
+    /* Recovery callback in the new PowerEpoch sends 0xF1 on RecoveryIoTarget and succeeds. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(__atomic_load_n(&gMock.SyncFeatureSuccessCalls, __ATOMIC_SEQ_CST) == 1);
+    CHECK(__atomic_load_n(&gMock.LastSyncFeatureTarget, __ATOMIC_ACQUIRE) == ctx->RecoveryIoTarget);
+    CHECK(__atomic_load_n(&gMock.LastSyncFeatureReportId, __ATOMIC_ACQUIRE) == 0xF1);
+    CHECK(ctx->DeviceConfigured == TRUE);
+    CHECK(ctx->ConfigurationInProgress == 0);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+
+    /* Boundary case: WdfIoTargetOpen fails during SelfManagedIoInit -> init still
+     * succeeds, PtpFilterConfigureMultiTouch returns STATUS_DEVICE_NOT_CONNECTED,
+     * and SelfManagedIoRestart lazily initializes RecoveryIoTarget once open succeeds. */
+    ResetMockState();
+    dev = CreateTestDevice();
+    ctx = PtpFilterGetContext(dev);
+
+    __atomic_store_n(&gMock.FailTargetOpen, TRUE, __ATOMIC_RELEASE);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(ctx->RecoveryIoTarget == NULL);
+    CHECK(PtpFilterConfigureMultiTouch(dev) == STATUS_DEVICE_NOT_CONNECTED);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    __atomic_store_n(&gMock.FailTargetOpen, FALSE, __ATOMIC_RELEASE);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(ctx->RecoveryIoTarget != NULL);
+    CHECK(NT_SUCCESS(PtpFilterConfigureMultiTouch(dev)));
+    CHECK(__atomic_load_n(&gMock.SyncFeatureSuccessCalls, __ATOMIC_SEQ_CST) == 1);
+    CHECK(__atomic_load_n(&gMock.LastSyncFeatureTarget, __ATOMIC_ACQUIRE) == ctx->RecoveryIoTarget);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    printf("PASS: TestRecoveryTargetRestartResumesMultiTouchConfig\n");
+}
+
 int main(void)
 {
     TestBatteryCleanupDrainsMidTick();
@@ -1572,6 +1927,9 @@ int main(void)
     TestD0ExitStillFlushesPendingThreeFingerDragRelease();
     TestThreeFingerDragNoOverlappingStopsDuringSyncDrain();
     TestConcurrentTimerAndPowerTransitionStress();
+    TestRecoveryTimerCleanupPurgesBlockedConfigure();
+    TestRecoveryTimerSuspendThenCleanupPurgesAndDrains();
+    TestRecoveryTargetRestartResumesMultiTouchConfig();
     printf("PASSED: %ld checks across all timer teardown and power-transition scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

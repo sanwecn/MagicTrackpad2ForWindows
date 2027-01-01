@@ -71,6 +71,14 @@ PtpFilterStopTransportRecovery(
     }
     WdfSpinLockRelease(DeviceContext->RecoveryLock);
 
+    // Purge the dedicated multitouch configuration target outside RecoveryLock at
+    // PASSIVE_LEVEL before waiting on the recovery timer so any in-flight or
+    // racing synchronous SET_FEATURE request is cancelled/rejected immediately
+    // without disturbing the shared HidIoTarget read pool.
+    if (DeviceContext->RecoveryIoTarget != NULL) {
+        WdfIoTargetPurge(DeviceContext->RecoveryIoTarget, WdfIoTargetPurgeIo);
+    }
+
     // Blocking waits must run at PASSIVE_LEVEL outside RecoveryLock.
     if (WaitForCallbacks && DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, TRUE);
@@ -508,6 +516,67 @@ PtpFilterHapticTargetRestart(
     return status;
 }
 
+static NTSTATUS
+PtpFilterRecoveryTargetInitialize(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    WDF_IO_TARGET_OPEN_PARAMS openParams;
+    WDFIOTARGET target = NULL;
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (deviceContext->RecoveryIoTarget != NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    if (deviceContext->HidIoTarget == NULL) {
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    status = WdfIoTargetCreate(Device, WDF_NO_OBJECT_ATTRIBUTES, &target);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetCreate failed: %!STATUS!", status);
+        return status;
+    }
+
+    WDF_IO_TARGET_OPEN_PARAMS_INIT_EXISTING_DEVICE(&openParams,
+        WdfIoTargetWdmGetTargetDeviceObject(deviceContext->HidIoTarget));
+    status = WdfIoTargetOpen(target, &openParams);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetOpen failed: %!STATUS!", status);
+        WdfObjectDelete(target);
+        return status;
+    }
+
+    deviceContext->RecoveryIoTarget = target;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+PtpFilterRecoveryTargetRestart(
+    _In_ WDFDEVICE Device
+)
+{
+    PDEVICE_CONTEXT deviceContext = PtpFilterGetContext(Device);
+    NTSTATUS status;
+
+    PAGED_CODE();
+
+    if (deviceContext->RecoveryIoTarget == NULL) {
+        return PtpFilterRecoveryTargetInitialize(Device);
+    }
+
+    status = WdfIoTargetStart(deviceContext->RecoveryIoTarget);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! WdfIoTargetStart failed: %!STATUS!", status);
+    }
+
+    return status;
+}
+
 NTSTATUS
 PtpFilterSelfManagedIoInit(
     _In_ WDFDEVICE Device
@@ -604,6 +673,11 @@ PtpFilterSelfManagedIoInit(
     // Input processing also needs the settings.
     driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(Device));
     PtpFilterReadSettings(driverContext);
+
+    // Initialize a dedicated I/O target for multitouch configuration so suspend/cleanup
+    // can purge in-flight SET_FEATURE requests without affecting HidIoTarget reads.
+    // Failure here is non-fatal: ordinary input reads and teardown still work without it.
+    (void)PtpFilterRecoveryTargetInitialize(Device);
 
     // Configure from the recovery timer, not here: this callback is on the PnP start path,
     // and after a fresh pairing the pad may never acknowledge the first SET_FEATURE, which
@@ -710,6 +784,11 @@ PtpFilterSelfManagedIoRestart(
         status = STATUS_INVALID_STATE_TRANSITION;
         goto exit;
     }
+
+    // Restart (or lazily initialize) the dedicated multitouch configuration target
+    // before arming the recovery timer for the new active power epoch. Failure here
+    // is non-fatal so resume and ordinary input reads are never blocked.
+    (void)PtpFilterRecoveryTargetRestart(Device);
 
     // As in self-managed IO init, do not block the power-up path on the pad:
     // atomically activate the new power epoch, advance haptic generation, allow reads,
@@ -1113,6 +1192,7 @@ PtpFilterConfigureMultiTouch(
     NTSTATUS status = STATUS_SUCCESS;
     PDEVICE_CONTEXT deviceContext;
 
+    WDFIOTARGET recoveryTarget;
     UCHAR hidPacketBuffer[HID_XFER_PACKET_SIZE];
     PHID_XFER_PACKET pHidPacket;
     WDFMEMORY hidMemory;
@@ -1171,9 +1251,16 @@ PtpFilterConfigureMultiTouch(
         goto exit;
     }
 
+    recoveryTarget = deviceContext->RecoveryIoTarget;
+    if (recoveryTarget == NULL) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! Recovery I/O target not ready");
+        status = STATUS_DEVICE_NOT_CONNECTED;
+        goto exit;
+    }
+
     // Init a request entity.
     // Because we bypassed HIDCLASS driver, there's a few things that we need to manually take care of.
-    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, deviceContext->HidIoTarget, &configRequest);
+    status = WdfRequestCreate(WDF_NO_OBJECT_ATTRIBUTES, recoveryTarget, &configRequest);
     if (!NT_SUCCESS(status)) {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestCreate failed, Status = %!STATUS!", status);
         goto exit;
@@ -1187,7 +1274,7 @@ PtpFilterConfigureMultiTouch(
         goto cleanup;
     }
 
-    status = WdfIoTargetFormatRequestForInternalIoctl(deviceContext->HidIoTarget,
+    status = WdfIoTargetFormatRequestForInternalIoctl(recoveryTarget,
         configRequest, IOCTL_HID_SET_FEATURE,
         hidMemory, NULL, NULL, NULL);
     if (!NT_SUCCESS(status)) {
@@ -1208,7 +1295,7 @@ PtpFilterConfigureMultiTouch(
 
     WDF_REQUEST_SEND_OPTIONS_INIT(&configRequestSendOptions, WDF_REQUEST_SEND_OPTION_SYNCHRONOUS);
     WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&configRequestSendOptions, WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
-    if (WdfRequestSend(configRequest, deviceContext->HidIoTarget, &configRequestSendOptions) == FALSE) {
+    if (WdfRequestSend(configRequest, recoveryTarget, &configRequestSendOptions) == FALSE) {
         status = WdfRequestGetStatus(configRequest);
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, Status = %!STATUS!", status);
         goto cleanup;
