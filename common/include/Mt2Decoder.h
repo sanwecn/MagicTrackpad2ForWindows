@@ -98,6 +98,7 @@ AmtPtpMt2DecodeContacts(
 	_Inout_ PPTP_REPORT_AUX PrevAux1,
 	_Inout_ PPTP_REPORT_AUX PrevAux2,
 	_In_ UCHAR PrevIsButtonClicked,
+	_Inout_opt_ USHORT* ConfidenceRejectedMask,
 	_Inout_ PPTP_REPORT_MT2 PtpReport,
 	_Out_opt_ PAMT_MT2_RELEASED_SLOTS ReleasedSlots
 )
@@ -124,7 +125,15 @@ AmtPtpMt2DecodeContacts(
 		size_t k;
 
 		for (k = 0; k < raw_n; k++) {
-			presentSlots |= (USHORT)(1u << Fingers[k].Id);
+			presentSlots |= (USHORT)(1u << (Fingers[k].Id & 0xF));
+		}
+
+		if (ConfidenceRejectedMask != NULL) {
+			if (Settings->PalmRejection == FALSE) {
+				*ConfidenceRejectedMask = 0;
+			} else {
+				*ConfidenceRejectedMask &= presentSlots;
+			}
 		}
 
 		for (k = 0; k < 2; k++) {
@@ -178,7 +187,23 @@ AmtPtpMt2DecodeContacts(
 
 		// 1 = thumb, 2 = index, etc etc
 		// 6 = palm on MT2, 7 = palm on my MBP9,2 (why are these different?)
-		PtpReport->Contacts[i].Confidence = (Settings->PalmRejection == FALSE ? TRUE : f->Finger != 6) ? 1 : 0;
+		// Per Windows Precision Touchpad HID spec (Digitizers Usage 0x47), once Confidence
+		// drops to 0 for a contact it must stay 0 until lift (including the TipSwitch=0
+		// up frame), then clear so a later contact reusing the same ContactID starts fresh.
+		if (Settings->PalmRejection == FALSE) {
+			PtpReport->Contacts[i].Confidence = 1;
+		} else if (ConfidenceRejectedMask != NULL) {
+			USHORT bit = (USHORT)(1u << (f->Id & 0xF));
+			if (f->Finger == 6) {
+				*ConfidenceRejectedMask |= bit;
+			}
+			PtpReport->Contacts[i].Confidence = ((*ConfidenceRejectedMask & bit) == 0) ? 1 : 0;
+			if (PtpReport->Contacts[i].TipSwitch == 0) {
+				*ConfidenceRejectedMask &= (USHORT)~bit;
+			}
+		} else {
+			PtpReport->Contacts[i].Confidence = (f->Finger != 6) ? 1 : 0;
+		}
 
 		if (
 			PrevAux1->Id != AmtPtpMt2SetMsb(f->Id) &&

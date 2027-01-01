@@ -27,7 +27,7 @@ AmtPtpGetDeviceConfig(
 #define PTP_DEFAULT_STOP_SIZE             0xffffffffUL
 #define PTP_DEFAULT_IGNORE_BUTTON_FINGER  0UL
 #define PTP_DEFAULT_IGNORE_NEAR_FINGERS   1UL
-#define PTP_DEFAULT_PALM_REJECTION        0UL
+#define PTP_DEFAULT_PALM_REJECTION        1UL
 #define PTP_DEFAULT_INVERT_MOVEMENT       0UL
 #define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL
 #define PTP_DEFAULT_FEEDBACK_RELEASE      0x020218UL
@@ -114,6 +114,7 @@ AmtPtpCreateDevice(
 	// run under framework verifier mode.
 	//
 	deviceContext = DeviceGetContext(device);
+	deviceContext->ConfidenceRejectedMask = 0;
 	InitializeSRWLock(&deviceContext->SettingsLock);
 	AmtPtpInitDefaultSettings(&deviceContext->Settings);
 	deviceContext->Settings.Generation = 1;

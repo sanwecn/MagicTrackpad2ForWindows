@@ -226,6 +226,7 @@ typedef struct _TRANSPORT_STATE {
 	PTP_REPORT_AUX PrevAux1;
 	PTP_REPORT_AUX PrevAux2;
 	UCHAR          PrevIsButtonClicked;
+	USHORT         ConfidenceRejectedMask;
 	BOOLEAN        ButtonDisabled;
 	BOOLEAN        IsSurfaceReportOn; // Used by USB transport
 	AMT_MT2_DECODER_SETTINGS Settings;
@@ -358,7 +359,8 @@ static VOID RunUsbTransport(
 				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
 		} else {
 			AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+				&state->ConfidenceRejectedMask, outReport, outReleased);
 		}
 	}
 
@@ -403,7 +405,8 @@ static BOOLEAN RunBtTransport(
 			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
 	} else {
 		AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked,
+			&state->ConfidenceRejectedMask, outReport, outReleased);
 	}
 
 	state->PrevIsButtonClicked = outReport->IsButtonClicked;
@@ -470,6 +473,7 @@ static VOID StepAndCompareBothTransports(
 	CHECK(AuxEqual(&btSharedState->PrevAux2,  &btRefState->PrevAux2),  "%s: BT PrevAux2 mismatch", label);
 	CHECK(AuxEqual(&usbSharedState->PrevAux1, &btSharedState->PrevAux1), "%s: USB vs BT PrevAux1 mismatch", label);
 	CHECK(AuxEqual(&usbSharedState->PrevAux2, &btSharedState->PrevAux2), "%s: USB vs BT PrevAux2 mismatch", label);
+	CHECK(usbSharedState->ConfidenceRejectedMask == btSharedState->ConfidenceRejectedMask, "%s: USB vs BT ConfidenceRejectedMask mismatch", label);
 
 	if (outReport != NULL) *outReport = usbSharedRep;
 	if (outReleased != NULL) *outReleased = usbSharedRel;
@@ -1011,13 +1015,13 @@ static VOID TestUpperCoordinateClamping(void)
 		PTP_REPORT_MT2 rep;
 
 		memset(&rep, 0, sizeof(rep));
-		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, NULL, &rep, NULL);
 		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds normal X clamped to 0");
 		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds normal Y clamped to 0");
 
 		cfg.InvertMovement = TRUE;
 		memset(&rep, 0, sizeof(rep));
-		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, &rep, NULL);
+		AmtPtpMt2DecodeContacts(f, 1, &badBounds, &cfg, &aux1, &aux2, 0, NULL, &rep, NULL);
 		CHECK_EQ_U32(rep.Contacts[0].X, 0, "Reversed bounds inverted X clamped to 0");
 		CHECK_EQ_U32(rep.Contacts[0].Y, 0, "Reversed bounds inverted Y clamped to 0");
 	}
@@ -1140,6 +1144,194 @@ static VOID TestPointerLockProtectionOnThirdFinger(void)
 	}
 }
 
+// ============================================================================
+// Test 10: Unidirectional Confidence latching per ContactID (PTP spec 0x47)
+// ============================================================================
+
+static VOID TestConfidenceUnidirectionalLatch(void)
+{
+	UCHAR usbPkt[sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5) + 8 * sizeof(TRACKPAD_FINGER_TYPE5)];
+	UCHAR btPkt[sizeof(TRACKPAD_REPORT_TYPE5) + 8 * sizeof(TRACKPAD_FINGER_TYPE5)];
+	PTP_REPORT_MT2 usbRep, btRep;
+	size_t usbLen, btLen;
+
+	// 10a. Classification jitter (6 -> 2 -> 6 -> lift -> reuse) on both USB and BT
+	{
+		TRANSPORT_STATE uS, bS;
+		TransportStateInit(&uS);
+		TransportStateInit(&bS);
+		uS.Settings.PalmRejection = bS.Settings.PalmRejection = TRUE;
+
+		// Frame 1: id=3 classified as palm (Finger=6, State=4 -> TipSwitch=1)
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(0, 0, 3, 4, 6, 80, 30, 50, 30, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 10, 0, f1, 1);
+		btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 10, 0, f1, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10a BT frame1");
+		CHECK(memcmp(&usbRep, &btRep, sizeof(PTP_REPORT_MT2)) == 0, "10a frame1 USB vs BT parity");
+		CHECK_EQ_U32(usbRep.Contacts[0].TipSwitch, 1, "10a frame1 TipSwitch=1");
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10a frame1 palm Confidence=0");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 3), "10a frame1 latch bit set");
+		CHECK_EQ_U32(bS.ConfidenceRejectedMask, (USHORT)(1u << 3), "10a frame1 BT latch bit set");
+
+		// Frame 2: id=3 jitters to Finger=2 (index) while still touching -> Confidence MUST stay 0
+		TRACKPAD_FINGER_TYPE5 f2[1] = { MakeFinger(50, -50, 3, 4, 2, 75, 25, 45, 25, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 20, 0, f2, 1);
+		btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 20, 0, f2, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10a BT frame2");
+		CHECK(memcmp(&usbRep, &btRep, sizeof(PTP_REPORT_MT2)) == 0, "10a frame2 USB vs BT parity");
+		CHECK_EQ_U32(usbRep.Contacts[0].TipSwitch, 1, "10a frame2 TipSwitch=1");
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10a frame2 jitter stays Confidence=0");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 3), "10a frame2 latch retained");
+
+		// Frame 3: id=3 returns to Finger=6 -> Confidence still 0
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(60, -60, 3, 4, 6, 70, 28, 48, 28, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 30, 0, f3, 1);
+		btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 30, 0, f3, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10a BT frame3");
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10a frame3 Confidence=0");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 3), "10a frame3 latch retained");
+
+		// Frame 4: id=3 lifts (State=1 -> TipSwitch=0, Finger=2) -> lift frame MUST keep Confidence=0, then clear latch
+		TRACKPAD_FINGER_TYPE5 f4[1] = { MakeFinger(60, -60, 3, 1, 2, 5, 10, 15, 10, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 40, 0, f4, 1);
+		btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 40, 0, f4, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10a BT frame4");
+		CHECK(memcmp(&usbRep, &btRep, sizeof(PTP_REPORT_MT2)) == 0, "10a frame4 USB vs BT parity");
+		CHECK_EQ_U32(usbRep.Contacts[0].TipSwitch, 0, "10a frame4 lift TipSwitch=0");
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10a frame4 lift preserves Confidence=0");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, 0, "10a frame4 lift clears USB latch");
+		CHECK_EQ_U32(bS.ConfidenceRejectedMask, 0, "10a frame4 lift clears BT latch");
+
+		// Frame 5: new normal finger reuses id=3 -> Confidence MUST be 1
+		TRACKPAD_FINGER_TYPE5 f5[1] = { MakeFinger(-500, 500, 3, 4, 2, 80, 20, 30, 15, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 50, 0, f5, 1);
+		btLen  = BuildBtPacket(btPkt, sizeof(btPkt), 50, 0, f5, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10a BT frame5");
+		CHECK(memcmp(&usbRep, &btRep, sizeof(PTP_REPORT_MT2)) == 0, "10a frame5 USB vs BT parity");
+		CHECK_EQ_U32(usbRep.Contacts[0].TipSwitch, 1, "10a frame5 reuse TipSwitch=1");
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 1, "10a frame5 reuse restores Confidence=1");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, 0, "10a frame5 mask stays 0");
+	}
+
+	// 10b. Bluetooth packet drop (contact disappears without TipSwitch=0) clears latch
+	{
+		TRANSPORT_STATE bS;
+		TransportStateInit(&bS);
+		bS.Settings.PalmRejection = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(0, 0, 15, 4, 6, 80, 30, 50, 30, 4) };
+		btLen = BuildBtPacket(btPkt, sizeof(btPkt), 100, 0, f1, 1);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10b frame1");
+		CHECK_EQ_U32(btRep.Contacts[0].Confidence, 0, "10b id=15 palm Confidence=0");
+		CHECK_EQ_U32(bS.ConfidenceRejectedMask, (USHORT)(1u << 15), "10b id=15 high bit latched");
+
+		// Frame 2: empty frame (id=15 vanished due to packet drop)
+		btLen = BuildBtPacket(btPkt, sizeof(btPkt), 110, 0, NULL, 0);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10b frame2 empty");
+		CHECK_EQ_U32(bS.ConfidenceRejectedMask, 0, "10b absent contact clears latch");
+
+		// Frame 3: id=15 reappears as normal finger -> Confidence=1
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(100, -100, 15, 4, 2, 80, 20, 30, 15, 4) };
+		btLen = BuildBtPacket(btPkt, sizeof(btPkt), 120, 0, f3, 1);
+		CHECK(RunBtTransport(btPkt, btLen, &bS, &btRep, NULL, FALSE), "10b frame3");
+		CHECK_EQ_U32(btRep.Contacts[0].Confidence, 1, "10b reused id=15 Confidence=1");
+	}
+
+	// 10c. Multi-finger concurrency: 1 palm + 1 normal finger are independent
+	{
+		TRANSPORT_STATE uS;
+		TransportStateInit(&uS);
+		uS.Settings.PalmRejection = TRUE;
+
+		// Frame 1: id=1 is palm, id=2 is normal finger
+		TRACKPAD_FINGER_TYPE5 f1[2] = {
+			MakeFinger(-2000, 0, 1, 4, 6, 80, 30, 50, 30, 4),
+			MakeFinger(1000,  0, 2, 4, 2, 80, 20, 30, 15, 4),
+		};
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 200, 0, f1, 2);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10c frame1 palm id=1 Confidence=0");
+		CHECK_EQ_U32(usbRep.Contacts[1].Confidence, 1, "10c frame1 normal id=2 Confidence=1");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 1), "10c only id=1 latched");
+
+		// Frame 2: id=1 jitters to Finger=2, id=2 lifts (TipSwitch=0)
+		TRACKPAD_FINGER_TYPE5 f2[2] = {
+			MakeFinger(-1950, 0, 1, 4, 2, 75, 28, 48, 28, 4),
+			MakeFinger(1050,  0, 2, 1, 2, 10, 10, 15, 10, 4),
+		};
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 210, 0, f2, 2);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10c frame2 id=1 stays Confidence=0");
+		CHECK_EQ_U32(usbRep.Contacts[1].Confidence, 1, "10c frame2 id=2 lift stays Confidence=1");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 1), "10c id=1 still latched");
+	}
+
+	// 10d. >5 raw fingers: latched contact at raw index >= 5 keeps its latch bit
+	{
+		TRANSPORT_STATE uS;
+		TransportStateInit(&uS);
+		uS.Settings.PalmRejection = TRUE;
+
+		// Frame 1: id=9 is palm at index 0
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(0, 0, 9, 4, 6, 80, 30, 50, 30, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 300, 0, f1, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 9), "10d frame1 id=9 latched");
+
+		// Frame 2: 6 raw fingers with id=9 at index 5 (>= PTP_MAX_CONTACT_POINTS)
+		TRACKPAD_FINGER_TYPE5 f2[6] = {
+			MakeFinger(-2000, 0, 1, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(-1000, 0, 2, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(0,     0, 3, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(1000,  0, 4, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(2000,  0, 5, 4, 2, 80, 20, 30, 15, 4),
+			MakeFinger(2500,  0, 9, 4, 2, 80, 20, 30, 15, 4), // index 5: still present!
+		};
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 310, 0, f2, 6);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.ContactCount, PTP_MAX_CONTACT_POINTS, "10d frame2 capped at 5");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 9), "10d frame2 id=9 latch preserved at index >= 5");
+
+		// Frame 3: id=9 returns to index 0 with Finger=2 -> still Confidence=0
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(2500, 0, 9, 4, 2, 80, 20, 30, 15, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 320, 0, f3, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10d frame3 id=9 still latched Confidence=0");
+	}
+
+	// 10e. Hot-disabling PalmRejection clears mask and outputs Confidence=1
+	{
+		TRANSPORT_STATE uS;
+		TransportStateInit(&uS);
+		uS.Settings.PalmRejection = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 f1[1] = { MakeFinger(0, 0, 4, 4, 6, 80, 30, 50, 30, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 400, 0, f1, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 0, "10e frame1 palm rejected");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, (USHORT)(1u << 4), "10e frame1 bit 4 set");
+
+		// Disable PalmRejection mid-contact
+		uS.Settings.PalmRejection = FALSE;
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 1, "10e frame2 PalmRejection=FALSE Confidence=1");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, 0, "10e frame2 PalmRejection=FALSE clears mask");
+
+		// Re-enable PalmRejection with normal finger id=4 -> starts fresh with Confidence=1
+		uS.Settings.PalmRejection = TRUE;
+		TRACKPAD_FINGER_TYPE5 f3[1] = { MakeFinger(10, 10, 4, 4, 2, 80, 20, 30, 15, 4) };
+		usbLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 420, 0, f3, 1);
+		RunUsbTransport(usbPkt, usbLen, &uS, &usbRep, NULL, FALSE);
+		CHECK_EQ_U32(usbRep.Contacts[0].Confidence, 1, "10e frame3 re-enabled starts fresh");
+		CHECK_EQ_U32(uS.ConfidenceRejectedMask, 0, "10e frame3 mask stays 0");
+	}
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -1151,6 +1343,7 @@ int main(void)
 	TestTransportSpecificsAndSettingsMatrix();
 	TestUpperCoordinateClamping();
 	TestPointerLockProtectionOnThirdFinger();
+	TestConfidenceUnidirectionalLatch();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

@@ -172,7 +172,7 @@ PtpFilterReadSettings(
 	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
 	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
 	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
+	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 1) ? TRUE : FALSE;
 	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
 	snapshot.FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
 	snapshot.FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
