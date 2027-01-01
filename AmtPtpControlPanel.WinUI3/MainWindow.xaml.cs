@@ -1992,25 +1992,40 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async Task RefreshDiagnosticsAsync()
         {
-            if (_isRefreshingDiagnostics)
+            if (_isRefreshingDiagnostics || _isClosed)
                 return;
 
+            CancellationToken ct = _closeCts.Token;
             _isRefreshingDiagnostics = true;
             RefreshDiagnosticsButton.IsEnabled = false;
             DiagnosticsLoadingBar.Visibility = Visibility.Visible;
 
             try
             {
-                Task<IReadOnlyList<PnpDeviceInfo>> pnpTask = PnpDeviceService.EnumerateTrackpadDevicesAsync();
+                Task<IReadOnlyList<PnpDeviceInfo>> pnpTask = PnpDeviceService.EnumerateTrackpadDevicesAsync(ct);
                 Task probeTask = RefreshDeviceStatusAsync();
                 await Task.WhenAll(pnpTask, probeTask);
 
-                _lastPnpDevices = await pnpTask;
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                IReadOnlyList<PnpDeviceInfo> devices = await pnpTask;
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                _lastPnpDevices = devices;
                 RenderDiagnosticsDevices(_lastPnpDevices);
                 UpdateDiagnosticsConnectionSummary();
             }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while refreshing diagnostics.
+            }
             catch (Exception ex)
             {
+                if (_isClosed)
+                    return;
+
                 DiagnosticsNoDevicesText.Text = string.Format(
                     T("Diagnostics.ScanError", "Failed to enumerate PnP devices: {0}"),
                     ex.Message);
@@ -2018,9 +2033,12 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                DiagnosticsLoadingBar.Visibility = Visibility.Collapsed;
-                RefreshDiagnosticsButton.IsEnabled = true;
                 _isRefreshingDiagnostics = false;
+                if (!_isClosed)
+                {
+                    DiagnosticsLoadingBar.Visibility = Visibility.Collapsed;
+                    RefreshDiagnosticsButton.IsEnabled = true;
+                }
             }
         }
 
@@ -2417,18 +2435,30 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void MonitorBackgroundRestartCompletionAsync()
         {
+            if (_isClosed)
+                return;
+
+            CancellationToken ct = _closeCts.Token;
+
             try
             {
-                await PnpDeviceService.WaitForActiveRestartToExitAsync();
+                await PnpDeviceService.WaitForActiveRestartToExitAsync(ct);
+            }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                return;
             }
             catch
             {
                 // Best-effort wait; re-check live guard state on the UI thread.
             }
 
+            if (_isClosed || ct.IsCancellationRequested)
+                return;
+
             DispatcherQueue.TryEnqueue(async () =>
             {
-                if (PnpDeviceService.IsRestartInProgress)
+                if (_isClosed || ct.IsCancellationRequested || PnpDeviceService.IsRestartInProgress)
                     return;
 
                 _isRestartingDriver = false;
@@ -2468,7 +2498,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ExportDiagnosticsButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_isExportingDiagnostics)
+            if (_isExportingDiagnostics || _isClosed)
                 return;
 
             string defaultFileName = $"MagicTrackpad2-Diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip";
@@ -2478,9 +2508,10 @@ namespace AmtPtpControlPanel.WinUI3
                 defaultFileName,
                 T("Diagnostics.ExportZip", "Export Diagnostics ZIP"));
 
-            if (string.IsNullOrWhiteSpace(targetPath))
+            if (_isExportingDiagnostics || _isClosed || string.IsNullOrWhiteSpace(targetPath))
                 return;
 
+            CancellationToken ct = _closeCts.Token;
             _isExportingDiagnostics = true;
             ExportDiagnosticsButton.IsEnabled = false;
             CopySummaryButton.IsEnabled = false;
@@ -2494,35 +2525,53 @@ namespace AmtPtpControlPanel.WinUI3
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
                     ToBatteryProbeResult(_deviceStatus),
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
-                    _recoveryLog.ToString());
+                    _recoveryLog.ToString(),
+                    ct);
 
-                await DiagnosticsService.ExportZipAsync(bundle, targetPath);
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
+
+                await DiagnosticsService.ExportZipAsync(bundle, targetPath, ct);
+
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
 
                 DiagnosticsExportStatusText.Text = string.Format(
                     T("Diagnostics.ExportSuccess", "Diagnostics archive saved to: {0}"),
                     targetPath);
             }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while exporting diagnostics.
+            }
             catch (Exception ex)
             {
+                if (_isClosed)
+                    return;
+
                 DiagnosticsExportStatusText.Text = string.Format(
                     T("Diagnostics.ExportError", "Failed to export diagnostics archive: {0}"),
                     ex.Message);
             }
             finally
             {
-                ExportProgressRing.IsActive = false;
-                ExportProgressRing.Visibility = Visibility.Collapsed;
-                ExportDiagnosticsButton.IsEnabled = true;
-                CopySummaryButton.IsEnabled = true;
                 _isExportingDiagnostics = false;
+                if (!_isClosed)
+                {
+                    ExportProgressRing.IsActive = false;
+                    ExportProgressRing.Visibility = Visibility.Collapsed;
+                    ExportDiagnosticsButton.IsEnabled = true;
+                    CopySummaryButton.IsEnabled = true;
+                }
             }
         }
 
         private async void CopySummaryButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_isExportingDiagnostics)
+            if (_isExportingDiagnostics || _isClosed)
                 return;
 
+            CancellationToken ct = _closeCts.Token;
             _isExportingDiagnostics = true;
             ExportDiagnosticsButton.IsEnabled = false;
             CopySummaryButton.IsEnabled = false;
@@ -2536,7 +2585,11 @@ namespace AmtPtpControlPanel.WinUI3
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
                     ToBatteryProbeResult(_deviceStatus),
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
-                    _recoveryLog.ToString());
+                    _recoveryLog.ToString(),
+                    ct);
+
+                if (_isClosed || ct.IsCancellationRequested)
+                    return;
 
                 string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
 
@@ -2547,19 +2600,29 @@ namespace AmtPtpControlPanel.WinUI3
 
                 DiagnosticsExportStatusText.Text = T("Diagnostics.CopySuccess", "Redacted diagnostic summary copied to the clipboard.");
             }
+            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            {
+                // Window closed while collecting diagnostic summary.
+            }
             catch (Exception ex)
             {
+                if (_isClosed)
+                    return;
+
                 DiagnosticsExportStatusText.Text = string.Format(
                     T("Diagnostics.CopyError", "Failed to copy diagnostic summary: {0}"),
                     ex.Message);
             }
             finally
             {
-                ExportProgressRing.IsActive = false;
-                ExportProgressRing.Visibility = Visibility.Collapsed;
-                ExportDiagnosticsButton.IsEnabled = true;
-                CopySummaryButton.IsEnabled = true;
                 _isExportingDiagnostics = false;
+                if (!_isClosed)
+                {
+                    ExportProgressRing.IsActive = false;
+                    ExportProgressRing.Visibility = Visibility.Collapsed;
+                    ExportDiagnosticsButton.IsEnabled = true;
+                    CopySummaryButton.IsEnabled = true;
+                }
             }
         }
 
