@@ -83,14 +83,32 @@ namespace AmtPtpControlPanel.WinUI3
         private string? _latestUpdateTag;
         private string? _latestUpdateUrl;
         private UpdateCheckResult? _lastManualUpdateResult;
+        private readonly AppPreferencesService _preferencesService = new AppPreferencesService();
+        private readonly StartupRegistryManager _startupRegistryManager = new StartupRegistryManager();
+        private readonly LowBatteryAlertStateMachine _lowBatteryStateMachine = new LowBatteryAlertStateMachine();
+        private readonly TrayIconController _trayIconController = new TrayIconController();
+        private readonly LowBatteryToastNotifier _toastNotifier = new LowBatteryToastNotifier();
+        private AppPreferencesSnapshot _appPreferences;
+        private bool _updatingAppPreferences;
+        private bool _backgroundServicesStarted;
+        private bool _isHiddenToTray;
+        private bool _isExiting;
+        private bool _isForegroundPolling;
         private IntPtr _hwnd;
         private WindowMinSizeSubclass? _minSizeSubclass;
         private bool? _mainPaneNarrow;
         private bool? _liveViewToolbarStacked;
 
-        public MainWindow()
+        public MainWindow(bool startMinimized = false)
         {
             InitializeComponent();
+
+            _appPreferences = _preferencesService.Load();
+            if (startMinimized)
+            {
+                _isHiddenToTray = true;
+                _isWindowVisible = false;
+            }
 
             _isAdmin = ElevationHelper.IsRunningAsAdministrator();
             ApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
@@ -172,6 +190,12 @@ namespace AmtPtpControlPanel.WinUI3
                 DeviceStatusPoller.DefaultQueryDeadline,
                 readWindowsBattery: PnpDeviceService.ReadBluetoothBattery);
             AppWindow.Changed += AppWindow_Changed;
+            AppWindow.Closing += AppWindow_Closing;
+
+            _trayIconController.OpenRequested += RestoreFromTray;
+            _trayIconController.RefreshRequested += () => _ = RefreshDeviceStatusAsync();
+            _trayIconController.ExitRequested += ExitFromTray;
+            _toastNotifier.OpenRequested += () => DispatcherQueue.TryEnqueue(RestoreFromTray);
 
             InstallMinSizeSubclass();
 
@@ -270,6 +294,7 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateLiveViewLayout(LiveViewPane.ActualWidth);
             ApplyLocalization();
             PopulateLanguageCombo();
+            PopulateAppPreferenceControls();
             LoadLiveViewOptions();
 
             CancellationToken ct = _closeCts.Token;
@@ -313,7 +338,7 @@ namespace AmtPtpControlPanel.WinUI3
                     RenderApplyFeedback(_lastApplyContext);
                 }
 
-                _deviceChangeWatcher.Start(WinRT.Interop.WindowNative.GetWindowHandle(this));
+                EnsureBackgroundServicesStarted();
                 UpdateMinimizedState();
 
                 await RefreshDeviceStatusAsync();
@@ -321,8 +346,7 @@ namespace AmtPtpControlPanel.WinUI3
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                if (!_isWindowMinimized)
-                    _pollTimer.Start();
+                UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
 
                 if (_updateService.CheckUpdatesOnStartup)
                 {
@@ -335,6 +359,107 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
+        internal void EnsureBackgroundServicesStarted()
+        {
+            if (_backgroundServicesStarted || _isClosed)
+                return;
+
+            _backgroundServicesStarted = true;
+            if (_hwnd == IntPtr.Zero)
+                _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+
+            if (_hwnd != IntPtr.Zero)
+            {
+                _trayIconController.Install(
+                    _hwnd,
+                    FormatTrayTooltip(),
+                    BuildTrayMenuContent,
+                    action => DispatcherQueue.TryEnqueue(() => action()));
+                _deviceChangeWatcher.Start(_hwnd);
+            }
+
+            _toastNotifier.Initialize();
+        }
+
+        internal void StartMinimizedToTray()
+        {
+            EnsureBackgroundServicesStarted();
+            _isHiddenToTray = true;
+            _isWindowVisible = false;
+            LiveView.Shutdown();
+            AppWindow.Hide();
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
+            _ = RefreshDeviceStatusAsync();
+        }
+
+        private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+        {
+            if (_isExiting || _isClosed)
+                return;
+
+            if (_appPreferences.MinimizeToTrayOnClose && _trayIconController.IsActive)
+            {
+                args.Cancel = true;
+                HideToTray();
+            }
+        }
+
+        private void HideToTray()
+        {
+            if (_isClosed)
+                return;
+
+            _isHiddenToTray = true;
+            _isWindowVisible = false;
+            _previewDebounceTimer.Stop();
+            _previewController.CancelPending();
+            LiveView.Shutdown();
+            AppWindow.Hide();
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
+        }
+
+        private void RestoreFromTray()
+        {
+            if (_isClosed)
+                return;
+
+            _isHiddenToTray = false;
+            AppWindow.Show();
+
+            if (AppWindow.Presenter is OverlappedPresenter presenter &&
+                presenter.State == OverlappedPresenterState.Minimized)
+            {
+                presenter.Restore();
+            }
+
+            Activate();
+            if (_hwnd != IntPtr.Zero)
+                SetForegroundWindow(_hwnd);
+
+            _isWindowVisible = true;
+            UpdateMinimizedState();
+            UpdateLiveViewState();
+        }
+
+        private void ExitFromTray()
+        {
+            if (_isClosed)
+                return;
+
+            _isExiting = true;
+            _trayIconController.Dispose();
+            Close();
+        }
+
+        private string FormatTrayTooltip() =>
+            TrayTooltipFormatter.FormatTooltip(_deviceStatus, T);
+
+        private TrayMenuContent BuildTrayMenuContent() => new TrayMenuContent(
+            StatusHeader: FormatTrayTooltip(),
+            OpenText: T("Tray.OpenControlPanel", "Open Control Panel"),
+            RefreshText: T("Tray.RefreshNow", "Refresh now"),
+            ExitText: T("Tray.Exit", "Exit"));
+
         private void MainWindow_Closed(object sender, WindowEventArgs args)
         {
             _isClosed = true;
@@ -343,10 +468,13 @@ namespace AmtPtpControlPanel.WinUI3
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
+            AppWindow.Closing -= AppWindow_Closing;
             _pollTimer.Stop();
             _deviceChangeDebounceTimer.Stop();
             _deviceChangeWatcher.Dispose();
             _statusPoller.Dispose();
+            _trayIconController.Dispose();
+            _toastNotifier.Dispose();
             _closeCts.Cancel();
             _closeCts.Dispose();
             UninstallMinSizeSubclass();
@@ -364,30 +492,75 @@ namespace AmtPtpControlPanel.WinUI3
                 UpdateLiveViewState();
         }
 
+        private bool IsWindowForegroundVisible()
+        {
+            return !_isClosed &&
+                   !_isHiddenToTray &&
+                   !_isWindowMinimized &&
+                   _isWindowVisible &&
+                   AppWindow.IsVisible;
+        }
+
+        private bool IsBackgroundMonitoringEnabled()
+        {
+            return _trayIconController.IsActive || _appPreferences.LowBatteryAlertEnabled;
+        }
+
+        private PollingCadenceDecision GetCurrentPollingDecision()
+        {
+            return PollingCadencePolicy.Evaluate(
+                _deviceStatus.State,
+                IsWindowForegroundVisible(),
+                IsBackgroundMonitoringEnabled());
+        }
+
+        private void UpdatePollingCadence(bool triggerImmediateRefreshIfForeground)
+        {
+            if (_isClosed)
+            {
+                _pollTimer.Stop();
+                _deviceChangeDebounceTimer.Stop();
+                return;
+            }
+
+            bool isForeground = IsWindowForegroundVisible();
+            bool transitionedToForeground = isForeground && !_isForegroundPolling;
+            _isForegroundPolling = isForeground;
+
+            PollingCadenceDecision decision = PollingCadencePolicy.Evaluate(
+                _deviceStatus.State,
+                isForeground,
+                IsBackgroundMonitoringEnabled());
+
+            if (!decision.ShouldPoll)
+            {
+                _pollTimer.Stop();
+                _deviceChangeDebounceTimer.Stop();
+                return;
+            }
+
+            if (_pollTimer.Interval != decision.Interval)
+                _pollTimer.Interval = decision.Interval;
+
+            if (!_pollTimer.IsEnabled)
+                _pollTimer.Start();
+
+            if (triggerImmediateRefreshIfForeground && transitionedToForeground)
+                _ = RefreshDeviceStatusAsync();
+        }
+
         private void UpdateMinimizedState()
         {
             bool minimized = AppWindow.Presenter is OverlappedPresenter presenter &&
                 presenter.State == OverlappedPresenterState.Minimized;
 
-            if (minimized == _isWindowMinimized)
-                return;
-
             _isWindowMinimized = minimized;
-            if (minimized)
-            {
-                _pollTimer.Stop();
-                _deviceChangeDebounceTimer.Stop();
-            }
-            else if (!_isClosed)
-            {
-                _pollTimer.Start();
-                _ = RefreshDeviceStatusAsync();
-            }
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: true);
         }
 
         private void PollTimer_Tick(object? sender, object e)
         {
-            if (_isClosed || _isWindowMinimized)
+            if (_isClosed || !GetCurrentPollingDecision().ShouldPoll)
                 return;
 
             _ = RefreshDeviceStatusAsync();
@@ -400,7 +573,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             DispatcherQueue.TryEnqueue(() =>
             {
-                if (_isClosed || _isWindowMinimized)
+                if (_isClosed || !GetCurrentPollingDecision().AllowDeviceChangeRefresh)
                     return;
 
                 _deviceChangeDebounceTimer.Stop();
@@ -411,7 +584,7 @@ namespace AmtPtpControlPanel.WinUI3
         private void DeviceChangeDebounceTimer_Tick(object? sender, object e)
         {
             _deviceChangeDebounceTimer.Stop();
-            if (_isClosed || _isWindowMinimized)
+            if (_isClosed || !GetCurrentPollingDecision().AllowDeviceChangeRefresh)
                 return;
 
             _ = RefreshDeviceStatusAsync();
@@ -640,7 +813,17 @@ namespace AmtPtpControlPanel.WinUI3
             AppSettingsTitle.Text = T("Section.AppSettings", "App settings");
             LanguageLabel.Text = T("ctlLanguage", "UI language");
             LanguageDescriptionText.Text = T("ctlLanguageDesc", "Changes take effect immediately and are saved automatically.");
+            TrayStartupSettingsTitle.Text = T("Section.TrayStartup", "Tray & startup");
+            StartWithWindowsCheckBox.Content = T("Settings.StartWithWindows", "Start automatically when Windows starts (minimized to system tray)");
+            StartWithWindowsDescriptionText.Text = T("Settings.StartWithWindowsDesc", "Runs quietly in the background after you sign in to Windows without opening the main window.");
+            MinimizeToTrayCheckBox.Content = T("Settings.MinimizeToTray", "Minimize to system tray when closing window");
+            MinimizeToTrayDescriptionText.Text = T("Settings.MinimizeToTrayDesc", "Clicking the window close button hides the Control Panel to the system tray so battery monitoring keeps running. Use Exit in the tray menu to quit completely.");
+            LowBatterySettingsTitle.Text = T("Section.LowBatteryAlerts", "Low battery alerts");
+            LowBatteryAlertCheckBox.Content = T("Settings.LowBatteryAlert", "Notify when Bluetooth battery is low");
+            LowBatteryAlertDescriptionText.Text = T("Settings.LowBatteryAlertDesc", "Shows a Windows notification when Bluetooth battery drops below the chosen threshold and again at 10%. Automatically resets when charging via USB.");
+            LowBatteryThresholdLabel.Text = T("Settings.LowBatteryThreshold", "Low battery alert threshold");
             LocalizeSettingsNavItem();
+            _trayIconController.UpdateTooltip(FormatTrayTooltip());
 
             StandardUserInfoBar.Message = T(
                 "Elevation.StandardUserBanner",
@@ -960,10 +1143,106 @@ namespace AmtPtpControlPanel.WinUI3
             LiveViewStopWarning.Visibility = pointerStopEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
+        private void PopulateAppPreferenceControls()
+        {
+            _updatingAppPreferences = true;
+            try
+            {
+                LowBatteryThresholdComboBox.Items.Clear();
+                foreach (int threshold in LowBatteryAlertStateMachine.SupportedLowThresholds)
+                {
+                    ComboBoxItem item = new ComboBoxItem
+                    {
+                        Content = $"{threshold}%",
+                        Tag = threshold
+                    };
+                    LowBatteryThresholdComboBox.Items.Add(item);
+                    if (threshold == _appPreferences.LowBatteryAlertThresholdPercent)
+                        LowBatteryThresholdComboBox.SelectedItem = item;
+                }
+
+                StartWithWindowsCheckBox.IsChecked = _startupRegistryManager.IsEnabled();
+                StartupRegistryErrorText.Text = "";
+                StartupRegistryErrorText.Visibility = Visibility.Collapsed;
+                MinimizeToTrayCheckBox.IsChecked = _appPreferences.MinimizeToTrayOnClose;
+                LowBatteryAlertCheckBox.IsChecked = _appPreferences.LowBatteryAlertEnabled;
+                LowBatteryThresholdComboBox.IsEnabled = _appPreferences.LowBatteryAlertEnabled;
+            }
+            finally
+            {
+                _updatingAppPreferences = false;
+            }
+        }
+
+        private void StartWithWindowsCheckBox_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updatingAppPreferences)
+                return;
+
+            bool desired = StartWithWindowsCheckBox.IsChecked == true;
+            StartupRegistryResult result = _startupRegistryManager.SetEnabled(desired);
+            if (!result.Succeeded)
+            {
+                _updatingAppPreferences = true;
+                StartWithWindowsCheckBox.IsChecked = !desired;
+                _updatingAppPreferences = false;
+
+                StartupRegistryErrorText.Text = string.Format(
+                    T("Settings.StartupRegistryError", "Could not update Windows startup setting: {0}"),
+                    result.ErrorMessage ?? "");
+                StartupRegistryErrorText.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                StartupRegistryErrorText.Text = "";
+                StartupRegistryErrorText.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void MinimizeToTrayCheckBox_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updatingAppPreferences)
+                return;
+
+            bool enabled = MinimizeToTrayCheckBox.IsChecked == true;
+            _appPreferences = _appPreferences with { MinimizeToTrayOnClose = enabled };
+            _preferencesService.SaveMinimizeToTrayOnClose(enabled);
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
+        }
+
+        private void LowBatteryAlertCheckBox_Click(object sender, RoutedEventArgs e)
+        {
+            if (_updatingAppPreferences)
+                return;
+
+            bool enabled = LowBatteryAlertCheckBox.IsChecked == true;
+            _appPreferences = _appPreferences with { LowBatteryAlertEnabled = enabled };
+            _preferencesService.SaveLowBatteryAlertEnabled(enabled);
+            LowBatteryThresholdComboBox.IsEnabled = enabled;
+            if (!enabled)
+                _lowBatteryStateMachine.Reset();
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
+        }
+
+        private void LowBatteryThresholdComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_updatingAppPreferences)
+                return;
+
+            if (LowBatteryThresholdComboBox.SelectedItem is ComboBoxItem item && item.Tag is int threshold)
+            {
+                int normalized = LowBatteryAlertStateMachine.NormalizeLowThreshold(threshold);
+                _appPreferences = _appPreferences with { LowBatteryAlertThresholdPercent = normalized };
+                _preferencesService.SaveLowBatteryAlertThreshold(normalized);
+                _lowBatteryStateMachine.Reset();
+            }
+        }
+
         private void MainWindow_VisibilityChanged(object sender, WindowVisibilityChangedEventArgs args)
         {
             _isWindowVisible = args.Visible;
             UpdateLiveViewState();
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: true);
         }
 
         private void MainWindow_Activated(object sender, WindowActivatedEventArgs args)
@@ -1810,10 +2089,17 @@ namespace AmtPtpControlPanel.WinUI3
             _deviceStatus = snapshot;
             RenderDeviceStatus();
             UpdateDiagnosticsConnectionSummary();
+            _trayIconController.UpdateTooltip(FormatTrayTooltip());
 
-            TimeSpan nextInterval = DeviceStatusResolver.GetPollInterval(_deviceStatus.State);
-            if (_pollTimer.Interval != nextInterval)
-                _pollTimer.Interval = nextInterval;
+            LowBatteryAlertLevel alertLevel = _lowBatteryStateMachine.Evaluate(
+                snapshot,
+                _appPreferences.ToAlertOptions());
+            if (alertLevel != LowBatteryAlertLevel.None && snapshot.BatteryLevel is uint batteryPercent)
+            {
+                _toastNotifier.ShowLowBatteryNotification(alertLevel, batteryPercent, T);
+            }
+
+            UpdatePollingCadence(triggerImmediateRefreshIfForeground: false);
         }
 
         private string GetTransportDisplayName(DeviceBatterySource transport)
@@ -2776,6 +3062,10 @@ namespace AmtPtpControlPanel.WinUI3
 
         [LibraryImport("user32.dll")]
         private static partial uint GetDpiForWindow(IntPtr hwnd);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr LoadImageW(

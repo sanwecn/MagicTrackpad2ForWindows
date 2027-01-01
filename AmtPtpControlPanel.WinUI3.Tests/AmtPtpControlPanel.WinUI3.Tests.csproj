@@ -34,6 +34,12 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/TrackpadDeviceProbe.cs" Link="TrackpadDeviceProbe.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/LowBatteryAlertStateMachine.cs" Link="LowBatteryAlertStateMachine.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/TrayTooltipFormatter.cs" Link="TrayTooltipFormatter.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/StartupRegistryPolicy.cs" Link="StartupRegistryPolicy.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/AppPreferencesService.cs" Link="AppPreferencesService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SingleInstanceCoordinator.cs" Link="SingleInstanceCoordinator.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/TrayIconController.cs" Link="TrayIconController.cs" />
   </ItemGroup>
 
 </Project>
