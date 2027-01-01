@@ -318,6 +318,7 @@ namespace AmtPtpControlPanel.WinUI3
         public string Owner { get; }
         public string Repository { get; }
         public string RepositorySlug { get; }
+        public string RepositoryUrl { get; }
         public string LatestReleaseApiUrl { get; }
         public string ReleasesUrl { get; }
 
@@ -335,8 +336,9 @@ namespace AmtPtpControlPanel.WinUI3
             Owner = owner.Trim();
             Repository = repository.Trim();
             RepositorySlug = $"{Owner}/{Repository}";
+            RepositoryUrl = $"https://github.com/{Owner}/{Repository}";
             LatestReleaseApiUrl = $"https://api.github.com/repos/{Owner}/{Repository}/releases/latest";
-            ReleasesUrl = $"https://github.com/{Owner}/{Repository}/releases";
+            ReleasesUrl = $"{RepositoryUrl}/releases";
             _expectedReleasesPath = $"/{Owner}/{Repository}/releases";
             _expectedReleasePathPrefix = _expectedReleasesPath + "/";
         }

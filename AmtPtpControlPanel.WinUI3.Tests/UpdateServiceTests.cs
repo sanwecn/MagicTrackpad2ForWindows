@@ -78,12 +78,26 @@ namespace AmtPtpControlPanel.WinUI3.Tests
             Assert.Equal(expectedOwner, channel!.Owner);
             Assert.Equal(expectedRepo, channel.Repository);
             Assert.Equal($"{expectedOwner}/{expectedRepo}", channel.RepositorySlug);
+            Assert.Equal($"https://github.com/{expectedOwner}/{expectedRepo}", channel.RepositoryUrl);
             Assert.Equal(
                 $"https://api.github.com/repos/{expectedOwner}/{expectedRepo}/releases/latest",
                 channel.LatestReleaseApiUrl);
             Assert.Equal(
                 $"https://github.com/{expectedOwner}/{expectedRepo}/releases",
                 channel.ReleasesUrl);
+        }
+
+        [Fact]
+        public void UpdateChannel_RepositoryUrl_MatchesDefaultAndCustomChannels()
+        {
+            Assert.Equal(
+                "https://github.com/sanwecn/MagicTrackpad2ForWindows",
+                UpdateChannel.Default.RepositoryUrl);
+
+            UpdateChannel customFork = new UpdateChannel("custom-fork", "MagicTrackpad2ForWindows");
+            Assert.Equal(
+                "https://github.com/custom-fork/MagicTrackpad2ForWindows",
+                customFork.RepositoryUrl);
         }
 
         [Theory]

@@ -1073,7 +1073,7 @@ namespace AmtPtpControlPanel.WinUI3
                 if (result != ContentDialogResult.Primary)
                     return;
 
-                Process.Start(new ProcessStartInfo("https://github.com/vitoplantamura/MagicTrackpad2ForWindows")
+                Process.Start(new ProcessStartInfo(_updateService.Channel.RepositoryUrl)
                 {
                     UseShellExecute = true
                 });
