@@ -290,6 +290,7 @@ typedef struct _WDF_REQUEST_SEND_OPTIONS {
 #define WDF_REQUEST_SEND_OPTIONS_INIT(o, f) do { (o)->Flags = (f); (o)->Timeout = 0; } while (0)
 #define WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(o, t) do { (o)->Timeout = (t); } while (0)
 #define WDF_REL_TIMEOUT_IN_SEC(s) ((LONGLONG)(s) * -10000000LL)
+#define WDF_REL_TIMEOUT_IN_MS(ms) ((LONGLONG)(ms) * -10000LL)
 
 typedef struct _WDF_OBJECT_ATTRIBUTES {
 	WDFOBJECT ParentObject;
@@ -393,11 +394,14 @@ typedef struct _MOCK_STATE {
 	int usbModeWriteCalls;
 	int usbModeWriteOnCalls;
 	int usbHapticWriteCalls;
+	int usbHapticWriteSucceededCalls;
 	int resetThreeFingerDragCalls;
 	NTSTATUS usbControlStatus;
 	int failNextWellspringCalls;   /* number of upcoming Wellspring mode writes/reads to fail */
 	int failNextWellspringWriteCalls; /* number of upcoming Wellspring mode writes to fail */
 	NTSTATUS failWellspringStatus;
+	int failNextHapticCalls;       /* number of upcoming haptic (0x0322/0x0323) writes to fail */
+	NTSTATUS failHapticStatus;
 	BOOLEAN hardwareWellspringOn;
 	BOOLEAN ioTargetStarted;
 	NTSTATUS ioTargetStartStatus;
@@ -413,11 +417,27 @@ typedef struct _MOCK_STATE {
 	BOOLEAN asyncWorkerRunning;
 	EVT_WDF_WORKITEM *workItemFunc;
 	EVT_WDF_TIMER *timerFunc;
+	/* Independent HapticRestore timer/workitem tracking */
+	BOOLEAN hapticTimerActive;
+	int hapticTimerStartCount;
+	int hapticTimerStopCount;
+	int hapticTimerStopWaitCount;
+	LONGLONG hapticTimerDueTimes[16];
+	int hapticTimerDueCount;
+	int hapticWorkItemEnqueueCount;
+	int hapticWorkItemFlushCount;
+	BOOLEAN hapticWorkItemQueued;
+	BOOLEAN flushWaitsForAsyncHapticWorker;
+	pthread_t asyncHapticWorkerThread;
+	BOOLEAN asyncHapticWorkerRunning;
+	EVT_WDF_WORKITEM *hapticWorkItemFunc;
+	EVT_WDF_TIMER *hapticTimerFunc;
 	/* Deterministic pause gates for concurrency tests */
 	MOCK_PAUSE_GATE pauseBeforeWellspringOnWrite;
 	MOCK_PAUSE_GATE pauseAfterWellspringOffLockRelease;
 	MOCK_PAUSE_GATE pauseAfterFailedEmergResetLockRelease;
 	MOCK_PAUSE_GATE pauseBeforeRetryTimerStart;
+	MOCK_PAUSE_GATE pauseInsideHapticWrite;
 	BOOLEAN sawWellspringOffWrite;
 	int failedWellspringWriteCount;
 } MOCK_STATE;
@@ -578,8 +598,15 @@ static void WdfWaitLockRelease(WDFWAITLOCK l)
 static NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFWORKITEM *w)
 {
 	UNREFERENCED_PARAMETER(a);
-	g_mock.workItemFunc = c->EvtWorkItemFunc;
-	*w = (WDFWORKITEM)0x1001;
+	if (c->EvtWorkItemFunc == AmtPtpEvtEmergResetWorkItem) {
+		g_mock.workItemFunc = c->EvtWorkItemFunc;
+		*w = (WDFWORKITEM)0x1001;
+	} else if (c->EvtWorkItemFunc == AmtPtpEvtHapticRestoreWorkItem) {
+		g_mock.hapticWorkItemFunc = c->EvtWorkItemFunc;
+		*w = (WDFWORKITEM)0x1002;
+	} else {
+		*w = (WDFWORKITEM)0x1003;
+	}
 	return STATUS_SUCCESS;
 }
 static WDFOBJECT WdfWorkItemGetParentObject(WDFWORKITEM w)
@@ -589,12 +616,41 @@ static WDFOBJECT WdfWorkItemGetParentObject(WDFWORKITEM w)
 }
 static void WdfWorkItemEnqueue(WDFWORKITEM w)
 {
-	UNREFERENCED_PARAMETER(w);
-	g_mock.workItemEnqueueCount++;
-	g_mock.workItemQueued = TRUE;
+	pthread_mutex_lock(&g_mock.stateLock);
+	if (w == (WDFWORKITEM)0x1002) {
+		g_mock.hapticWorkItemEnqueueCount++;
+		g_mock.hapticWorkItemQueued = TRUE;
+	} else {
+		g_mock.workItemEnqueueCount++;
+		g_mock.workItemQueued = TRUE;
+	}
+	pthread_mutex_unlock(&g_mock.stateLock);
 }
 static void WdfWorkItemFlush(WDFWORKITEM w)
 {
+	if (w == (WDFWORKITEM)0x1002) {
+		pthread_mutex_lock(&g_mock.stateLock);
+		g_mock.hapticWorkItemFlushCount++;
+		BOOLEAN waitAsync = g_mock.flushWaitsForAsyncHapticWorker && g_mock.asyncHapticWorkerRunning;
+		pthread_t workerThread = g_mock.asyncHapticWorkerThread;
+		if (waitAsync) {
+			g_mock.asyncHapticWorkerRunning = FALSE;
+		}
+		BOOLEAN queued = g_mock.hapticWorkItemQueued;
+		g_mock.hapticWorkItemQueued = FALSE;
+		pthread_mutex_unlock(&g_mock.stateLock);
+
+		if (waitAsync) {
+			assert(pthread_join(workerThread, NULL) == 0);
+			return;
+		}
+
+		if (queued && g_mock.runWorkItemOnFlush && g_mock.hapticWorkItemFunc != NULL) {
+			g_mock.hapticWorkItemFunc(w);
+		}
+		return;
+	}
+
 	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.workItemFlushCount++;
 	BOOLEAN waitAsync = g_mock.flushWaitsForAsyncWorker && g_mock.asyncWorkerRunning;
@@ -622,6 +678,9 @@ static NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WD
 	if (c->EvtTimerFunc == AmtPtpEvtEmergResetRetryTimer) {
 		g_mock.timerFunc = c->EvtTimerFunc;
 		*t = (WDFTIMER)0x2001;
+	} else if (c->EvtTimerFunc == AmtPtpEvtHapticRestoreRetryTimer) {
+		g_mock.hapticTimerFunc = c->EvtTimerFunc;
+		*t = (WDFTIMER)0x2003;
 	} else {
 		*t = (WDFTIMER)0x2002;
 	}
@@ -634,8 +693,16 @@ static WDFOBJECT WdfTimerGetParentObject(WDFTIMER t)
 }
 static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 {
-	UNREFERENCED_PARAMETER(t);
-	UNREFERENCED_PARAMETER(dueTime);
+	if (t == (WDFTIMER)0x2003) {
+		pthread_mutex_lock(&g_mock.stateLock);
+		g_mock.hapticTimerStartCount++;
+		g_mock.hapticTimerActive = TRUE;
+		if (g_mock.hapticTimerDueCount < (int)ARRAYSIZE(g_mock.hapticTimerDueTimes)) {
+			g_mock.hapticTimerDueTimes[g_mock.hapticTimerDueCount++] = dueTime;
+		}
+		pthread_mutex_unlock(&g_mock.stateLock);
+		return TRUE;
+	}
 	PauseGateHitIfArmed(&g_mock.pauseBeforeRetryTimerStart);
 	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.timerStartCount++;
@@ -645,11 +712,17 @@ static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG dueTime)
 }
 static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait)
 {
-	UNREFERENCED_PARAMETER(t);
-	UNREFERENCED_PARAMETER(wait);
 	pthread_mutex_lock(&g_mock.stateLock);
-	g_mock.timerStopCount++;
-	g_mock.timerActive = FALSE;
+	if (t == (WDFTIMER)0x2003) {
+		g_mock.hapticTimerStopCount++;
+		if (wait) {
+			g_mock.hapticTimerStopWaitCount++;
+		}
+		g_mock.hapticTimerActive = FALSE;
+	} else {
+		g_mock.timerStopCount++;
+		g_mock.timerActive = FALSE;
+	}
 	pthread_mutex_unlock(&g_mock.stateLock);
 	return TRUE;
 }
@@ -816,6 +889,19 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	if (SetupPacket->Packet.wValue == 0x0322 || SetupPacket->Packet.wValue == 0x0323) {
 		g_mock.usbHapticWriteCalls++;
 		pthread_mutex_unlock(&g_mock.stateLock);
+		PauseGateHitIfArmed(&g_mock.pauseInsideHapticWrite);
+		pthread_mutex_lock(&g_mock.stateLock);
+		if (g_mock.failNextHapticCalls > 0) {
+			g_mock.failNextHapticCalls--;
+			NTSTATUS hapticErr = g_mock.failHapticStatus;
+			pthread_mutex_unlock(&g_mock.stateLock);
+			if (BytesTransferred != NULL) {
+				*BytesTransferred = 0;
+			}
+			return hapticErr;
+		}
+		g_mock.usbHapticWriteSucceededCalls++;
+		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
 			*BytesTransferred = MemoryDescriptor->BufferLength;
 		}
@@ -909,6 +995,7 @@ static void CleanupMockDevice(void)
 		PauseGateDestroy(&g_mock.pauseAfterWellspringOffLockRelease);
 		PauseGateDestroy(&g_mock.pauseAfterFailedEmergResetLockRelease);
 		PauseGateDestroy(&g_mock.pauseBeforeRetryTimerStart);
+		PauseGateDestroy(&g_mock.pauseInsideHapticWrite);
 		pthread_mutex_destroy(&g_mock.stateLock);
 		g_mock.stateLockInitialized = FALSE;
 	}
@@ -924,8 +1011,10 @@ static void ResetMockDevice(void)
 	PauseGateInit(&g_mock.pauseAfterWellspringOffLockRelease);
 	PauseGateInit(&g_mock.pauseAfterFailedEmergResetLockRelease);
 	PauseGateInit(&g_mock.pauseBeforeRetryTimerStart);
+	PauseGateInit(&g_mock.pauseInsideHapticWrite);
 	g_mock.usbControlStatus = STATUS_SUCCESS;
 	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
 	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
 	g_mock.runWorkItemOnFlush = TRUE;
 
@@ -937,6 +1026,8 @@ static void ResetMockDevice(void)
 	assert(g_mock.ctx.WellspringModeLock != NULL);
 	assert(g_mock.ctx.EmergResetRetryTimer != NULL);
 	assert(g_mock.ctx.EmergResetWorkItem != NULL);
+	assert(g_mock.ctx.HapticRestoreRetryTimer != NULL);
+	assert(g_mock.ctx.HapticRestoreWorkItem != NULL);
 }
 
 static NTSTATUS SendReportModeFeature(UCHAR mode)
@@ -1896,6 +1987,238 @@ static void Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch(void
 	printf("PASS: Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch\n");
 }
 
+static void *HapticRestoreWorkerThreadProc(void *arg)
+{
+	MOCK_PAUSE_GATE *gate = (MOCK_PAUSE_GATE *)arg;
+	if (gate != NULL) {
+		PauseGateArm(gate, pthread_self());
+	}
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+	return NULL;
+}
+
+static void Test21_D0EntryHapticTimeoutDecoupledAndRecoversWithBackoff(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* Inject 2 consecutive haptic timeouts (D0Entry initial attempt + 1st retry),
+	 * then succeed on the 2nd retry (0x0322 + 0x0323). */
+	g_mock.usbHapticWriteCalls = 0;
+	g_mock.usbHapticWriteSucceededCalls = 0;
+	g_mock.hapticTimerDueCount = 0;
+	g_mock.failNextHapticCalls = 2;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+
+	/* Wellspring mode MUST succeed and EmergResetRetryTimer MUST NOT be armed. */
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.ctx.EmergResetRecoveryPending == 0);
+
+	/* Independent haptic restore timer MUST be armed at 500 ms (retry 1/3). */
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.hapticTimerStartCount == 1);
+	assert(g_mock.hapticTimerDueCount == 1);
+	assert(g_mock.hapticTimerDueTimes[0] == WDF_REL_TIMEOUT_IN_MS(500));
+	assert(g_mock.ctx.HapticRestorePending == 1);
+	assert(g_mock.ctx.HapticRestoreRetryCount == 1);
+
+	/* Retry 1 fires -> still times out -> schedules retry 2 at 1000 ms. */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	assert(g_mock.hapticWorkItemQueued == TRUE);
+	g_mock.hapticWorkItemQueued = FALSE;
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.hapticTimerStartCount == 2);
+	assert(g_mock.hapticTimerDueCount == 2);
+	assert(g_mock.hapticTimerDueTimes[1] == WDF_REL_TIMEOUT_IN_MS(1000));
+	assert(g_mock.ctx.HapticRestorePending == 1);
+	assert(g_mock.ctx.HapticRestoreRetryCount == 2);
+
+	/* Retry 2 fires -> both 0x0322 and 0x0323 succeed -> converges cleanly. */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	assert(g_mock.hapticWorkItemQueued == TRUE);
+	g_mock.hapticWorkItemQueued = FALSE;
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+
+	assert(g_mock.usbHapticWriteSucceededCalls == 2);
+	assert(g_mock.ctx.HapticRestorePending == 0);
+	assert(g_mock.ctx.HapticRestoreRetryCount == 0);
+	assert(g_mock.ctx.HapticRestoreInProgress == 0);
+	assert(g_mock.hapticTimerActive == FALSE);
+	assert(g_mock.timerActive == FALSE);
+	printf("PASS: Test21_D0EntryHapticTimeoutDecoupledAndRecoversWithBackoff\n");
+}
+
+static void Test22_HapticRetryExhaustionStopsGracefully(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	/* Fail initial attempt + all 3 retries (4 consecutive failures). */
+	g_mock.hapticTimerDueCount = 0;
+	g_mock.failNextHapticCalls = 10;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.timerActive == FALSE);
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.hapticTimerDueTimes[0] == WDF_REL_TIMEOUT_IN_MS(500));
+
+	/* Retry 1 fails -> schedules 1000 ms */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	g_mock.hapticWorkItemQueued = FALSE;
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.hapticTimerDueTimes[1] == WDF_REL_TIMEOUT_IN_MS(1000));
+
+	/* Retry 2 fails -> schedules 2000 ms */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	g_mock.hapticWorkItemQueued = FALSE;
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.hapticTimerDueTimes[2] == WDF_REL_TIMEOUT_IN_MS(2000));
+
+	/* Retry 3 fails -> retry limit (3) reached, stops scheduling */
+	g_mock.hapticTimerActive = FALSE;
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	g_mock.hapticWorkItemQueued = FALSE;
+	AmtPtpEvtHapticRestoreWorkItem(g_mock.ctx.HapticRestoreWorkItem);
+
+	assert(g_mock.hapticTimerStartCount == 3);
+	assert(g_mock.hapticTimerActive == FALSE);
+	assert(g_mock.ctx.HapticRestorePending == 0);
+	assert(g_mock.ctx.HapticRestoreInProgress == 0);
+	assert(g_mock.ctx.HapticRestoreRetryCount == AMT_PTP_HAPTIC_RETRY_MAX_RETRIES);
+	printf("PASS: Test22_HapticRetryExhaustionStopsGracefully\n");
+}
+
+static void Test23_D0ExitDrainsRunningHapticWorkerWithoutDeadlock(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	g_mock.failNextHapticCalls = 2;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.hapticTimerActive == TRUE);
+
+	/* Fire retry timer and run worker on a background thread paused inside 0x0322 write
+	 * while holding HapticFeedbackLock. */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	assert(g_mock.hapticWorkItemQueued == TRUE);
+	g_mock.hapticWorkItemQueued = FALSE;
+
+	g_mock.flushWaitsForAsyncHapticWorker = TRUE;
+	g_mock.asyncHapticWorkerRunning = TRUE;
+	assert(pthread_create(&g_mock.asyncHapticWorkerThread, NULL,
+		HapticRestoreWorkerThreadProc, &g_mock.pauseInsideHapticWrite) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseInsideHapticWrite);
+
+	/* Start D0Exit on a separate thread; it must not deadlock waiting on HapticFeedbackLock,
+	 * and once we resume the worker, D0Exit's drain (stop timer -> flush -> stop timer)
+	 * must complete cleanly with no lingering retry timer. */
+	typedef struct _D0_EXIT_ARGS {
+		NTSTATUS status;
+		volatile LONG finished;
+	} D0_EXIT_ARGS;
+	D0_EXIT_ARGS exitArgs = { STATUS_UNSUCCESSFUL, 0 };
+
+	/* Resume the worker slightly after D0Exit begins draining. */
+	PauseGateResume(&g_mock.pauseInsideHapticWrite);
+	exitArgs.status = AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3);
+	assert(exitArgs.status == STATUS_SUCCESS);
+	assert(g_mock.asyncHapticWorkerRunning == FALSE);
+	assert(g_mock.hapticWorkItemFlushCount >= 1);
+	assert(g_mock.hapticTimerStopWaitCount >= 2);
+	assert(g_mock.hapticTimerActive == FALSE);
+	assert(g_mock.ctx.HapticRestorePending == 0);
+	assert(g_mock.ctx.HapticRestoreStopping == 1);
+	assert(g_mock.ctx.HapticRestoreInProgress == 0);
+	printf("PASS: Test23_D0ExitDrainsRunningHapticWorkerWithoutDeadlock\n");
+}
+
+static void Test24_MouseModeSwitchCancelsAndDrainsHapticRetry(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	g_mock.failNextHapticCalls = 2;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.hapticTimerActive == TRUE);
+
+	/* Start haptic restore worker on a background thread paused inside 0x0322 write. */
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	g_mock.hapticWorkItemQueued = FALSE;
+
+	g_mock.flushWaitsForAsyncHapticWorker = TRUE;
+	g_mock.asyncHapticWorkerRunning = TRUE;
+	assert(pthread_create(&g_mock.asyncHapticWorkerThread, NULL,
+		HapticRestoreWorkerThreadProc, &g_mock.pauseInsideHapticWrite) == 0);
+
+	PauseGateWaitUntilPaused(&g_mock.pauseInsideHapticWrite);
+
+	/* Switch to Mouse mode while haptic worker is in flight: Mouse switch cancels under
+	 * WellspringModeLock, releases WellspringModeLock, then drains without holding any lock. */
+	PauseGateResume(&g_mock.pauseInsideHapticWrite);
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_MOUSE)));
+
+	assert(g_mock.asyncHapticWorkerRunning == FALSE);
+	assert(g_mock.hapticWorkItemFlushCount >= 1);
+	assert(g_mock.hapticTimerStopWaitCount >= 2);
+	assert(g_mock.hapticTimerActive == FALSE);
+	assert(g_mock.ctx.HapticRestorePending == 0);
+	assert(g_mock.ctx.HapticRestoreRetryCount == 0);
+	assert(g_mock.ctx.HapticRestoreInProgress == 0);
+
+	/* Late timer callback after Mouse switch must be a no-op */
+	int enqueuesBefore = g_mock.hapticWorkItemEnqueueCount;
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	assert(g_mock.hapticWorkItemEnqueueCount == enqueuesBefore);
+	printf("PASS: Test24_MouseModeSwitchCancelsAndDrainsHapticRetry\n");
+}
+
+static void Test25_ControlPanelApplyDuringHapticRetryWindowRetiresPendingRetry(void)
+{
+	ResetMockDevice();
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(AmtPtpEvtDeviceD0Exit((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3) == STATUS_SUCCESS);
+
+	g_mock.failNextHapticCalls = 1;
+	g_mock.failHapticStatus = STATUS_IO_TIMEOUT;
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3)));
+	assert(g_mock.hapticTimerActive == TRUE);
+	assert(g_mock.ctx.HapticRestorePending == 1);
+
+	/* User manually applies haptic settings from Control Panel and succeeds */
+	assert(NT_SUCCESS(AmtPtpApplyHapticFeedback(&g_mock.ctx)));
+	assert(g_mock.ctx.HapticRestorePending == 0);
+	assert(g_mock.ctx.HapticRestoreRetryCount == 0);
+	assert(g_mock.hapticTimerActive == FALSE);
+
+	/* A late retry timer firing must not enqueue a redundant work item */
+	int enqueuesBefore = g_mock.hapticWorkItemEnqueueCount;
+	AmtPtpEvtHapticRestoreRetryTimer(g_mock.ctx.HapticRestoreRetryTimer);
+	assert(g_mock.hapticWorkItemEnqueueCount == enqueuesBefore);
+	printf("PASS: Test25_ControlPanelApplyDuringHapticRetryWindowRetiresPendingRetry\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1918,7 +2241,12 @@ int main(void)
 	Test18_FailedHostModeWritePreservesPendingD0Retry();
 	Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending();
 	Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch();
+	Test21_D0EntryHapticTimeoutDecoupledAndRecoversWithBackoff();
+	Test22_HapticRetryExhaustionStopsGracefully();
+	Test23_D0ExitDrainsRunningHapticWorkerWithoutDeadlock();
+	Test24_MouseModeSwitchCancelsAndDrainsHapticRetry();
+	Test25_ControlPanelApplyDuringHapticRetryWindowRetiresPendingRetry();
 	CleanupMockDevice();
-	printf("PASSED: All 20 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
+	printf("PASSED: All 25 USB D0Entry recovery, haptic retry, requested-collection, concurrency, and D3Final teardown tests.\n");
 	return 0;
 }

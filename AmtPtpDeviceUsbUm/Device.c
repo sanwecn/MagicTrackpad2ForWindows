@@ -157,6 +157,42 @@ AmtPtpCreateDevice(
 		return status;
 	}
 
+	//
+	// Create independent work item and retry timer for bounded haptic restore retries.
+	//
+	WDF_WORKITEM_CONFIG_INIT(&workitemConfig, AmtPtpEvtHapticRestoreWorkItem);
+	WDF_OBJECT_ATTRIBUTES_INIT(&workitemAttributes);
+	workitemAttributes.ParentObject = device;
+
+	status = WdfWorkItemCreate(
+		&workitemConfig,
+		&workitemAttributes,
+		&deviceContext->HapticRestoreWorkItem
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfWorkItemCreate (haptic restore) failed with Status code %!STATUS!", status);
+		return status;
+	}
+
+	WDF_TIMER_CONFIG_INIT(&timerConfig, AmtPtpEvtHapticRestoreRetryTimer);
+	timerConfig.AutomaticSerialization = FALSE;
+	WDF_OBJECT_ATTRIBUTES_INIT(&timerAttributes);
+	timerAttributes.ParentObject = device;
+
+	status = WdfTimerCreate(
+		&timerConfig,
+		&timerAttributes,
+		&deviceContext->HapticRestoreRetryTimer
+	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER,
+			"%!FUNC! WdfTimerCreate (haptic restore) failed with Status code %!STATUS!", status);
+		return status;
+	}
+
 	// Initialize decoder state lock, haptic feedback lock, three-finger drag state machine, lock, and release timer
 	TfdInit(&deviceContext->ThreeFingerDragState);
 	{
@@ -697,6 +733,8 @@ AmtPtpSetWellspringMode(
 {
 
 	NTSTATUS						status;
+	NTSTATUS						hapticStatus = STATUS_SUCCESS;
+	BOOLEAN							hapticApplyFailed = FALSE;
 	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
 	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
 	WDF_REQUEST_SEND_OPTIONS		sendOptions;
@@ -711,10 +749,21 @@ AmtPtpSetWellspringMode(
 	);
 
 	// Push the cached haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
-	// Other families have no haptics, so skip the transfers.
+	// Other families have no haptics, so skip the transfers. A transient haptic control
+	// transfer failure must not fail Wellspring mode entry or trigger emergency reset;
+	// instead it schedules an independent bounded exponential-backoff retry.
 	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
 	{
-		AmtPtpApplyHapticFeedback(DeviceContext);
+		hapticStatus = AmtPtpApplyHapticFeedback(DeviceContext);
+		if (!NT_SUCCESS(hapticStatus)) {
+			hapticApplyFailed = TRUE;
+			TraceEvents(
+				TRACE_LEVEL_WARNING,
+				TRACE_DEVICE,
+				"%!FUNC! AmtPtpApplyHapticFeedback failed with %!STATUS!; continuing Wellspring mode switch",
+				hapticStatus
+			);
+		}
 	}
 
 	// Type 3 does not need a mode switch.
@@ -847,6 +896,26 @@ AmtPtpSetWellspringMode(
 
 	// Set status
 	DeviceContext->IsWellspringModeOn = IsWellspringModeOn;
+
+	if (hapticApplyFailed && IsWellspringModeOn) {
+		LONG generation;
+
+		WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
+		generation = InterlockedIncrement(&DeviceContext->HapticRestoreGeneration);
+		InterlockedExchange(&DeviceContext->HapticRestoreRetryCount, 0);
+		InterlockedExchange(&DeviceContext->HapticRestorePending, 1);
+		WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
+
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DEVICE,
+			"%!FUNC! Marked haptic restore pending after %!STATUS! (gen=%ld)",
+			hapticStatus,
+			generation
+		);
+
+		AmtPtpStartPendingHapticRestore(DeviceContext);
+	}
 
 cleanup:
 	TraceEvents(
@@ -1022,6 +1091,15 @@ AmtPtpSetHapticFeedback(
 
 	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
 	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, FeedbackClick, FeedbackRelease);
+	if (NT_SUCCESS(status) &&
+		InterlockedCompareExchange(&DeviceContext->HapticRestorePending, 0, 0) != 0) {
+		InterlockedIncrement(&DeviceContext->HapticRestoreGeneration);
+		InterlockedExchange(&DeviceContext->HapticRestorePending, 0);
+		InterlockedExchange(&DeviceContext->HapticRestoreRetryCount, 0);
+		if (DeviceContext->HapticRestoreRetryTimer != NULL) {
+			WdfTimerStop(DeviceContext->HapticRestoreRetryTimer, FALSE);
+		}
+	}
 	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
 	return status;
 }
@@ -1050,8 +1128,100 @@ AmtPtpApplyHapticFeedback(
 	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
 	AmtPtpGetSettings(DeviceContext, &settings);
 	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
+	if (NT_SUCCESS(status) &&
+		InterlockedCompareExchange(&DeviceContext->HapticRestorePending, 0, 0) != 0) {
+		InterlockedIncrement(&DeviceContext->HapticRestoreGeneration);
+		InterlockedExchange(&DeviceContext->HapticRestorePending, 0);
+		InterlockedExchange(&DeviceContext->HapticRestoreRetryCount, 0);
+		if (DeviceContext->HapticRestoreRetryTimer != NULL) {
+			WdfTimerStop(DeviceContext->HapticRestoreRetryTimer, FALSE);
+		}
+	}
 	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
 	return status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpStartPendingHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	BOOLEAN scheduled = FALSE;
+	LONG generation = 0;
+
+	if (DeviceContext->HapticRestoreRetryTimer == NULL) {
+		return;
+	}
+
+	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
+	if (InterlockedCompareExchange(&DeviceContext->HapticRestorePending, 0, 0) != 0 &&
+		InterlockedCompareExchange(&DeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&DeviceContext->HapticRestoreStopping, 0, 0) == 0 &&
+		InterlockedCompareExchange(&DeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
+		InterlockedCompareExchange(&DeviceContext->HapticRestoreRetryCount, 0, 0) == 0) {
+		generation = InterlockedCompareExchange(&DeviceContext->HapticRestoreGeneration, 0, 0);
+		InterlockedExchange(&DeviceContext->HapticRestoreRetryCount, 1);
+		WdfTimerStart(
+			DeviceContext->HapticRestoreRetryTimer,
+			WDF_REL_TIMEOUT_IN_MS(AMT_PTP_HAPTIC_RETRY_BASE_DELAY_MS)
+		);
+		scheduled = TRUE;
+	}
+	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
+
+	if (scheduled) {
+		TraceEvents(
+			TRACE_LEVEL_WARNING,
+			TRACE_DEVICE,
+			"%!FUNC! Scheduled USB haptic restore retry 1/%d in %lu ms (gen=%ld)",
+			AMT_PTP_HAPTIC_RETRY_MAX_RETRIES,
+			AMT_PTP_HAPTIC_RETRY_BASE_DELAY_MS,
+			generation
+		);
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpDrainHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	// Must be called without holding WellspringModeLock or HapticFeedbackLock.
+	// Drain order: stop timer -> flush work item -> stop timer again.
+	if (DeviceContext->HapticRestoreRetryTimer != NULL) {
+		WdfTimerStop(DeviceContext->HapticRestoreRetryTimer, TRUE);
+	}
+	if (DeviceContext->HapticRestoreWorkItem != NULL) {
+		WdfWorkItemFlush(DeviceContext->HapticRestoreWorkItem);
+	}
+	if (DeviceContext->HapticRestoreRetryTimer != NULL) {
+		WdfTimerStop(DeviceContext->HapticRestoreRetryTimer, TRUE);
+	}
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpCancelHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN SetStopping,
+	_In_ BOOLEAN WaitForCallbacks
+)
+{
+	if (SetStopping) {
+		InterlockedExchange(&DeviceContext->HapticRestoreStopping, 1);
+	}
+	InterlockedIncrement(&DeviceContext->HapticRestoreGeneration);
+	InterlockedExchange(&DeviceContext->HapticRestorePending, 0);
+	InterlockedExchange(&DeviceContext->HapticRestoreRetryCount, 0);
+	if (DeviceContext->HapticRestoreRetryTimer != NULL) {
+		WdfTimerStop(DeviceContext->HapticRestoreRetryTimer, FALSE);
+	}
+
+	if (WaitForCallbacks) {
+		AmtPtpDrainHapticRestore(DeviceContext);
+	}
 }
 
 NTSTATUS
@@ -1091,6 +1261,11 @@ AmtPtpEvtDeviceD0Entry(
 		);
 	}
 	pDeviceContext->SettingsInitialized = TRUE;
+
+	// Reopen haptic restore retries for this D0 entry and clear stale state.
+	InterlockedExchange(&pDeviceContext->HapticRestoreStopping, 0);
+	InterlockedExchange(&pDeviceContext->HapticRestorePending, 0);
+	InterlockedExchange(&pDeviceContext->HapticRestoreRetryCount, 0);
 
 	// Restore Wellspring mode only when the host requested the Windows PTP
 	// collection (or Wellspring mode is already active). Selective-report flags
@@ -1180,6 +1355,8 @@ AmtPtpEvtDeviceD0Entry(
 		WdfWaitLockRelease(pDeviceContext->WellspringModeLock);
 	}
 
+	AmtPtpStartPendingHapticRestore(pDeviceContext);
+
 End:
 
 	if (!NT_SUCCESS(status)) {
@@ -1190,6 +1367,11 @@ End:
 		// does not outlive the device context.
 		//
 		AmtPtpControlPanelPipeStop(pDeviceContext);
+
+		//
+		// Cancel and drain any pending haptic restore timer/work item before teardown.
+		//
+		AmtPtpCancelHapticRestore(pDeviceContext, TRUE, TRUE);
 
 		//
 		// Failure in D0Entry will lead to device being removed. So let us stop the continuous
@@ -1274,6 +1456,10 @@ AmtPtpEvtDeviceD0Exit(
 	InterlockedExchange(&pDeviceContext->EmergResetRetryCount, 0);
 	InterlockedExchange(&pDeviceContext->EmergResetQueuedFromRetry, 0);
 	InterlockedIncrement(&pDeviceContext->EmergResetGeneration);
+
+	// Cancel and synchronously drain any independent haptic restore timer and work item
+	// before acquiring WellspringModeLock or powering down the device.
+	AmtPtpCancelHapticRestore(pDeviceContext, TRUE, TRUE);
 
 	// Acquire WellspringModeLock only after draining the retry timer and work item
 	// so D0Exit never waits on a worker while holding a lock the worker needs.
@@ -1701,6 +1887,180 @@ exit:
 		InterlockedExchange(&pDeviceContext->EmergResetInProgress, 0);
 	}
 
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
+}
+
+VOID
+AmtPtpEvtHapticRestoreRetryTimer(
+	_In_ WDFTIMER Timer
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+	BOOLEAN shouldEnqueue = FALSE;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfTimerGetParentObject(Timer));
+
+	WdfWaitLockAcquire(pDeviceContext->HapticFeedbackLock, NULL);
+	if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+		InterlockedCompareExchange(&pDeviceContext->HapticRestoreStopping, 0, 0) == 0 &&
+		InterlockedCompareExchange(&pDeviceContext->HapticRestorePending, 0, 0) != 0) {
+		if (InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS) {
+			InterlockedExchange(&pDeviceContext->HapticRestorePending, 0);
+			InterlockedExchange(&pDeviceContext->HapticRestoreRetryCount, 0);
+		} else if (pDeviceContext->HapticRestoreWorkItem != NULL &&
+			InterlockedCompareExchange(&pDeviceContext->HapticRestoreInProgress, 1, 0) == 0) {
+			LONG generation = InterlockedCompareExchange(&pDeviceContext->HapticRestoreGeneration, 0, 0);
+			InterlockedExchange(&pDeviceContext->HapticRestoreQueuedGeneration, generation);
+			shouldEnqueue = TRUE;
+		}
+	}
+	WdfWaitLockRelease(pDeviceContext->HapticFeedbackLock);
+
+	if (shouldEnqueue) {
+		WdfWorkItemEnqueue(pDeviceContext->HapticRestoreWorkItem);
+	}
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit"
+	);
+}
+
+VOID
+AmtPtpEvtHapticRestoreWorkItem(
+	_In_ WDFWORKITEM WorkItem
+)
+{
+	PDEVICE_CONTEXT pDeviceContext;
+	PTP_SETTINGS    settings;
+	NTSTATUS        status;
+	LONG            queuedGeneration;
+	LONG            attemptCount = 0;
+	LONG            nextAttempt = 0;
+	ULONG           delayMs = 0;
+	BOOLEAN         converged = FALSE;
+	BOOLEAN         scheduledNext = FALSE;
+	BOOLEAN         exhausted = FALSE;
+
+	PAGED_CODE();
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	pDeviceContext = DeviceGetContext(WdfWorkItemGetParentObject(WorkItem));
+
+	WdfWaitLockAcquire(pDeviceContext->HapticFeedbackLock, NULL);
+	queuedGeneration = InterlockedCompareExchange(&pDeviceContext->HapticRestoreQueuedGeneration, 0, 0);
+
+	if (!AmtPtpIsMagicTrackpad2(pDeviceContext) ||
+		InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) == 0 ||
+		InterlockedCompareExchange(&pDeviceContext->HapticRestoreStopping, 0, 0) != 0 ||
+		InterlockedCompareExchange(&pDeviceContext->HapticRestorePending, 0, 0) == 0 ||
+		InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) != PTP_COLLECTION_WINDOWS ||
+		InterlockedCompareExchange(&pDeviceContext->HapticRestoreGeneration, 0, 0) != queuedGeneration) {
+		InterlockedExchange(&pDeviceContext->HapticRestoreInProgress, 0);
+		WdfWaitLockRelease(pDeviceContext->HapticFeedbackLock);
+		goto exit;
+	}
+
+	// Lock order: HapticFeedbackLock -> SettingsLock.
+	AmtPtpGetSettings(pDeviceContext, &settings);
+	status = AmtPtpSetHapticFeedbackLocked(
+		pDeviceContext,
+		settings.FeedbackClick,
+		settings.FeedbackRelease
+	);
+
+	if (NT_SUCCESS(status)) {
+		attemptCount = InterlockedCompareExchange(&pDeviceContext->HapticRestoreRetryCount, 0, 0);
+		if (InterlockedCompareExchange(&pDeviceContext->HapticRestoreGeneration, 0, 0) == queuedGeneration) {
+			InterlockedExchange(&pDeviceContext->HapticRestorePending, 0);
+			InterlockedExchange(&pDeviceContext->HapticRestoreRetryCount, 0);
+			if (pDeviceContext->HapticRestoreRetryTimer != NULL) {
+				WdfTimerStop(pDeviceContext->HapticRestoreRetryTimer, FALSE);
+			}
+			converged = TRUE;
+		}
+		InterlockedExchange(&pDeviceContext->HapticRestoreInProgress, 0);
+		WdfWaitLockRelease(pDeviceContext->HapticFeedbackLock);
+
+		if (converged) {
+			TraceEvents(
+				TRACE_LEVEL_INFORMATION,
+				TRACE_DEVICE,
+				"%!FUNC! USB haptic restore converged on retry %ld/%d (gen=%ld)",
+				attemptCount,
+				AMT_PTP_HAPTIC_RETRY_MAX_RETRIES,
+				queuedGeneration
+			);
+		}
+	} else {
+		if (InterlockedCompareExchange(&pDeviceContext->IsDeviceActive, 0, 0) != 0 &&
+			InterlockedCompareExchange(&pDeviceContext->HapticRestoreStopping, 0, 0) == 0 &&
+			InterlockedCompareExchange(&pDeviceContext->RequestedCollection, 0, 0) == PTP_COLLECTION_WINDOWS &&
+			InterlockedCompareExchange(&pDeviceContext->HapticRestoreGeneration, 0, 0) == queuedGeneration) {
+			LONG currentCount = InterlockedCompareExchange(&pDeviceContext->HapticRestoreRetryCount, 0, 0);
+			if (currentCount < AMT_PTP_HAPTIC_RETRY_MAX_RETRIES &&
+				pDeviceContext->HapticRestoreRetryTimer != NULL) {
+				nextAttempt = InterlockedIncrement(&pDeviceContext->HapticRestoreRetryCount);
+				delayMs = AMT_PTP_HAPTIC_RETRY_BASE_DELAY_MS << (nextAttempt - 1);
+				InterlockedExchange(&pDeviceContext->HapticRestoreInProgress, 0);
+				WdfTimerStart(
+					pDeviceContext->HapticRestoreRetryTimer,
+					WDF_REL_TIMEOUT_IN_MS(delayMs)
+				);
+				scheduledNext = TRUE;
+			} else {
+				InterlockedExchange(&pDeviceContext->HapticRestorePending, 0);
+				InterlockedExchange(&pDeviceContext->HapticRestoreInProgress, 0);
+				exhausted = TRUE;
+			}
+		} else {
+			if (InterlockedCompareExchange(&pDeviceContext->HapticRestoreGeneration, 0, 0) == queuedGeneration) {
+				InterlockedExchange(&pDeviceContext->HapticRestorePending, 0);
+			}
+			InterlockedExchange(&pDeviceContext->HapticRestoreInProgress, 0);
+		}
+		WdfWaitLockRelease(pDeviceContext->HapticFeedbackLock);
+
+		if (scheduledNext) {
+			TraceEvents(
+				TRACE_LEVEL_WARNING,
+				TRACE_DEVICE,
+				"%!FUNC! USB haptic restore failed with %!STATUS! (gen=%ld); scheduling retry %ld/%d in %lu ms",
+				status,
+				queuedGeneration,
+				nextAttempt,
+				AMT_PTP_HAPTIC_RETRY_MAX_RETRIES,
+				delayMs
+			);
+		} else if (exhausted) {
+			TraceEvents(
+				TRACE_LEVEL_ERROR,
+				TRACE_DEVICE,
+				"%!FUNC! USB haptic restore failed with %!STATUS! (gen=%ld); retry limit (%d) reached, giving up",
+				status,
+				queuedGeneration,
+				AMT_PTP_HAPTIC_RETRY_MAX_RETRIES
+			);
+		}
+	}
+
+exit:
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DRIVER,

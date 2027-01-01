@@ -78,6 +78,23 @@ typedef struct _DEVICE_CONTEXT
 	volatile LONG               EmergResetQueuedFromRetry;
 
 	//
+	// Independent haptic restore work item and bounded exponential-backoff retry timer.
+	// Kept completely separate from EmergReset* so haptic failures never fail Wellspring
+	// mode entry or trigger emergency device resets.
+	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
+	// Draining (WdfTimerStop(..., TRUE) / WdfWorkItemFlush) must run without holding
+	// WellspringModeLock or HapticFeedbackLock.
+	//
+	WDFWORKITEM                 HapticRestoreWorkItem;
+	WDFTIMER                    HapticRestoreRetryTimer;
+	volatile LONG               HapticRestoreInProgress;
+	volatile LONG               HapticRestorePending;
+	volatile LONG               HapticRestoreRetryCount;
+	volatile LONG               HapticRestoreGeneration;
+	volatile LONG               HapticRestoreQueuedGeneration;
+	volatile LONG               HapticRestoreStopping;
+
+	//
 	// Control panel and read-only battery named-pipe servers
 	//
 	HANDLE                      ControlPanelPipeThread;
@@ -113,6 +130,13 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 #define AMT_PTP_EMERG_RESET_RETRY_DELAY WDF_REL_TIMEOUT_IN_SEC(1)
 
 //
+// Bounded exponential backoff for independent USB haptic configuration retries
+// (500 ms, 1000 ms, 2000 ms; up to 3 retry attempts after initial failure).
+//
+#define AMT_PTP_HAPTIC_RETRY_MAX_RETRIES 3
+#define AMT_PTP_HAPTIC_RETRY_BASE_DELAY_MS 500UL
+
+//
 // Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
 // feedback and a battery. The older MacBook trackpads must not receive those
 // vendor requests. DeviceInfo is always set once EvtDevicePrepareHardware has
@@ -138,6 +162,28 @@ EVT_WDF_DEVICE_D0_ENTRY AmtPtpEvtDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT AmtPtpEvtDeviceD0Exit;
 EVT_WDF_WORKITEM AmtPtpEvtEmergResetWorkItem;
 EVT_WDF_TIMER AmtPtpEvtEmergResetRetryTimer;
+EVT_WDF_WORKITEM AmtPtpEvtHapticRestoreWorkItem;
+EVT_WDF_TIMER AmtPtpEvtHapticRestoreRetryTimer;
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpStartPendingHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpCancelHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN SetStopping,
+	_In_ BOOLEAN WaitForCallbacks
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+VOID
+AmtPtpDrainHapticRestore(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS

@@ -140,6 +140,7 @@ static struct {
     BOOLEAN FailTargetOpen;
     BOOLEAN FailTargetStart;
     BOOLEAN FailNextFeatureSend;
+    LONG FailNextFeatureSendCount;
     BOOLEAN PauseAfterClickComplete;
     BOOLEAN ClickPausedWaitingForRelease;
     BOOLEAN AllowReleaseToProceed;
@@ -164,6 +165,13 @@ static struct {
     WDFDEVICE LastTfdResetDevice;
     LONG HapticWorkItemEnqueues;
     WDFWORKITEM PendingHapticWorkItem;
+    LONG HapticWorkItemFlushCount;
+    BOOLEAN HapticRetryTimerActive;
+    LONG HapticRetryTimerStartCount;
+    LONG HapticRetryTimerStopCount;
+    LONG HapticRetryTimerStopWaitCount;
+    LONGLONG HapticRetryDueTimes[16];
+    LONG HapticRetryDueCount;
     LONG MultiTouchConfigSends;
     LONG StaleSettingsReadsRejected;
     BOOLEAN ExpectNoHapticIo;
@@ -202,6 +210,7 @@ static VOID ResetMockState(VOID)
     gMock.FailTargetOpen = FALSE;
     gMock.FailTargetStart = FALSE;
     gMock.FailNextFeatureSend = FALSE;
+    gMock.FailNextFeatureSendCount = 0;
     gMock.PauseAfterClickComplete = FALSE;
     gMock.ClickPausedWaitingForRelease = FALSE;
     gMock.AllowReleaseToProceed = FALSE;
@@ -224,6 +233,13 @@ static VOID ResetMockState(VOID)
     gMock.LastTfdResetDevice = NULL;
     gMock.HapticWorkItemEnqueues = 0;
     gMock.PendingHapticWorkItem = NULL;
+    gMock.HapticWorkItemFlushCount = 0;
+    gMock.HapticRetryTimerActive = FALSE;
+    gMock.HapticRetryTimerStartCount = 0;
+    gMock.HapticRetryTimerStopCount = 0;
+    gMock.HapticRetryTimerStopWaitCount = 0;
+    memset(gMock.HapticRetryDueTimes, 0, sizeof(gMock.HapticRetryDueTimes));
+    gMock.HapticRetryDueCount = 0;
     gMock.MultiTouchConfigSends = 0;
     gMock.StaleSettingsReadsRejected = 0;
     gMock.ExpectNoHapticIo = FALSE;
@@ -313,6 +329,9 @@ static VOID FreeObj(MOCK_OBJECT *o)
         }
         if (ctx->HapticFeedbackWorkItem) {
             WdfObjectDelete(ctx->HapticFeedbackWorkItem);
+        }
+        if (ctx->HapticFeedbackRetryTimer) {
+            WdfObjectDelete(ctx->HapticFeedbackRetryTimer);
         }
     }
     if (o->Type == OBJ_CONTROL_DEVICE) {
@@ -688,6 +707,9 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
     if ((isClick || isRelease) && gMock.FailNextFeatureSend) {
         gMock.FailNextFeatureSend = FALSE;
         injectTimeout = TRUE;
+    } else if ((isClick || isRelease) && gMock.FailNextFeatureSendCount > 0) {
+        gMock.FailNextFeatureSendCount--;
+        injectTimeout = TRUE;
     }
     ULONG delayMs = target->IsHapticTarget ? gMock.HapticDelayMs : 0;
     if (isClick || isRelease) {
@@ -898,15 +920,35 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
-    UNREFERENCED_PARAMETER(timer);
-    UNREFERENCED_PARAMETER(dueTime);
+    if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
+        PDEVICE_CONTEXT ctx = PtpFilterGetContext(timer->Parent);
+        if (timer == ctx->HapticFeedbackRetryTimer) {
+            pthread_mutex_lock(&gMock.StateLock);
+            gMock.HapticRetryTimerActive = TRUE;
+            gMock.HapticRetryTimerStartCount++;
+            if (gMock.HapticRetryDueCount < 16) {
+                gMock.HapticRetryDueTimes[gMock.HapticRetryDueCount++] = dueTime;
+            }
+            pthread_mutex_unlock(&gMock.StateLock);
+        }
+    }
     return TRUE;
 }
 
 BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 {
-    UNREFERENCED_PARAMETER(timer);
-    UNREFERENCED_PARAMETER(wait);
+    if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
+        PDEVICE_CONTEXT ctx = PtpFilterGetContext(timer->Parent);
+        if (timer == ctx->HapticFeedbackRetryTimer) {
+            pthread_mutex_lock(&gMock.StateLock);
+            gMock.HapticRetryTimerActive = FALSE;
+            gMock.HapticRetryTimerStopCount++;
+            if (wait) {
+                gMock.HapticRetryTimerStopWaitCount++;
+            }
+            pthread_mutex_unlock(&gMock.StateLock);
+        }
+    }
     return TRUE;
 }
 
@@ -923,7 +965,17 @@ VOID WdfWorkItemEnqueue(WDFWORKITEM workItem)
     }
 }
 
-VOID WdfWorkItemFlush(WDFWORKITEM workItem) { UNREFERENCED_PARAMETER(workItem); }
+VOID WdfWorkItemFlush(WDFWORKITEM workItem)
+{
+    if (workItem != NULL && workItem->Parent != NULL && workItem->Parent->Type == OBJ_DEVICE) {
+        PDEVICE_CONTEXT ctx = PtpFilterGetContext(workItem->Parent);
+        if (workItem == ctx->HapticFeedbackWorkItem) {
+            pthread_mutex_lock(&gMock.StateLock);
+            gMock.HapticWorkItemFlushCount++;
+            pthread_mutex_unlock(&gMock.StateLock);
+        }
+    }
+}
 WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM workItem) { return workItem ? workItem->Parent : NULL; }
 WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer) { return timer ? timer->Parent : NULL; }
 WDFDRIVER WdfGetDriver(VOID) { return gMock.ActiveDriver; }
@@ -1287,6 +1339,7 @@ static WDFDEVICE CreateTestTrackpad(WDFDRIVER drv)
     ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     ctx->HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->HapticFeedbackRetryTimer = AllocObj(OBJ_TIMER, dev, 0);
     PtpFilterHapticTrackpadAdded(drv);
     return dev;
 }
@@ -2365,6 +2418,274 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
         (unsigned long long)recoveryMs);
 }
 
+/*
+ * Test 11: Transient 1-2 timeouts on 0xF2 haptic feature reports after wake/recovery
+ * trigger bounded exponential backoff (500 ms, 1000 ms) and converge both
+ * AppliedFeedbackClickGeneration and AppliedFeedbackReleaseGeneration.
+ */
+static VOID TestHapticRecoveryTransientTimeoutsConvergeWithBackoff(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    SetMockRegistryGen(41);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    /* Fail first 2 feature report sends (initial attempt + retry 1), then succeed on retry 2. */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.FailNextFeatureSendCount = 2;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 1);
+    LONG expectedGen = InterlockedCompareExchange(&ctx->HapticGeneration, 0, 0);
+
+    /* Initial attempt fails -> arms retry 1 at 500 ms */
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryTimerStartCount == 1);
+    CHECK(gMock.HapticRetryDueCount == 1);
+    CHECK(gMock.HapticRetryDueTimes[0] == WDF_REL_TIMEOUT_IN_MS(500));
+    CHECK(ctx->HapticFeedbackRetryCount == 1);
+    CHECK(ctx->AppliedFeedbackClickGeneration != expectedGen);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration != expectedGen);
+
+    /* Retry 1 timer fires -> enqueues worker -> fails -> arms retry 2 at 1000 ms */
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 2);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryTimerStartCount == 2);
+    CHECK(gMock.HapticRetryDueCount == 2);
+    CHECK(gMock.HapticRetryDueTimes[1] == WDF_REL_TIMEOUT_IN_MS(1000));
+    CHECK(ctx->HapticFeedbackRetryCount == 2);
+
+    /* Retry 2 timer fires -> enqueues worker -> both 0x22 and 0x23 succeed -> converges */
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 3);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+    CHECK(ctx->HapticFeedbackRetryCount == 0);
+    CHECK(ctx->AppliedFeedbackClickGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackClick == 0x292929UL);
+    CHECK(ctx->AppliedFeedbackRelease == 0x292929UL);
+    CHECK(gMock.CrossEpochWrites == 0);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestHapticRecoveryTransientTimeoutsConvergeWithBackoff\n");
+}
+
+/*
+ * Test 12: HapticIoTarget transiently NULL or HapticRundown refused enters bounded
+ * retry and converges once the target and rundown become ready.
+ */
+static VOID TestHapticRecoveryTargetNotReadyAndRundownRefusedRetriesAndConverges(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    SetMockRegistryGen(42);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 1);
+    LONG expectedGen = InterlockedCompareExchange(&ctx->HapticGeneration, 0, 0);
+
+    /* Simulate HapticIoTarget temporarily NULL on initial attempt */
+    WDFIOTARGET savedTarget = ctx->HapticIoTarget;
+    ctx->HapticIoTarget = NULL;
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryTimerStartCount == 1);
+    CHECK(gMock.HapticRetryDueTimes[0] == WDF_REL_TIMEOUT_IN_MS(500));
+    CHECK(ctx->HapticFeedbackRetryCount == 1);
+
+    /* Restore target, but simulate rundown refused on retry 1 */
+    ctx->HapticIoTarget = savedTarget;
+    ExWaitForRundownProtectionRelease(&ctx->HapticRundown);
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 2);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryTimerStartCount == 2);
+    CHECK(gMock.HapticRetryDueTimes[1] == WDF_REL_TIMEOUT_IN_MS(1000));
+    CHECK(ctx->HapticFeedbackRetryCount == 2);
+
+    /* Reinitialize rundown -> retry 2 converges */
+    ExReInitializeRundownProtection(&ctx->HapticRundown);
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 3);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+    CHECK(ctx->HapticFeedbackRetryCount == 0);
+    CHECK(ctx->AppliedFeedbackClickGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackClick == 0x2A2A2AUL);
+    CHECK(ctx->AppliedFeedbackRelease == 0x2A2A2AUL);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestHapticRecoveryTargetNotReadyAndRundownRefusedRetriesAndConverges\n");
+}
+
+/*
+ * Test 13: Consecutive failures exceeding PTP_HAPTIC_RETRY_MAX_ATTEMPTS (3)
+ * follow 500 ms -> 1000 ms -> 2000 ms backoff and then stop scheduling cleanly.
+ */
+static VOID TestHapticRecoveryExhaustsMaxRetriesAndStops(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    SetMockRegistryGen(43);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.FailNextFeatureSendCount = 10;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == 1);
+
+    /* Initial attempt fails -> retry 1 (500 ms) */
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryDueTimes[0] == WDF_REL_TIMEOUT_IN_MS(500));
+
+    /* Retry 1 fails -> retry 2 (1000 ms) */
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryDueTimes[1] == WDF_REL_TIMEOUT_IN_MS(1000));
+
+    /* Retry 2 fails -> retry 3 (2000 ms) */
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(gMock.HapticRetryDueTimes[2] == WDF_REL_TIMEOUT_IN_MS(2000));
+
+    /* Retry 3 fails -> exhausted, must NOT start timer again */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.HapticRetryTimerActive = FALSE;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerStartCount == 3);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+    CHECK(ctx->HapticFeedbackRetryCount == PTP_HAPTIC_RETRY_MAX_ATTEMPTS);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestHapticRecoveryExhaustsMaxRetriesAndStops\n");
+}
+
+/*
+ * Test 14: During the retry window:
+ *   (a) Control Panel RELOAD_SETTINGS succeeds -> subsequent retry callback sees
+ *       AppliedFeedback*Generation == HapticGeneration, sends 0 extra reports, and
+ *       resets HapticFeedbackRetryCount to 0.
+ *   (b) PtpFilterSelfManagedIoSuspend and PtpFilterSelfManagedIoCleanup set the stop
+ *       guard, drain timer -> work item -> timer, and prevent any cross-PowerEpoch
+ *       writes even under concurrent reload/retry activity.
+ */
+static VOID TestHapticRecoverySuspendCleanupAndConcurrentReloadDuringRetryWindow(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    SetMockRegistryGen(44);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+
+    /* Subcase 14a: Initial worker times out -> retry 1 armed -> user runs RELOAD_SETTINGS */
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.FailNextFeatureSendCount = 1;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(ctx->HapticFeedbackRetryCount == 1);
+
+    /* User updates settings to gen 45 and applies via Control Panel */
+    SetMockRegistryGen(45);
+    CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS);
+    LONG sendsAfterManualApply = gMock.FeatureSendsCompleted;
+    LONG expectedGen = InterlockedCompareExchange(&ctx->HapticGeneration, 0, 0);
+    CHECK(ctx->AppliedFeedbackClickGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackReleaseGeneration == expectedGen);
+    CHECK(ctx->AppliedFeedbackClick == 0x2D2D2DUL);
+    CHECK(ctx->AppliedFeedbackRelease == 0x2D2D2DUL);
+
+    /* Pending retry timer fires -> worker converges with 0 extra HID reports & resets count */
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.FeatureSendsCompleted == sendsAfterManualApply);
+    CHECK(ctx->HapticFeedbackRetryCount == 0);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+
+    /* Subcase 14b: Arm retry again, then suspend -> must drain timer -> workitem -> timer */
+    SetMockRegistryGen(46);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.FailNextFeatureSendCount = 1;
+    pthread_mutex_unlock(&gMock.StateLock);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+    CHECK(ctx->HapticFeedbackRetryCount == 1);
+
+    LONG flushesBeforeSuspend = gMock.HapticWorkItemFlushCount;
+    LONG stopWaitsBeforeSuspend = gMock.HapticRetryTimerStopWaitCount;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(ctx->HapticFeedbackRetryStopping == TRUE);
+    CHECK(ctx->HapticFeedbackRetryCount == 0);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+    CHECK(gMock.HapticWorkItemFlushCount >= flushesBeforeSuspend + 1);
+    CHECK(gMock.HapticRetryTimerStopWaitCount >= stopWaitsBeforeSuspend + 2);
+
+    /* Late timer/worker callbacks after suspend must be no-ops and never cross epochs */
+    LONG enqueuesBefore = gMock.HapticWorkItemEnqueues;
+    PtpFilterHapticRetryTimerCallback(ctx->HapticFeedbackRetryTimer);
+    CHECK(gMock.HapticWorkItemEnqueues == enqueuesBefore);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+
+    /* Restart, arm retry again, then cleanup/disconnect */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(ctx->HapticFeedbackRetryStopping == FALSE);
+    pthread_mutex_lock(&gMock.StateLock);
+    gMock.FailNextFeatureSendCount = 1;
+    pthread_mutex_unlock(&gMock.StateLock);
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.HapticRetryTimerActive == TRUE);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    CHECK(ctx->HapticFeedbackRetryStopping == TRUE);
+    CHECK(gMock.HapticRetryTimerActive == FALSE);
+    CHECK(gMock.CrossEpochWrites == 0);
+    CHECK(gMock.InterleavedWrites == 0);
+    CHECK(gMock.TornPairs == 0);
+
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestHapticRecoverySuspendCleanupAndConcurrentReloadDuringRetryWindow\n");
+}
+
 int main(void)
 {
     TestSlowReloadDoesNotBlockBattery();
@@ -2377,6 +2698,10 @@ int main(void)
     TestRemovalAndReconnectDeletesAndRecreatesControlAndBatteryDevices();
     TestNewApplyWhileRecoveryIsWaiting();
     TestStaleRecoveryAndInitReadRejectedAcrossNewerReload();
+    TestHapticRecoveryTransientTimeoutsConvergeWithBackoff();
+    TestHapticRecoveryTargetNotReadyAndRundownRefusedRetriesAndConverges();
+    TestHapticRecoveryExhaustsMaxRetriesAndStops();
+    TestHapticRecoverySuspendCleanupAndConcurrentReloadDuringRetryWindow();
     printf("PASSED: %ld checks across all haptic reload, power-transition, removal/reconnect, and recovery scenarios.\n",
         (long)gChecksPassed);
     return 0;
