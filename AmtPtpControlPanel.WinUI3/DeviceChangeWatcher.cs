@@ -7,17 +7,21 @@ namespace AmtPtpControlPanel.WinUI3
 {
     /// <summary>
     /// Subclasses a window to listen for WM_DEVICECHANGE arrival/removal notifications
-    /// so the Control Panel can refresh device status immediately on USB or Bluetooth changes.
+    /// and WM_POWERBROADCAST system wake notifications so the Control Panel can refresh
+    /// device status immediately on USB, Bluetooth, or sleep/resume transitions.
     /// </summary>
     public sealed partial class DeviceChangeWatcher : IDisposable
     {
         public event Action? DeviceChanged;
 
-        private const uint WM_NCDESTROY = 0x0082;
-        private const uint WM_DEVICECHANGE = 0x0219;
-        private const int DBT_DEVNODES_CHANGED = 0x0007;
-        private const int DBT_DEVICEARRIVAL = 0x8000;
-        private const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+        internal const uint WM_NCDESTROY = 0x0082;
+        internal const uint WM_POWERBROADCAST = 0x0218;
+        internal const uint WM_DEVICECHANGE = 0x0219;
+        internal const int DBT_DEVNODES_CHANGED = 0x0007;
+        internal const int DBT_DEVICEARRIVAL = 0x8000;
+        internal const int DBT_DEVICEREMOVECOMPLETE = 0x8004;
+        internal const int PBT_APMRESUMESUSPEND = 0x0007;
+        internal const int PBT_APMRESUMEAUTOMATIC = 0x0012;
 
         private const uint DBT_DEVTYP_DEVICEINTERFACE = 0x00000005;
         private const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
@@ -179,32 +183,47 @@ namespace AmtPtpControlPanel.WinUI3
             ReleaseSubclassHandle(hwnd, handle);
         }
 
+        internal static bool IsPowerResumeEvent(IntPtr wParam)
+        {
+            nuint eventType = unchecked((nuint)wParam);
+            return eventType == (nuint)PBT_APMRESUMESUSPEND ||
+                   eventType == (nuint)PBT_APMRESUMEAUTOMATIC;
+        }
+
+        internal static bool ShouldTriggerDeviceChanged(uint uMsg, IntPtr wParam)
+        {
+            if (uMsg == WM_DEVICECHANGE)
+            {
+                nuint eventType = unchecked((nuint)wParam);
+                return eventType == (nuint)DBT_DEVICEARRIVAL ||
+                       eventType == (nuint)DBT_DEVICEREMOVECOMPLETE ||
+                       eventType == (nuint)DBT_DEVNODES_CHANGED;
+            }
+
+            if (uMsg == WM_POWERBROADCAST)
+                return IsPowerResumeEvent(wParam);
+
+            return false;
+        }
+
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvStdcall) })]
         private static IntPtr SubclassWndProc(IntPtr hWnd, uint uMsg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData)
         {
-            if (dwRefData != UIntPtr.Zero && (uMsg == WM_DEVICECHANGE || uMsg == WM_NCDESTROY))
+            if (dwRefData != UIntPtr.Zero &&
+                (uMsg == WM_DEVICECHANGE || uMsg == WM_POWERBROADCAST || uMsg == WM_NCDESTROY))
             {
                 try
                 {
                     GCHandle handle = GCHandle.FromIntPtr(unchecked((nint)dwRefData));
                     if (handle.Target is DeviceChangeWatcher watcher)
                     {
-                        if (uMsg == WM_DEVICECHANGE)
-                        {
-                            if (watcher.IsActiveWindow(hWnd))
-                            {
-                                int eventType = wParam.ToInt32();
-                                if (eventType == DBT_DEVICEARRIVAL ||
-                                    eventType == DBT_DEVICEREMOVECOMPLETE ||
-                                    eventType == DBT_DEVNODES_CHANGED)
-                                {
-                                    watcher.DeviceChanged?.Invoke();
-                                }
-                            }
-                        }
-                        else if (uMsg == WM_NCDESTROY)
+                        if (uMsg == WM_NCDESTROY)
                         {
                             watcher.HandleWindowDestroyed(hWnd, uIdSubclass, handle);
+                        }
+                        else if (watcher.IsActiveWindow(hWnd) && ShouldTriggerDeviceChanged(uMsg, wParam))
+                        {
+                            watcher.DeviceChanged?.Invoke();
                         }
                     }
                 }
