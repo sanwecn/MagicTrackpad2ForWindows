@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
@@ -1935,6 +1936,525 @@ public sealed class DiagnosticsTests
         XElement? levelElement = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "requestedExecutionLevel");
         AssertTrue(levelElement != null, "Expected requestedExecutionLevel element in app.manifest.");
         AssertEqual("asInvoker", levelElement!.Attribute("level")?.Value, "WinUI3 app.manifest must remain asInvoker.");
+    }
+
+    [Fact]
+    public void TestDiagnosticRedactorMacAddressMatrix()
+    {
+        string input = string.Join(" | ", new[]
+        {
+            @"BTHENUM\DEV_AABBCCDDEEFF\7&12345678&0&AABBCCDDEEFF_C00000000",
+            "ColonUpper=AA:BB:CC:DD:EE:FF",
+            "ColonLower=01:23:45:67:89:ab",
+            "HyphenUpper=11-22-33-44-55-66",
+            "HyphenLower=de-ad-be-ef-00-ff",
+            "BtDev=BluetoothDevice_A1B2C3D4E5F6",
+            "Guid={00001124-0000-1000-8000-00805F9B34FB}",
+            "Time=2026-12-30T12:34:56Z"
+        });
+
+        string redacted = DiagnosticRedactor.Redact(input, userName: "ExampleUser", machineName: "DEMO-HOST");
+
+        AssertFalse(redacted.Contains("AABBCCDDEEFF", StringComparison.OrdinalIgnoreCase), "DEV_ MAC must be redacted.");
+        AssertFalse(redacted.Contains("AA:BB:CC:DD:EE:FF", StringComparison.OrdinalIgnoreCase), "Uppercase colon MAC must be redacted.");
+        AssertFalse(redacted.Contains("01:23:45:67:89:ab", StringComparison.OrdinalIgnoreCase), "Lowercase colon MAC must be redacted.");
+        AssertFalse(redacted.Contains("11-22-33-44-55-66", StringComparison.OrdinalIgnoreCase), "Uppercase hyphen MAC must be redacted.");
+        AssertFalse(redacted.Contains("de-ad-be-ef-00-ff", StringComparison.OrdinalIgnoreCase), "Lowercase hyphen MAC must be redacted.");
+        AssertFalse(redacted.Contains("A1B2C3D4E5F6", StringComparison.OrdinalIgnoreCase), "BluetoothDevice_ MAC must be redacted.");
+
+        AssertTrue(redacted.Contains(@"BTHENUM\DEV_<REDACTED>\<REDACTED>", StringComparison.Ordinal), "DEV_ format should use <REDACTED>.");
+        AssertTrue(redacted.Contains("ColonUpper=<REDACTED_MAC>", StringComparison.Ordinal), "Uppercase colon MAC must become <REDACTED_MAC>.");
+        AssertTrue(redacted.Contains("ColonLower=<REDACTED_MAC>", StringComparison.Ordinal), "Lowercase colon MAC must become <REDACTED_MAC>.");
+        AssertTrue(redacted.Contains("HyphenUpper=<REDACTED_MAC>", StringComparison.Ordinal), "Uppercase hyphen MAC must become <REDACTED_MAC>.");
+        AssertTrue(redacted.Contains("HyphenLower=<REDACTED_MAC>", StringComparison.Ordinal), "Lowercase hyphen MAC must become <REDACTED_MAC>.");
+        AssertTrue(redacted.Contains("BtDev=BluetoothDevice_<REDACTED_MAC>", StringComparison.Ordinal), "BluetoothDevice_ MAC must become BluetoothDevice_<REDACTED_MAC>.");
+
+        // Non-MAC GUIDs and timestamps must remain intact.
+        AssertTrue(redacted.Contains("Guid={00001124-0000-1000-8000-00805F9B34FB}", StringComparison.Ordinal), "HID service GUID must not be corrupted.");
+        AssertTrue(redacted.Contains("Time=2026-12-30T12:34:56Z", StringComparison.Ordinal), "ISO timestamp must not be corrupted.");
+
+        // Idempotency check.
+        AssertEqual(redacted, DiagnosticRedactor.Redact(redacted, userName: "ExampleUser", machineName: "DEMO-HOST"), "MAC redaction must be idempotent.");
+    }
+
+    [Fact]
+    public void TestDiagnosticRedactorShortUserNames()
+    {
+        // 1-character username ("a")
+        string sampleOneChar = string.Join("\n", new[]
+        {
+            @"Path1: C:\Users\a\Desktop\AmtPtpDevice.inf",
+            @"Path2: C:\Temp\a\diag.log",
+            @"Domain: CORP\a",
+            "User: a",
+            "owner=a",
+            "Mail: a@example.com",
+            "Tag: [a] (a) a's trackpad",
+            @"Technical: a valid HID device USB\VID_05AC&PID_0265&MI_01 INF 0x0a"
+        });
+
+        string redactedOneChar = DiagnosticRedactor.Redact(sampleOneChar, userName: "a", machineName: "DEMO-HOST");
+        AssertTrue(redactedOneChar.Contains(@"Path1: C:\Users\<REDACTED>\Desktop\AmtPtpDevice.inf", StringComparison.Ordinal), "1-char profile path must be redacted.");
+        AssertTrue(redactedOneChar.Contains(@"Path2: C:\Temp\<REDACTED>\diag.log", StringComparison.Ordinal), "1-char directory segment must be redacted.");
+        AssertTrue(redactedOneChar.Contains(@"Domain: CORP\<REDACTED>", StringComparison.Ordinal), "1-char DOMAIN\\u must be redacted.");
+        AssertTrue(redactedOneChar.Contains("User: <REDACTED>", StringComparison.Ordinal), "1-char User field must be redacted.");
+        AssertTrue(redactedOneChar.Contains("owner=<REDACTED>", StringComparison.Ordinal), "1-char key=value must be redacted.");
+        AssertTrue(redactedOneChar.Contains("Mail: <REDACTED>@example.com", StringComparison.Ordinal), "1-char UPN must be redacted.");
+        AssertTrue(redactedOneChar.Contains("Tag: [<REDACTED>] (<REDACTED>) <REDACTED>'s trackpad", StringComparison.Ordinal), "1-char delimited and possessive tokens must be redacted.");
+        AssertTrue(redactedOneChar.Contains(@"Technical: a valid HID device USB\VID_05AC&PID_0265&MI_01 INF 0x0a", StringComparison.Ordinal), "1-char redaction must not corrupt English articles, HID, MI_01, INF, or hex 0x0a.");
+
+        // 2-character username ("Li")
+        string sampleTwoChar = string.Join("\n", new[]
+        {
+            @"Path1: C:\Users\Li\Downloads\driver.zip",
+            @"Path2: D:\Work\Li\notes.txt",
+            @"Domain: WORKGROUP\Li",
+            "Account Name: Li",
+            "Session opened for Li on HID MI_01 INF 0x0A (Alice unaffected)."
+        });
+
+        string redactedTwoChar = DiagnosticRedactor.Redact(sampleTwoChar, userName: "Li", machineName: "DEMO-HOST");
+        AssertTrue(redactedTwoChar.Contains(@"Path1: C:\Users\<REDACTED>\Downloads\driver.zip", StringComparison.Ordinal), "2-char profile path must be redacted.");
+        AssertTrue(redactedTwoChar.Contains(@"Path2: D:\Work\<REDACTED>\notes.txt", StringComparison.Ordinal), "2-char directory segment must be redacted.");
+        AssertTrue(redactedTwoChar.Contains(@"Domain: WORKGROUP\<REDACTED>", StringComparison.Ordinal), "2-char DOMAIN\\u must be redacted.");
+        AssertTrue(redactedTwoChar.Contains("Account Name: <REDACTED>", StringComparison.Ordinal), "2-char Account Name field must be redacted.");
+        AssertTrue(redactedTwoChar.Contains("Session opened for <REDACTED> on HID MI_01 INF 0x0A (Alice unaffected).", StringComparison.Ordinal), "2-char standalone username must be redacted without corrupting HID, MI_01, INF, hex, or substrings.");
+    }
+
+    [Fact]
+    public void TestDiagnosticRedactorDeviceFriendlyNames()
+    {
+        // Standard system / generic hardware names are preserved.
+        AssertEqual("Apple Magic Trackpad 2", DiagnosticRedactor.RedactDeviceFriendlyName("Apple Magic Trackpad 2"), "Standard Apple Magic Trackpad 2 name must be preserved.");
+        AssertEqual("Magic Trackpad", DiagnosticRedactor.RedactDeviceFriendlyName("Magic Trackpad"), "Generic Magic Trackpad name must be preserved.");
+        AssertEqual("Apple USB Precision Touchpad Device (User-mode)", DiagnosticRedactor.RedactDeviceFriendlyName("Apple USB Precision Touchpad Device (User-mode)"), "Standard UMDF USB name must be preserved.");
+        AssertEqual("Apple Multi-touch Trackpad HID Filter", DiagnosticRedactor.RedactDeviceFriendlyName("Apple Multi-touch Trackpad HID Filter"), "Standard BT HID Filter name must be preserved.");
+
+        // English possessives normalize to redacted label + product suffix.
+        AssertEqual("<REDACTED>'s Magic Trackpad", DiagnosticRedactor.RedactDeviceFriendlyName("Alice's Magic Trackpad"), "English possessive must redact owner name.");
+        AssertEqual("<REDACTED>'s Magic Trackpad 2", DiagnosticRedactor.RedactDeviceFriendlyName("Zhang San's Magic Trackpad 2"), "Multi-word English possessive must redact owner name.");
+        AssertEqual("<REDACTED>'s Magic Trackpad", DiagnosticRedactor.RedactDeviceFriendlyName("Chris' Magic Trackpad"), "Trailing apostrophe possessive must redact owner name.");
+
+        // Chinese possessives normalize to redacted label + product suffix.
+        AssertEqual("<REDACTED>'s Magic Trackpad", DiagnosticRedactor.RedactDeviceFriendlyName("李华的 Magic Trackpad"), "Chinese possessive must redact owner name.");
+        AssertEqual("<REDACTED>'s Magic Trackpad 2", DiagnosticRedactor.RedactDeviceFriendlyName("张三的Magic Trackpad 2"), "Chinese possessive without space must redact owner name.");
+
+        // Pure custom names and arbitrary non-standard names collapse to <REDACTED_DEVICE_NAME>.
+        AssertEqual("<REDACTED_DEVICE_NAME>", DiagnosticRedactor.RedactDeviceFriendlyName("Zhang San"), "Pure custom personal name must become <REDACTED_DEVICE_NAME>.");
+        AssertEqual("<REDACTED_DEVICE_NAME>", DiagnosticRedactor.RedactDeviceFriendlyName("Alice's Desk Pad"), "Non-standard possessive name must become <REDACTED_DEVICE_NAME>.");
+        AssertEqual("<REDACTED_DEVICE_NAME>", DiagnosticRedactor.RedactDeviceFriendlyName("<REDACTED_DEVICE_NAME>"), "FriendlyName redaction must be idempotent.");
+    }
+
+    [Fact]
+    public void TestDiagnosticPnpTopologyAndFilterChainsSerialization()
+    {
+        var btCol01 = new PnpDeviceInfo
+        {
+            InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01\8&11112222&0&0000",
+            ParentInstanceId = @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265\7&11112222&0&AABBCCDDEEFF_C00000000",
+            FriendlyName = "Alice's Magic Trackpad",
+            Transport = "Bluetooth",
+            DiagnosticRole = "Primary",
+            Service = "mshidkmdf",
+            LowerFilters = new[] { "AmtPtpHidFilter" },
+            UpperFilters = new[] { "MagicUtilitiesFilter" },
+            IsPresent = true,
+            StatusSummary = "Started (OK)",
+            ProblemDescription = "None (0)",
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col01" }
+        };
+
+        var btCol02 = new PnpDeviceInfo
+        {
+            InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL02\8&11112222&0&0001",
+            ParentInstanceId = @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265\7&11112222&0&AABBCCDDEEFF_C00000000",
+            FriendlyName = "HID-compliant mouse",
+            Transport = "Bluetooth",
+            DiagnosticRole = PnpHardwareIdMatcher.ClassifyDiagnosticNodeRole(
+                @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL02\8&11112222&0&0001",
+                null),
+            Service = "mouhid",
+            LowerFilters = Array.Empty<string>(),
+            UpperFilters = new[] { "mouclass" },
+            IsPresent = true,
+            StatusSummary = "Started (OK)",
+            ProblemDescription = "None (0)",
+            HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265&Col02" }
+        };
+
+        var btParent = new PnpDeviceInfo
+        {
+            InstanceId = @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265\7&11112222&0&AABBCCDDEEFF_C00000000",
+            ParentInstanceId = @"BTHENUM\DEV_AABBCCDDEEFF\7&11112222&0&BluetoothDevice_AABBCCDDEEFF",
+            FriendlyName = "李华的 Magic Trackpad",
+            Transport = "Bluetooth",
+            DiagnosticRole = PnpHardwareIdMatcher.ClassifyDiagnosticNodeRole(
+                @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265\7&11112222&0&AABBCCDDEEFF_C00000000",
+                null),
+            Service = "HidBth",
+            IsPresent = true,
+            StatusSummary = "Started (OK)",
+            ProblemDescription = "None (0)",
+            HardwareIds = new[] { @"BTHENUM\{00001124-0000-1000-8000-00805f9b34fb}_VID&0001004c_PID&0265" }
+        };
+
+        // 1. Diagnostic matcher accepts Col01, Col02, and BTHENUM parent.
+        AssertTrue(PnpHardwareIdMatcher.IsDiagnosticTrackpadNode(btCol01.InstanceId, btCol01.HardwareIds), "Diagnostic matcher must include Col01.");
+        AssertTrue(PnpHardwareIdMatcher.IsDiagnosticTrackpadNode(btCol02.InstanceId, btCol02.HardwareIds), "Diagnostic matcher must include Col02.");
+        AssertTrue(PnpHardwareIdMatcher.IsDiagnosticTrackpadNode(btParent.InstanceId, btParent.HardwareIds), "Diagnostic matcher must include BTHENUM parent.");
+        AssertEqual("BluetoothCol02", btCol02.DiagnosticRole, "Col02 must classify as BluetoothCol02.");
+        AssertEqual("BluetoothParent", btParent.DiagnosticRole, "BTHENUM parent must classify as BluetoothParent.");
+
+        // 2. Restart target guardrail strictly excludes Col02 and BTHENUM parent.
+        AssertFalse(PnpHardwareIdMatcher.IsVerifiedMagicTrackpad2(btCol02.InstanceId, btCol02.HardwareIds), "Restart guardrail must reject Col02.");
+        AssertFalse(PnpHardwareIdMatcher.IsVerifiedMagicTrackpad2(btParent.InstanceId, btParent.HardwareIds), "Restart guardrail must reject BTHENUM parent.");
+        IReadOnlyList<PnpDeviceInfo> restartTargets = PnpHardwareIdMatcher.SelectRestartTargets(new[] { btCol01, btCol02, btParent });
+        AssertEqual(1, restartTargets.Count, "Only Col01 may be selected as a restart target.");
+        AssertEqual(btCol01.InstanceId, restartTargets[0].InstanceId, "Restart target must be Col01 only.");
+
+        // 3. Serialization includes filters, roles, redacted parent IDs, and redacted FriendlyNames.
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 12, 31, 12, 0, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11 (Build 26100)",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "2.4.0-test",
+            Devices = new[] { btCol01, btCol02, btParent }
+        };
+
+        string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
+        AssertTrue(summary.Contains("<REDACTED>'s Magic Trackpad", StringComparison.Ordinal), "Summary must redact personalized FriendlyName.");
+        AssertFalse(summary.Contains("Alice", StringComparison.OrdinalIgnoreCase), "Summary must not leak Alice.");
+        AssertFalse(summary.Contains("李华", StringComparison.Ordinal), "Summary must not leak 李华.");
+        AssertFalse(summary.Contains("AABBCCDDEEFF", StringComparison.OrdinalIgnoreCase), "Summary must not leak BT MAC in ParentInstanceId.");
+        AssertTrue(summary.Contains("(BluetoothCol02)", StringComparison.Ordinal), "Summary must label Col02 role.");
+        AssertTrue(summary.Contains("(BluetoothParent)", StringComparison.Ordinal), "Summary must label BTHENUM parent role.");
+        AssertTrue(summary.Contains("LowerFilters: AmtPtpHidFilter", StringComparison.Ordinal), "Summary must output LowerFilters.");
+        AssertTrue(summary.Contains("UpperFilters: MagicUtilitiesFilter", StringComparison.Ordinal), "Summary must output UpperFilters.");
+        AssertTrue(summary.Contains("Service: mouhid", StringComparison.Ordinal), "Summary must expose mouhid grabbing Col02.");
+
+        string json = DiagnosticsService.FormatDevicesJson(bundle);
+        AssertFalse(json.Contains("Alice", StringComparison.OrdinalIgnoreCase), "JSON must not leak Alice.");
+        AssertFalse(json.Contains("李华", StringComparison.Ordinal), "JSON must not leak 李华.");
+        AssertFalse(json.Contains("AABBCCDDEEFF", StringComparison.OrdinalIgnoreCase), "JSON must not leak BT MAC.");
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement devices = doc.RootElement.GetProperty("Devices");
+        AssertEqual(3, devices.GetArrayLength(), "JSON must serialize all 3 diagnostic nodes.");
+        AssertEqual("<REDACTED>'s Magic Trackpad", devices[0].GetProperty("FriendlyName").GetString(), "JSON Col01 FriendlyName must be redacted.");
+        AssertEqual("AmtPtpHidFilter", devices[0].GetProperty("LowerFilters")[0].GetString(), "JSON must include LowerFilters.");
+        AssertEqual("MagicUtilitiesFilter", devices[0].GetProperty("UpperFilters")[0].GetString(), "JSON must include UpperFilters.");
+        AssertEqual("BluetoothCol02", devices[1].GetProperty("DiagnosticRole").GetString(), "JSON must include Col02 DiagnosticRole.");
+        AssertEqual("BluetoothParent", devices[2].GetProperty("DiagnosticRole").GetString(), "JSON must include BluetoothParent DiagnosticRole.");
+        AssertEqual("<REDACTED>'s Magic Trackpad", devices[2].GetProperty("FriendlyName").GetString(), "JSON parent Chinese possessive FriendlyName must be redacted.");
+    }
+
+    [Fact]
+    public void TestConflictingDriverStoreScanner()
+    {
+        string samplePnpUtil = string.Join("\r\n", new[]
+        {
+            "Microsoft PnP Utility",
+            "",
+            "Published Name:     oem14.inf",
+            "Original Name:      C:\\Users\\Alice\\Downloads\\magicutilities_tp.inf",
+            "Provider Name:      Magic Utilities Pty Ltd",
+            "Class Name:         HIDClass",
+            "Class GUID:         {745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+            "Driver Version:     03/10/2025 3.1.2.0",
+            "Signer Name:        Magic Utilities Code Signing",
+            "",
+            "Published Name:     oem21.inf",
+            "Original Name:      nv_dispig.inf",
+            "Provider Name:      NVIDIA",
+            "Class Name:         Display",
+            "Class GUID:         {4d36e968-e325-11ce-bfc1-08002be10318}",
+            "Driver Version:     01/05/2026 32.0.15.7216",
+            "Signer Name:        Microsoft Windows Hardware Compatibility Publisher",
+            "",
+            "发布名称:           oem33.inf",
+            "原始名称:           trackpadpp.inf",
+            "提供程序名称:       Trackpad++ Team",
+            "类名:               HIDClass",
+            "类 GUID:            {745a17a0-74d3-11d0-b6fe-00a0c90f57da}",
+            "驱动程序版本:       06/01/2024 4.1.0.0",
+            "签名者名称:         Trackpad++ Signer"
+        });
+
+        IReadOnlyList<DriverStoreDriverInfo> parsed = ConflictingDriverStoreScanner.ParsePnpUtilOutput(samplePnpUtil);
+        AssertEqual(2, parsed.Count, "Expected exactly 2 conflicting/related OEM INF packages (Magic Utilities + Trackpad++).");
+        AssertEqual("oem14.inf", parsed[0].PublishedName, "Expected oem14.inf.");
+        AssertEqual("magicutilities_tp.inf", parsed[0].OriginalName, "OriginalName must strip any local directory path.");
+        AssertFalse(parsed[0].OriginalName.Contains("Alice", StringComparison.OrdinalIgnoreCase), "OriginalName must not leak user path.");
+        AssertEqual("Magic Utilities", parsed[0].MatchCategory, "Expected Magic Utilities category.");
+
+        AssertEqual("oem33.inf", parsed[1].PublishedName, "Expected localized oem33.inf to be parsed.");
+        AssertEqual("trackpadpp.inf", parsed[1].OriginalName, "Expected localized OriginalName.");
+        AssertEqual("Trackpad++", parsed[1].MatchCategory, "Expected Trackpad++ category.");
+        AssertEqual("Trackpad++ Team", parsed[1].Provider, "Expected localized ProviderName.");
+        AssertEqual("06/01/2024 4.1.0.0", parsed[1].DriverVersion, "Expected localized DriverVersion.");
+    }
+
+    [Fact]
+    public void TestSystemEnvironmentDiagnosticsAndGracefulDegradation()
+    {
+        // Test Signing interpretation from NtQuerySystemInformation(SystemCodeIntegrityInformation)
+        AssertEqual("Enabled", SystemEnvironmentDiagnostics.InterpretCodeIntegrityOptions(0, 0x03u), "CODEINTEGRITY_OPTION_TESTSIGN (0x02) must report Enabled.");
+        AssertEqual("Disabled", SystemEnvironmentDiagnostics.InterpretCodeIntegrityOptions(0, 0x01u), "Without TESTSIGN bit must report Disabled.");
+        AssertEqual("Unavailable (AccessDenied)", SystemEnvironmentDiagnostics.InterpretCodeIntegrityOptions(unchecked((int)0xC0000022), 0u), "STATUS_ACCESS_DENIED must degrade gracefully.");
+        AssertEqual("Unavailable (NTSTATUS 0xC0000001)", SystemEnvironmentDiagnostics.InterpretCodeIntegrityOptions(unchecked((int)0xC0000001), 0u), "Other NTSTATUS must format deterministically.");
+
+        // Secure Boot registry reading & graceful degradation
+        var reg = new InMemoryRegistry();
+        AssertEqual("NotConfigured", SystemEnvironmentDiagnostics.ReadSecureBootState(reg), "Missing SecureBoot key must report NotConfigured.");
+        var sbNode = reg.EnsurePath(SystemEnvironmentDiagnostics.SecureBootStateKeyPath);
+        sbNode.Values[SystemEnvironmentDiagnostics.SecureBootValueName] = 1;
+        AssertEqual("Enabled", SystemEnvironmentDiagnostics.ReadSecureBootState(reg), "UEFISecureBootEnabled=1 must report Enabled.");
+        sbNode.Values[SystemEnvironmentDiagnostics.SecureBootValueName] = 0;
+        AssertEqual("Disabled", SystemEnvironmentDiagnostics.ReadSecureBootState(reg), "UEFISecureBootEnabled=0 must report Disabled.");
+        reg.OnOpenSubKey = (_, _) => new UnauthorizedAccessException("denied");
+        AssertEqual("Unavailable (AccessDenied)", SystemEnvironmentDiagnostics.ReadSecureBootState(reg), "AccessDenied must degrade without throwing.");
+
+        // Precision TouchPad registry reading (allowlisted keys only, read-only, graceful degradation)
+        var ptpReg = new InMemoryRegistry();
+        bool requestedWrite = false;
+        ptpReg.OnOpenSubKey = (_, writable) => { requestedWrite |= writable; return null; };
+        AssertEqual("NotConfigured", SystemEnvironmentDiagnostics.ReadPrecisionTouchPadSettings(ptpReg).Status, "Missing PrecisionTouchPad key must report NotConfigured.");
+
+        var ptpNode = ptpReg.EnsurePath(SystemEnvironmentDiagnostics.PrecisionTouchPadKeyPath);
+        ptpNode.Values["TapsEnabled"] = 1;
+        ptpNode.Values["ThreeFingerSlideEnabled"] = 1;
+        ptpNode.Values["AAPThreshold"] = 2;
+        ptpNode.RawValues["ArbitraryPrivateKey"] = "AliceSecretValue";
+
+        PrecisionTouchPadDiagnostics ptpDiag = SystemEnvironmentDiagnostics.ReadPrecisionTouchPadSettings(ptpReg);
+        AssertFalse(requestedWrite, "PrecisionTouchPad diagnostics must never request write access.");
+        AssertEqual("Configured", ptpDiag.Status, "Expected Configured status.");
+        AssertEqual(1, ptpDiag.Values["TapsEnabled"], "Expected TapsEnabled=1.");
+        AssertEqual(1, ptpDiag.Values["ThreeFingerSlideEnabled"], "Expected ThreeFingerSlideEnabled=1.");
+        AssertEqual(2, ptpDiag.Values["AAPThreshold"], "Expected AAPThreshold=2.");
+        AssertFalse(ptpDiag.Values.ContainsKey("ArbitraryPrivateKey"), "Non-allowlisted PrecisionTouchPad keys must not be collected.");
+
+        ptpReg.OnOpenSubKey = (_, _) => new UnauthorizedAccessException("denied");
+        AssertEqual("Unavailable (AccessDenied)", SystemEnvironmentDiagnostics.ReadPrecisionTouchPadSettings(ptpReg).Status, "AccessDenied must degrade gracefully.");
+    }
+
+    [Fact]
+    public void TestSystemEventLogSanitizerRetainsConflictDriversWithoutFreeText()
+    {
+        string rawEvents = string.Join("\r\n", new[]
+        {
+            // 1. Supported Apple VID/PID Col02 event with third-party conflict driver + free-text PII
+            "Event[0]:",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T02:00:00.0000000Z",
+            "  Event ID: 411",
+            "  Level: Error",
+            @"  User: CORP\Li",
+            "  Description:",
+            @"Device HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL02\8&FAKEBT01&0&0001 (Alice's Magic Trackpad AA:BB:CC:DD:EE:FF) failed.",
+            "Driver Name: customconflict.inf",
+            "Service: ThirdPartyTpFilter",
+            "Problem: 0x20",
+            "Problem Status: 0xC0000034",
+            "",
+            // 2. Known conflicting driver provider event without device token
+            "Event[1]:",
+            "  Source: MagicUtilities",
+            "  Date: 2026-12-31T02:01:00.0000000Z",
+            "  Event ID: 500",
+            "  Level: Warning",
+            "  Description:",
+            "Magic Utilities hijacked Bluetooth HID for Alice on 11-22-33-44-55-66.",
+            "Driver Name: magicutilities_tp.inf",
+            "Service: MagicUtilities",
+            "Problem: 0x0",
+            "",
+            // 3. Unrelated non-Apple device with third-party driver -> MUST be excluded
+            "Event[2]:",
+            "  Source: Microsoft-Windows-Kernel-PnP",
+            "  Date: 2026-12-31T02:02:00.0000000Z",
+            "  Event ID: 410",
+            "  Level: Information",
+            "  Description:",
+            @"Device USB\VID_046D&PID_C52B&MI_01\6&9999&0&0001 started.",
+            "Driver Name: logitech_custom.inf",
+            "Service: ThirdPartyMouse"
+        });
+
+        string sanitized = SystemEventLogSanitizer.Sanitize(rawEvents);
+
+        AssertTrue(sanitized.Contains("Event[0]:", StringComparison.Ordinal), "Apple VID/PID conflict event must be retained.");
+        AssertTrue(sanitized.Contains(@"Device: HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL02\<REDACTED>", StringComparison.Ordinal), "Apple Col02 device token must be projected and redacted.");
+        AssertTrue(sanitized.Contains("Driver Name: customconflict.inf", StringComparison.Ordinal), "Third-party INF on supported Apple VID/PID event must be retained.");
+        AssertTrue(sanitized.Contains("Service: ThirdPartyTpFilter", StringComparison.Ordinal), "Third-party Service on supported Apple VID/PID event must be retained.");
+        AssertTrue(sanitized.Contains("Problem: 0x20", StringComparison.Ordinal), "Problem code must be retained.");
+        AssertTrue(sanitized.Contains("Problem Status: 0xC0000034", StringComparison.Ordinal), "Problem Status must be retained.");
+
+        AssertTrue(sanitized.Contains("Event[1]:", StringComparison.Ordinal), "Known conflicting provider event must be retained.");
+        AssertTrue(sanitized.Contains("Source: MagicUtilities", StringComparison.Ordinal), "MagicUtilities source must be retained.");
+        AssertTrue(sanitized.Contains("Driver Name: magicutilities_tp.inf", StringComparison.Ordinal), "MagicUtilities INF must be retained.");
+        AssertTrue(sanitized.Contains("Service: MagicUtilities", StringComparison.Ordinal), "MagicUtilities service must be retained.");
+
+        AssertFalse(sanitized.Contains("Event[2]:", StringComparison.Ordinal), "Unrelated non-Apple device event must be dropped.");
+        AssertFalse(sanitized.Contains("ThirdPartyMouse", StringComparison.Ordinal), "Unrelated third-party service must not appear.");
+        AssertFalse(sanitized.Contains("Description:", StringComparison.Ordinal), "Free-text Description must never appear.");
+        AssertFalse(sanitized.Contains("Alice", StringComparison.OrdinalIgnoreCase), "Free-text personal name must not leak.");
+        AssertFalse(sanitized.Contains("hijacked", StringComparison.OrdinalIgnoreCase), "Free-text prose must not leak.");
+        AssertFalse(sanitized.Contains("AA:BB:CC:DD:EE:FF", StringComparison.OrdinalIgnoreCase), "Colon MAC in free text must not leak.");
+        AssertFalse(sanitized.Contains("11-22-33-44-55-66", StringComparison.OrdinalIgnoreCase), "Hyphen MAC in free text must not leak.");
+    }
+
+    [Fact]
+    public async Task TestExportZipAsyncExpandedStructureAndZeroPiiAudit()
+    {
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 12, 31, 15, 30, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11 Pro 24H2 (Build 26100.2033)",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "2.4.0-test",
+            IsProcessElevated = false,
+            SecureBootState = "Enabled",
+            TestSigningState = "Disabled",
+            PrecisionTouchPad = new PrecisionTouchPadDiagnostics
+            {
+                Status = "Configured",
+                Values = new Dictionary<string, int?>
+                {
+                    ["TapsEnabled"] = 1,
+                    ["ThreeFingerSlideEnabled"] = 1,
+                    ["AAPThreshold"] = 2
+                }
+            },
+            ConflictingDrivers = new DriverStoreScanResult
+            {
+                Status = "OK",
+                Drivers = new[]
+                {
+                    new DriverStoreDriverInfo
+                    {
+                        PublishedName = "oem14.inf",
+                        OriginalName = "magicutilities_tp.inf",
+                        Provider = "Magic Utilities",
+                        DriverVersion = "03/10/2025 3.1.2.0",
+                        SignerName = "Magic Utilities Code Signing",
+                        MatchCategory = "Magic Utilities"
+                    }
+                }
+            },
+            Devices = new[]
+            {
+                new PnpDeviceInfo
+                {
+                    InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\8&SECRET99&0&0000",
+                    ParentInstanceId = @"BTHENUM\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324\7&SECRET99&0&AABBCCDDEEFF_C00000000",
+                    FriendlyName = "Alice's Magic Trackpad",
+                    Transport = "Bluetooth",
+                    DiagnosticRole = "Primary",
+                    Service = "mshidkmdf",
+                    LowerFilters = new[] { "AmtPtpHidFilter" },
+                    UpperFilters = Array.Empty<string>(),
+                    IsPresent = true,
+                    StatusSummary = "Started (OK)",
+                    ProblemDescription = "None (0)",
+                    HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01" }
+                },
+                new PnpDeviceInfo
+                {
+                    InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL02\8&SECRET99&0&0001",
+                    ParentInstanceId = @"BTHENUM\DEV_AABBCCDDEEFF\7&SECRET99&0&BluetoothDevice_AABBCCDDEEFF",
+                    FriendlyName = "李华的 Magic Trackpad",
+                    Transport = "Bluetooth",
+                    DiagnosticRole = "BluetoothCol02",
+                    Service = "mouhid",
+                    IsPresent = true,
+                    StatusSummary = "Started (OK)",
+                    ProblemDescription = "None (0)",
+                    HardwareIds = new[] { @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL02" }
+                }
+            },
+            Settings = new DriverSettingsSnapshot(),
+            SystemEventsExcerpt = string.Join("\r\n", new[]
+            {
+                "Event[0]:",
+                "  Source: Microsoft-Windows-Kernel-PnP",
+                "  Date: 2026-12-31T15:00:00.0000000Z",
+                "  Event ID: 411",
+                "  Level: Error",
+                "  Description:",
+                @"Device HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL02\8&SECRET99&0&0001 with MAC AA:BB:CC:DD:EE:FF failed.",
+                "Driver Name: magicutilities_tp.inf",
+                "Service: MagicUtilities",
+                "Problem: 0x20"
+            }),
+            SetupApiExcerpt = @"Stage C:\Users\Li\Downloads\driver.zip for BluetoothDevice_112233445566 (AA-BB-CC-DD-EE-FF).",
+            RecoveryLog = "[15:29:00] Checked AA:BB:CC:DD:EE:FF and 11-22-33-44-55-66 for BluetoothDevice_AABBCCDDEEFF"
+        };
+
+        string zipPath = Path.Combine(Path.GetTempPath(), $"mt2-expanded-diag-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await DiagnosticsService.ExportZipAsync(bundle, zipPath);
+            AssertTrue(File.Exists(zipPath), "Expected ZIP archive to be created.");
+
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            string[] expectedEntries =
+            {
+                "summary.txt",
+                "devices.json",
+                "environment.json",
+                "settings.json",
+                "system-events.txt",
+                "setupapi-excerpt.log"
+            };
+
+            Regex colonMacRegex = new Regex(@"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])");
+            Regex hyphenMacRegex = new Regex(@"(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])");
+            Regex devMacRegex = new Regex(@"\b(?:DEV_|BluetoothDevice_)[0-9A-Fa-f]{12}\b", RegexOptions.IgnoreCase);
+            Regex sidRegex = new Regex(@"\bS-1-\d+(?:-\d+){2,}\b", RegexOptions.IgnoreCase);
+
+            var contents = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (string entryName in expectedEntries)
+            {
+                ZipArchiveEntry? entry = archive.GetEntry(entryName);
+                AssertTrue(entry != null, $"ZIP archive must contain '{entryName}'.");
+                using StreamReader reader = new StreamReader(entry!.Open());
+                string text = reader.ReadToEnd();
+                contents[entryName] = text;
+
+                // Zero-PII regex audit across every entry in the archive.
+                AssertFalse(colonMacRegex.IsMatch(text), $"ZIP/{entryName} must not contain colon-separated MAC.");
+                AssertFalse(hyphenMacRegex.IsMatch(text), $"ZIP/{entryName} must not contain hyphen-separated MAC.");
+                AssertFalse(devMacRegex.IsMatch(text), $"ZIP/{entryName} must not contain DEV_/BluetoothDevice_ MAC.");
+                AssertFalse(sidRegex.IsMatch(text), $"ZIP/{entryName} must not contain Windows SID.");
+                AssertFalse(text.Contains("Alice", StringComparison.OrdinalIgnoreCase), $"ZIP/{entryName} must not leak Alice.");
+                AssertFalse(text.Contains("李华", StringComparison.Ordinal), $"ZIP/{entryName} must not leak 李华.");
+                AssertFalse(text.Contains("SECRET99", StringComparison.OrdinalIgnoreCase), $"ZIP/{entryName} must not leak PnP instance suffix.");
+                AssertFalse(text.Contains(@"C:\Users\Li\", StringComparison.OrdinalIgnoreCase), $"ZIP/{entryName} must not leak short-username profile path.");
+            }
+
+            // Verify expanded environment & conflict fields in summary.txt
+            string summaryText = contents["summary.txt"];
+            AssertTrue(summaryText.Contains("Process Elevated (Admin): False", StringComparison.Ordinal), "summary.txt must include IsProcessElevated.");
+            AssertTrue(summaryText.Contains("UEFI Secure Boot: Enabled", StringComparison.Ordinal), "summary.txt must include SecureBootState.");
+            AssertTrue(summaryText.Contains("Test Signing: Disabled", StringComparison.Ordinal), "summary.txt must include TestSigningState.");
+            AssertTrue(summaryText.Contains("TapsEnabled=1", StringComparison.Ordinal), "summary.txt must include PrecisionTouchPad values.");
+            AssertTrue(summaryText.Contains("oem14.inf (magicutilities_tp.inf)", StringComparison.Ordinal), "summary.txt must include DriverStore conflicting INF.");
+
+            // Verify environment.json structure
+            using JsonDocument envDoc = JsonDocument.Parse(contents["environment.json"]);
+            AssertFalse(envDoc.RootElement.GetProperty("IsProcessElevated").GetBoolean(), "environment.json IsProcessElevated mismatch.");
+            AssertEqual("Enabled", envDoc.RootElement.GetProperty("SecureBootState").GetString(), "environment.json SecureBootState mismatch.");
+            AssertEqual("Disabled", envDoc.RootElement.GetProperty("TestSigningState").GetString(), "environment.json TestSigningState mismatch.");
+            AssertEqual("Configured", envDoc.RootElement.GetProperty("PrecisionTouchPad").GetProperty("Status").GetString(), "environment.json PrecisionTouchPad status mismatch.");
+            AssertEqual(1, envDoc.RootElement.GetProperty("PrecisionTouchPad").GetProperty("Values").GetProperty("TapsEnabled").GetInt32(), "environment.json TapsEnabled mismatch.");
+            AssertEqual("oem14.inf", envDoc.RootElement.GetProperty("ConflictingDrivers").GetProperty("Drivers")[0].GetProperty("PublishedName").GetString(), "environment.json ConflictingDrivers mismatch.");
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+        }
     }
 
     private static string FindRepoRoot()

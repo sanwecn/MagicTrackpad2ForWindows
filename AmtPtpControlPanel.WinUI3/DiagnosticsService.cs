@@ -16,12 +16,23 @@ using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public sealed class PrecisionTouchPadDiagnostics
+    {
+        public string Status { get; init; } = "NotCollected";
+        public Dictionary<string, int?> Values { get; init; } = new Dictionary<string, int?>();
+    }
+
     public sealed class DiagnosticsBundle
     {
         public DateTime CollectedAtUtc { get; init; } = DateTime.UtcNow;
         public string OsVersion { get; init; } = "";
         public string Architecture { get; init; } = "";
         public string ControlPanelVersion { get; init; } = "";
+        public bool IsProcessElevated { get; init; }
+        public string SecureBootState { get; init; } = "NotCollected";
+        public string TestSigningState { get; init; } = "NotCollected";
+        public PrecisionTouchPadDiagnostics PrecisionTouchPad { get; init; } = new PrecisionTouchPadDiagnostics();
+        public DriverStoreScanResult ConflictingDrivers { get; init; } = new DriverStoreScanResult();
         public BatteryProbeResult? ConnectionProbe { get; init; }
         public IReadOnlyList<PnpDeviceInfo> Devices { get; init; } = Array.Empty<PnpDeviceInfo>();
         public DriverSettingsSnapshot Settings { get; init; } = new DriverSettingsSnapshot();
@@ -32,8 +43,10 @@ namespace AmtPtpControlPanel.WinUI3
 
     /// <summary>
     /// Redacts user-identifying paths (including profile names with spaces and valid
-    /// punctuation such as apostrophes, commas, and parentheses), usernames,
-    /// machine names, and device-specific PnP instance suffixes from diagnostic text.
+    /// punctuation such as apostrophes, commas, and parentheses), usernames (including
+    /// 1-2 character usernames at safe boundaries), machine names, Bluetooth MAC addresses,
+    /// device-specific PnP instance suffixes, and personalized Bluetooth device names
+    /// from diagnostic text.
     /// </summary>
     public static class DiagnosticRedactor
     {
@@ -57,12 +70,71 @@ namespace AmtPtpControlPanel.WinUI3
             @"(?<prefix>\bDEV_)[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        private static readonly Regex BluetoothDeviceMacRegex = new Regex(
+            @"(?<prefix>\bBluetoothDevice_)[0-9A-Fa-f]{12}(?![0-9A-Fa-f])",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex ColonMacAddressRegex = new Regex(
+            @"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:])",
+            RegexOptions.Compiled);
+
+        private static readonly Regex HyphenMacAddressRegex = new Regex(
+            @"(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])",
+            RegexOptions.Compiled);
+
         private static readonly Regex WindowsSidRegex = new Regex(
             @"\bS-1-\d+(?:-\d+){2,}\b",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         private static readonly Regex AccountFieldValueRegex = new Regex(
             @"(?<prefix>\b(?:User(?:\s+Name)?|UserId|Account(?:\s+Name|\s+Domain)?|Logon\s+Account|Security\s+ID)\s*:\s*)(?!<REDACTED>)[^\r\n]+",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        // Common 2-letter English and technical words that should not be blindly replaced
+        // as bare prose tokens when the local username happens to be 2 characters long.
+        private static readonly HashSet<string> ShortUserNameProseStopWords = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "am", "an", "as", "at", "be", "bt", "by", "do", "ex", "go",
+            "he", "id", "if", "in", "io", "is", "it", "me", "mi", "my",
+            "na", "no", "nt", "of", "ok", "on", "or", "os", "pm", "so",
+            "to", "ui", "up", "us", "we"
+        };
+
+        private static readonly HashSet<string> KnownGenericDeviceNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "Apple Magic Trackpad",
+            "Apple Magic Trackpad 2",
+            "Apple Magic Trackpad (USB-C)",
+            "Magic Trackpad",
+            "Magic Trackpad 2",
+            "Magic Trackpad (USB-C)",
+            "Magic Trackpad 2 Precision Touchpad",
+            "Apple USB Precision Touchpad Device",
+            "Apple USB Precision Touchpad Device (User-mode)",
+            "Apple Multi-touch Trackpad HID Filter",
+            "Apple Multi-touch Auxiliary Services",
+            "Apple Precision Touchpad",
+            "HID-compliant touch pad",
+            "HID-compliant touchpad",
+            "HID-compliant mouse",
+            "HID-compliant device",
+            "HID-compliant vendor-defined device",
+            "USB Input Device",
+            "USB Composite Device",
+            "Bluetooth HID Device",
+            "Microsoft Bluetooth Enumerator"
+        };
+
+        private static readonly Regex EnglishPossessiveTrackpadRegex = new Regex(
+            @"^.+?(?:'s|’s|s'|s’)\s+(?<product>(?:Apple\s+)?Magic\s+Trackpad(?:\s+2)?(?:\s*\(USB-C\))?)$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex CjkPossessiveTrackpadRegex = new Regex(
+            @"^.+?[的の]\s*(?<product>(?:Apple\s+)?Magic\s+Trackpad(?:\s+2)?(?:\s*\(USB-C\))?|妙控板(?:\s*2)?)$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SuffixPossessiveTrackpadRegex = new Regex(
+            @"^(?<product>(?:Apple\s+)?Magic\s+Trackpad(?:\s+2)?(?:\s*\(USB-C\))?)\s+(?:de|von|di|du|of)\s+.+$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         public static string Redact(string? input, string? userName = null, string? machineName = null)
@@ -75,17 +147,28 @@ namespace AmtPtpControlPanel.WinUI3
             text = PnpInstanceSuffixRegex.Replace(text, "${prefix}<REDACTED>");
             text = PnpInterfacePathSuffixRegex.Replace(text, "${prefix}<REDACTED>");
             text = BluetoothMacDeviceIdRegex.Replace(text, "${prefix}<REDACTED>");
+            text = BluetoothDeviceMacRegex.Replace(text, "${prefix}<REDACTED_MAC>");
+            text = ColonMacAddressRegex.Replace(text, "<REDACTED_MAC>");
+            text = HyphenMacAddressRegex.Replace(text, "<REDACTED_MAC>");
             text = WindowsSidRegex.Replace(text, "<REDACTED_SID>");
             text = AccountFieldValueRegex.Replace(text, "${prefix}<REDACTED>");
 
             string? effectiveUser = userName ?? SafeGetUserName();
-            if (!string.IsNullOrWhiteSpace(effectiveUser) && effectiveUser.Length >= 3)
+            if (!string.IsNullOrWhiteSpace(effectiveUser))
             {
-                text = Regex.Replace(
-                    text,
-                    $@"(?<![A-Za-z0-9_]){Regex.Escape(effectiveUser)}(?![A-Za-z0-9_])",
-                    "<REDACTED>",
-                    RegexOptions.IgnoreCase);
+                string trimmedUser = effectiveUser.Trim();
+                if (trimmedUser.Length >= 3)
+                {
+                    text = Regex.Replace(
+                        text,
+                        $@"(?<![A-Za-z0-9_]){Regex.Escape(trimmedUser)}(?![A-Za-z0-9_])",
+                        "<REDACTED>",
+                        RegexOptions.IgnoreCase);
+                }
+                else if (trimmedUser.Length >= 1)
+                {
+                    text = RedactShortUserName(text, trimmedUser);
+                }
             }
 
             string? effectiveMachine = machineName ?? SafeGetMachineName();
@@ -95,6 +178,102 @@ namespace AmtPtpControlPanel.WinUI3
                     text,
                     $@"(?<![A-Za-z0-9_-]){Regex.Escape(effectiveMachine)}(?![A-Za-z0-9_-])",
                     "<REDACTED_HOST>",
+                    RegexOptions.IgnoreCase);
+            }
+
+            return text;
+        }
+
+        /// <summary>
+        /// Redacts personalized Bluetooth or PnP device friendly names (e.g. "Alice's Magic Trackpad",
+        /// "李华的 Magic Trackpad", or custom user names) while preserving known generic hardware product names.
+        /// </summary>
+        public static string RedactDeviceFriendlyName(string? friendlyName, string? userName = null, string? machineName = null)
+        {
+            if (string.IsNullOrWhiteSpace(friendlyName))
+                return "";
+
+            string trimmed = friendlyName.Trim();
+            if (trimmed.Equals("<REDACTED_DEVICE_NAME>", StringComparison.Ordinal))
+                return trimmed;
+
+            if (KnownGenericDeviceNames.Contains(trimmed))
+                return Redact(trimmed, userName, machineName);
+
+            Match enMatch = EnglishPossessiveTrackpadRegex.Match(trimmed);
+            if (enMatch.Success)
+                return $"<REDACTED>'s {enMatch.Groups["product"].Value.Trim()}";
+
+            Match cjkMatch = CjkPossessiveTrackpadRegex.Match(trimmed);
+            if (cjkMatch.Success)
+                return $"<REDACTED>'s {cjkMatch.Groups["product"].Value.Trim()}";
+
+            Match suffixMatch = SuffixPossessiveTrackpadRegex.Match(trimmed);
+            if (suffixMatch.Success)
+                return $"<REDACTED>'s {suffixMatch.Groups["product"].Value.Trim()}";
+
+            return "<REDACTED_DEVICE_NAME>";
+        }
+
+        private static string RedactShortUserName(string text, string shortUser)
+        {
+            string escaped = Regex.Escape(shortUser);
+
+            // 1. Directory path segments: \u\ or /u/ or trailing \u / /u in a filesystem path.
+            text = Regex.Replace(
+                text,
+                $@"(?<prefix>[\\/]){escaped}(?=[\\/])",
+                "${prefix}<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            text = Regex.Replace(
+                text,
+                $@"(?<prefix>(?:[A-Za-z]:|[\\/][^\\/\s""'\[\]()<>]+)[\\/]){escaped}(?=[\s""'\]\),;]|$)",
+                "${prefix}<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 2. Domain\User format (excluding known PnP bus prefixes).
+            text = Regex.Replace(
+                text,
+                $@"(?<prefix>(?<![A-Za-z0-9_:\\])(?!USB\\|HID\\|BTHENUM\\|BTH\\|BTHLE\\|BTHLEDEVICE\\|SWD\\|PCI\\|ACPI\\|USBSTOR\\|UMB\\|ROOT\\)[A-Za-z0-9._-]{{2,}}\\){escaped}(?![A-Za-z0-9_])",
+                "${prefix}<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 3. Key=Value account fields (e.g. user=Li, owner=a).
+            text = Regex.Replace(
+                text,
+                $@"(?<prefix>\b(?:user(?:name)?|account|owner)\s*=\s*){escaped}(?![A-Za-z0-9_])",
+                "${prefix}<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 4. UPN / email local part (e.g. a@contoso.com).
+            text = Regex.Replace(
+                text,
+                $@"(?<![A-Za-z0-9._-]){escaped}(?=@[A-Za-z0-9.-]+)",
+                "<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 5. Possessive form (e.g. a's, Li's).
+            text = Regex.Replace(
+                text,
+                $@"(?<![A-Za-z0-9_]){escaped}(?=(?:'s|’s)\b)",
+                "<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 6. Explicitly delimited standalone token: (u), [u], {u}, "u", 'u'.
+            text = Regex.Replace(
+                text,
+                $@"(?<=[\(\[\{{""']){escaped}(?=[\)\]}}""'])",
+                "<REDACTED>",
+                RegexOptions.IgnoreCase);
+
+            // 7. Standalone 2-character token outside technical/hex identifiers and English stopwords.
+            if (shortUser.Length == 2 && !ShortUserNameProseStopWords.Contains(shortUser))
+            {
+                text = Regex.Replace(
+                    text,
+                    $@"(?<![A-Za-z0-9_\\/-]){escaped}(?![A-Za-z0-9_\\/-])",
+                    "<REDACTED>",
                     RegexOptions.IgnoreCase);
             }
 
@@ -230,16 +409,50 @@ namespace AmtPtpControlPanel.WinUI3
             "AmtPtpDeviceUsbUm"
         };
 
+        private static readonly HashSet<string> KnownConflictingDriverServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "MagicUtilities",
+            "MagicTrackpad",
+            "MagicMouse",
+            "MagicKeyboard",
+            "TrackpadPlusPlus",
+            "TrackpadPP",
+            "PowerPlan7",
+            "AppleTrackpad",
+            "AppleBtTrackpad",
+            "AppleMtp",
+            "AmtPtpDevice"
+        };
+
         private static readonly HashSet<string> AllowedDiagnosticServices = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "AmtPtpHidFilter",
             "AmtPtpDeviceUsbUm",
+            "AmtPtpDevice",
             "WUDFRd",
             "HidUsb",
             "HidBth",
+            "HidClass",
             "mshidkmdf",
+            "mshidumdf",
             "mouhid",
-            "usbccgp"
+            "mouclass",
+            "kbdhid",
+            "kbdclass",
+            "usbccgp",
+            "BTHUSB",
+            "BthEnum",
+            "Wdf01000",
+            "MagicUtilities",
+            "MagicTrackpad",
+            "MagicMouse",
+            "MagicKeyboard",
+            "TrackpadPlusPlus",
+            "TrackpadPP",
+            "PowerPlan7",
+            "AppleTrackpad",
+            "AppleBtTrackpad",
+            "AppleMtp"
         };
 
         private static readonly string[] StatusMessagePrefixes =
@@ -296,8 +509,16 @@ namespace AmtPtpControlPanel.WinUI3
             RegexOptions.Compiled);
 
         private static readonly Regex SafeDriverNameRegex = new Regex(
-            @"^(?:oem\d+\.inf|AmtPtpDevice(?:_AMD64|_ARM64)?\.inf|input\.inf|hidbth\.inf)$",
+            @"^(?:oem\d+\.inf|AmtPtpDevice(?:_AMD64|_ARM64)?\.inf|input\.inf|hidbth\.inf|msmouse\.inf|bth\.inf|usb\.inf|magicutilities[^\\/\s""']{0,32}\.inf|trackpad[^\\/\s""']{0,32}\.inf|apple[^\\/\s""']{0,32}\.inf)$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SafeInfFileNameRegex = new Regex(
+            @"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.inf$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SafeServiceIdentifierRegex = new Regex(
+            @"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+            RegexOptions.Compiled);
 
         private sealed class ParsedEventRecord
         {
@@ -306,7 +527,9 @@ namespace AmtPtpControlPanel.WinUI3
             public string EventId { get; set; } = "";
             public string Level { get; set; } = "";
             public string DriverName { get; set; } = "";
+            public string CandidateDriverName { get; set; } = "";
             public string Service { get; set; } = "";
+            public string CandidateService { get; set; } = "";
             public string Problem { get; set; } = "";
             public string ProblemStatus { get; set; } = "";
             public string Status { get; set; } = "";
@@ -499,15 +722,25 @@ namespace AmtPtpControlPanel.WinUI3
         {
             if (TryMatchField(line, "Driver Name", out string driverName))
             {
-                if (string.IsNullOrEmpty(record.DriverName) && SafeDriverNameRegex.IsMatch(driverName))
-                    record.DriverName = driverName;
+                if (string.IsNullOrEmpty(record.DriverName))
+                {
+                    if (SafeDriverNameRegex.IsMatch(driverName))
+                        record.DriverName = driverName;
+                    else if (string.IsNullOrEmpty(record.CandidateDriverName) && SafeInfFileNameRegex.IsMatch(driverName))
+                        record.CandidateDriverName = driverName;
+                }
                 return true;
             }
 
             if (TryMatchField(line, "Service", out string service))
             {
-                if (string.IsNullOrEmpty(record.Service) && AllowedDiagnosticServices.Contains(service))
-                    record.Service = service;
+                if (string.IsNullOrEmpty(record.Service))
+                {
+                    if (AllowedDiagnosticServices.Contains(service))
+                        record.Service = service;
+                    else if (string.IsNullOrEmpty(record.CandidateService) && SafeServiceIdentifierRegex.IsMatch(service))
+                        record.CandidateService = service;
+                }
                 return true;
             }
 
@@ -597,10 +830,19 @@ namespace AmtPtpControlPanel.WinUI3
                     entry.AppendLine($"  Level: {record.Level}");
                 foreach (string device in record.Devices)
                     entry.AppendLine($"  Device: {device}");
-                if (!string.IsNullOrWhiteSpace(record.DriverName))
-                    entry.AppendLine($"  Driver Name: {record.DriverName}");
-                if (!string.IsNullOrWhiteSpace(record.Service))
-                    entry.AppendLine($"  Service: {record.Service}");
+
+                string effectiveDriverName = !string.IsNullOrWhiteSpace(record.DriverName)
+                    ? record.DriverName
+                    : (record.Devices.Count > 0 ? record.CandidateDriverName : "");
+                if (!string.IsNullOrWhiteSpace(effectiveDriverName))
+                    entry.AppendLine($"  Driver Name: {DiagnosticRedactor.Redact(effectiveDriverName)}");
+
+                string effectiveService = !string.IsNullOrWhiteSpace(record.Service)
+                    ? record.Service
+                    : (record.Devices.Count > 0 ? record.CandidateService : "");
+                if (!string.IsNullOrWhiteSpace(effectiveService))
+                    entry.AppendLine($"  Service: {DiagnosticRedactor.Redact(effectiveService)}");
+
                 if (!string.IsNullOrWhiteSpace(record.Problem))
                     entry.AppendLine($"  Problem: {record.Problem}");
                 if (!string.IsNullOrWhiteSpace(record.ProblemStatus))
@@ -624,10 +866,10 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static bool IsRelevantRecord(ParsedEventRecord record)
         {
-            if (IsDedicatedTrackpadProvider(record.Source))
+            if (IsDedicatedTrackpadProvider(record.Source) || IsKnownConflictingDriver(record.Source))
                 return true;
 
-            if (IsDedicatedTrackpadProvider(record.Service))
+            if (IsDedicatedTrackpadProvider(record.Service) || IsKnownConflictingDriver(record.Service))
                 return true;
 
             if (record.MentionsDedicatedProvider)
@@ -635,6 +877,9 @@ namespace AmtPtpControlPanel.WinUI3
 
             return record.Devices.Count > 0;
         }
+
+        private static bool IsKnownConflictingDriver(string? name) =>
+            !string.IsNullOrWhiteSpace(name) && KnownConflictingDriverServices.Contains(name);
 
         private static bool IsDedicatedTrackpadProvider(string? name)
         {
@@ -668,6 +913,302 @@ namespace AmtPtpControlPanel.WinUI3
         }
     }
 
+    /// <summary>
+    /// Read-only system environment collector for Precision TouchPad settings,
+    /// UEFI Secure Boot state, and Windows Code Integrity Test Signing state.
+    /// </summary>
+    public static class SystemEnvironmentDiagnostics
+    {
+        public const string PrecisionTouchPadKeyPath = @"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad";
+        public const string SecureBootStateKeyPath = @"SYSTEM\CurrentControlSet\Control\SecureBoot\State";
+        public const string SecureBootValueName = "UEFISecureBootEnabled";
+
+        public static readonly IReadOnlyList<string> PrecisionTouchPadAllowlistedKeys = new[]
+        {
+            "AAPThreshold",
+            "Enable",
+            "Enabled",
+            "LeaveOnWithMouse",
+            "PanEnabled",
+            "RightClickZoneEnabled",
+            "ScrollDirection",
+            "TapAndDrag",
+            "TapsEnabled",
+            "TwoFingerTapEnabled",
+            "ThreeFingerSlideEnabled",
+            "ThreeFingerTapEnabled",
+            "FourFingerSlideEnabled",
+            "FourFingerTapEnabled",
+            "ZoomEnabled"
+        };
+
+        private const int SystemCodeIntegrityInformationClass = 0x67;
+        private const uint CodeIntegrityOptionTestSign = 0x00000002;
+        private const int StatusSuccess = 0;
+        private const int StatusAccessDenied = unchecked((int)0xC0000022);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SYSTEM_CODEINTEGRITY_INFORMATION
+        {
+            public uint Length;
+            public uint CodeIntegrityOptions;
+        }
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQuerySystemInformation(
+            int systemInformationClass,
+            ref SYSTEM_CODEINTEGRITY_INFORMATION systemInformation,
+            uint systemInformationLength,
+            out uint returnLength);
+
+        public static PrecisionTouchPadDiagnostics ReadPrecisionTouchPadSettings()
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable (NonWindows)"
+                };
+            }
+
+            try
+            {
+                using RegistryKey? key = Registry.CurrentUser.OpenSubKey(PrecisionTouchPadKeyPath, writable: false);
+                if (key == null)
+                {
+                    return new PrecisionTouchPadDiagnostics
+                    {
+                        Status = "NotConfigured"
+                    };
+                }
+
+                Dictionary<string, int?> values = new Dictionary<string, int?>(StringComparer.Ordinal);
+                foreach (string name in PrecisionTouchPadAllowlistedKeys)
+                {
+                    object? raw = key.GetValue(name);
+                    if (raw == null)
+                        continue;
+
+                    if (TryConvertToInt(raw, out int intVal))
+                        values[name] = intVal;
+                    else
+                        values[name] = null;
+                }
+
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = values.Count > 0 ? "Configured" : "NotConfigured",
+                    Values = values
+                };
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable (AccessDenied)"
+                };
+            }
+            catch (System.Security.SecurityException)
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable (AccessDenied)"
+                };
+            }
+            catch
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable"
+                };
+            }
+        }
+
+        internal static PrecisionTouchPadDiagnostics ReadPrecisionTouchPadSettings(ISettingsRegistry registry)
+        {
+            try
+            {
+                using ISettingsRegistryKey? key = registry.OpenSubKey(PrecisionTouchPadKeyPath, writable: false);
+                if (key == null)
+                {
+                    return new PrecisionTouchPadDiagnostics
+                    {
+                        Status = "NotConfigured"
+                    };
+                }
+
+                Dictionary<string, int?> values = new Dictionary<string, int?>(StringComparer.Ordinal);
+                foreach (string name in PrecisionTouchPadAllowlistedKeys)
+                {
+                    object? raw = key.GetValue(name);
+                    if (raw == null)
+                        continue;
+
+                    if (TryConvertToInt(raw, out int intVal))
+                        values[name] = intVal;
+                    else
+                        values[name] = null;
+                }
+
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = values.Count > 0 ? "Configured" : "NotConfigured",
+                    Values = values
+                };
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable (AccessDenied)"
+                };
+            }
+            catch (System.Security.SecurityException)
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable (AccessDenied)"
+                };
+            }
+            catch
+            {
+                return new PrecisionTouchPadDiagnostics
+                {
+                    Status = "Unavailable"
+                };
+            }
+        }
+
+        public static string ReadSecureBootState()
+        {
+            if (!OperatingSystem.IsWindows())
+                return "Unavailable (NonWindows)";
+
+            try
+            {
+                using RegistryKey? key = Registry.LocalMachine.OpenSubKey(SecureBootStateKeyPath, writable: false);
+                if (key == null)
+                    return "NotConfigured";
+
+                return InterpretSecureBootRegistryValue(key.GetValue(SecureBootValueName));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return "Unavailable (AccessDenied)";
+            }
+            catch (System.Security.SecurityException)
+            {
+                return "Unavailable (AccessDenied)";
+            }
+            catch
+            {
+                return "Unavailable";
+            }
+        }
+
+        internal static string ReadSecureBootState(ISettingsRegistry registry)
+        {
+            try
+            {
+                using ISettingsRegistryKey? key = registry.OpenSubKey(SecureBootStateKeyPath, writable: false);
+                if (key == null)
+                    return "NotConfigured";
+
+                return InterpretSecureBootRegistryValue(key.GetValue(SecureBootValueName));
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return "Unavailable (AccessDenied)";
+            }
+            catch (System.Security.SecurityException)
+            {
+                return "Unavailable (AccessDenied)";
+            }
+            catch
+            {
+                return "Unavailable";
+            }
+        }
+
+        public static string InterpretSecureBootRegistryValue(object? value)
+        {
+            if (value == null)
+                return "NotConfigured";
+
+            if (TryConvertToInt(value, out int intVal))
+            {
+                return intVal switch
+                {
+                    1 => "Enabled",
+                    0 => "Disabled",
+                    _ => $"Unknown ({intVal})"
+                };
+            }
+
+            return "Unknown";
+        }
+
+        public static string ReadTestSigningState()
+        {
+            if (!OperatingSystem.IsWindows())
+                return "Unavailable (NonWindows)";
+
+            try
+            {
+                SYSTEM_CODEINTEGRITY_INFORMATION info = new SYSTEM_CODEINTEGRITY_INFORMATION
+                {
+                    Length = (uint)Marshal.SizeOf<SYSTEM_CODEINTEGRITY_INFORMATION>()
+                };
+
+                int status = NtQuerySystemInformation(
+                    SystemCodeIntegrityInformationClass,
+                    ref info,
+                    info.Length,
+                    out _);
+
+                return InterpretCodeIntegrityOptions(status, info.CodeIntegrityOptions);
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return "Unavailable (AccessDenied)";
+            }
+            catch
+            {
+                return "Unavailable";
+            }
+        }
+
+        public static string InterpretCodeIntegrityOptions(int ntStatus, uint codeIntegrityOptions)
+        {
+            if (ntStatus == StatusSuccess)
+                return (codeIntegrityOptions & CodeIntegrityOptionTestSign) != 0 ? "Enabled" : "Disabled";
+
+            if (ntStatus == StatusAccessDenied)
+                return "Unavailable (AccessDenied)";
+
+            return $"Unavailable (NTSTATUS 0x{(uint)ntStatus:X8})";
+        }
+
+        private static bool TryConvertToInt(object raw, out int value)
+        {
+            switch (raw)
+            {
+                case int i:
+                    value = i;
+                    return true;
+                case uint u when u <= int.MaxValue:
+                    value = (int)u;
+                    return true;
+                case long l when l >= int.MinValue && l <= int.MaxValue:
+                    value = (int)l;
+                    return true;
+                default:
+                    value = 0;
+                    return false;
+            }
+        }
+    }
+
     public static class DiagnosticsService
     {
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
@@ -684,8 +1225,13 @@ namespace AmtPtpControlPanel.WinUI3
             return Task.Run(async () =>
             {
                 BatteryProbeResult probe = lastProbe ?? await TrackpadDeviceProbe.ProbeConnectionAsync(cancellationToken);
-                IReadOnlyList<PnpDeviceInfo> pnpDevices = devices ?? await PnpDeviceService.EnumerateTrackpadDevicesAsync(cancellationToken);
+                IReadOnlyList<PnpDeviceInfo> pnpDevices = devices ?? await PnpDeviceService.EnumerateDiagnosticTrackpadDevicesAsync(cancellationToken);
                 DriverSettingsSnapshot settings = SettingsService.LoadDiagnosticSnapshot();
+                PrecisionTouchPadDiagnostics ptpSettings = SystemEnvironmentDiagnostics.ReadPrecisionTouchPadSettings();
+                bool isElevated = ElevationHelper.IsRunningAsAdministrator();
+                string secureBoot = SystemEnvironmentDiagnostics.ReadSecureBootState();
+                string testSigning = SystemEnvironmentDiagnostics.ReadTestSigningState();
+                DriverStoreScanResult conflictingDrivers = ConflictingDriverStoreScanner.Scan(cancellationToken);
                 string systemEvents = CollectRelevantSystemEvents(cancellationToken);
                 string setupApi = SetupApiLogExtractor.ExtractFromFile();
 
@@ -695,6 +1241,11 @@ namespace AmtPtpControlPanel.WinUI3
                     OsVersion = GetSanitizedOsVersion(),
                     Architecture = $"OS={RuntimeInformation.OSArchitecture}, Process={RuntimeInformation.ProcessArchitecture}",
                     ControlPanelVersion = GetControlPanelVersion(),
+                    IsProcessElevated = isElevated,
+                    SecureBootState = secureBoot,
+                    TestSigningState = testSigning,
+                    PrecisionTouchPad = ptpSettings,
+                    ConflictingDrivers = conflictingDrivers,
                     ConnectionProbe = probe,
                     Devices = pnpDevices,
                     Settings = settings,
@@ -712,6 +1263,9 @@ namespace AmtPtpControlPanel.WinUI3
             sb.AppendLine($"Collected (UTC): {bundle.CollectedAtUtc:yyyy-MM-dd HH:mm:ss}Z");
             sb.AppendLine($"Control Panel Version: {bundle.ControlPanelVersion}");
             sb.AppendLine($"OS: {bundle.OsVersion} ({bundle.Architecture})");
+            sb.AppendLine($"Process Elevated (Admin): {bundle.IsProcessElevated}");
+            sb.AppendLine($"UEFI Secure Boot: {bundle.SecureBootState}");
+            sb.AppendLine($"Test Signing: {bundle.TestSigningState}");
             sb.AppendLine();
 
             sb.AppendLine("--- Live Connection Probe ---");
@@ -740,13 +1294,54 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 foreach (PnpDeviceInfo dev in bundle.Devices)
                 {
-                    sb.AppendLine($"* [{dev.Transport}] {dev.FriendlyName}");
+                    string roleSuffix = !string.IsNullOrWhiteSpace(dev.DiagnosticRole) &&
+                                        !dev.DiagnosticRole.Equals("Primary", StringComparison.OrdinalIgnoreCase)
+                        ? $" ({dev.DiagnosticRole})"
+                        : "";
+                    string redactedFriendlyName = DiagnosticRedactor.RedactDeviceFriendlyName(dev.FriendlyName);
+                    sb.AppendLine($"* [{dev.Transport}]{roleSuffix} {redactedFriendlyName}");
                     sb.AppendLine($"  Instance ID: {DiagnosticRedactor.Redact(dev.InstanceId)}");
+                    if (!string.IsNullOrWhiteSpace(dev.ParentInstanceId))
+                        sb.AppendLine($"  Parent Instance ID: {DiagnosticRedactor.Redact(dev.ParentInstanceId)}");
                     sb.AppendLine($"  Status: {dev.StatusSummary} | Problem: {dev.ProblemDescription}");
                     sb.AppendLine($"  Service: {(string.IsNullOrEmpty(dev.Service) ? "(none)" : dev.Service)} | Driver: {(string.IsNullOrEmpty(dev.DriverVersion) ? "(unknown)" : dev.DriverVersion)} ({(string.IsNullOrEmpty(dev.DriverProvider) ? "unknown provider" : dev.DriverProvider)})");
                     if (!string.IsNullOrEmpty(dev.DriverInfPath))
                         sb.AppendLine($"  INF: {dev.DriverInfPath}");
+                    if (dev.LowerFilters.Count > 0)
+                        sb.AppendLine($"  LowerFilters: {string.Join(", ", dev.LowerFilters.Select(f => DiagnosticRedactor.Redact(f)))}");
+                    if (dev.UpperFilters.Count > 0)
+                        sb.AppendLine($"  UpperFilters: {string.Join(", ", dev.UpperFilters.Select(f => DiagnosticRedactor.Redact(f)))}");
                 }
+            }
+            sb.AppendLine();
+
+            sb.AppendLine("--- DriverStore Related / Conflicting OEM INFs ---");
+            sb.AppendLine($"Scan Status: {bundle.ConflictingDrivers.Status}");
+            if (bundle.ConflictingDrivers.Drivers.Count == 0)
+            {
+                sb.AppendLine("None matched.");
+            }
+            else
+            {
+                foreach (DriverStoreDriverInfo drv in bundle.ConflictingDrivers.Drivers)
+                {
+                    string orig = string.IsNullOrWhiteSpace(drv.OriginalName) ? "" : $" ({drv.OriginalName})";
+                    string signer = string.IsNullOrWhiteSpace(drv.SignerName) ? "unknown signer" : drv.SignerName;
+                    sb.AppendLine($"* [{drv.MatchCategory}] {drv.PublishedName}{orig} | Provider: {drv.Provider} | Version: {drv.DriverVersion} | Signer: {signer}");
+                }
+            }
+            sb.AppendLine();
+
+            sb.AppendLine("--- Windows Precision TouchPad Settings (HKCU) ---");
+            sb.AppendLine($"Status: {bundle.PrecisionTouchPad.Status}");
+            if (bundle.PrecisionTouchPad.Values.Count > 0)
+            {
+                string formattedValues = string.Join(
+                    ", ",
+                    bundle.PrecisionTouchPad.Values
+                        .OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                        .Select(kv => $"{kv.Key}={(kv.Value.HasValue ? kv.Value.Value.ToString(CultureInfo.InvariantCulture) : "non-int")}"));
+                sb.AppendLine($"Values: {formattedValues}");
             }
             sb.AppendLine();
 
@@ -800,6 +1395,8 @@ namespace AmtPtpControlPanel.WinUI3
 
                 WriteTextEntry(archive, "devices.json", FormatDevicesJson(bundle));
 
+                WriteTextEntry(archive, "environment.json", FormatEnvironmentJson(bundle));
+
                 string settingsJson = JsonSerializer.Serialize(new
                 {
                     bundle.Settings.UsbParametersKeyPresent,
@@ -838,6 +1435,38 @@ namespace AmtPtpControlPanel.WinUI3
             }, cancellationToken);
         }
 
+        public static string FormatEnvironmentJson(DiagnosticsBundle bundle)
+        {
+            return JsonSerializer.Serialize(new
+            {
+                bundle.CollectedAtUtc,
+                OsVersion = DiagnosticRedactor.Redact(bundle.OsVersion),
+                bundle.Architecture,
+                bundle.ControlPanelVersion,
+                bundle.IsProcessElevated,
+                bundle.SecureBootState,
+                bundle.TestSigningState,
+                PrecisionTouchPad = new
+                {
+                    bundle.PrecisionTouchPad.Status,
+                    bundle.PrecisionTouchPad.Values
+                },
+                ConflictingDrivers = new
+                {
+                    bundle.ConflictingDrivers.Status,
+                    Drivers = bundle.ConflictingDrivers.Drivers.Select(d => new
+                    {
+                        d.PublishedName,
+                        d.OriginalName,
+                        Provider = DiagnosticRedactor.Redact(d.Provider),
+                        DriverVersion = DiagnosticRedactor.Redact(d.DriverVersion),
+                        SignerName = DiagnosticRedactor.Redact(d.SignerName),
+                        d.MatchCategory
+                    }).ToArray()
+                }
+            }, JsonOptions);
+        }
+
         public static string FormatDevicesJson(DiagnosticsBundle bundle)
         {
             return JsonSerializer.Serialize(new
@@ -846,6 +1475,27 @@ namespace AmtPtpControlPanel.WinUI3
                 OsVersion = DiagnosticRedactor.Redact(bundle.OsVersion),
                 bundle.Architecture,
                 bundle.ControlPanelVersion,
+                bundle.IsProcessElevated,
+                bundle.SecureBootState,
+                bundle.TestSigningState,
+                PrecisionTouchPad = new
+                {
+                    bundle.PrecisionTouchPad.Status,
+                    bundle.PrecisionTouchPad.Values
+                },
+                ConflictingDrivers = new
+                {
+                    bundle.ConflictingDrivers.Status,
+                    Drivers = bundle.ConflictingDrivers.Drivers.Select(d => new
+                    {
+                        d.PublishedName,
+                        d.OriginalName,
+                        Provider = DiagnosticRedactor.Redact(d.Provider),
+                        DriverVersion = DiagnosticRedactor.Redact(d.DriverVersion),
+                        SignerName = DiagnosticRedactor.Redact(d.SignerName),
+                        d.MatchCategory
+                    }).ToArray()
+                },
                 ConnectionProbe = bundle.ConnectionProbe == null ? null : new
                 {
                     State = bundle.ConnectionProbe.State.ToString(),
@@ -856,12 +1506,16 @@ namespace AmtPtpControlPanel.WinUI3
                 Devices = bundle.Devices.Select(d => new
                 {
                     InstanceId = DiagnosticRedactor.Redact(d.InstanceId),
-                    FriendlyName = DiagnosticRedactor.Redact(d.FriendlyName),
+                    ParentInstanceId = DiagnosticRedactor.Redact(d.ParentInstanceId),
+                    FriendlyName = DiagnosticRedactor.RedactDeviceFriendlyName(d.FriendlyName),
                     d.Transport,
+                    d.DiagnosticRole,
                     d.Service,
                     d.DriverVersion,
                     d.DriverProvider,
                     DriverInfPath = DiagnosticRedactor.Redact(d.DriverInfPath),
+                    LowerFilters = d.LowerFilters.Select(f => DiagnosticRedactor.Redact(f)).ToArray(),
+                    UpperFilters = d.UpperFilters.Select(f => DiagnosticRedactor.Redact(f)).ToArray(),
                     d.IsPresent,
                     d.StatusFlags,
                     d.ProblemCode,
