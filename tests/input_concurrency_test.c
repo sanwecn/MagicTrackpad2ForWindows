@@ -795,6 +795,7 @@ typedef struct _USB_DECODER_STATE {
     PTP_REPORT_AUX PrevAux1;
     PTP_REPORT_AUX PrevAux2;
     UCHAR PrevIsButtonClicked;
+    USHORT PrevActiveTipMask;
     ULONGLONG InputSettingsGeneration;
 
     pthread_mutex_t SettingsLock;
@@ -864,6 +865,7 @@ static void *UsbInterruptWorker(void *arg)
             st->PrevAux2.Id = (UINT32)-1;
             st->PrevAux2.TipSwitch = 0;
             st->PrevIsButtonClicked = 0;
+            st->PrevActiveTipMask = 0;
             st->InputSettingsGeneration = localGen;
         }
         AmtPtpMt2DecodeContacts(
@@ -874,6 +876,7 @@ static void *UsbInterruptWorker(void *arg)
             &st->PrevAux1,
             &st->PrevAux2,
             st->PrevIsButtonClicked,
+            &st->PrevActiveTipMask,
             &report,
             &released
         );

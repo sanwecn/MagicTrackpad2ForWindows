@@ -85,7 +85,8 @@ AmtPtpMt2IsSlotLocked(
 	return (Slot->Id != (UINT32)-1 && (Slot->Id & 0x80000000u) != 0) ? TRUE : FALSE;
 }
 
-// Decodes MT2 TYPE5 contacts into PtpReport, updating the two-slot pointer-lock state.
+// Decodes MT2 TYPE5 contacts into PtpReport, updating the two-slot pointer-lock state
+// and the previous-frame active TipSwitch bitmask (PrevActiveTipMask, bits 0..15).
 // Caller must have initialized PtpReport (zeroed, with ReportID, ScanTime, and IsButtonClicked set).
 // ReleasedSlots (optional) receives any pointer-lock slot IDs released because they were absent
 // from this frame, so the caller can emit its own WPP TraceEvents messages.
@@ -98,12 +99,16 @@ AmtPtpMt2DecodeContacts(
 	_Inout_ PPTP_REPORT_AUX PrevAux1,
 	_Inout_ PPTP_REPORT_AUX PrevAux2,
 	_In_ UCHAR PrevIsButtonClicked,
+	_Inout_ USHORT* PrevActiveTipMask,
 	_Inout_ PPTP_REPORT_MT2 PtpReport,
 	_Out_opt_ PAMT_MT2_RELEASED_SLOTS ReleasedSlots
 )
 {
 	size_t raw_n = RawCount;
 	size_t i;
+	size_t out_n = 0;
+	USHORT prevActiveMask = (PrevActiveTipMask != NULL) ? *PrevActiveTipMask : 0;
+	USHORT nextActiveMask = 0;
 	INT maxX = (Bounds->XMax > Bounds->XMin) ? (Bounds->XMax - Bounds->XMin) : 0;
 	INT maxY = (Bounds->YMax > Bounds->YMin) ? (Bounds->YMax - Bounds->YMin) : 0;
 
@@ -140,13 +145,26 @@ AmtPtpMt2DecodeContacts(
 		}
 	}
 
-	if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
-	PtpReport->ContactCount = (UCHAR)raw_n;
-
-	for (i = 0; i < raw_n; i++) {
+	for (i = 0; i < raw_n && out_n < PTP_MAX_CONTACT_POINTS; i++) {
 		const TRACKPAD_FINGER_TYPE5* f = &Fingers[i];
 		INT x, y;
 		PPTP_REPORT_AUX prev_contact = NULL;
+		USHORT slotBit = (USHORT)(1u << (f->Id & 0xF));
+		UCHAR tipSwitch;
+
+		// 0x1 = Transition between states
+		// 0x2 = Floating finger
+		// 0x4 = Contact/Valid
+		// I've gotten 0x6 if I press on the trackpad and then keep my finger close
+		// Note: These values come from my MBP9,2. These also are valid on my MT2
+		tipSwitch = (Settings->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5)) ? 1 : 0;
+
+		// Windows PTP lifecycle: report a contact only while touching (TipSwitch == 1)
+		// or on the single closing lift frame (TipSwitch == 0 after being active in the
+		// previous frame). Skip pure-hover / near-field frames that were not touching.
+		if (!tipSwitch && (prevActiveMask & slotBit) == 0) {
+			continue;
+		}
 
 		// Sign extend
 		x = (SHORT)(f->AbsoluteX << 3) >> 3;
@@ -167,18 +185,12 @@ AmtPtpMt2DecodeContacts(
 			y = maxY - y;
 		}
 
-		PtpReport->Contacts[i].ContactID = f->Id;
-
-		// 0x1 = Transition between states
-		// 0x2 = Floating finger
-		// 0x4 = Contact/Valid
-		// I've gotten 0x6 if I press on the trackpad and then keep my finger close
-		// Note: These values come from my MBP9,2. These also are valid on my MT2
-		PtpReport->Contacts[i].TipSwitch = (Settings->IgnoreNearFingers == FALSE ? (f->State & 0x4) != 0 : (f->State >= 3 && f->State <= 5)) ? 1 : 0;
+		PtpReport->Contacts[out_n].ContactID = f->Id;
+		PtpReport->Contacts[out_n].TipSwitch = tipSwitch;
 
 		// 1 = thumb, 2 = index, etc etc
 		// 6 = palm on MT2, 7 = palm on my MBP9,2 (why are these different?)
-		PtpReport->Contacts[i].Confidence = (Settings->PalmRejection == FALSE ? TRUE : f->Finger != 6) ? 1 : 0;
+		PtpReport->Contacts[out_n].Confidence = (Settings->PalmRejection == FALSE ? TRUE : f->Finger != 6) ? 1 : 0;
 
 		if (
 			PrevAux1->Id != AmtPtpMt2SetMsb(f->Id) &&
@@ -207,7 +219,7 @@ AmtPtpMt2DecodeContacts(
 				contact->X = (USHORT)x;
 				contact->Y = (USHORT)y;
 				contact->Id = f->Id;
-				contact->TipSwitch = PtpReport->Contacts[i].TipSwitch;
+				contact->TipSwitch = tipSwitch;
 			}
 		}
 		else // lock the pointer:
@@ -219,7 +231,7 @@ AmtPtpMt2DecodeContacts(
 
 				if (contact->Id == f->Id || contact->Id == AmtPtpMt2SetMsb(f->Id))
 				{
-					contact->TipSwitch = PtpReport->Contacts[i].TipSwitch;
+					contact->TipSwitch = tipSwitch;
 
 					if (contact->TipSwitch)
 					{
@@ -234,24 +246,35 @@ AmtPtpMt2DecodeContacts(
 			}
 		}
 
-		PtpReport->Contacts[i].X = prev_contact ? prev_contact->X : (USHORT)x;
-		PtpReport->Contacts[i].Y = prev_contact ? prev_contact->Y : (USHORT)y;
+		PtpReport->Contacts[out_n].X = prev_contact ? prev_contact->X : (USHORT)x;
+		PtpReport->Contacts[out_n].Y = prev_contact ? prev_contact->Y : (USHORT)y;
 
 		// Optional PTP usages: contact box in X/Y units (zero only on an "up" report, per spec),
 		// per-contact pressure, and the Mechanical Force total; then the vendor extras.
-		if (PtpReport->Contacts[i].TipSwitch) {
+		if (tipSwitch) {
 			USHORT width, height; // locals: the report is packed, field addresses may be unaligned
 			AmtPtpMt2ContactBox(f->TouchMajor, f->TouchMinor, (UCHAR)f->Orientation, &width, &height);
-			PtpReport->Contacts[i].Width = width;
-			PtpReport->Contacts[i].Height = height;
+			PtpReport->Contacts[out_n].Width = width;
+			PtpReport->Contacts[out_n].Height = height;
+			PtpReport->Contacts[out_n].Pressure = f->Pressure;
+			PtpReport->MechanicalForce = (USHORT)(PtpReport->MechanicalForce + f->Pressure);
+			nextActiveMask |= slotBit;
+		} else {
+			PtpReport->Contacts[out_n].Width = 0;
+			PtpReport->Contacts[out_n].Height = 0;
+			PtpReport->Contacts[out_n].Pressure = 0;
 		}
-		PtpReport->Contacts[i].Pressure = f->Pressure;
-		PtpReport->MechanicalForce = (USHORT)(PtpReport->MechanicalForce + f->Pressure);
-		PtpReport->Contacts[i].Size = f->Size;
-		PtpReport->Contacts[i].TouchMajor = f->TouchMajor;
-		PtpReport->Contacts[i].TouchMinor = f->TouchMinor;
-		PtpReport->Contacts[i].Orientation = (UCHAR)f->Orientation;
-		PtpReport->Contacts[i].Finger = (UCHAR)f->Finger;
-		PtpReport->Contacts[i].State = (UCHAR)f->State;
+		PtpReport->Contacts[out_n].Size = f->Size;
+		PtpReport->Contacts[out_n].TouchMajor = f->TouchMajor;
+		PtpReport->Contacts[out_n].TouchMinor = f->TouchMinor;
+		PtpReport->Contacts[out_n].Orientation = (UCHAR)f->Orientation;
+		PtpReport->Contacts[out_n].Finger = (UCHAR)f->Finger;
+		PtpReport->Contacts[out_n].State = (UCHAR)f->State;
+		out_n++;
+	}
+
+	PtpReport->ContactCount = (UCHAR)out_n;
+	if (PrevActiveTipMask != NULL) {
+		*PrevActiveTipMask = nextActiveMask;
 	}
 }

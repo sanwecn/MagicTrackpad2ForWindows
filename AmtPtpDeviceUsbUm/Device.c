@@ -1257,6 +1257,12 @@ AmtPtpEvtDeviceD0Exit(
 	// across sleep or USB unplug.
 	AmtPtpResetThreeFingerDrag(pDeviceContext);
 
+	if (pDeviceContext->InputStateLock != NULL) {
+		WdfWaitLockAcquire(pDeviceContext->InputStateLock, NULL);
+		pDeviceContext->PrevActiveTipMask = 0;
+		WdfWaitLockRelease(pDeviceContext->InputStateLock);
+	}
+
 	// Mark the device inactive to prevent any queued or in-flight emergency reset
 	// or retry timer from re-enabling Wellspring mode or scheduling further retries,
 	// then cancel/drain the timer and flush the work item before power-down.

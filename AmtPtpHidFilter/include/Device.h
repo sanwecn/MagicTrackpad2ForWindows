@@ -165,6 +165,7 @@ typedef struct _DEVICE_CONTEXT
 	WDFSPINLOCK     InputStateLock;
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
+	USHORT          PrevActiveTipMask;
 	LONG            InputSettingsGeneration;
 
 	// Three-finger drag state machine (non-paged, dispatch-safe)

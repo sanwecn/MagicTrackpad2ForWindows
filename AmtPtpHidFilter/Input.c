@@ -394,7 +394,7 @@ PtpFilterInputIssueTransportRequest(
 static BOOLEAN
 PtpFilterCompleteButtonUpRequest(
 	_In_ WDFREQUEST PtpRequest,
-	_In_ USHORT ScanTime
+	_In_ const TFD_PENDING_RELEASE_INFO* ReleaseInfo
 )
 {
 	NTSTATUS status;
@@ -403,9 +403,22 @@ PtpFilterCompleteButtonUpRequest(
 
 	RtlZeroMemory(&ptpOutputReport, sizeof(ptpOutputReport));
 	ptpOutputReport.ReportID = REPORTID_MULTITOUCH;
-	ptpOutputReport.ScanTime = ScanTime;
-	ptpOutputReport.ContactCount = 0;
+	ptpOutputReport.ScanTime = ReleaseInfo->ScanTime;
 	ptpOutputReport.IsButtonClicked = 0;
+	ptpOutputReport.MechanicalForce = 0;
+	if (ReleaseInfo->HasLiftContact) {
+		ptpOutputReport.ContactCount = 1;
+		ptpOutputReport.Contacts[0].ContactID = ReleaseInfo->ContactId;
+		ptpOutputReport.Contacts[0].TipSwitch = 0;
+		ptpOutputReport.Contacts[0].Confidence = 1;
+		ptpOutputReport.Contacts[0].X = ReleaseInfo->X;
+		ptpOutputReport.Contacts[0].Y = ReleaseInfo->Y;
+		ptpOutputReport.Contacts[0].Width = 0;
+		ptpOutputReport.Contacts[0].Height = 0;
+		ptpOutputReport.Contacts[0].Pressure = 0;
+	} else {
+		ptpOutputReport.ContactCount = 0;
+	}
 
 	status = WdfRequestRetrieveOutputMemory(PtpRequest, &ptpRequestMemory);
 	if (!NT_SUCCESS(status)) {
@@ -435,7 +448,7 @@ PtpFilterTryDeliverPendingRelease(
 {
 	NTSTATUS status;
 	WDFREQUEST ptpRequest;
-	TFD_U16 scanTime;
+	TFD_PENDING_RELEASE_INFO releaseInfo;
 	BOOLEAN delivered;
 
 	if (DeviceContext == NULL || DeviceContext->ThreeFingerDragLock == NULL) {
@@ -444,7 +457,7 @@ PtpFilterTryDeliverPendingRelease(
 
 	for (;;) {
 		ptpRequest = NULL;
-		scanTime = 0;
+		RtlZeroMemory(&releaseInfo, sizeof(releaseInfo));
 
 		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
 		if (TfdIsReleaseInProgress(&DeviceContext->ThreeFingerDragState) ||
@@ -463,16 +476,16 @@ PtpFilterTryDeliverPendingRelease(
 			return FALSE;
 		}
 
-		TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &scanTime);
+		TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &releaseInfo);
 		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 
-		delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, scanTime);
+		delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, &releaseInfo);
 
 		WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
 		TfdFinishPendingReleaseDelivery(
 			&DeviceContext->ThreeFingerDragState,
 			delivered ? TFD_TRUE : TFD_FALSE,
-			scanTime
+			&releaseInfo
 		);
 		WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 	}
@@ -666,6 +679,7 @@ PtpFilterInputParseMT2Report(
 		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
 		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
 		DeviceContext->PrevIsButtonClicked = 0;
+		DeviceContext->PrevActiveTipMask = 0;
 		DeviceContext->InputSettingsGeneration = settingsSnapshot.SettingsGeneration;
 	}
 
@@ -701,9 +715,12 @@ PtpFilterInputParseMT2Report(
 			&DeviceContext->PrevPtpReportAux1,
 			&DeviceContext->PrevPtpReportAux2,
 			DeviceContext->PrevIsButtonClicked,
+			&DeviceContext->PrevActiveTipMask,
 			&ptpOutputReport,
 			&releasedSlots
 		);
+	} else {
+		DeviceContext->PrevActiveTipMask = 0;
 	}
 
 	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
@@ -729,11 +746,12 @@ PtpFilterInputParseMT2Report(
 		BOOLEAN deliverPendingNow = FALSE;
 		BOOLEAN surfaceSuppressed = FALSE;
 		BOOLEAN buttonSuppressed = FALSE;
-		TFD_U16 pendingScanTime = 0;
+		TFD_PENDING_RELEASE_INFO pendingReleaseInfo;
 
 		RtlZeroMemory(&tfdConfig, sizeof(tfdConfig));
 		RtlZeroMemory(&tfdInput, sizeof(tfdInput));
 		RtlZeroMemory(&tfdAction, sizeof(tfdAction));
+		RtlZeroMemory(&pendingReleaseInfo, sizeof(pendingReleaseInfo));
 		tfdAction.ReportAction = TFD_ACTION_PASSTHROUGH;
 		tfdAction.TimerAction = TFD_TIMER_NONE;
 
@@ -769,7 +787,7 @@ PtpFilterInputParseMT2Report(
 			TfdHasInFlightSyntheticDown(&DeviceContext->ThreeFingerDragState)) {
 			deferFrame = TRUE;
 		} else if (TfdHasPendingRelease(&DeviceContext->ThreeFingerDragState)) {
-			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
+			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingReleaseInfo);
 			deliverPendingNow = TRUE;
 		} else {
 			if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
@@ -823,12 +841,12 @@ PtpFilterInputParseMT2Report(
 			PtpFilterInputReplenishTransportRequests(DeviceContext->Device);
 			return;
 		} else if (deliverPendingNow) {
-			BOOLEAN delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, pendingScanTime);
+			BOOLEAN delivered = PtpFilterCompleteButtonUpRequest(ptpRequest, &pendingReleaseInfo);
 			WdfSpinLockAcquire(DeviceContext->ThreeFingerDragLock);
 			TfdFinishPendingReleaseDelivery(
 				&DeviceContext->ThreeFingerDragState,
 				delivered ? TFD_TRUE : TFD_FALSE,
-				pendingScanTime
+				&pendingReleaseInfo
 			);
 			WdfSpinLockRelease(DeviceContext->ThreeFingerDragLock);
 			if (!delivered) {

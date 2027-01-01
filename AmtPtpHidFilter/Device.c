@@ -435,6 +435,12 @@ PtpFilterDeviceD0Exit(
     // left button never sticks down across sleep or disconnect.
     PtpFilterResetThreeFingerDrag(Device);
 
+    if (deviceContext->InputStateLock != NULL) {
+        WdfSpinLockAcquire(deviceContext->InputStateLock);
+        deviceContext->PrevActiveTipMask = 0;
+        WdfSpinLockRelease(deviceContext->InputStateLock);
+    }
+
     // Cancelling all outstanding requests
     while (NT_SUCCESS(status)) {
         status = WdfIoQueueRetrieveNextRequest(
