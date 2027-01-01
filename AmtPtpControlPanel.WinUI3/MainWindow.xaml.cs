@@ -50,14 +50,14 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _startupStarted;
         private bool _updatingLanguageCombo;
         private bool _updatingLiveViewOptions;
-        private bool _showingGitHubDialog;
+        private bool _isDialogOpen;
         private bool _settingsLoadFailed;
         private SettingsConflictState _conflicts = new(false);
         private bool _checkingForUpdates;
         private bool _loadingSettings = true;
-        private bool _showingResetDialog;
         private bool _isDirty;
         private bool _isApplying;
+        private readonly UnsavedChangesGuard _unsavedChangesGuard = new UnsavedChangesGuard();
         private TrackpadSettings? _savedSettings;
         private LastApplyContext? _lastApplyContext;
         private ApplyRetryAction _currentRetryAction = ApplyRetryAction.None;
@@ -94,6 +94,7 @@ namespace AmtPtpControlPanel.WinUI3
 
             _isAdmin = ElevationHelper.IsRunningAsAdministrator();
             ApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
+            GlobalApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
             StandardUserInfoBar.IsOpen = !_isAdmin;
             RestartDriverButton.IsEnabled = _isAdmin;
             RestartDriverAdminInfoBar.IsOpen = !_isAdmin;
@@ -172,6 +173,7 @@ namespace AmtPtpControlPanel.WinUI3
                 DeviceStatusPoller.DefaultQueryDeadline,
                 readWindowsBattery: PnpDeviceService.ReadBluetoothBattery);
             AppWindow.Changed += AppWindow_Changed;
+            AppWindow.Closing += AppWindow_Closing;
 
             InstallMinSizeSubclass();
 
@@ -343,6 +345,7 @@ namespace AmtPtpControlPanel.WinUI3
             VisibilityChanged -= MainWindow_VisibilityChanged;
             Activated -= MainWindow_Activated;
             AppWindow.Changed -= AppWindow_Changed;
+            AppWindow.Closing -= AppWindow_Closing;
             _pollTimer.Stop();
             _deviceChangeDebounceTimer.Stop();
             _deviceChangeWatcher.Dispose();
@@ -351,6 +354,107 @@ namespace AmtPtpControlPanel.WinUI3
             _closeCts.Dispose();
             UninstallMinSizeSubclass();
             LiveView.Shutdown();
+        }
+
+        private async void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+        {
+            CloseRequestDecision decision = _unsavedChangesGuard.EvaluateCloseRequest(
+                _isDirty,
+                _isApplying,
+                hasActiveDialog: _isDialogOpen);
+
+            if (decision == CloseRequestDecision.AllowClose)
+                return;
+
+            args.Cancel = true;
+
+            if (decision == CloseRequestDecision.IgnoreReentry)
+                return;
+
+            if (decision == CloseRequestDecision.BlockWhileApplying)
+            {
+                await ShowApplyingWaitDialogAsync();
+                return;
+            }
+
+            await HandleUnsavedClosePromptAsync();
+        }
+
+        private async Task ShowApplyingWaitDialogAsync()
+        {
+            try
+            {
+                ContentDialog dialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = T("Dialog.ApplyingWaitTitle", "Applying settings"),
+                    Content = T(
+                        "Dialog.ApplyingWaitMessage",
+                        "Trackpad driver settings are currently being applied. Please wait until the operation completes before closing."),
+                    CloseButtonText = T("Message.OK", "OK"),
+                    DefaultButton = ContentDialogButton.Close
+                };
+
+                await TryShowDialogAsync(dialog);
+            }
+            finally
+            {
+                _unsavedChangesGuard.CompleteApplyingNotice();
+            }
+        }
+
+        private async Task HandleUnsavedClosePromptAsync()
+        {
+            ContentDialogResult? result;
+            try
+            {
+                ContentDialog dialog = new ContentDialog
+                {
+                    XamlRoot = RootGrid.XamlRoot,
+                    Title = T("Dialog.UnsavedChangesTitle", "Unsaved trackpad settings"),
+                    Content = T(
+                        "Dialog.UnsavedChangesMessage",
+                        "You have unsaved changes to your Magic Trackpad 2 driver settings. Apply them before closing?"),
+                    PrimaryButtonText = T("Dialog.ApplyAndClose", "Apply and close"),
+                    SecondaryButtonText = T("Dialog.DiscardChanges", "Discard changes"),
+                    CloseButtonText = T("Message.Cancel", "Cancel"),
+                    DefaultButton = ContentDialogButton.Primary
+                };
+
+                result = await TryShowDialogAsync(dialog);
+            }
+            catch
+            {
+                _unsavedChangesGuard.ResolvePromptCancel();
+                return;
+            }
+
+            if (result == ContentDialogResult.Secondary)
+            {
+                _unsavedChangesGuard.ResolvePromptDiscard();
+                if (!_isClosed)
+                    Close();
+                return;
+            }
+
+            if (result != ContentDialogResult.Primary)
+            {
+                _unsavedChangesGuard.ResolvePromptCancel();
+                return;
+            }
+
+            _unsavedChangesGuard.BeginApplyAndClose();
+            bool saved = false;
+            try
+            {
+                saved = await ApplySettingsAsync();
+            }
+            finally
+            {
+                bool shouldClose = _unsavedChangesGuard.CompleteApplyAndClose(saved);
+                if (shouldClose && !_isClosed)
+                    Close();
+            }
         }
 
         private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
@@ -607,10 +711,10 @@ namespace AmtPtpControlPanel.WinUI3
             MediumLabel.Text = T("ctlMediumLabel", "Medium");
             FirmLabel.Text = T("ctlFirmLabel", "Firm");
             TestClickLabel.Text = T("ctlTestClick", "Test click");
-            PreviewHintText.Text = T("Preview.LiveHint", "Changes preview on your trackpad immediately. Click Apply to save.");
             MaximumPreviewCapNote.Text = T("Preview.SafetyCapNote", "Preview strength is capped for hardware safety.");
             DisableFeedback.Content = T("ctlDisableFeedback", "Disable haptic feedback and force touch button completely");
             MaximumFeedback.Content = T("ctlMaximumFeedback", "Maximum haptic feedback (very clicky and loud)");
+            UpdateClickControlsState();
             UpdatePreviewStatusText();
 
             LiftFingerTitle.Text = T("groupBox3", "When you lift your finger");
@@ -696,7 +800,11 @@ namespace AmtPtpControlPanel.WinUI3
             ResetDefaultsButton.Content = T("ctlResetDefaults", "Reset to defaults");
             TouchpadSettingsButton.Content = T("ctlTouchpadSettings", "Windows Touchpad Settings");
             ApplyButtonText.Text = T("ctlApply", "Apply");
+            GlobalBackToMainButton.Content = T("UnsavedBar.BackToMain", "Back to Main");
+            GlobalDiscardButton.Content = T("UnsavedBar.Discard", "Discard changes");
+            GlobalApplyButtonText.Text = T("ctlApply", "Apply");
             UpdateDirtyStateLabel();
+            UpdateGlobalUnsavedBar();
 
             AboutTitle.Text = T("Section.About", "About and updates");
             AppVersionLabel.Text = T("About.AppVersion", "Control Panel version");
@@ -740,6 +848,7 @@ namespace AmtPtpControlPanel.WinUI3
                 ? normalized
                 : s.CreateNormalizedSnapshot();
 
+            UpdateClickControlsState();
             UpdateLiveViewStopWarning(s.StopPressure != -1 || s.StopSize != -1);
             UpdateDirtyState();
         }
@@ -1033,6 +1142,8 @@ namespace AmtPtpControlPanel.WinUI3
                 SettingsPane.Visibility = Visibility.Collapsed;
                 MainPane.Visibility = Visibility.Visible;
             }
+
+            UpdateGlobalUnsavedBar();
         }
 
         private void OpenDiagnosticsButton_Click(object sender, RoutedEventArgs e)
@@ -1053,10 +1164,9 @@ namespace AmtPtpControlPanel.WinUI3
                 return;
             }
 
-            if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _showingGitHubDialog)
+            if (!ReferenceEquals(args.InvokedItemContainer, NavGitHubItem) || _isDialogOpen)
                 return;
 
-            _showingGitHubDialog = true;
             try
             {
                 ContentDialog dialog = new ContentDialog
@@ -1069,7 +1179,7 @@ namespace AmtPtpControlPanel.WinUI3
                     DefaultButton = ContentDialogButton.Primary
                 };
 
-                ContentDialogResult result = await dialog.ShowAsync();
+                ContentDialogResult? result = await TryShowDialogAsync(dialog);
                 if (result != ContentDialogResult.Primary)
                     return;
 
@@ -1081,10 +1191,6 @@ namespace AmtPtpControlPanel.WinUI3
             catch
             {
                 // Opening the browser is best-effort only.
-            }
-            finally
-            {
-                _showingGitHubDialog = false;
             }
         }
 
@@ -1120,6 +1226,8 @@ namespace AmtPtpControlPanel.WinUI3
             UpdateClickControlsState();
             UpdateClickSummary();
             UpdateDirtyState();
+            if (EvaluatePreviewAvailability().ShouldAutoPreview)
+                ScheduleDebouncedPreview();
         }
 
         private void FeedbackSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -1142,17 +1250,31 @@ namespace AmtPtpControlPanel.WinUI3
             ScheduleDebouncedPreview();
         }
 
+        private PreviewAvailabilityResult EvaluatePreviewAvailability()
+        {
+            bool savedAllowNonAdmin = (_savedSettings?.AllowNonAdminAccess ?? 0) != 0;
+            return PreviewAvailabilityEvaluator.Evaluate(
+                GetSelectedClickMode(),
+                _deviceStatus,
+                _isAdmin,
+                savedAllowNonAdmin);
+        }
+
         private void UpdateClickControlsState()
         {
             ClickMode mode = GetSelectedClickMode();
             bool macEnabled = mode == ClickMode.StandardMacOS;
             bool maxEnabled = mode == ClickMode.MaximumFeedback;
+            PreviewAvailabilityResult preview = EvaluatePreviewAvailability();
 
             SilentClicking.IsEnabled = macEnabled;
             FeedbackSlider.IsEnabled = macEnabled;
             MacOSOptionsPanel.Opacity = macEnabled ? 1.0 : 0.5;
-            TestClickButton.IsEnabled = macEnabled || maxEnabled;
-            PreviewHintText.Visibility = macEnabled ? Visibility.Visible : Visibility.Collapsed;
+            TestClickButton.IsEnabled = preview.CanTestClick;
+            PreviewHintText.Visibility = preview.ShowHint ? Visibility.Visible : Visibility.Collapsed;
+            PreviewHintText.Text = preview.ShowHint
+                ? T(preview.HintResourceKey, preview.HintFallback)
+                : string.Empty;
             MaximumPreviewCapNote.Visibility = maxEnabled ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -1167,7 +1289,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void ScheduleDebouncedPreview()
         {
-            if (_isClosed || _loadingSettings || GetSelectedClickMode() != ClickMode.StandardMacOS)
+            if (_isClosed || _loadingSettings || !EvaluatePreviewAvailability().ShouldAutoPreview)
                 return;
 
             _previewDebounceTimer.Stop();
@@ -1176,7 +1298,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void PreviewDebounceTimer_Tick(DispatcherQueueTimer sender, object args)
         {
-            if (_isClosed || _loadingSettings || GetSelectedClickMode() != ClickMode.StandardMacOS)
+            if (_isClosed || _loadingSettings || !EvaluatePreviewAvailability().ShouldAutoPreview)
                 return;
 
             TriggerHapticPreview(forMaximumOption: false);
@@ -1185,7 +1307,7 @@ namespace AmtPtpControlPanel.WinUI3
         private void TestClickButton_Click(object sender, RoutedEventArgs e)
         {
             ClickMode mode = GetSelectedClickMode();
-            if (_isClosed || mode == ClickMode.Disabled)
+            if (_isClosed || !EvaluatePreviewAvailability().CanTestClick)
                 return;
 
             _previewDebounceTimer.Stop();
@@ -1303,7 +1425,9 @@ namespace AmtPtpControlPanel.WinUI3
             }
 
             ApplyButton.IsEnabled = !_isApplying && _isDirty;
+            NavMainDirtyBadge.Visibility = _isDirty ? Visibility.Visible : Visibility.Collapsed;
             UpdateDirtyStateLabel();
+            UpdateGlobalUnsavedBar();
         }
 
         private void UpdateDirtyStateLabel()
@@ -1311,6 +1435,45 @@ namespace AmtPtpControlPanel.WinUI3
             DirtyStateText.Text = _isDirty
                 ? T("Status.UnsavedChanges", "Unsaved changes")
                 : T("Status.AllChangesSaved", "All changes saved");
+        }
+
+        private void UpdateGlobalUnsavedBar()
+        {
+            bool onMainPane = ReferenceEquals(NavView.SelectedItem, NavMainItem);
+            bool showBar = !onMainPane && (_isDirty || _isApplying);
+
+            GlobalUnsavedBar.Visibility = showBar ? Visibility.Visible : Visibility.Collapsed;
+            GlobalUnsavedText.Text = _isApplying
+                ? T("UnsavedBar.ApplyingMessage", "Applying trackpad driver settings...")
+                : T("UnsavedBar.Message", "You have unsaved trackpad driver settings.");
+            GlobalApplyProgressRing.IsActive = _isApplying;
+            GlobalApplyProgressRing.Visibility = _isApplying ? Visibility.Visible : Visibility.Collapsed;
+            GlobalApplyButton.IsEnabled = !_isApplying && _isDirty;
+            GlobalDiscardButton.IsEnabled = !_isApplying && _isDirty && _savedSettings != null;
+            GlobalBackToMainButton.IsEnabled = !_isApplying;
+        }
+
+        private void GlobalBackToMainButton_Click(object sender, RoutedEventArgs e)
+        {
+            NavView.SelectedItem = NavMainItem;
+        }
+
+        private void GlobalDiscardButton_Click(object sender, RoutedEventArgs e)
+        {
+            DiscardUnsavedChanges();
+        }
+
+        private async void GlobalApplyButton_Click(object sender, RoutedEventArgs e)
+        {
+            await ApplySettingsAsync();
+        }
+
+        private void DiscardUnsavedChanges()
+        {
+            if (_isApplying || _savedSettings == null)
+                return;
+
+            ApplySettingsToUi(_savedSettings);
         }
 
         private void SetApplyingState(bool applying)
@@ -1321,6 +1484,7 @@ namespace AmtPtpControlPanel.WinUI3
             ApplyButton.IsEnabled = !applying && _isDirty;
             ResetDefaultsButton.IsEnabled = !applying;
             StatusInfoBarRetryButton.IsEnabled = !applying;
+            UpdateGlobalUnsavedBar();
         }
 
         private void UpdateThreeFingerDragControlsState()
@@ -1421,31 +1585,23 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
         {
-            if (_isApplying || _showingResetDialog)
+            if (_isApplying || _isDialogOpen)
                 return;
 
-            _showingResetDialog = true;
-            try
+            ContentDialog dialog = new ContentDialog
             {
-                ContentDialog dialog = new ContentDialog
-                {
-                    XamlRoot = RootGrid.XamlRoot,
-                    Title = T("Message.ResetDefaultsTitle", "Reset to defaults"),
-                    Content = T("Message.ResetDefaultsMessage", "Restore all trackpad settings to their default values? Click Apply afterwards to save the changes."),
-                    PrimaryButtonText = T("ctlResetDefaults", "Reset to defaults"),
-                    CloseButtonText = T("Message.Cancel", "Cancel"),
-                    DefaultButton = ContentDialogButton.Close
-                };
+                XamlRoot = RootGrid.XamlRoot,
+                Title = T("Message.ResetDefaultsTitle", "Reset to defaults"),
+                Content = T("Message.ResetDefaultsMessage", "Restore all trackpad settings to their default values? Your changes won't be saved until you click Apply or choose Apply and close when exiting."),
+                PrimaryButtonText = T("ctlResetDefaults", "Reset to defaults"),
+                CloseButtonText = T("Message.Cancel", "Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
 
-                ContentDialogResult result = await dialog.ShowAsync();
-                if (result == ContentDialogResult.Primary)
-                {
-                    ApplySettingsToUi(new TrackpadSettings());
-                }
-            }
-            finally
+            ContentDialogResult? result = await TryShowDialogAsync(dialog);
+            if (result == ContentDialogResult.Primary)
             {
-                _showingResetDialog = false;
+                ApplySettingsToUi(new TrackpadSettings());
             }
         }
 
@@ -1470,10 +1626,10 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private async Task ApplySettingsAsync()
+        private async Task<bool> ApplySettingsAsync()
         {
             if (_isApplying || _isClosed)
-                return;
+                return false;
 
             if (!TryBuildSettingsFromControls(out TrackpadSettings current, out SettingsValidationError validationError))
             {
@@ -1489,7 +1645,7 @@ namespace AmtPtpControlPanel.WinUI3
                 };
 
                 await ShowErrorAsync(T("Message.Error", "Error"), errorMessage);
-                return;
+                return false;
             }
 
             bool allowNonAdminChanged = _savedSettings != null
@@ -1505,7 +1661,7 @@ namespace AmtPtpControlPanel.WinUI3
                         T("Message.Warning", "Warning"),
                         T("Message.ApplyAfterLoadError", "Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?"));
                     if (!proceed || _isClosed || ct.IsCancellationRequested)
-                        return;
+                        return false;
                 }
 
                 if (_isAdmin)
@@ -1516,49 +1672,52 @@ namespace AmtPtpControlPanel.WinUI3
                     }
                     catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
                     {
-                        return;
+                        return false;
                     }
                     catch (Exception ex)
                     {
                         if (_isClosed)
-                            return;
+                            return false;
 
                         _lastApplyContext = new LastApplyContext(null, allowNonAdminChanged, ex.Message);
                         RenderApplyFeedback(_lastApplyContext);
-                        return;
+                        return false;
                     }
 
                     if (_isClosed || ct.IsCancellationRequested)
-                        return;
+                        return false;
 
                     _settingsLoadFailed = false;
                     _conflicts.MarkSaved();
                     _savedSettings = current.Clone();
+                    UpdateClickControlsState();
                     UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                     UpdateDirtyState();
 
                     DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
 
                     if (_isClosed || ct.IsCancellationRequested)
-                        return;
+                        return false;
 
                     _lastApplyContext = new LastApplyContext(
                         reloadResult,
                         allowNonAdminChanged,
                         null);
                     RenderApplyFeedback(_lastApplyContext);
+                    return true;
                 }
                 else
                 {
                     ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(current);
                     if (_isClosed || ct.IsCancellationRequested)
-                        return;
+                        return false;
 
                     if (result.SettingsSaved)
                     {
                         _settingsLoadFailed = false;
                         _conflicts.MarkSaved();
                         _savedSettings = current.Clone();
+                        UpdateClickControlsState();
                         UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
                         UpdateDirtyState();
 
@@ -1567,6 +1726,7 @@ namespace AmtPtpControlPanel.WinUI3
                             allowNonAdminChanged,
                             null);
                         RenderApplyFeedback(_lastApplyContext);
+                        return true;
                     }
                     else if (result.Outcome == ApplyOutcome.Cancelled)
                     {
@@ -1577,6 +1737,7 @@ namespace AmtPtpControlPanel.WinUI3
                             ElevationCancelled: true,
                             ElevationRetryAction: ApplyRetryAction.None);
                         RenderApplyFeedback(_lastApplyContext);
+                        return false;
                     }
                     else
                     {
@@ -1587,12 +1748,14 @@ namespace AmtPtpControlPanel.WinUI3
                             ElevationError: result.ErrorMessage ?? "",
                             ElevationRetryAction: ApplyRetryAction.RetryApply);
                         RenderApplyFeedback(_lastApplyContext);
+                        return false;
                     }
                 }
             }
             catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
             {
                 // Window closed while Apply was in flight.
+                return false;
             }
             finally
             {
@@ -1810,6 +1973,14 @@ namespace AmtPtpControlPanel.WinUI3
             _deviceStatus = snapshot;
             RenderDeviceStatus();
             UpdateDiagnosticsConnectionSummary();
+            UpdateClickControlsState();
+
+            if (EvaluatePreviewAvailability().Availability != PreviewAvailability.Available)
+            {
+                _previewDebounceTimer.Stop();
+                _previewController.CancelPending();
+                ClearPreviewStatus();
+            }
 
             TimeSpan nextInterval = DeviceStatusResolver.GetPollInterval(_deviceStatus.State);
             if (_pollTimer.Interval != nextInterval)
@@ -2222,7 +2393,7 @@ namespace AmtPtpControlPanel.WinUI3
                 RestartDriverProgressRing.IsActive = false;
                 RestartDriverProgressRing.Visibility = Visibility.Collapsed;
 
-                ContentDialogResult confirmResult = await confirmDialog.ShowAsync();
+                ContentDialogResult? confirmResult = await TryShowDialogAsync(confirmDialog);
                 if (confirmResult != ContentDialogResult.Primary)
                 {
                     RestartDriverStatusText.Visibility = Visibility.Collapsed;
@@ -2734,6 +2905,22 @@ namespace AmtPtpControlPanel.WinUI3
             await ShowErrorAsync(title, string.Join("\n\n", messages));
         }
 
+        private async Task<ContentDialogResult?> TryShowDialogAsync(ContentDialog dialog)
+        {
+            if (_isClosed || _isDialogOpen || RootGrid.XamlRoot == null)
+                return null;
+
+            _isDialogOpen = true;
+            try
+            {
+                return await dialog.ShowAsync();
+            }
+            finally
+            {
+                _isDialogOpen = false;
+            }
+        }
+
         private async Task<bool> ConfirmAsync(string title, string message)
         {
             ContentDialog dialog = new ContentDialog
@@ -2746,7 +2933,7 @@ namespace AmtPtpControlPanel.WinUI3
                 DefaultButton = ContentDialogButton.Close
             };
 
-            return await dialog.ShowAsync() == ContentDialogResult.Primary;
+            return await TryShowDialogAsync(dialog) == ContentDialogResult.Primary;
         }
 
         private async Task ShowErrorAsync(string title, string message)
@@ -2763,7 +2950,7 @@ namespace AmtPtpControlPanel.WinUI3
                 DefaultButton = ContentDialogButton.Close
             };
 
-            await dialog.ShowAsync();
+            await TryShowDialogAsync(dialog);
         }
 
         private const uint IMAGE_ICON = 1;
