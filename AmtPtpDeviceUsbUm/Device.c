@@ -377,8 +377,10 @@ AmtPtpEvtDevicePrepareHardware(
 	}
 
 	// Set default settings
-	pDeviceContext->IsButtonReportOn = TRUE;
-	pDeviceContext->IsSurfaceReportOn = TRUE;
+	InterlockedExchange(&pDeviceContext->IsButtonReportOn, TRUE);
+	InterlockedExchange(&pDeviceContext->IsSurfaceReportOn, TRUE);
+	InterlockedExchange(&pDeviceContext->SurfaceReportGeneration, 0);
+	InterlockedExchange(&pDeviceContext->ButtonReportGeneration, 0);
 	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
