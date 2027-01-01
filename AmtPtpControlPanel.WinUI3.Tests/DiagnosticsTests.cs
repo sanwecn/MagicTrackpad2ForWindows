@@ -1937,6 +1937,217 @@ public sealed class DiagnosticsTests
         AssertEqual("asInvoker", levelElement!.Attribute("level")?.Value, "WinUI3 app.manifest must remain asInvoker.");
     }
 
+    [Fact]
+    public void TestDriverBindingValidationMatrix()
+    {
+        // 1. Bluetooth PID_0265 / PID_0324 Col01 bound to AmtPtpHidFilter (including case variants) -> Matched
+        string[] btInstanceIds =
+        {
+            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01\8&11111111&0&0000",
+            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\8&22222222&0&0000"
+        };
+        foreach (string id in btInstanceIds)
+        {
+            foreach (string service in new[] { "AmtPtpHidFilter", "amtptphidfilter", "AMTPTPHIDFILTER" })
+            {
+                var dev = new PnpDeviceInfo
+                {
+                    InstanceId = id,
+                    Transport = "Bluetooth",
+                    Service = service,
+                    IsPresent = true,
+                    ProblemCode = 0
+                };
+                DriverBindingAssessment assessment = DeviceStatusResolver.EvaluateDriverBinding(dev);
+                AssertEqual(DriverBindingStatus.Matched, assessment.Status, $"Expected Matched for BT {id} with {service}");
+                AssertEqual(DeviceStatusResolver.ExpectedBluetoothService, assessment.ExpectedService, "Expected BT service name");
+                AssertFalse(assessment.HasIssue, "Matched BT binding must not report issue");
+            }
+        }
+
+        // 2. USB PID_0265 / PID_0324 MI_01 bound to WUDFRd (including case variants) -> Matched
+        string[] usbInstanceIds =
+        {
+            @"USB\VID_05AC&PID_0265&MI_01\6&11111111&0&0001",
+            @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001"
+        };
+        foreach (string id in usbInstanceIds)
+        {
+            foreach (string service in new[] { "WUDFRd", "wudfrd", "WUDFRD" })
+            {
+                var dev = new PnpDeviceInfo
+                {
+                    InstanceId = id,
+                    Transport = "USB",
+                    Service = service,
+                    IsPresent = true,
+                    ProblemCode = 0
+                };
+                DriverBindingAssessment assessment = DeviceStatusResolver.EvaluateDriverBinding(dev);
+                AssertEqual(DriverBindingStatus.Matched, assessment.Status, $"Expected Matched for USB {id} with {service}");
+                AssertEqual(DeviceStatusResolver.ExpectedUsbService, assessment.ExpectedService, "Expected USB service name");
+                AssertFalse(assessment.HasIssue, "Matched USB binding must not report issue");
+            }
+        }
+
+        // 3. Bluetooth Col01 bound to mouhid / HidUsb / mshidkmdf / third-party -> Mismatched
+        foreach (string wrongService in new[] { "mouhid", "HidUsb", "mshidkmdf", "MagicUtilitiesDrv" })
+        {
+            var dev = new PnpDeviceInfo
+            {
+                InstanceId = btInstanceIds[1],
+                Transport = "Bluetooth",
+                Service = wrongService,
+                IsPresent = true,
+                ProblemCode = 0
+            };
+            DriverBindingAssessment assessment = DeviceStatusResolver.EvaluateDriverBinding(dev);
+            AssertEqual(DriverBindingStatus.Mismatched, assessment.Status, $"Expected Mismatched for BT with {wrongService}");
+            AssertEqual(DeviceStatusResolver.ExpectedBluetoothService, assessment.ExpectedService, "Expected BT service on mismatch");
+            AssertEqual(wrongService, assessment.ActualService, "Expected actual service preserved on mismatch");
+            AssertTrue(assessment.HasIssue, "Mismatched BT binding must report issue");
+            AssertFalse(string.IsNullOrWhiteSpace(assessment.GuidanceLocalizationKey), "Mismatch must provide guidance localization key");
+        }
+
+        // 4. USB MI_01 bound to HidUsb / mouhid / third-party -> Mismatched
+        foreach (string wrongService in new[] { "HidUsb", "mouhid", "TrackpadPlusPlus" })
+        {
+            var dev = new PnpDeviceInfo
+            {
+                InstanceId = usbInstanceIds[1],
+                Transport = "USB",
+                Service = wrongService,
+                IsPresent = true,
+                ProblemCode = 0
+            };
+            DriverBindingAssessment assessment = DeviceStatusResolver.EvaluateDriverBinding(dev);
+            AssertEqual(DriverBindingStatus.Mismatched, assessment.Status, $"Expected Mismatched for USB with {wrongService}");
+            AssertEqual(DeviceStatusResolver.ExpectedUsbService, assessment.ExpectedService, "Expected USB service on mismatch");
+            AssertEqual(wrongService, assessment.ActualService, "Expected actual service preserved on mismatch");
+            AssertTrue(assessment.HasIssue, "Mismatched USB binding must report issue");
+            AssertFalse(string.IsNullOrWhiteSpace(assessment.GuidanceLocalizationKey), "Mismatch must provide guidance localization key");
+        }
+
+        // 5. Empty Service or ProblemCode == 28 -> MissingDriver
+        var emptyServiceDev = new PnpDeviceInfo
+        {
+            InstanceId = usbInstanceIds[0],
+            Transport = "USB",
+            Service = "",
+            IsPresent = true,
+            ProblemCode = 0
+        };
+        DriverBindingAssessment emptyAssessment = DeviceStatusResolver.EvaluateDriverBinding(emptyServiceDev);
+        AssertEqual(DriverBindingStatus.MissingDriver, emptyAssessment.Status, "Empty service should be MissingDriver");
+        AssertEqual(DeviceStatusResolver.ExpectedUsbService, emptyAssessment.ExpectedService, "Expected USB service for missing driver");
+        AssertTrue(emptyAssessment.HasIssue, "MissingDriver must report issue");
+        AssertFalse(string.IsNullOrWhiteSpace(emptyAssessment.GuidanceLocalizationKey), "MissingDriver must provide guidance localization key");
+
+        var code28Dev = new PnpDeviceInfo
+        {
+            InstanceId = btInstanceIds[0],
+            Transport = "Bluetooth",
+            Service = "AmtPtpHidFilter",
+            IsPresent = true,
+            ProblemCode = 28
+        };
+        DriverBindingAssessment code28Assessment = DeviceStatusResolver.EvaluateDriverBinding(code28Dev);
+        AssertEqual(DriverBindingStatus.MissingDriver, code28Assessment.Status, "ProblemCode 28 should be MissingDriver");
+        AssertEqual(DeviceStatusResolver.ExpectedBluetoothService, code28Assessment.ExpectedService, "Expected BT service for code 28");
+
+        // 6. Non-target nodes (Col02, composite parent, unknown HWID) or phantom (IsPresent == false) -> NotApplicable
+        PnpDeviceInfo[] nonApplicable =
+        {
+            new PnpDeviceInfo
+            {
+                InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL02\8&22222222&0&0001",
+                Transport = "Bluetooth",
+                Service = "",
+                IsPresent = true
+            },
+            new PnpDeviceInfo
+            {
+                InstanceId = @"USB\VID_05AC&PID_0324\5&22222222&0&1",
+                Transport = "USB",
+                Service = "usbccgp",
+                IsPresent = true
+            },
+            new PnpDeviceInfo
+            {
+                InstanceId = @"HID\VID_046D&PID_C52B&MI_01&COL01\7&55555555&0&0000",
+                Transport = "Unknown",
+                Service = "mouhid",
+                IsPresent = true
+            },
+            new PnpDeviceInfo
+            {
+                InstanceId = usbInstanceIds[1],
+                Transport = "USB",
+                Service = "HidUsb",
+                IsPresent = false
+            }
+        };
+
+        foreach (PnpDeviceInfo dev in nonApplicable)
+        {
+            DriverBindingAssessment assessment = DeviceStatusResolver.EvaluateDriverBinding(dev);
+            AssertEqual(DriverBindingStatus.NotApplicable, assessment.Status, $"Expected NotApplicable for {dev.InstanceId} (IsPresent={dev.IsPresent})");
+            AssertFalse(assessment.HasIssue, "NotApplicable must not report issue");
+        }
+
+        AssertEqual(DriverBindingStatus.NotApplicable, DeviceStatusResolver.EvaluateDriverBinding(null).Status, "Null device must be NotApplicable");
+    }
+
+    [Fact]
+    public void TestDiagnosticsSummaryAndJsonIncludeDriverBinding()
+    {
+        var bundle = new DiagnosticsBundle
+        {
+            CollectedAtUtc = new DateTime(2026, 4, 1, 12, 0, 0, DateTimeKind.Utc),
+            OsVersion = "Windows 11",
+            Architecture = "OS=X64, Process=X64",
+            ControlPanelVersion = "1.0.0",
+            Devices = new[]
+            {
+                new PnpDeviceInfo
+                {
+                    InstanceId = @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01\8&12345678&0&0000",
+                    FriendlyName = "HID-compliant mouse",
+                    Transport = "Bluetooth",
+                    Service = "mouhid",
+                    IsPresent = true,
+                    StatusSummary = "Started (OK)",
+                    ProblemDescription = "None (0)"
+                },
+                new PnpDeviceInfo
+                {
+                    InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&87654321&0&0001",
+                    FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+                    Transport = "USB",
+                    Service = "WUDFRd",
+                    IsPresent = true,
+                    StatusSummary = "Started (OK)",
+                    ProblemDescription = "None (0)"
+                }
+            }
+        };
+
+        string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
+        AssertTrue(summary.Contains("Driver Binding: MISMATCH (expected AmtPtpHidFilter, actual mouhid)", StringComparison.Ordinal),
+            "Plain-text diagnostics summary must report BT service binding mismatch.");
+        AssertTrue(summary.Contains("Driver Binding: OK (expected WUDFRd, actual WUDFRd)", StringComparison.Ordinal),
+            "Plain-text diagnostics summary must report USB service binding OK.");
+
+        string json = DiagnosticsService.FormatDevicesJson(bundle);
+        using JsonDocument doc = JsonDocument.Parse(json);
+        JsonElement devices = doc.RootElement.GetProperty("Devices");
+        AssertEqual("Mismatched", devices[0].GetProperty("DriverBinding").GetProperty("Status").GetString(), "JSON BT binding status");
+        AssertEqual("AmtPtpHidFilter", devices[0].GetProperty("DriverBinding").GetProperty("ExpectedService").GetString(), "JSON BT expected service");
+        AssertEqual("mouhid", devices[0].GetProperty("DriverBinding").GetProperty("ActualService").GetString(), "JSON BT actual service");
+        AssertEqual("Matched", devices[1].GetProperty("DriverBinding").GetProperty("Status").GetString(), "JSON USB binding status");
+        AssertEqual("WUDFRd", devices[1].GetProperty("DriverBinding").GetProperty("ExpectedService").GetString(), "JSON USB expected service");
+    }
+
     private static string FindRepoRoot()
     {
         DirectoryInfo? dir = new DirectoryInfo(AppContext.BaseDirectory);

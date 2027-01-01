@@ -95,7 +95,7 @@ namespace AmtPtpControlPanel.WinUI3
             _isAdmin = ElevationHelper.IsRunningAsAdministrator();
             ApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
             StandardUserInfoBar.IsOpen = !_isAdmin;
-            RestartDriverButton.IsEnabled = _isAdmin;
+            RestartDriverShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
             RestartDriverAdminInfoBar.IsOpen = !_isAdmin;
 
             _previewController = new HapticPreviewController(
@@ -656,10 +656,10 @@ namespace AmtPtpControlPanel.WinUI3
             ApplyWarningInfoBar.Message = T("Warning.ReloadFailedMessage", "Your settings were written to the registry, but neither the USB nor Bluetooth trackpad driver responded. Open Diagnostics and Recovery to inspect or restart the driver.");
             ApplyWarningDiagnosticsButton.Content = T("Section.Diagnostics", "Diagnostics and Recovery");
 
-            RestartDriverAdminInfoBar.Title = T("Diagnostics.RestartRequiresAdminTitle", "Administrator privileges required");
+            RestartDriverAdminInfoBar.Title = T("Diagnostics.RestartElevationHintTitle", "Administrator approval required on restart");
             RestartDriverAdminInfoBar.Message = T(
-                "Diagnostics.RestartRequiresAdmin",
-                "Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.");
+                "Diagnostics.RestartElevationHint",
+                "Clicking Restart Trackpad Driver will ask for administrator approval once. Read-only diagnostics and log export remain available without elevation.");
 
             NavMainItem.Content = T("Section.Main", "Main");
             NavLiveViewItem.Content = T("Section.LiveView", "Live view");
@@ -672,7 +672,7 @@ namespace AmtPtpControlPanel.WinUI3
             DiagnosticsRecoveryTitle.Text = T("Diagnostics.RecoveryTitle", "Driver Recovery");
             DiagnosticsRecoveryDescription.Text = T("Diagnostics.RecoveryDescription", "Restart matched Apple Magic Trackpad 2 USB (MI_01) and Bluetooth (Col01) PnP driver instances (PID_0265 / PID_0324) and re-check trackpad connectivity.");
             RestartTargetsTitle.Text = T("Diagnostics.RestartTargetsTitle", "Target device(s) to restart:");
-            RestartDriverButton.Content = T("Diagnostics.RestartDriver", "Restart Trackpad Driver");
+            RestartDriverButtonText.Text = T("Diagnostics.RestartDriver", "Restart Trackpad Driver");
             RestartRecoveryInfoBar.Title = T("Diagnostics.RestartRemainsDisabledTitle", "Trackpad driver remains disabled");
             OpenDeviceManagerButton.Content = T("Diagnostics.OpenDeviceManager", "Open Device Manager");
             DiagnosticsExportTitle.Text = T("Diagnostics.ExportTitle", "Diagnostic Logs and Support");
@@ -2074,12 +2074,20 @@ namespace AmtPtpControlPanel.WinUI3
 
             foreach (PnpDeviceInfo device in devices)
             {
+                DriverBindingAssessment binding = DeviceStatusResolver.EvaluateDriverBinding(device);
+                Brush? cardBorderBrush = binding.Status switch
+                {
+                    DriverBindingStatus.Mismatched => TryGetResource<Brush>("SystemFillColorCautionBrush") ?? TryGetResource<Brush>("CardStrokeColorDefaultBrush"),
+                    DriverBindingStatus.MissingDriver => TryGetResource<Brush>("SystemFillColorCriticalBrush") ?? TryGetResource<Brush>("CardStrokeColorDefaultBrush"),
+                    _ => TryGetResource<Brush>("CardStrokeColorDefaultBrush")
+                };
+
                 Border card = new Border
                 {
                     Padding = new Thickness(12),
                     CornerRadius = new CornerRadius(6),
                     BorderThickness = new Thickness(1),
-                    BorderBrush = TryGetResource<Brush>("CardStrokeColorDefaultBrush"),
+                    BorderBrush = cardBorderBrush,
                     Background = TryGetResource<Brush>("LayerFillColorDefaultBrush")
                 };
 
@@ -2088,12 +2096,64 @@ namespace AmtPtpControlPanel.WinUI3
 
                 StackPanel stack = new StackPanel { Spacing = 4 };
 
-                stack.Children.Add(new TextBlock
+                StackPanel headerRow = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 8
+                };
+
+                headerRow.Children.Add(new TextBlock
                 {
                     Text = $"[{device.Transport}] {device.FriendlyName}",
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center,
                     TextWrapping = TextWrapping.Wrap
                 });
+
+                if (binding.Status != DriverBindingStatus.NotApplicable)
+                {
+                    string badgeText = binding.Status switch
+                    {
+                        DriverBindingStatus.Matched => T("Diagnostics.BindingMatched", "Driver binding OK"),
+                        DriverBindingStatus.Mismatched => T("Diagnostics.BindingMismatched", "Driver binding mismatch"),
+                        DriverBindingStatus.MissingDriver => T("Diagnostics.BindingMissing", "Driver not installed"),
+                        _ => ""
+                    };
+
+                    Brush? badgeBackground = binding.Status switch
+                    {
+                        DriverBindingStatus.Matched => TryGetResource<Brush>("SystemFillColorSuccessBackgroundBrush"),
+                        DriverBindingStatus.Mismatched => TryGetResource<Brush>("SystemFillColorCautionBackgroundBrush"),
+                        DriverBindingStatus.MissingDriver => TryGetResource<Brush>("SystemFillColorCriticalBackgroundBrush"),
+                        _ => null
+                    };
+
+                    Brush? badgeForeground = binding.Status switch
+                    {
+                        DriverBindingStatus.Matched => TryGetResource<Brush>("SystemFillColorSuccessBrush"),
+                        DriverBindingStatus.Mismatched => TryGetResource<Brush>("SystemFillColorCautionBrush"),
+                        DriverBindingStatus.MissingDriver => TryGetResource<Brush>("SystemFillColorCriticalBrush"),
+                        _ => null
+                    };
+
+                    Border badge = new Border
+                    {
+                        Padding = new Thickness(8, 2, 8, 2),
+                        CornerRadius = new CornerRadius(4),
+                        Background = badgeBackground,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Child = new TextBlock
+                        {
+                            Text = badgeText,
+                            Style = captionStyle,
+                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                            Foreground = badgeForeground
+                        }
+                    };
+                    headerRow.Children.Add(badge);
+                }
+
+                stack.Children.Add(headerRow);
 
                 string driverInfo = string.IsNullOrWhiteSpace(device.DriverVersion)
                     ? unknownText
@@ -2127,6 +2187,61 @@ namespace AmtPtpControlPanel.WinUI3
                     IsTextSelectionEnabled = true
                 });
 
+                if (binding.HasIssue)
+                {
+                    string actualServiceDisplay = string.IsNullOrWhiteSpace(binding.ActualService)
+                        ? T("Diagnostics.BindingNone", "(none)")
+                        : binding.ActualService;
+                    string comparisonText = string.Format(
+                        T("Diagnostics.BindingServiceComparison", "Current service: {0} (expected: {1})"),
+                        actualServiceDisplay,
+                        binding.ExpectedService);
+                    string guidanceText = binding.Status == DriverBindingStatus.Mismatched
+                        ? T(
+                            binding.GuidanceLocalizationKey,
+                            "Windows loaded a different driver instead of this project's driver. Uninstall conflicting drivers (such as old Apple drivers, imbushuo, Magic Utilities, or Trackpad++) and reinstall the matching AmtPtpDevice INF for your system architecture.")
+                        : T(
+                            binding.GuidanceLocalizationKey,
+                            "No driver service is currently bound to this trackpad node. Open Device Manager or install the matching AmtPtpDevice INF for your system architecture.");
+
+                    Brush? calloutBackground = binding.Status == DriverBindingStatus.MissingDriver
+                        ? TryGetResource<Brush>("SystemFillColorCriticalBackgroundBrush")
+                        : TryGetResource<Brush>("SystemFillColorCautionBackgroundBrush");
+
+                    StackPanel calloutStack = new StackPanel { Spacing = 6 };
+                    calloutStack.Children.Add(new TextBlock
+                    {
+                        Text = comparisonText,
+                        Style = captionStyle,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        TextWrapping = TextWrapping.Wrap
+                    });
+                    calloutStack.Children.Add(new TextBlock
+                    {
+                        Text = guidanceText,
+                        Style = captionStyle,
+                        TextWrapping = TextWrapping.Wrap
+                    });
+
+                    Button openDevMgmtBtn = new Button
+                    {
+                        Content = T("Diagnostics.OpenDeviceManager", "Open Device Manager"),
+                        HorizontalAlignment = HorizontalAlignment.Left
+                    };
+                    openDevMgmtBtn.Click += OpenDeviceManagerButton_Click;
+                    calloutStack.Children.Add(openDevMgmtBtn);
+
+                    Border callout = new Border
+                    {
+                        Margin = new Thickness(0, 6, 0, 0),
+                        Padding = new Thickness(10, 8, 10, 8),
+                        CornerRadius = new CornerRadius(4),
+                        Background = calloutBackground,
+                        Child = calloutStack
+                    };
+                    stack.Children.Add(callout);
+                }
+
                 card.Child = stack;
                 DiagnosticsDeviceListPanel.Children.Add(card);
             }
@@ -2158,17 +2273,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void RestartDriverButton_Click(object sender, RoutedEventArgs e)
         {
-            if (!_isAdmin)
-            {
-                RestartDriverButton.IsEnabled = false;
-                RestartDriverAdminInfoBar.IsOpen = true;
-                RestartDriverStatusText.Text = T(
-                    "Diagnostics.RestartRequiresAdmin",
-                    "Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.");
-                RestartDriverStatusText.Visibility = Visibility.Visible;
-                return;
-            }
-
             if (_isRestartingDriver || PnpDeviceService.IsRestartInProgress)
             {
                 RestartDriverStatusText.Text = T(
@@ -2239,6 +2343,14 @@ namespace AmtPtpControlPanel.WinUI3
                 foreach (PnpDeviceInfo target in targets)
                 {
                     AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Target: [{target.Transport}] {target.InstanceId}");
+                }
+
+                if (!_isAdmin)
+                {
+                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Requesting administrator approval for PnP driver restart...");
+                    ElevatedRestartDriverResult elevatedResult = await ElevationHelper.RestartDriverElevatedAsync();
+                    await HandleElevatedRestartResultAsync(elevatedResult, targets.Count);
+                    return;
                 }
 
                 PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(targets, DriverRestartTimeout);
@@ -2409,10 +2521,148 @@ namespace AmtPtpControlPanel.WinUI3
                 }
                 else
                 {
-                    RestartDriverButton.IsEnabled = _isAdmin;
+                    RestartDriverButton.IsEnabled = true;
                     _isRestartingDriver = false;
                 }
             }
+        }
+
+        private async Task HandleElevatedRestartResultAsync(ElevatedRestartDriverResult elevatedResult, int targetCount)
+        {
+            switch (elevatedResult.Outcome)
+            {
+                case ElevatedRestartDriverOutcome.Cancelled:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartCancelled",
+                            "Administrator approval was canceled. The trackpad driver was not restarted.");
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [CANCELLED] {msg}");
+                        return;
+                    }
+                case ElevatedRestartDriverOutcome.NotElevated:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartRequiresAdmin",
+                            "Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.");
+                        RestartDriverAdminInfoBar.IsOpen = true;
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [ELEVATION] {msg}");
+                        return;
+                    }
+                case ElevatedRestartDriverOutcome.AlreadyInProgress:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartAlreadyInProgress",
+                            "A previous driver restart is still finishing in the background. Please wait before trying again.");
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [BUSY] {msg}");
+                        return;
+                    }
+                case ElevatedRestartDriverOutcome.NoTargets:
+                    {
+                        string msg = T("Diagnostics.RestartNoTargets", "No present Apple Magic Trackpad 2 PnP devices found to restart.");
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
+                        return;
+                    }
+            }
+
+            // Give Windows a brief moment to finish starting the re-enabled driver before probing.
+            await Task.Delay(1200);
+            await RefreshDiagnosticsAsync();
+
+            switch (elevatedResult.Outcome)
+            {
+                case ElevatedRestartDriverOutcome.Succeeded:
+                    {
+                        string msg = string.Format(
+                            T("Diagnostics.RestartSucceeded", "Restarted {0} trackpad driver instance(s) and refreshed connection status."),
+                            targetCount);
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [OK] {T("Diagnostics.RestartElevatedSucceeded", "Elevated PnP driver restart completed successfully.")}");
+                        break;
+                    }
+                case ElevatedRestartDriverOutcome.RemainsDisabled:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartRemainsDisabled",
+                            "Trackpad driver could not be re-enabled and may remain disabled. Follow the recovery steps below.");
+                        RestartDriverStatusText.Text = msg;
+                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Error;
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartRemainsDisabledTitle",
+                            "Trackpad driver remains disabled");
+                        RestartRecoveryInfoBar.Message = T(
+                            "Diagnostics.RestartElevatedDisabledGuidance",
+                            "The elevated driver restart could not re-enable the trackpad. Open Device Manager, locate the Apple Magic Trackpad 2 device, and re-enable it, or reconnect the trackpad.");
+                        RestartRecoveryInfoBar.IsOpen = true;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [DISABLED] {msg}");
+                        break;
+                    }
+                case ElevatedRestartDriverOutcome.DisabledStateUnknown:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartUnknownState",
+                            "The driver restart timed out before confirming whether the device was disabled. Wait for the background operation to finish or check Device Manager.");
+                        RestartDriverStatusText.Text = msg;
+                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartUnknownStateTitle",
+                            "Trackpad driver restart timed out");
+                        RestartRecoveryInfoBar.Message = T(
+                            "Diagnostics.RestartElevatedUnknownGuidance",
+                            "The elevated driver restart timed out before confirming the device state. Open Device Manager to verify the Magic Trackpad 2 device is enabled.");
+                        RestartRecoveryInfoBar.IsOpen = true;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [UNKNOWN] {msg}");
+                        break;
+                    }
+                case ElevatedRestartDriverOutcome.RequiresReboot:
+                    {
+                        string msg = T(
+                            "Diagnostics.RestartRebootRequired",
+                            "Windows requires a reboot to finish restarting the trackpad driver. Save your work and restart Windows.");
+                        RestartDriverStatusText.Text = msg;
+                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartRebootRequiredTitle",
+                            "Windows restart required");
+                        RestartRecoveryInfoBar.Message = T(
+                            "Diagnostics.RestartElevatedRebootGuidance",
+                            "Windows reported that a reboot is required to complete the driver restart. Save your work and restart Windows, or inspect Device Manager.");
+                        RestartRecoveryInfoBar.IsOpen = true;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [REBOOT] {msg}");
+                        break;
+                    }
+                case ElevatedRestartDriverOutcome.TimedOut:
+                    {
+                        string msg = T("Diagnostics.RestartTimeout", "Driver restart timed out. Check the recovery log below.");
+                        RestartDriverStatusText.Text = msg;
+                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
+                        RestartRecoveryInfoBar.Title = T(
+                            "Diagnostics.RestartUnknownStateTitle",
+                            "Trackpad driver restart timed out");
+                        RestartRecoveryInfoBar.Message = T(
+                            "Diagnostics.RestartElevatedTimeoutGuidance",
+                            "Timed out waiting for the elevated driver restart helper. Open Device Manager to confirm the Magic Trackpad 2 device is enabled and working.");
+                        RestartRecoveryInfoBar.IsOpen = true;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [TIMEOUT] {msg}");
+                        break;
+                    }
+                default:
+                    {
+                        string detail = string.IsNullOrWhiteSpace(elevatedResult.ErrorMessage)
+                            ? $"exit code {elevatedResult.ExitCode}"
+                            : elevatedResult.ErrorMessage;
+                        string msg = string.Format(T("Diagnostics.RestartError", "Driver restart failed: {0}"), detail);
+                        RestartDriverStatusText.Text = msg;
+                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [FAILED] {msg}");
+                        break;
+                    }
+            }
+
+            AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Post-restart probe: {_deviceStatus.State}" +
+                (_deviceStatus.BatteryLevel is uint level ? $" ({_deviceStatus.Transport}, {level}%)" : ""));
         }
 
         private async void MonitorBackgroundRestartCompletionAsync()
@@ -2432,7 +2682,7 @@ namespace AmtPtpControlPanel.WinUI3
                     return;
 
                 _isRestartingDriver = false;
-                RestartDriverButton.IsEnabled = _isAdmin;
+                RestartDriverButton.IsEnabled = true;
                 RefreshDiagnosticsButton.IsEnabled = true;
                 AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] " + T(
                     "Diagnostics.RestartBackgroundFinished",

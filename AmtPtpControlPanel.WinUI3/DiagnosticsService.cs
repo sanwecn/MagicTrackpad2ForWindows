@@ -744,6 +744,11 @@ namespace AmtPtpControlPanel.WinUI3
                     sb.AppendLine($"  Instance ID: {DiagnosticRedactor.Redact(dev.InstanceId)}");
                     sb.AppendLine($"  Status: {dev.StatusSummary} | Problem: {dev.ProblemDescription}");
                     sb.AppendLine($"  Service: {(string.IsNullOrEmpty(dev.Service) ? "(none)" : dev.Service)} | Driver: {(string.IsNullOrEmpty(dev.DriverVersion) ? "(unknown)" : dev.DriverVersion)} ({(string.IsNullOrEmpty(dev.DriverProvider) ? "unknown provider" : dev.DriverProvider)})");
+                    DriverBindingAssessment binding = DeviceStatusResolver.EvaluateDriverBinding(dev);
+                    if (binding.Status != DriverBindingStatus.NotApplicable)
+                    {
+                        sb.AppendLine($"  Driver Binding: {DeviceStatusResolver.FormatDriverBindingDiagnosticSummary(binding)}");
+                    }
                     if (!string.IsNullOrEmpty(dev.DriverInfPath))
                         sb.AppendLine($"  INF: {dev.DriverInfPath}");
                 }
@@ -853,21 +858,31 @@ namespace AmtPtpControlPanel.WinUI3
                     bundle.ConnectionProbe.BatteryLevel,
                     ErrorDetail = DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)
                 },
-                Devices = bundle.Devices.Select(d => new
+                Devices = bundle.Devices.Select(d =>
                 {
-                    InstanceId = DiagnosticRedactor.Redact(d.InstanceId),
-                    FriendlyName = DiagnosticRedactor.Redact(d.FriendlyName),
-                    d.Transport,
-                    d.Service,
-                    d.DriverVersion,
-                    d.DriverProvider,
-                    DriverInfPath = DiagnosticRedactor.Redact(d.DriverInfPath),
-                    d.IsPresent,
-                    d.StatusFlags,
-                    d.ProblemCode,
-                    d.StatusSummary,
-                    d.ProblemDescription,
-                    HardwareIds = d.HardwareIds.Select(id => DiagnosticRedactor.Redact(id)).ToArray()
+                    DriverBindingAssessment binding = DeviceStatusResolver.EvaluateDriverBinding(d);
+                    return new
+                    {
+                        InstanceId = DiagnosticRedactor.Redact(d.InstanceId),
+                        FriendlyName = DiagnosticRedactor.Redact(d.FriendlyName),
+                        d.Transport,
+                        d.Service,
+                        DriverBinding = new
+                        {
+                            Status = binding.Status.ToString(),
+                            binding.ExpectedService,
+                            ActualService = DiagnosticRedactor.Redact(binding.ActualService)
+                        },
+                        d.DriverVersion,
+                        d.DriverProvider,
+                        DriverInfPath = DiagnosticRedactor.Redact(d.DriverInfPath),
+                        d.IsPresent,
+                        d.StatusFlags,
+                        d.ProblemCode,
+                        d.StatusSummary,
+                        d.ProblemDescription,
+                        HardwareIds = d.HardwareIds.Select(id => DiagnosticRedactor.Redact(id)).ToArray()
+                    };
                 })
             }, JsonOptions);
         }

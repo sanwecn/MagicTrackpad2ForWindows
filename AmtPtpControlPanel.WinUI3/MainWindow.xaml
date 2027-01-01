@@ -1048,18 +1048,31 @@
 
                                         <InfoBar
                                             x:Name="RestartDriverAdminInfoBar"
-                                            IsClosable="False"
+                                            IsClosable="True"
                                             IsOpen="False"
                                             Severity="Informational"
-                                            Title="Administrator privileges required"
-                                            Message="Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation." />
+                                            Title="Administrator approval required on restart"
+                                            Message="Clicking Restart Trackpad Driver will ask for administrator approval once. Read-only diagnostics and log export remain available without elevation." />
 
                                         <StackPanel Orientation="Horizontal" Spacing="12">
                                             <Button
                                                 x:Name="RestartDriverButton"
                                                 Click="RestartDriverButton_Click"
-                                                Content="Restart Trackpad Driver"
-                                                Style="{StaticResource AccentButtonStyle}" />
+                                                Style="{StaticResource AccentButtonStyle}">
+                                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                                    <FontIcon
+                                                        x:Name="RestartDriverShieldIcon"
+                                                        FontFamily="Segoe MDL2 Assets"
+                                                        FontSize="14"
+                                                        Glyph="&#xEA18;"
+                                                        VerticalAlignment="Center"
+                                                        Visibility="Collapsed" />
+                                                    <TextBlock
+                                                        x:Name="RestartDriverButtonText"
+                                                        VerticalAlignment="Center"
+                                                        Text="Restart Trackpad Driver" />
+                                                </StackPanel>
+                                            </Button>
                                             <ProgressRing
                                                 x:Name="RestartDriverProgressRing"
                                                 Width="20"
