@@ -40,14 +40,14 @@ Host-side C comparison tests validating `common/include/` against both driver tr
 ## Running
 
 ### Linux / macOS / MSYS2 (GCC or Clang)
-`make -C tests test` and `make -C tests test-asan` build and run all seven host C suites (`mt2_protocol_test`, `hid_read_pool_test`, `haptic_reload_test`, `hid_feature_test`, `usb_input_interrupt_test`, `test_three_finger_drag`, and `test_control_panel_pipe`):
+`make -C tests test`, `make -C tests test-asan`, and `make -C tests tsan` build and run all twelve host C suites (`mt2_protocol_test`, `hid_read_pool_test`, `haptic_reload_test`, `bt_parity_test`, `timer_teardown_test`, `hid_feature_test`, `usb_input_interrupt_test`, `usb_power_recovery_test`, `input_concurrency_test`, `usb_input_concurrency_test`, `test_three_finger_drag`, and `test_control_panel_pipe`):
 
 ```bash
 make -C tests test
 make -C tests test-asan
 make -C tests clean && make -C tests CC=clang test
 make -C tests CC=clang test-asan
-make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread" test
+make -C tests tsan
 ```
 
 ### Windows (MSVC Developer Command Prompt)

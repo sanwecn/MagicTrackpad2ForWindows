@@ -3,7 +3,7 @@ CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 ASAN_CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined
 WDK_HDR_FLAGS := -Wno-unknown-pragmas -Wno-missing-braces
 POOL_WDK_FLAGS := $(WDK_HDR_FLAGS) -Wno-multichar -Wno-unused-variable
-HID_WDK_FLAGS := $(POOL_WDK_FLAGS) -Wno-unused-but-set-variable -Wno-incompatible-pointer-types
+HID_WDK_FLAGS := $(POOL_WDK_FLAGS) -Wno-unused-but-set-variable
 
 COMMON_INC := -I../common/include -Iwin_shims
 USB_INC    := -I../AmtPtpDeviceUsbUm/include $(COMMON_INC)
