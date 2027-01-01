@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -14,16 +15,36 @@ namespace AmtPtpControlPanel.WinUI3
         public string InstanceId { get; init; } = "";
         public string FriendlyName { get; init; } = "";
         public string Transport { get; init; } = "Unknown";
+        public string DiagnosticRole { get; init; } = "Primary";
         public string Service { get; init; } = "";
         public string DriverVersion { get; init; } = "";
         public string DriverProvider { get; init; } = "";
         public string DriverInfPath { get; init; } = "";
+        public string ParentInstanceId { get; init; } = "";
+        public IReadOnlyList<string> LowerFilters { get; init; } = Array.Empty<string>();
+        public IReadOnlyList<string> UpperFilters { get; init; } = Array.Empty<string>();
         public bool IsPresent { get; init; }
         public uint StatusFlags { get; init; }
         public uint ProblemCode { get; init; }
         public string StatusSummary { get; init; } = "";
         public string ProblemDescription { get; init; } = "";
         public IReadOnlyList<string> HardwareIds { get; init; } = Array.Empty<string>();
+    }
+
+    public sealed class DriverStoreDriverInfo
+    {
+        public string PublishedName { get; init; } = "";
+        public string OriginalName { get; init; } = "";
+        public string Provider { get; init; } = "";
+        public string DriverVersion { get; init; } = "";
+        public string SignerName { get; init; } = "";
+        public string MatchCategory { get; init; } = "";
+    }
+
+    public sealed class DriverStoreScanResult
+    {
+        public string Status { get; init; } = "NotCollected";
+        public IReadOnlyList<DriverStoreDriverInfo> Drivers { get; init; } = Array.Empty<DriverStoreDriverInfo>();
     }
 
     public enum PnpDeviceDisabledState
@@ -419,8 +440,80 @@ namespace AmtPtpControlPanel.WinUI3
             @"^HID\\\{00001124-0000-1000-8000-00805F9B34FB\}_VID&0001004C_PID&(?:0265|0324)(?:&REV_[0-9A-F]{4})?&COL01(?:\\[^\\]+)?$",
             RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+        // Diagnostic-only matchers for secondary Bluetooth Col02 (AmtPtpHidFilter_NullDevice) and
+        // associated BTHENUM parent nodes under supported Apple Magic Trackpad 2 VID/PIDs.
+        // Never used by IsVerifiedMagicTrackpad2 or SelectRestartTargets.
+        private static readonly Regex DiagnosticBtSecondaryCollectionRegex = new Regex(
+            @"^HID\\\{00001124-0000-1000-8000-00805F9B34FB\}_VID&000[12]004C_PID&(?:0265|0324)(?:&REV_[0-9A-F]{4})?&COL02(?:\\[^\\]+)?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DiagnosticBtParentRegex = new Regex(
+            @"^BTHENUM\\\{00001124-0000-1000-8000-00805F9B34FB\}_VID&000[12]004C_PID&(?:0265|0324)(?:&REV_[0-9A-F]{4})?(?:\\[^\\]+)?$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         internal static bool IsBluetoothTrackpad(string instanceId) =>
             SupportedBtCollectionRegex.IsMatch(instanceId);
+
+        public static bool IsDiagnosticTrackpadNode(string? instanceId, IEnumerable<string>? hardwareIds)
+        {
+            if (IsVerifiedMagicTrackpad2(instanceId, hardwareIds))
+                return true;
+
+            if (MatchesDiagnosticSingleId(instanceId))
+                return true;
+
+            if (hardwareIds != null)
+            {
+                foreach (string id in hardwareIds)
+                {
+                    if (MatchesDiagnosticSingleId(id))
+                        return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static bool MatchesDiagnosticSingleId(string? id)
+        {
+            if (MatchesSingleId(id))
+                return true;
+
+            if (string.IsNullOrWhiteSpace(id))
+                return false;
+
+            string trimmed = id.Trim();
+            return DiagnosticBtSecondaryCollectionRegex.IsMatch(trimmed) ||
+                   DiagnosticBtParentRegex.IsMatch(trimmed);
+        }
+
+        public static string ClassifyDiagnosticNodeRole(string? instanceId, IEnumerable<string>? hardwareIds)
+        {
+            if (IsVerifiedMagicTrackpad2(instanceId, hardwareIds))
+                return "Primary";
+
+            IEnumerable<string> candidates = hardwareIds == null
+                ? new[] { instanceId ?? "" }
+                : new[] { instanceId ?? "" }.Concat(hardwareIds);
+
+            foreach (string id in candidates)
+            {
+                if (string.IsNullOrWhiteSpace(id))
+                    continue;
+
+                string trimmed = id.Trim();
+                if (DiagnosticBtSecondaryCollectionRegex.IsMatch(trimmed))
+                    return "BluetoothCol02";
+
+                if (DiagnosticBtParentRegex.IsMatch(trimmed) ||
+                    trimmed.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "BluetoothParent";
+                }
+            }
+
+            return "Diagnostic";
+        }
 
         public static bool IsVerifiedMagicTrackpad2(string? instanceId, IEnumerable<string>? hardwareIds)
         {
@@ -665,6 +758,7 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static readonly Guid DevicePropertyGuid = new Guid("A45C254E-DF1C-4EFD-8020-67D146A850E0");
         private static readonly Guid DriverPropertyGuid = new Guid("A8B865DD-2E3D-4094-AD97-E593A70C75D6");
+        private static readonly Guid DeviceRelationPropertyGuid = new Guid("4340A6C5-93FA-4706-972C-7B648008A5A7");
 
         private static readonly DEVPROPKEY BluetoothBatteryLevel = new DEVPROPKEY(
             new Guid("104EA319-6EE2-4701-BD47-8DDBF425BBE5"), 2);
@@ -672,6 +766,9 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly DEVPROPKEY DEVPKEY_Device_HardwareIds = new DEVPROPKEY(DevicePropertyGuid, 3);
         private static readonly DEVPROPKEY DEVPKEY_Device_Service = new DEVPROPKEY(DevicePropertyGuid, 6);
         private static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName = new DEVPROPKEY(DevicePropertyGuid, 14);
+        private static readonly DEVPROPKEY DEVPKEY_Device_UpperFilters = new DEVPROPKEY(DevicePropertyGuid, 19);
+        private static readonly DEVPROPKEY DEVPKEY_Device_LowerFilters = new DEVPROPKEY(DevicePropertyGuid, 20);
+        private static readonly DEVPROPKEY DEVPKEY_Device_Parent = new DEVPROPKEY(DeviceRelationPropertyGuid, 8);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverVersion = new DEVPROPKEY(DriverPropertyGuid, 3);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverInfPath = new DEVPROPKEY(DriverPropertyGuid, 5);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverProvider = new DEVPROPKEY(DriverPropertyGuid, 9);
@@ -734,7 +831,24 @@ namespace AmtPtpControlPanel.WinUI3
                 if (!OperatingSystem.IsWindows())
                     return Array.Empty<PnpDeviceInfo>();
 
-                return EnumerateTrackpadDevices(cancellationToken);
+                return EnumerateTrackpadDevices(includeDiagnosticNodes: false, cancellationToken);
+            }, cancellationToken);
+        }
+
+        /// <summary>
+        /// Read-only diagnostic enumeration that includes verified MI_01/Col01 nodes plus
+        /// secondary Bluetooth Col02 and associated BTHENUM parent nodes along with filter chains.
+        /// Never used as the target list for driver restart operations.
+        /// </summary>
+        public static Task<IReadOnlyList<PnpDeviceInfo>> EnumerateDiagnosticTrackpadDevicesAsync(
+            CancellationToken cancellationToken = default)
+        {
+            return Task.Run<IReadOnlyList<PnpDeviceInfo>>(() =>
+            {
+                if (!OperatingSystem.IsWindows())
+                    return Array.Empty<PnpDeviceInfo>();
+
+                return EnumerateTrackpadDevices(includeDiagnosticNodes: true, cancellationToken);
             }, cancellationToken);
         }
 
@@ -1062,10 +1176,13 @@ namespace AmtPtpControlPanel.WinUI3
                    "Save your work and restart Windows. The trackpad driver is not disabled.";
         }
 
-        private static IReadOnlyList<PnpDeviceInfo> EnumerateTrackpadDevices(CancellationToken cancellationToken)
+        private static IReadOnlyList<PnpDeviceInfo> EnumerateTrackpadDevices(
+            bool includeDiagnosticNodes,
+            CancellationToken cancellationToken)
         {
             List<string> allDeviceIds = GetDeviceIds(null, CM_GETIDLIST_FILTER_NONE);
             List<PnpDeviceInfo> matched = new List<PnpDeviceInfo>();
+            HashSet<string> seenInstanceIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (string instanceId in allDeviceIds)
             {
@@ -1080,59 +1197,114 @@ namespace AmtPtpControlPanel.WinUI3
                     continue;
                 }
 
-                bool isPresent = CM_Locate_DevNodeW(out uint devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS;
-                if (!isPresent)
-                {
-                    if (CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) != CR_SUCCESS)
-                        continue;
-                }
-
-                IReadOnlyList<string> hardwareIds = GetMultiStringProperty(devInst, DEVPKEY_Device_HardwareIds);
-                if (!PnpHardwareIdMatcher.IsVerifiedMagicTrackpad2(instanceId, hardwareIds))
+                if (!TryLocateDevNode(instanceId, out uint devInst, out bool isPresent))
                     continue;
 
-                uint statusFlags = 0;
-                uint problemCode = 0;
-                if (isPresent)
+                IReadOnlyList<string> hardwareIds = GetMultiStringProperty(devInst, DEVPKEY_Device_HardwareIds);
+                bool isMatch = includeDiagnosticNodes
+                    ? PnpHardwareIdMatcher.IsDiagnosticTrackpadNode(instanceId, hardwareIds)
+                    : PnpHardwareIdMatcher.IsVerifiedMagicTrackpad2(instanceId, hardwareIds);
+                if (!isMatch)
+                    continue;
+
+                if (seenInstanceIds.Add(instanceId))
                 {
-                    CM_Get_DevNode_Status(out statusFlags, out problemCode, devInst, 0);
+                    matched.Add(ReadPnpDeviceInfo(instanceId, devInst, isPresent, hardwareIds));
                 }
+            }
 
-                string friendlyName = GetStringProperty(devInst, DEVPKEY_Device_FriendlyName);
-                if (string.IsNullOrWhiteSpace(friendlyName))
-                    friendlyName = GetStringProperty(devInst, DEVPKEY_Device_DeviceDesc);
-                if (string.IsNullOrWhiteSpace(friendlyName))
-                    friendlyName = "Apple Magic Trackpad 2";
+            // For diagnostic enumeration, also include immediate BTHENUM parent devnodes of matched
+            // Bluetooth nodes (e.g., BTHENUM\DEV_<MAC>\...) if not already enumerated.
+            if (includeDiagnosticNodes)
+            {
+                List<string> parentCandidates = matched
+                    .Select(d => d.ParentInstanceId)
+                    .Where(p => !string.IsNullOrWhiteSpace(p) &&
+                                p.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
 
-                string service = GetStringProperty(devInst, DEVPKEY_Device_Service);
-                string driverVersion = GetStringProperty(devInst, DEVPKEY_Device_DriverVersion);
-                string driverProvider = GetStringProperty(devInst, DEVPKEY_Device_DriverProvider);
-                string driverInfPath = GetStringProperty(devInst, DEVPKEY_Device_DriverInfPath);
-                string transport = PnpHardwareIdMatcher.InferTransport(instanceId, hardwareIds);
-
-                matched.Add(new PnpDeviceInfo
+                foreach (string parentId in parentCandidates)
                 {
-                    InstanceId = instanceId,
-                    FriendlyName = friendlyName,
-                    Transport = transport,
-                    Service = service,
-                    DriverVersion = driverVersion,
-                    DriverProvider = driverProvider,
-                    DriverInfPath = driverInfPath,
-                    IsPresent = isPresent,
-                    StatusFlags = statusFlags,
-                    ProblemCode = problemCode,
-                    StatusSummary = PnpStatusFormatter.FormatStatus(isPresent, statusFlags, problemCode),
-                    ProblemDescription = PnpStatusFormatter.FormatProblemCode(problemCode),
-                    HardwareIds = hardwareIds
-                });
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (!seenInstanceIds.Add(parentId))
+                        continue;
+
+                    if (!TryLocateDevNode(parentId, out uint parentDevInst, out bool parentPresent))
+                        continue;
+
+                    IReadOnlyList<string> parentHwIds = GetMultiStringProperty(parentDevInst, DEVPKEY_Device_HardwareIds);
+                    matched.Add(ReadPnpDeviceInfo(parentId, parentDevInst, parentPresent, parentHwIds));
+                }
             }
 
             return matched
                 .OrderByDescending(d => d.IsPresent)
+                .ThenBy(d => string.Equals(d.DiagnosticRole, "Primary", StringComparison.OrdinalIgnoreCase) ? 0 : 1)
                 .ThenBy(d => d.Transport, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(d => d.InstanceId, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+        }
+
+        private static bool TryLocateDevNode(string instanceId, out uint devInst, out bool isPresent)
+        {
+            isPresent = CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS;
+            if (isPresent)
+                return true;
+
+            return CM_Locate_DevNodeW(out devInst, instanceId, CM_LOCATE_DEVNODE_PHANTOM) == CR_SUCCESS;
+        }
+
+        private static PnpDeviceInfo ReadPnpDeviceInfo(
+            string instanceId,
+            uint devInst,
+            bool isPresent,
+            IReadOnlyList<string> hardwareIds)
+        {
+            uint statusFlags = 0;
+            uint problemCode = 0;
+            if (isPresent)
+            {
+                CM_Get_DevNode_Status(out statusFlags, out problemCode, devInst, 0);
+            }
+
+            string friendlyName = GetStringProperty(devInst, DEVPKEY_Device_FriendlyName);
+            if (string.IsNullOrWhiteSpace(friendlyName))
+                friendlyName = GetStringProperty(devInst, DEVPKEY_Device_DeviceDesc);
+            if (string.IsNullOrWhiteSpace(friendlyName))
+                friendlyName = "Apple Magic Trackpad 2";
+
+            string service = GetStringProperty(devInst, DEVPKEY_Device_Service);
+            string driverVersion = GetStringProperty(devInst, DEVPKEY_Device_DriverVersion);
+            string driverProvider = GetStringProperty(devInst, DEVPKEY_Device_DriverProvider);
+            string driverInfPath = GetStringProperty(devInst, DEVPKEY_Device_DriverInfPath);
+            string parentInstanceId = GetStringProperty(devInst, DEVPKEY_Device_Parent);
+            IReadOnlyList<string> lowerFilters = GetMultiStringProperty(devInst, DEVPKEY_Device_LowerFilters);
+            IReadOnlyList<string> upperFilters = GetMultiStringProperty(devInst, DEVPKEY_Device_UpperFilters);
+            string transport = PnpHardwareIdMatcher.InferTransport(instanceId, hardwareIds);
+            string role = PnpHardwareIdMatcher.ClassifyDiagnosticNodeRole(instanceId, hardwareIds);
+
+            return new PnpDeviceInfo
+            {
+                InstanceId = instanceId,
+                FriendlyName = friendlyName,
+                Transport = transport,
+                DiagnosticRole = role,
+                Service = service,
+                DriverVersion = driverVersion,
+                DriverProvider = driverProvider,
+                DriverInfPath = driverInfPath,
+                ParentInstanceId = parentInstanceId,
+                LowerFilters = lowerFilters,
+                UpperFilters = upperFilters,
+                IsPresent = isPresent,
+                StatusFlags = statusFlags,
+                ProblemCode = problemCode,
+                StatusSummary = PnpStatusFormatter.FormatStatus(isPresent, statusFlags, problemCode),
+                ProblemDescription = PnpStatusFormatter.FormatProblemCode(problemCode),
+                HardwareIds = hardwareIds
+            };
         }
 
         // Older drivers restrict battery IOCTLs to administrators. Windows also exposes
@@ -1238,6 +1410,285 @@ namespace AmtPtpControlPanel.WinUI3
 
             string raw = Encoding.Unicode.GetString(buffer, 0, (int)size);
             return raw.Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        }
+    }
+
+    /// <summary>
+    /// Read-only DriverStore OEM INF scanner that detects known conflicting third-party
+    /// trackpad drivers (Magic Utilities, Trackpad++, legacy AmtPtp / Apple Precision Touchpad packages)
+    /// without exporting local filesystem paths.
+    /// </summary>
+    public static class ConflictingDriverStoreScanner
+    {
+        private static readonly Regex OemInfFileNameRegex = new Regex(
+            @"^oem\d+\.inf$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex SafeInfFileNameRegex = new Regex(
+            @"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.inf$",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static readonly Regex DriverVersionValueRegex = new Regex(
+            @"^\d{1,2}/\d{1,2}/\d{4}\s+\d+(?:\.\d+){1,3}$",
+            RegexOptions.Compiled);
+
+        private static readonly Regex ClassGuidValueRegex = new Regex(
+            @"^\{[0-9A-Fa-f\-]{36}\}$",
+            RegexOptions.Compiled);
+
+        private static readonly (string Category, string[] Tokens)[] KnownConflictRules =
+        {
+            ("Magic Utilities", new[] { "magic utilities", "magicutilities", "magictp", "magictrackpadutil", "mutils" }),
+            ("Trackpad++", new[] { "trackpad++", "trackpadpp", "powerplan7" }),
+            ("AmtPtp / Apple Touchpad", new[] { "amtptp", "imbushuo", "appleprecision", "appletrackpad", "applebttrackpad", "applemtp", "vito plantamura", "mac-precision-touchpad" })
+        };
+
+        public static DriverStoreScanResult Scan(CancellationToken cancellationToken = default)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return new DriverStoreScanResult
+                {
+                    Status = "Unavailable (NonWindows)"
+                };
+            }
+
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = "pnputil.exe",
+                    Arguments = "/enum-drivers",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+
+                using Process? process = Process.Start(psi);
+                if (process == null)
+                {
+                    return new DriverStoreScanResult
+                    {
+                        Status = "Unavailable (StartFailed)"
+                    };
+                }
+
+                Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+                Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
+
+                if (!process.WaitForExit(5000))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    return new DriverStoreScanResult
+                    {
+                        Status = "Unavailable (TimedOut)"
+                    };
+                }
+
+                string stdout = stdoutTask.GetAwaiter().GetResult();
+                string stderr = stderrTask.GetAwaiter().GetResult();
+
+                if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(stdout))
+                {
+                    bool accessDenied = stderr.Contains("access is denied", StringComparison.OrdinalIgnoreCase) ||
+                                        process.ExitCode == 5;
+                    return new DriverStoreScanResult
+                    {
+                        Status = accessDenied ? "Unavailable (AccessDenied)" : $"Unavailable (ExitCode {process.ExitCode})"
+                    };
+                }
+
+                IReadOnlyList<DriverStoreDriverInfo> matches = ParsePnpUtilOutput(stdout);
+                return new DriverStoreScanResult
+                {
+                    Status = "OK",
+                    Drivers = matches
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return new DriverStoreScanResult
+                {
+                    Status = "Unavailable (AccessDenied)"
+                };
+            }
+            catch
+            {
+                return new DriverStoreScanResult
+                {
+                    Status = "Unavailable"
+                };
+            }
+        }
+
+        public static IReadOnlyList<DriverStoreDriverInfo> ParsePnpUtilOutput(string? rawOutput)
+        {
+            if (string.IsNullOrWhiteSpace(rawOutput))
+                return Array.Empty<DriverStoreDriverInfo>();
+
+            string[] lines = rawOutput.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            List<DriverStoreDriverInfo> results = new List<DriverStoreDriverInfo>();
+            List<(string Label, string Value)> block = new List<(string, string)>();
+
+            void FlushBlock()
+            {
+                if (block.Count == 0)
+                    return;
+
+                DriverStoreDriverInfo? parsed = TryParseDriverBlock(block);
+                if (parsed != null)
+                    results.Add(parsed);
+
+                block.Clear();
+            }
+
+            foreach (string rawLine in lines)
+            {
+                string trimmed = rawLine.Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                {
+                    FlushBlock();
+                    continue;
+                }
+
+                int colonIndex = trimmed.IndexOf(':');
+                if (colonIndex <= 0)
+                    continue;
+
+                string label = trimmed.Substring(0, colonIndex).Trim();
+                string value = trimmed.Substring(colonIndex + 1).Trim();
+                if (string.IsNullOrEmpty(value))
+                    continue;
+
+                // Start a new block if we see another oemXX.inf Published Name without an intervening blank line.
+                if (block.Count > 0 && OemInfFileNameRegex.IsMatch(ExtractBareFileName(value)))
+                {
+                    FlushBlock();
+                }
+
+                block.Add((label, value));
+            }
+
+            FlushBlock();
+
+            return results
+                .OrderBy(d => d.PublishedName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        private static DriverStoreDriverInfo? TryParseDriverBlock(List<(string Label, string Value)> entries)
+        {
+            string publishedName = "";
+            string originalName = "";
+            string provider = "";
+            string driverVersion = "";
+            string signerName = "";
+
+            // First pass: match standard English pnputil labels and unambiguous value formats.
+            List<(int Index, string Value)> unclassified = new List<(int, string)>();
+            for (int i = 0; i < entries.Count; i++)
+            {
+                (string label, string value) = entries[i];
+
+                if (label.Equals("Published Name", StringComparison.OrdinalIgnoreCase) ||
+                    (string.IsNullOrEmpty(publishedName) && OemInfFileNameRegex.IsMatch(ExtractBareFileName(value))))
+                {
+                    publishedName = SanitizeInfFileName(value);
+                }
+                else if (label.Equals("Original Name", StringComparison.OrdinalIgnoreCase) ||
+                         (string.IsNullOrEmpty(originalName) && !string.IsNullOrEmpty(publishedName) &&
+                          SafeInfFileNameRegex.IsMatch(ExtractBareFileName(value))))
+                {
+                    originalName = SanitizeInfFileName(value);
+                }
+                else if (label.Equals("Provider Name", StringComparison.OrdinalIgnoreCase))
+                {
+                    provider = value;
+                }
+                else if (label.Equals("Driver Version", StringComparison.OrdinalIgnoreCase) ||
+                         (string.IsNullOrEmpty(driverVersion) && DriverVersionValueRegex.IsMatch(value)))
+                {
+                    driverVersion = value;
+                }
+                else if (label.Equals("Signer Name", StringComparison.OrdinalIgnoreCase))
+                {
+                    signerName = value;
+                }
+                else if (label.Equals("Class Name", StringComparison.OrdinalIgnoreCase) ||
+                         label.Equals("Class GUID", StringComparison.OrdinalIgnoreCase) ||
+                         ClassGuidValueRegex.IsMatch(value))
+                {
+                    // Ignore class metadata.
+                }
+                else
+                {
+                    unclassified.Add((i, value));
+                }
+            }
+
+            // Positional fallback for localized Windows pnputil output:
+            // Standard order is PublishedName, OriginalName, ProviderName, ClassName, ClassGUID, DriverVersion, SignerName.
+            if (string.IsNullOrEmpty(provider) && unclassified.Count >= 1)
+            {
+                provider = unclassified[0].Value;
+            }
+            if (string.IsNullOrEmpty(signerName) && unclassified.Count >= 2)
+            {
+                signerName = unclassified[unclassified.Count - 1].Value;
+            }
+
+            if (string.IsNullOrEmpty(publishedName))
+                return null;
+
+            string? category = MatchConflictCategory(originalName, provider, signerName);
+            if (category == null)
+                return null;
+
+            return new DriverStoreDriverInfo
+            {
+                PublishedName = publishedName,
+                OriginalName = originalName,
+                Provider = DiagnosticRedactor.Redact(provider),
+                DriverVersion = DiagnosticRedactor.Redact(driverVersion),
+                SignerName = DiagnosticRedactor.Redact(signerName),
+                MatchCategory = category
+            };
+        }
+
+        private static string? MatchConflictCategory(string originalName, string provider, string signerName)
+        {
+            string combined = $"{originalName} {provider} {signerName}";
+            foreach ((string category, string[] tokens) in KnownConflictRules)
+            {
+                foreach (string token in tokens)
+                {
+                    if (combined.Contains(token, StringComparison.OrdinalIgnoreCase))
+                        return category;
+                }
+            }
+
+            return null;
+        }
+
+        private static string ExtractBareFileName(string raw)
+        {
+            string trimmed = raw.Trim().Trim('"', '\'');
+            int lastSep = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+            return lastSep >= 0 ? trimmed.Substring(lastSep + 1) : trimmed;
+        }
+
+        private static string SanitizeInfFileName(string raw)
+        {
+            string fileName = ExtractBareFileName(raw);
+            return SafeInfFileNameRegex.IsMatch(fileName) ? fileName : "";
         }
     }
 }

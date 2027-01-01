@@ -2493,7 +2493,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
                     ToBatteryProbeResult(_deviceStatus),
-                    _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
+                    devices: null,
                     _recoveryLog.ToString());
 
                 await DiagnosticsService.ExportZipAsync(bundle, targetPath);
@@ -2535,7 +2535,7 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
                     ToBatteryProbeResult(_deviceStatus),
-                    _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
+                    devices: null,
                     _recoveryLog.ToString());
 
                 string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
