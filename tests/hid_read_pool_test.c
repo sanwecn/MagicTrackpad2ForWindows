@@ -1444,6 +1444,7 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     }
     free(ctx->HidIoTarget);
     free(ctx->HapticIoTarget);
+    free(ctx->RecoveryIoTarget);
     free(ctx->Battery.Target);
     free(ctx->Battery.Timer);
     if (ctx->Battery.Lock) {

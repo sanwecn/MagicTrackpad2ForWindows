@@ -272,6 +272,10 @@ static VOID FreeObj(MOCK_OBJECT *o)
             WdfObjectDelete(ctx->HapticIoTarget);
             ctx->HapticIoTarget = NULL;
         }
+        if (ctx->RecoveryIoTarget) {
+            WdfObjectDelete(ctx->RecoveryIoTarget);
+            ctx->RecoveryIoTarget = NULL;
+        }
         if (ctx->HidIoTarget) {
             WdfObjectDelete(ctx->HidIoTarget);
             ctx->HidIoTarget = NULL;
