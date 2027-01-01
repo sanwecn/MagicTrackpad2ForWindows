@@ -35,6 +35,9 @@ jobs:
       - name: Run Host C Driver Tests (ASan/UBSan)
         run: make -C tests CC=gcc test-asan
 
+      - name: Run Host C Driver Tests (TSan)
+        run: make -C tests CC=gcc tsan
+
   source-tarball:
     name: Create Source Tarball
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
