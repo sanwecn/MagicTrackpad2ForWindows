@@ -34,6 +34,8 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/TrackpadDeviceProbe.cs" Link="TrackpadDeviceProbe.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/UnsavedChangesGuard.cs" Link="UnsavedChangesGuard.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/PreviewAvailabilityEvaluator.cs" Link="PreviewAvailabilityEvaluator.cs" />
   </ItemGroup>
 
 </Project>

@@ -73,7 +73,7 @@
     <String id="Message.BtReloadFailed">Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry.</String>
     <String id="Message.AllowNonAdminReconnect">Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.</String>
     <String id="Message.ResetDefaultsTitle">Reset to defaults</String>
-    <String id="Message.ResetDefaultsMessage">Restore all trackpad settings to their default values? Click Apply afterwards to save the changes.</String>
+    <String id="Message.ResetDefaultsMessage">Restore all trackpad settings to their default values? Your changes won't be saved until you click Apply or choose Apply and close when exiting.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Maximum haptic feedback</String>
@@ -217,6 +217,19 @@
     <String id="About.ErrorRateLimited">GitHub rate limit reached. Please try again later.</String>
     <String id="About.UnknownCurrentVersion">Could not determine the current version.</String>
     <String id="About.NoPublishedRelease">No published releases are available on {0} yet.</String>
+    <String id="Preview.DeviceDisconnectedHint">Connect a Magic Trackpad 2 to preview click feedback. Your changes will take effect after you click Apply.</String>
+    <String id="Preview.PermissionRequiredHint">Live preview requires administrator privileges or enabled non-admin driver access. Your changes will take effect after you click Apply.</String>
+    <String id="Preview.CheckingDeviceHint">Checking trackpad connection for live preview...</String>
+    <String id="Dialog.UnsavedChangesTitle">Unsaved trackpad settings</String>
+    <String id="Dialog.UnsavedChangesMessage">You have unsaved changes to your Magic Trackpad 2 driver settings. Apply them before closing?</String>
+    <String id="Dialog.ApplyAndClose">Apply and close</String>
+    <String id="Dialog.DiscardChanges">Discard changes</String>
+    <String id="Dialog.ApplyingWaitTitle">Applying settings</String>
+    <String id="Dialog.ApplyingWaitMessage">Trackpad driver settings are currently being applied. Please wait until the operation completes before closing.</String>
+    <String id="UnsavedBar.Message">You have unsaved trackpad driver settings.</String>
+    <String id="UnsavedBar.ApplyingMessage">Applying trackpad driver settings...</String>
+    <String id="UnsavedBar.BackToMain">Back to Main</String>
+    <String id="UnsavedBar.Discard">Discard changes</String>
   </Language>
 
   <Language id="it">
@@ -292,7 +305,7 @@
     <String id="Message.BtReloadFailed">Le impostazioni sono state salvate, ma l'applicazione al trackpad Bluetooth non è riuscita (errore {0}). Fai clic su Applica per riprovare.</String>
     <String id="Message.AllowNonAdminReconnect">Le modifiche all'accesso driver non amministratore hanno effetto dopo aver riconnesso il trackpad o riavviato il driver.</String>
     <String id="Message.ResetDefaultsTitle">Ripristina predefiniti</String>
-    <String id="Message.ResetDefaultsMessage">Ripristinare tutte le impostazioni del trackpad ai valori predefiniti? Fai clic su Applica per salvare le modifiche.</String>
+    <String id="Message.ResetDefaultsMessage">Ripristinare tutte le impostazioni del trackpad ai valori predefiniti? Le modifiche non saranno salvate finché non fai clic su Applica o scegli Applica e chiudi all'uscita.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Feedback aptico massimo</String>
@@ -436,6 +449,19 @@
     <String id="About.ErrorRateLimited">Limite di richieste GitHub raggiunto. Riprova più tardi.</String>
     <String id="About.UnknownCurrentVersion">Impossibile determinare la versione corrente.</String>
     <String id="About.NoPublishedRelease">Non ci sono ancora versioni pubblicate su {0}.</String>
+    <String id="Preview.DeviceDisconnectedHint">Collega un Magic Trackpad 2 per l'anteprima del feedback del clic. Le modifiche avranno effetto dopo aver fatto clic su Applica.</String>
+    <String id="Preview.PermissionRequiredHint">L'anteprima immediata richiede privilegi di amministratore o l'accesso non amministratore abilitato. Le modifiche avranno effetto dopo aver fatto clic su Applica.</String>
+    <String id="Preview.CheckingDeviceHint">Verifica della connessione del trackpad per l'anteprima immediata...</String>
+    <String id="Dialog.UnsavedChangesTitle">Impostazioni del trackpad non salvate</String>
+    <String id="Dialog.UnsavedChangesMessage">Hai modifiche non salvate alle impostazioni del driver di Magic Trackpad 2. Applicarle prima di chiudere?</String>
+    <String id="Dialog.ApplyAndClose">Applica e chiudi</String>
+    <String id="Dialog.DiscardChanges">Ignora modifiche</String>
+    <String id="Dialog.ApplyingWaitTitle">Applicazione impostazioni</String>
+    <String id="Dialog.ApplyingWaitMessage">Le impostazioni del driver del trackpad sono in corso di applicazione. Attendi il completamento prima di chiudere.</String>
+    <String id="UnsavedBar.Message">Hai impostazioni del driver del trackpad non salvate.</String>
+    <String id="UnsavedBar.ApplyingMessage">Applicazione delle impostazioni del driver del trackpad...</String>
+    <String id="UnsavedBar.BackToMain">Torna a Principale</String>
+    <String id="UnsavedBar.Discard">Ignora modifiche</String>
   </Language>
 
   <Language id="es">
@@ -511,7 +537,7 @@
     <String id="Message.BtReloadFailed">Se guardó la configuración, pero no se pudo aplicar al trackpad Bluetooth (error {0}). Haz clic en Aplicar para reintentar.</String>
     <String id="Message.AllowNonAdminReconnect">Los cambios en el acceso no administrador al controlador surten efecto después de volver a conectar el trackpad o reiniciar el controlador.</String>
     <String id="Message.ResetDefaultsTitle">Restablecer valores predeterminados</String>
-    <String id="Message.ResetDefaultsMessage">¿Restaurar todos los ajustes del trackpad a sus valores predeterminados? Haz clic en Aplicar después para guardar los cambios.</String>
+    <String id="Message.ResetDefaultsMessage">¿Restaurar toda la configuración del trackpad a sus valores predeterminados? Los cambios no se guardarán hasta que hagas clic en Aplicar o elijas Aplicar y cerrar al salir.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Respuesta háptica máxima</String>
@@ -655,6 +681,19 @@
     <String id="About.ErrorRateLimited">Se alcanzó el límite de solicitudes de GitHub. Inténtalo de nuevo más tarde.</String>
     <String id="About.UnknownCurrentVersion">No se pudo determinar la versión actual.</String>
     <String id="About.NoPublishedRelease">Todavía no hay versiones publicadas en {0}.</String>
+    <String id="Preview.DeviceDisconnectedHint">Conecta un Magic Trackpad 2 para previsualizar la respuesta del clic. Los cambios surtirán efecto tras hacer clic en Aplicar.</String>
+    <String id="Preview.PermissionRequiredHint">La vista previa inmediata requiere privilegios de administrador o tener habilitado el acceso sin administrador. Los cambios surtirán efecto tras hacer clic en Aplicar.</String>
+    <String id="Preview.CheckingDeviceHint">Comprobando la conexión del trackpad para la vista previa inmediata...</String>
+    <String id="Dialog.UnsavedChangesTitle">Configuración del trackpad sin guardar</String>
+    <String id="Dialog.UnsavedChangesMessage">Tienes cambios sin guardar en la configuración del controlador de Magic Trackpad 2. ¿Aplicarlos antes de cerrar?</String>
+    <String id="Dialog.ApplyAndClose">Aplicar y cerrar</String>
+    <String id="Dialog.DiscardChanges">Descartar cambios</String>
+    <String id="Dialog.ApplyingWaitTitle">Aplicando configuración</String>
+    <String id="Dialog.ApplyingWaitMessage">Se está aplicando la configuración del controlador del trackpad. Espera a que termine la operación antes de cerrar.</String>
+    <String id="UnsavedBar.Message">Tienes configuración del controlador del trackpad sin guardar.</String>
+    <String id="UnsavedBar.ApplyingMessage">Aplicando configuración del controlador del trackpad...</String>
+    <String id="UnsavedBar.BackToMain">Volver a Principal</String>
+    <String id="UnsavedBar.Discard">Descartar cambios</String>
   </Language>
 
   <Language id="fr">
@@ -730,7 +769,7 @@
     <String id="Message.BtReloadFailed">Les paramètres ont été enregistrés, mais leur application au trackpad Bluetooth a échoué (erreur {0}). Cliquez sur Appliquer pour réessayer.</String>
     <String id="Message.AllowNonAdminReconnect">Les modifications d'accès pilote non administrateur prennent effet après reconnexion du trackpad ou redémarrage du pilote.</String>
     <String id="Message.ResetDefaultsTitle">Rétablir les valeurs par défaut</String>
-    <String id="Message.ResetDefaultsMessage">Rétablir tous les paramètres du trackpad par défaut ? Cliquez ensuite sur Appliquer pour enregistrer les modifications.</String>
+    <String id="Message.ResetDefaultsMessage">Restaurer tous les paramètres du trackpad à leurs valeurs par défaut ? Vos modifications ne seront enregistrées qu'après avoir cliqué sur Appliquer ou choisi Appliquer et fermer en quittant.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Retour haptique maximal</String>
@@ -874,6 +913,19 @@
     <String id="About.ErrorRateLimited">Limite de requêtes GitHub atteinte. Veuillez réessayer plus tard.</String>
     <String id="About.UnknownCurrentVersion">Impossible de déterminer la version actuelle.</String>
     <String id="About.NoPublishedRelease">Aucune version publiée n'est encore disponible sur {0}.</String>
+    <String id="Preview.DeviceDisconnectedHint">Connectez un Magic Trackpad 2 pour prévisualiser le retour du clic. Vos modifications prendront effet après avoir cliqué sur Appliquer.</String>
+    <String id="Preview.PermissionRequiredHint">L'aperçu immédiat nécessite des privilèges administrateur ou l'accès non-administrateur activé. Vos modifications prendront effet après avoir cliqué sur Appliquer.</String>
+    <String id="Preview.CheckingDeviceHint">Vérification de la connexion du trackpad pour l'aperçu immédiat...</String>
+    <String id="Dialog.UnsavedChangesTitle">Paramètres du trackpad non enregistrés</String>
+    <String id="Dialog.UnsavedChangesMessage">Vous avez des modifications non enregistrées pour les paramètres du pilote Magic Trackpad 2. Les appliquer avant de fermer ?</String>
+    <String id="Dialog.ApplyAndClose">Appliquer et fermer</String>
+    <String id="Dialog.DiscardChanges">Ignorer les modifications</String>
+    <String id="Dialog.ApplyingWaitTitle">Application des paramètres</String>
+    <String id="Dialog.ApplyingWaitMessage">Les paramètres du pilote du trackpad sont en cours d'application. Veuillez patienter avant de fermer.</String>
+    <String id="UnsavedBar.Message">Vous avez des paramètres du pilote du trackpad non enregistrés.</String>
+    <String id="UnsavedBar.ApplyingMessage">Application des paramètres du pilote du trackpad...</String>
+    <String id="UnsavedBar.BackToMain">Retour à Principal</String>
+    <String id="UnsavedBar.Discard">Ignorer les modifications</String>
   </Language>
 
   <Language id="de">
@@ -949,7 +1001,7 @@
     <String id="Message.BtReloadFailed">Die Einstellungen wurden gespeichert, konnten aber nicht auf das Bluetooth-Trackpad angewendet werden (Fehler {0}). Klicken Sie auf Übernehmen, um es erneut zu versuchen.</String>
     <String id="Message.AllowNonAdminReconnect">Änderungen am Nicht-Admin-Treiberzugriff werden wirksam, nachdem Sie das Trackpad neu verbunden oder den Treiber neu gestartet haben.</String>
     <String id="Message.ResetDefaultsTitle">Standardwerte wiederherstellen</String>
-    <String id="Message.ResetDefaultsMessage">Alle Trackpad-Einstellungen auf die Standardwerte zurücksetzen? Klicken Sie anschließend auf Übernehmen, um die Änderungen zu speichern.</String>
+    <String id="Message.ResetDefaultsMessage">Alle Trackpad-Einstellungen auf die Standardwerte zurücksetzen? Ihre Änderungen werden erst gespeichert, wenn Sie auf Übernehmen klicken oder beim Beenden „Übernehmen und schließen“ wählen.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Maximales haptisches Feedback</String>
@@ -1093,6 +1145,19 @@
     <String id="About.ErrorRateLimited">GitHub-Anfragelimit erreicht. Bitte versuchen Sie es später erneut.</String>
     <String id="About.UnknownCurrentVersion">Die aktuelle Version konnte nicht ermittelt werden.</String>
     <String id="About.NoPublishedRelease">Auf {0} sind noch keine veröffentlichten Versionen verfügbar.</String>
+    <String id="Preview.DeviceDisconnectedHint">Verbinden Sie ein Magic Trackpad 2 für die Klick-Vorschau. Ihre Änderungen werden nach dem Klick auf Übernehmen wirksam.</String>
+    <String id="Preview.PermissionRequiredHint">Die Live-Vorschau erfordert Administratorrechte oder aktivierten Nicht-Admin-Treiberzugriff. Ihre Änderungen werden nach dem Klick auf Übernehmen wirksam.</String>
+    <String id="Preview.CheckingDeviceHint">Trackpad-Verbindung für Live-Vorschau wird geprüft...</String>
+    <String id="Dialog.UnsavedChangesTitle">Nicht gespeicherte Trackpad-Einstellungen</String>
+    <String id="Dialog.UnsavedChangesMessage">Sie haben nicht gespeicherte Änderungen an den Magic Trackpad 2-Treibereinstellungen. Vor dem Schließen übernehmen?</String>
+    <String id="Dialog.ApplyAndClose">Übernehmen und schließen</String>
+    <String id="Dialog.DiscardChanges">Änderungen verwerfen</String>
+    <String id="Dialog.ApplyingWaitTitle">Einstellungen werden übernommen</String>
+    <String id="Dialog.ApplyingWaitMessage">Die Trackpad-Treibereinstellungen werden derzeit übernommen. Bitte warten Sie, bis der Vorgang abgeschlossen ist.</String>
+    <String id="UnsavedBar.Message">Sie haben nicht gespeicherte Trackpad-Treibereinstellungen.</String>
+    <String id="UnsavedBar.ApplyingMessage">Trackpad-Treibereinstellungen werden übernommen...</String>
+    <String id="UnsavedBar.BackToMain">Zurück zu Hauptseite</String>
+    <String id="UnsavedBar.Discard">Änderungen verwerfen</String>
   </Language>
 
   <Language id="pt">
@@ -1168,7 +1233,7 @@
     <String id="Message.BtReloadFailed">As configurações foram salvas, mas não foi possível aplicá-las ao trackpad Bluetooth (erro {0}). Clique em Aplicar para tentar novamente.</String>
     <String id="Message.AllowNonAdminReconnect">As alterações no acesso não administrador ao driver entram em vigor após reconectar o trackpad ou reiniciar o driver.</String>
     <String id="Message.ResetDefaultsTitle">Restaurar padrões</String>
-    <String id="Message.ResetDefaultsMessage">Restaurar todas as configurações do trackpad para os valores padrão? Clique em Aplicar depois para salvar as alterações.</String>
+    <String id="Message.ResetDefaultsMessage">Restaurar todas as configurações do trackpad para os valores padrão? As alterações só serão salvas quando você clicar em Aplicar ou escolher Aplicar e fechar ao sair.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Feedback tátil máximo</String>
@@ -1312,6 +1377,19 @@
     <String id="About.ErrorRateLimited">Limite de solicitações do GitHub atingido. Tente novamente mais tarde.</String>
     <String id="About.UnknownCurrentVersion">Não foi possível determinar a versão atual.</String>
     <String id="About.NoPublishedRelease">Ainda não há versões publicadas em {0}.</String>
+    <String id="Preview.DeviceDisconnectedHint">Conecte um Magic Trackpad 2 para pré-visualizar o feedback de clique. As alterações entrarão em vigor após clicar em Aplicar.</String>
+    <String id="Preview.PermissionRequiredHint">A pré-visualização imediata requer privilégios de administrador ou acesso não administrador ativado. As alterações entrarão em vigor após clicar em Aplicar.</String>
+    <String id="Preview.CheckingDeviceHint">Verificando conexão do trackpad para pré-visualização imediata...</String>
+    <String id="Dialog.UnsavedChangesTitle">Configurações do trackpad não salvas</String>
+    <String id="Dialog.UnsavedChangesMessage">Você tem alterações não salvas nas configurações do driver do Magic Trackpad 2. Aplicá-las antes de fechar?</String>
+    <String id="Dialog.ApplyAndClose">Aplicar e fechar</String>
+    <String id="Dialog.DiscardChanges">Descartar alterações</String>
+    <String id="Dialog.ApplyingWaitTitle">Aplicando configurações</String>
+    <String id="Dialog.ApplyingWaitMessage">As configurações do driver do trackpad estão sendo aplicadas. Aguarde a conclusão antes de fechar.</String>
+    <String id="UnsavedBar.Message">Você tem configurações do driver do trackpad não salvas.</String>
+    <String id="UnsavedBar.ApplyingMessage">Aplicando configurações do driver do trackpad...</String>
+    <String id="UnsavedBar.BackToMain">Voltar ao Principal</String>
+    <String id="UnsavedBar.Discard">Descartar alterações</String>
   </Language>
 
   <Language id="ru">
@@ -1387,7 +1465,7 @@
     <String id="Message.BtReloadFailed">Настройки сохранены, но применить их к Bluetooth-трекпаду не удалось (ошибка {0}). Нажмите «Применить», чтобы повторить попытку.</String>
     <String id="Message.AllowNonAdminReconnect">Изменения доступа к драйверу без прав администратора вступят в силу после переподключения трекпада или перезапуска драйвера.</String>
     <String id="Message.ResetDefaultsTitle">Сбросить по умолчанию</String>
-    <String id="Message.ResetDefaultsMessage">Восстановить все настройки трекпада по умолчанию? Затем нажмите «Применить», чтобы сохранить изменения.</String>
+    <String id="Message.ResetDefaultsMessage">Сбросить все настройки трекпада к значениям по умолчанию? Изменения не будут сохранены, пока вы не нажмёте «Применить» или не выберете «Применить и закрыть» при выходе.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">Максимальный тактильный отклик</String>
@@ -1531,6 +1609,19 @@
     <String id="About.ErrorRateLimited">Превышен лимит запросов GitHub. Попробуйте позже.</String>
     <String id="About.UnknownCurrentVersion">Не удалось определить текущую версию.</String>
     <String id="About.NoPublishedRelease">На {0} пока нет опубликованных выпусков.</String>
+    <String id="Preview.DeviceDisconnectedHint">Подключите Magic Trackpad 2 для предпросмотра отклика нажатия. Изменения вступят в силу после нажатия «Применить».</String>
+    <String id="Preview.PermissionRequiredHint">Для мгновенного предпросмотра требуются права администратора или включённый доступ без прав администратора. Изменения вступят в силу после нажатия «Применить».</String>
+    <String id="Preview.CheckingDeviceHint">Проверка подключения трекпада для мгновенного предпросмотра...</String>
+    <String id="Dialog.UnsavedChangesTitle">Несохранённые настройки трекпада</String>
+    <String id="Dialog.UnsavedChangesMessage">У вас есть несохранённые изменения настроек драйвера Magic Trackpad 2. Применить их перед закрытием?</String>
+    <String id="Dialog.ApplyAndClose">Применить и закрыть</String>
+    <String id="Dialog.DiscardChanges">Отменить изменения</String>
+    <String id="Dialog.ApplyingWaitTitle">Применение настроек</String>
+    <String id="Dialog.ApplyingWaitMessage">Настройки драйвера трекпада сейчас применяются. Дождитесь завершения операции перед закрытием.</String>
+    <String id="UnsavedBar.Message">У вас есть несохранённые настройки драйвера трекпада.</String>
+    <String id="UnsavedBar.ApplyingMessage">Применение настроек драйвера трекпада...</String>
+    <String id="UnsavedBar.BackToMain">На главную</String>
+    <String id="UnsavedBar.Discard">Отменить изменения</String>
   </Language>
 
   <Language id="zh">
@@ -1606,7 +1697,7 @@
     <String id="Message.BtReloadFailed">设置已保存，但应用到蓝牙触控板失败（错误 {0}）。请点击“应用”重试。</String>
     <String id="Message.AllowNonAdminReconnect">非管理员驱动程序访问更改将在重新连接触控板或重启驱动程序后生效。</String>
     <String id="Message.ResetDefaultsTitle">恢复默认设置</String>
-    <String id="Message.ResetDefaultsMessage">要将所有触控板设置恢复为默认值吗？恢复后请点击“应用”以保存更改。</String>
+    <String id="Message.ResetDefaultsMessage">将所有触控板设置恢复为默认值？在点击“应用”或关闭窗口时选择“应用并关闭”之前，更改不会被保存。</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}，{2}</String>
     <String id="Summary.ClickMaximum">最大触觉反馈</String>
@@ -1750,6 +1841,19 @@
     <String id="About.ErrorRateLimited">已达到 GitHub 请求速率限制，请稍后再试。</String>
     <String id="About.UnknownCurrentVersion">无法确定当前版本。</String>
     <String id="About.NoPublishedRelease">{0} 尚未发布任何版本。</String>
+    <String id="Preview.DeviceDisconnectedHint">连接 Magic Trackpad 2 后可即时预览点击反馈。点击“应用”后更改将生效。</String>
+    <String id="Preview.PermissionRequiredHint">即时预览需要管理员权限或已启用的非管理员驱动访问权限。点击“应用”后更改将生效。</String>
+    <String id="Preview.CheckingDeviceHint">正在检查触控板连接状态以启用即时预览...</String>
+    <String id="Dialog.UnsavedChangesTitle">有未保存的触控板设置</String>
+    <String id="Dialog.UnsavedChangesMessage">你对 Magic Trackpad 2 驱动设置所做的更改尚未保存。是否在关闭前应用这些更改？</String>
+    <String id="Dialog.ApplyAndClose">应用并关闭</String>
+    <String id="Dialog.DiscardChanges">放弃更改</String>
+    <String id="Dialog.ApplyingWaitTitle">正在应用设置</String>
+    <String id="Dialog.ApplyingWaitMessage">正在应用触控板驱动设置，请等待当前操作完成后再关闭窗口。</String>
+    <String id="UnsavedBar.Message">有未保存的触控板驱动设置。</String>
+    <String id="UnsavedBar.ApplyingMessage">正在应用触控板驱动设置...</String>
+    <String id="UnsavedBar.BackToMain">返回主页面</String>
+    <String id="UnsavedBar.Discard">放弃更改</String>
   </Language>
 
   <Language id="ja">
@@ -1825,7 +1929,7 @@
     <String id="Message.BtReloadFailed">設定は保存されましたが、Bluetooth トラックパッドへの適用に失敗しました（エラー {0}）。「適用」をクリックして再試行してください。</String>
     <String id="Message.AllowNonAdminReconnect">管理者以外のドライバーアクセス設定の変更は、トラックパッドを再接続するかドライバーを再起動すると有効になります。</String>
     <String id="Message.ResetDefaultsTitle">デフォルトに戻す</String>
-    <String id="Message.ResetDefaultsMessage">すべてのトラックパッド設定をデフォルト値に戻しますか？変更を保存するには後で「適用」をクリックしてください。</String>
+    <String id="Message.ResetDefaultsMessage">すべてのトラックパッド設定を既定値に戻しますか？「適用」をクリックするか、終了時に「適用して閉じる」を選択するまで変更は保存されません。</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}、{2}</String>
     <String id="Summary.ClickMaximum">最大の触覚フィードバック</String>
@@ -1969,6 +2073,19 @@
     <String id="About.ErrorRateLimited">GitHub のレート制限に達しました。しばらくしてから再試行してください。</String>
     <String id="About.UnknownCurrentVersion">現在のバージョンを判別できませんでした。</String>
     <String id="About.NoPublishedRelease">{0} にはまだ公開リリースがありません。</String>
+    <String id="Preview.DeviceDisconnectedHint">クリックのフィードバックをプレビューするには Magic Trackpad 2 を接続してください。変更は「適用」をクリック後に有効になります。</String>
+    <String id="Preview.PermissionRequiredHint">ライブプレビューには管理者権限、または有効化された非管理者ドライバーアクセスが必要です。変更は「適用」をクリック後に有効になります。</String>
+    <String id="Preview.CheckingDeviceHint">ライブプレビュー用にトラックパッドの接続を確認しています...</String>
+    <String id="Dialog.UnsavedChangesTitle">未保存のトラックパッド設定</String>
+    <String id="Dialog.UnsavedChangesMessage">Magic Trackpad 2 ドライバー設定に未保存の変更があります。閉じる前に適用しますか？</String>
+    <String id="Dialog.ApplyAndClose">適用して閉じる</String>
+    <String id="Dialog.DiscardChanges">変更を破棄</String>
+    <String id="Dialog.ApplyingWaitTitle">設定を適用中</String>
+    <String id="Dialog.ApplyingWaitMessage">トラックパッドドライバー設定を適用しています。完了するまで待ってから閉じてください。</String>
+    <String id="UnsavedBar.Message">未保存のトラックパッドドライバー設定があります。</String>
+    <String id="UnsavedBar.ApplyingMessage">トラックパッドドライバー設定を適用しています...</String>
+    <String id="UnsavedBar.BackToMain">メインに戻る</String>
+    <String id="UnsavedBar.Discard">変更を破棄</String>
   </Language>
 
   <Language id="ko">
@@ -2044,7 +2161,7 @@
     <String id="Message.BtReloadFailed">설정이 저장되었지만 Bluetooth 트랙패드에 적용하지 못했습니다(오류 {0}). 다시 시도하려면 적용을 클릭하세요.</String>
     <String id="Message.AllowNonAdminReconnect">비관리자 드라이버 액세스 변경 사항은 트랙패드를 다시 연결하거나 드라이버를 재시작한 후 적용됩니다.</String>
     <String id="Message.ResetDefaultsTitle">기본값으로 재설정</String>
-    <String id="Message.ResetDefaultsMessage">모든 트랙패드 설정을 기본값으로 복원하시겠습니까? 변경 사항을 저장하려면 나중에 적용을 클릭하세요.</String>
+    <String id="Message.ResetDefaultsMessage">모든 트랙패드 설정을 기본값으로 복원하시겠습니까? 적용을 클릭하거나 종료할 때 적용 후 닫기를 선택하기 전에는 변경 사항이 저장되지 않습니다.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
     <String id="Summary.ClickStandardSilent">{0} - {1}, {2}</String>
     <String id="Summary.ClickMaximum">최대 햅틱 피드백</String>
@@ -2188,5 +2305,18 @@
     <String id="About.ErrorRateLimited">GitHub 요청 한도에 도달했습니다. 나중에 다시 시도하세요.</String>
     <String id="About.UnknownCurrentVersion">현재 버전을 확인할 수 없습니다.</String>
     <String id="About.NoPublishedRelease">{0}에 아직 게시된 릴리스가 없습니다.</String>
+    <String id="Preview.DeviceDisconnectedHint">클릭 피드백을 미리 보려면 Magic Trackpad 2를 연결하세요. 변경 사항은 적용을 클릭한 후 반영됩니다.</String>
+    <String id="Preview.PermissionRequiredHint">실시간 미리 보기에는 관리자 권한 또는 활성화된 비관리자 드라이버 액세스가 필요합니다. 변경 사항은 적용을 클릭한 후 반영됩니다.</String>
+    <String id="Preview.CheckingDeviceHint">실시간 미리 보기를 위해 트랙패드 연결을 확인하는 중...</String>
+    <String id="Dialog.UnsavedChangesTitle">저장되지 않은 트랙패드 설정</String>
+    <String id="Dialog.UnsavedChangesMessage">Magic Trackpad 2 드라이버 설정에 저장되지 않은 변경 사항이 있습니다. 닫기 전에 적용하시겠습니까?</String>
+    <String id="Dialog.ApplyAndClose">적용 후 닫기</String>
+    <String id="Dialog.DiscardChanges">변경 사항 버리기</String>
+    <String id="Dialog.ApplyingWaitTitle">설정 적용 중</String>
+    <String id="Dialog.ApplyingWaitMessage">트랙패드 드라이버 설정을 적용하는 중입니다. 작업이 완료된 후 창을 닫아 주세요.</String>
+    <String id="UnsavedBar.Message">저장되지 않은 트랙패드 드라이버 설정이 있습니다.</String>
+    <String id="UnsavedBar.ApplyingMessage">트랙패드 드라이버 설정을 적용하는 중...</String>
+    <String id="UnsavedBar.BackToMain">메인으로 돌아가기</String>
+    <String id="UnsavedBar.Discard">변경 사항 버리기</String>
   </Language>
 </Localization>
