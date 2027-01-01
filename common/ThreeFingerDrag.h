@@ -45,10 +45,28 @@ typedef uint8_t  TFD_BOOL;
 #define TFD_DEADZONE_UNITS            60
 #define TFD_DEADZONE_SQ               (TFD_DEADZONE_UNITS * TFD_DEADZONE_UNITS)
 
+// Maximum duration for a 3-finger touch-and-lift within the deadzone to be
+// replayed as a native Windows PTP 3-finger tap.
+#define TFD_TAP_MAX_DURATION_MS       250U
+
+// Brief grace window for staggered finger lift-off (3 -> 2 -> 1 -> 0) during
+// a 3-finger tap before aborting tap detection and passing through.
+#define TFD_TAP_STAGGER_GRACE_MS      60U
+
 // Brief grace window when 1 or 2 fingers touch down during LIFT_DELAY,
 // allowing a staggered 3-finger landing (0 -> 1 -> 2 -> 3) to continue a
-// long drag while still releasing quickly on a single-finger tap or hold.
-#define TFD_RETOUCH_GRACE_MS          60U
+// long drag while releasing quickly on single-finger move or 2-finger scroll.
+#define TFD_RETOUCH_GRACE_MS          30U
+
+// Movement threshold (~0.65 mm) for 1 or 2 fingers during RETOUCH_PENDING to
+// immediately release the held drag and hand off to cursor move / 2-finger scroll.
+#define TFD_RETOUCH_MOVE_UNITS        30
+#define TFD_RETOUCH_MOVE_SQ           (TFD_RETOUCH_MOVE_UNITS * TFD_RETOUCH_MOVE_UNITS)
+
+// Brief tolerance window in DRAGGING when validCount drops from 3 to 2
+// (e.g. one finger briefly lifts slightly during a long drag), allowing smooth
+// movement from the remaining 2 matched contacts before freezing position.
+#define TFD_TWO_FINGER_DRAG_GRACE_MS  120U
 
 #define TFD_DEFAULT_CONTACT_WIDTH     200U
 #define TFD_DEFAULT_CONTACT_HEIGHT    200U
@@ -103,6 +121,7 @@ typedef struct _TFD_SYNTH_REPORT {
     TFD_U8      ContactCount;
     TFD_U16     MechanicalForce;
     TFD_CONTACT Contact;
+    TFD_CONTACT Contacts[TFD_MAX_CONTACTS];
 } TFD_SYNTH_REPORT;
 
 typedef struct _TFD_ACTION {
@@ -125,6 +144,12 @@ typedef struct _TFD_STATE {
     TFD_I32            SynthX;
     TFD_I32            SynthY;
     TFD_U32            SyntheticContactId;
+    TFD_U64            ArmedStartMs;
+    TFD_U64            ArmedStaggerStartMs;
+    TFD_U8             ArmedContactCount;
+    TFD_CONTACT        ArmedContacts[TFD_MAX_CONTACTS];
+    TFD_BOOL           TwoFingerGraceActive;
+    TFD_U64            TwoFingerGraceStartMs;
     TFD_U64            LiftStartMs;
     TFD_U64            RetouchStartMs;
     TFD_I32            RetouchAnchorX;
@@ -136,6 +161,11 @@ typedef struct _TFD_STATE {
     TFD_BOOL           PendingReleaseInProgress;
     TFD_U32            SyntheticDownInFlight;
     TFD_U16            PendingReleaseScanTime;
+    TFD_BOOL           PendingFollowUp;
+    TFD_BOOL           PendingFollowUpInProgress;
+    TFD_BOOL           PendingFollowUpNeedsResetRelease;
+    TFD_U16            PendingFollowUpScanTime;
+    TFD_SYNTH_REPORT   PendingFollowUpReport;
     TFD_U8             PrevFingerCount;
     TFD_TRACKED_FINGER PrevFingers[TFD_MAX_CONTACTS];
 } TFD_STATE;
@@ -194,14 +224,26 @@ TfdHasPendingRelease(
     return State->PendingRelease ? TFD_TRUE : TFD_FALSE;
 }
 
-// Returns TFD_TRUE if a synthetic button-up release is currently being completed
-// outside the state lock (between request retrieval and WdfRequestComplete).
+// Returns TFD_TRUE if a synthetic button-up release or follow-up report is
+// currently being completed outside the state lock (between request retrieval
+// and WdfRequestComplete).
 TFD_INLINE TFD_BOOL
 TfdIsReleaseInProgress(
     const TFD_STATE* State
 )
 {
-    return State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
+    return (State->PendingReleaseInProgress || State->PendingFollowUpInProgress)
+           ? TFD_TRUE : TFD_FALSE;
+}
+
+// Returns TFD_TRUE if a synthetic follow-up report (e.g., 3-finger tap lift or
+// preserved 1/2-finger handoff frame) is pending delivery to HIDCLASS.
+TFD_INLINE TFD_BOOL
+TfdHasPendingFollowUp(
+    const TFD_STATE* State
+)
+{
+    return State->PendingFollowUp ? TFD_TRUE : TFD_FALSE;
 }
 
 // Returns TFD_TRUE if one or more synthetic button-down reports are currently
@@ -325,13 +367,90 @@ TfdRequeuePendingRelease(
     }
 }
 
+// Begins delivery of a pending follow-up report once the caller has acquired
+// a HID read request to complete. Refuses to start while a pending release,
+// another pending delivery, or any in-flight synthetic report is active.
+TFD_INLINE TFD_BOOL
+TfdBeginPendingFollowUpDelivery(
+    TFD_STATE* State,
+    TFD_SYNTH_REPORT* OutReport,
+    TFD_U16* OutScanTime
+)
+{
+    if (!State->PendingFollowUp ||
+        State->PendingRelease ||
+        State->PendingReleaseInProgress ||
+        State->PendingFollowUpInProgress ||
+        State->SyntheticDownInFlight > 0) {
+        return TFD_FALSE;
+    }
+    State->PendingFollowUp = TFD_FALSE;
+    State->PendingFollowUpInProgress = TFD_TRUE;
+    if (OutReport != 0) {
+        *OutReport = State->PendingFollowUpReport;
+    }
+    if (OutScanTime != 0) {
+        *OutScanTime = State->PendingFollowUpScanTime;
+    }
+    return TFD_TRUE;
+}
+
+// Finishes an in-progress follow-up delivery after WdfRequestComplete returns.
+// If completion failed and no reset/release superseded it, restores
+// PendingFollowUp so a subsequent read request will retry delivery.
+TFD_INLINE void
+TfdFinishPendingFollowUpDelivery(
+    TFD_STATE* State,
+    TFD_BOOL Succeeded,
+    const TFD_SYNTH_REPORT* Report,
+    TFD_U16 ScanTime
+)
+{
+    State->PendingFollowUpInProgress = TFD_FALSE;
+    if (!Succeeded &&
+        State->Phase == TFD_STATE_IDLE &&
+        !State->PendingRelease &&
+        Report != 0) {
+        State->PendingFollowUp = TFD_TRUE;
+        State->PendingFollowUpReport = *Report;
+        State->PendingFollowUpScanTime = ScanTime;
+    }
+}
+
+// Consumes a pending follow-up report directly (for callers that complete
+// synchronously without a separate finish step).
+TFD_INLINE TFD_BOOL
+TfdConsumePendingFollowUp(
+    TFD_STATE* State,
+    TFD_SYNTH_REPORT* OutReport,
+    TFD_U16* OutScanTime
+)
+{
+    if (!State->PendingFollowUp ||
+        State->PendingRelease ||
+        State->PendingReleaseInProgress ||
+        State->PendingFollowUpInProgress ||
+        State->SyntheticDownInFlight > 0) {
+        return TFD_FALSE;
+    }
+    State->PendingFollowUp = TFD_FALSE;
+    State->PendingFollowUpNeedsResetRelease = TFD_FALSE;
+    if (OutReport != 0) {
+        *OutReport = State->PendingFollowUpReport;
+    }
+    if (OutScanTime != 0) {
+        *OutScanTime = State->PendingFollowUpScanTime;
+    }
+    return TFD_TRUE;
+}
+
 // Resets the state machine to IDLE (e.g., on D0Exit, disconnect, disable, or
 // malformed input recovery). If a synthetic left button was held down (or a
-// release was already pending), marks PendingRelease = TFD_TRUE so the release
-// is kept until a HID read request is available to deliver it. Preserves
-// PendingReleaseInProgress and SyntheticDownInFlight so a concurrent reset
-// cannot allow new input to overtake an in-flight button-up or allow a
-// button-up to overtake an in-flight synthetic down.
+// release was already pending, or a 3-finger tap down had an undelivered up),
+// marks PendingRelease = TFD_TRUE so the release is kept until a HID read
+// request is available to deliver it. Preserves PendingReleaseInProgress,
+// PendingFollowUpInProgress, and SyntheticDownInFlight so a concurrent reset
+// cannot allow new input to overtake an in-flight report.
 TFD_INLINE TFD_BOOL
 TfdReset(
     TFD_STATE* State,
@@ -339,11 +458,13 @@ TfdReset(
 )
 {
     TFD_BOOL inProgress = State->PendingReleaseInProgress ? TFD_TRUE : TFD_FALSE;
+    TFD_BOOL followUpInProgress = State->PendingFollowUpInProgress ? TFD_TRUE : TFD_FALSE;
     TFD_U32 synthDownInFlight = State->SyntheticDownInFlight;
     TFD_BOOL needButtonUp = (State->Phase == TFD_STATE_DRAGGING ||
                              State->Phase == TFD_STATE_LIFT_DELAY ||
                              State->Phase == TFD_STATE_RETOUCH_PENDING ||
-                             State->PendingRelease)
+                             State->PendingRelease ||
+                             (State->PendingFollowUp && State->PendingFollowUpNeedsResetRelease))
                             ? TFD_TRUE : TFD_FALSE;
     TFD_U16 scanTime = State->PendingRelease
                        ? State->PendingReleaseScanTime
@@ -353,6 +474,7 @@ TfdReset(
     State->Phase = TFD_STATE_IDLE;
     State->LastScanTime = scanTime;
     State->PendingReleaseInProgress = inProgress;
+    State->PendingFollowUpInProgress = followUpInProgress;
     State->SyntheticDownInFlight = synthDownInFlight;
     if (needButtonUp) {
         State->PendingRelease = TFD_TRUE;
@@ -430,6 +552,129 @@ TfdFillDragContactAction(
         Action->Report.Contact.Pressure = 0;
         Action->Report.MechanicalForce = 0;
     }
+    Action->Report.Contacts[0] = Action->Report.Contact;
+}
+
+TFD_INLINE void
+TfdFillContactsReport(
+    TFD_SYNTH_REPORT* Report,
+    const TFD_CONTACT* Contacts,
+    TFD_U8 ContactCount,
+    TFD_U8 TipSwitch
+)
+{
+    TFD_U8 i;
+    TFD_U8 count = ContactCount;
+
+    if (count > TFD_MAX_CONTACTS) {
+        count = TFD_MAX_CONTACTS;
+    }
+    TfdZeroMemory(Report, (TFD_U32)sizeof(*Report));
+    Report->IsButtonClicked = 0;
+    Report->ContactCount = count;
+    Report->MechanicalForce = 0;
+    for (i = 0; i < count; i++) {
+        Report->Contacts[i] = Contacts[i];
+        Report->Contacts[i].TipSwitch = TipSwitch;
+        Report->Contacts[i].Confidence = 1;
+        if (TipSwitch) {
+            if (Report->Contacts[i].Width == 0) {
+                Report->Contacts[i].Width = (TFD_U16)TFD_DEFAULT_CONTACT_WIDTH;
+            }
+            if (Report->Contacts[i].Height == 0) {
+                Report->Contacts[i].Height = (TFD_U16)TFD_DEFAULT_CONTACT_HEIGHT;
+            }
+        } else {
+            Report->Contacts[i].Width = 0;
+            Report->Contacts[i].Height = 0;
+            Report->Contacts[i].Pressure = 0;
+        }
+    }
+    if (count > 0) {
+        Report->Contact = Report->Contacts[0];
+    }
+}
+
+TFD_INLINE void
+TfdQueuePendingFollowUp(
+    TFD_STATE* State,
+    const TFD_CONTACT* Contacts,
+    TFD_U8 ContactCount,
+    TFD_U8 TipSwitch,
+    TFD_U16 ScanTime,
+    TFD_BOOL NeedsResetRelease
+)
+{
+    TfdFillContactsReport(&State->PendingFollowUpReport, Contacts, ContactCount, TipSwitch);
+    State->PendingFollowUp = TFD_TRUE;
+    State->PendingFollowUpNeedsResetRelease = NeedsResetRelease;
+    State->PendingFollowUpScanTime = ScanTime;
+}
+
+TFD_INLINE void
+TfdApplyMatchedFingerDelta(
+    TFD_STATE* State,
+    const TFD_CONFIG* Config,
+    const TFD_CONTACT* ValidContacts,
+    TFD_U8 ValidCount
+)
+{
+    TFD_I32 deltaSumX = 0;
+    TFD_I32 deltaSumY = 0;
+    TFD_I32 matchCount = 0;
+    TFD_U8 i;
+    TFD_U8 j;
+
+    for (i = 0; i < ValidCount; i++) {
+        for (j = 0; j < State->PrevFingerCount; j++) {
+            if (ValidContacts[i].ContactId == State->PrevFingers[j].ContactId) {
+                deltaSumX += (TFD_I32)ValidContacts[i].X - (TFD_I32)State->PrevFingers[j].X;
+                deltaSumY += (TFD_I32)ValidContacts[i].Y - (TFD_I32)State->PrevFingers[j].Y;
+                matchCount++;
+                break;
+            }
+        }
+    }
+
+    if (matchCount > 0) {
+        State->SynthX = (TFD_I32)TfdClampCoord(State->SynthX + (deltaSumX / matchCount), Config->MaxX);
+        State->SynthY = (TFD_I32)TfdClampCoord(State->SynthY + (deltaSumY / matchCount), Config->MaxY);
+    }
+}
+
+TFD_INLINE TFD_BOOL
+TfdContactsMatchArmedWithinDeadzone(
+    const TFD_STATE* State,
+    const TFD_CONTACT* ValidContacts,
+    TFD_U8 ValidCount
+)
+{
+    TFD_U8 i;
+    TFD_U8 j;
+
+    if (State->ArmedContactCount != 3 || ValidCount == 0 || ValidCount > 2) {
+        return TFD_FALSE;
+    }
+
+    for (i = 0; i < ValidCount; i++) {
+        TFD_BOOL matched = TFD_FALSE;
+        for (j = 0; j < State->ArmedContactCount; j++) {
+            if (ValidContacts[i].ContactId == State->ArmedContacts[j].ContactId) {
+                TFD_I32 dx = (TFD_I32)ValidContacts[i].X - (TFD_I32)State->ArmedContacts[j].X;
+                TFD_I32 dy = (TFD_I32)ValidContacts[i].Y - (TFD_I32)State->ArmedContacts[j].Y;
+                if ((dx * dx + dy * dy) >= TFD_DEADZONE_SQ) {
+                    return TFD_FALSE;
+                }
+                matched = TFD_TRUE;
+                break;
+            }
+        }
+        if (!matched) {
+            return TFD_FALSE;
+        }
+    }
+
+    return TFD_TRUE;
 }
 
 TFD_INLINE void
@@ -485,9 +730,25 @@ TfdProcessFrame(
     // it is strictly ordered ahead of any new contacts or passthrough frames.
     if (State->PendingRelease) {
         State->PendingRelease = TFD_FALSE;
+        State->PendingFollowUp = TFD_FALSE;
+        State->PendingFollowUpNeedsResetRelease = TFD_FALSE;
         State->Phase = TFD_STATE_IDLE;
         State->PrevFingerCount = 0;
+        State->ArmedContactCount = 0;
+        State->TwoFingerGraceActive = TFD_FALSE;
         TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+        return;
+    }
+
+    // If a synthetic follow-up report (e.g., 3-finger tap lift or preserved
+    // 1/2-finger handoff frame) was not yet drained via TryDeliverPendingRelease,
+    // emit it ahead of new hardware frames so ordering is preserved.
+    if (State->PendingFollowUp) {
+        State->PendingFollowUp = TFD_FALSE;
+        State->PendingFollowUpNeedsResetRelease = TFD_FALSE;
+        Action->ReportAction = TFD_ACTION_OVERRIDE_REPORT;
+        Action->TimerAction = TFD_TIMER_NONE;
+        Action->Report = State->PendingFollowUpReport;
         return;
     }
 
@@ -499,6 +760,8 @@ TfdProcessFrame(
                               ? TFD_TRUE : TFD_FALSE;
         State->Phase = TFD_STATE_IDLE;
         State->PrevFingerCount = 0;
+        State->ArmedContactCount = 0;
+        State->TwoFingerGraceActive = TFD_FALSE;
         if (wasHolding) {
             TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
         }
@@ -536,6 +799,12 @@ TfdProcessFrame(
             State->Phase = TFD_STATE_ARMED;
             State->AnchorX = centroidX;
             State->AnchorY = centroidY;
+            State->ArmedStartMs = Input->NowMs;
+            State->ArmedStaggerStartMs = 0;
+            State->ArmedContactCount = 3;
+            for (i = 0; i < 3; i++) {
+                State->ArmedContacts[i] = valid[i];
+            }
             TfdSavePrevFingers(State, valid, validCount);
             // Suppress contacts during deadzone so Windows PTP does not start a 3-finger swipe.
             TfdFillButtonUpAction(Action, TFD_TIMER_NONE);
@@ -543,18 +812,73 @@ TfdProcessFrame(
         break;
 
     case TFD_STATE_ARMED:
-        if (Input->PhysicalButton || validCount != 3) {
+        if (Input->PhysicalButton || validCount >= 4) {
+            // Immediately clear armed cache and passthrough for 4-finger gestures or physical clicks.
             State->Phase = TFD_STATE_IDLE;
             State->PrevFingerCount = 0;
-            // Passthrough raw report (handles 4-finger gestures, physical clicks, or lift).
+            State->ArmedContactCount = 0;
+            State->ArmedStaggerStartMs = 0;
+            break;
+        }
+        if (validCount == 0) {
+            TFD_BOOL shouldReplayTap = (State->ArmedContactCount == 3 &&
+                                        Input->NowMs >= State->ArmedStartMs &&
+                                        (Input->NowMs - State->ArmedStartMs) <= TFD_TAP_MAX_DURATION_MS)
+                                       ? TFD_TRUE : TFD_FALSE;
+            State->Phase = TFD_STATE_IDLE;
+            State->PrevFingerCount = 0;
+            State->ArmedStaggerStartMs = 0;
+            if (shouldReplayTap) {
+                // Replay a native 3-finger tap: emit 3 contacts DOWN now and queue
+                // 3 contacts UP as an immediate follow-up report.
+                Action->ReportAction = TFD_ACTION_OVERRIDE_REPORT;
+                Action->TimerAction = TFD_TIMER_NONE;
+                TfdFillContactsReport(&Action->Report, State->ArmedContacts, 3, 1);
+                TfdQueuePendingFollowUp(
+                    State,
+                    State->ArmedContacts,
+                    3,
+                    0,
+                    (TFD_U16)(Input->ScanTime + 10U),
+                    TFD_TRUE
+                );
+            }
+            State->ArmedContactCount = 0;
+            break;
+        }
+        if (validCount == 1 || validCount == 2) {
+            TFD_BOOL withinTapWindow = (Input->NowMs >= State->ArmedStartMs &&
+                                        (Input->NowMs - State->ArmedStartMs) <= TFD_TAP_MAX_DURATION_MS)
+                                       ? TFD_TRUE : TFD_FALSE;
+            if (withinTapWindow && TfdContactsMatchArmedWithinDeadzone(State, valid, validCount)) {
+                if (State->ArmedStaggerStartMs == 0) {
+                    State->ArmedStaggerStartMs = Input->NowMs;
+                }
+                if (Input->NowMs >= State->ArmedStaggerStartMs &&
+                    (Input->NowMs - State->ArmedStaggerStartMs) <= TFD_TAP_STAGGER_GRACE_MS) {
+                    // Brief staggered lift-off (3 -> 2 -> 1 -> 0) during a 3-finger tap:
+                    // keep suppressing until all fingers lift.
+                    TfdFillButtonUpAction(Action, TFD_TIMER_NONE);
+                    break;
+                }
+            }
+            // User transitioned to a 1- or 2-finger gesture: abort ARMED and passthrough.
+            State->Phase = TFD_STATE_IDLE;
+            State->PrevFingerCount = 0;
+            State->ArmedContactCount = 0;
+            State->ArmedStaggerStartMs = 0;
             break;
         }
         {
             TFD_I32 dx = centroidX - State->AnchorX;
             TFD_I32 dy = centroidY - State->AnchorY;
             TFD_I32 distSq = dx * dx + dy * dy;
+            State->ArmedStaggerStartMs = 0;
             if (distSq >= TFD_DEADZONE_SQ) {
                 State->Phase = TFD_STATE_DRAGGING;
+                State->ArmedContactCount = 0;
+                State->TwoFingerGraceActive = TFD_FALSE;
+                State->TwoFingerGraceStartMs = 0;
                 State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
                 State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
                 State->SyntheticContactId = 0;
@@ -573,6 +897,7 @@ TfdProcessFrame(
             // Physical button pressed: immediately hand off to physical click/drag.
             State->Phase = TFD_STATE_IDLE;
             State->PrevFingerCount = 0;
+            State->TwoFingerGraceActive = TFD_FALSE;
             Action->ReportAction = TFD_ACTION_PASSTHROUGH;
             Action->TimerAction = TFD_TIMER_STOP;
             break;
@@ -581,12 +906,14 @@ TfdProcessFrame(
             // Different finger count added (4+ fingers): release cleanly.
             State->Phase = TFD_STATE_IDLE;
             State->PrevFingerCount = 0;
+            State->TwoFingerGraceActive = TFD_FALSE;
             TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
             break;
         }
         if (validCount == 0) {
             // All fingers lifted.
             State->PrevFingerCount = 0;
+            State->TwoFingerGraceActive = TFD_FALSE;
             if (releaseDelayMs == 0) {
                 State->Phase = TFD_STATE_IDLE;
                 TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
@@ -602,31 +929,32 @@ TfdProcessFrame(
             break;
         }
 
-        // Active dragging with 1..3 fingers (3 normally, or 1..2 briefly during staggered lift-off).
-        // Only apply movement when all 3 fingers are down to avoid end-of-drag jitter as fingers lift.
+        // Active dragging with 1..3 fingers:
+        // - 3 fingers: track matched ContactId average delta normally.
+        // - 2 fingers: allow smooth continuation via matched ContactId delta
+        //   within TFD_TWO_FINGER_DRAG_GRACE_MS so brief accidental lift of one
+        //   finger during a long drag does not freeze the cursor.
+        // - 1 finger (or 2 fingers past grace window): freeze position to avoid
+        //   end-of-drag jitter during staggered lift-off.
         if (validCount == 3) {
-            TFD_I32 deltaSumX = 0;
-            TFD_I32 deltaSumY = 0;
-            TFD_I32 matchCount = 0;
-            TFD_U8 j;
-
-            for (i = 0; i < validCount; i++) {
-                for (j = 0; j < State->PrevFingerCount; j++) {
-                    if (valid[i].ContactId == State->PrevFingers[j].ContactId) {
-                        deltaSumX += (TFD_I32)valid[i].X - (TFD_I32)State->PrevFingers[j].X;
-                        deltaSumY += (TFD_I32)valid[i].Y - (TFD_I32)State->PrevFingers[j].Y;
-                        matchCount++;
-                        break;
-                    }
-                }
+            State->TwoFingerGraceActive = TFD_FALSE;
+            State->TwoFingerGraceStartMs = 0;
+            TfdApplyMatchedFingerDelta(State, Config, valid, validCount);
+            TfdSavePrevFingers(State, valid, validCount);
+        } else if (validCount == 2) {
+            if (!State->TwoFingerGraceActive && State->PrevFingerCount == 3) {
+                State->TwoFingerGraceActive = TFD_TRUE;
+                State->TwoFingerGraceStartMs = Input->NowMs;
             }
-
-            if (matchCount > 0) {
-                State->SynthX = (TFD_I32)TfdClampCoord(State->SynthX + (deltaSumX / matchCount), Config->MaxX);
-                State->SynthY = (TFD_I32)TfdClampCoord(State->SynthY + (deltaSumY / matchCount), Config->MaxY);
+            if (State->TwoFingerGraceActive &&
+                Input->NowMs >= State->TwoFingerGraceStartMs &&
+                (Input->NowMs - State->TwoFingerGraceStartMs) <= TFD_TWO_FINGER_DRAG_GRACE_MS) {
+                TfdApplyMatchedFingerDelta(State, Config, valid, validCount);
             }
             TfdSavePrevFingers(State, valid, validCount);
         } else {
+            State->TwoFingerGraceActive = TFD_FALSE;
+            State->TwoFingerGraceStartMs = 0;
             TfdSavePrevFingers(State, valid, validCount);
         }
 
@@ -648,6 +976,16 @@ TfdProcessFrame(
             State->Phase = TFD_STATE_IDLE;
             State->PrevFingerCount = 0;
             TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+            if (validCount == 1 || validCount == 2) {
+                TfdQueuePendingFollowUp(
+                    State,
+                    valid,
+                    validCount,
+                    1,
+                    (TFD_U16)(Input->ScanTime + 10U),
+                    TFD_FALSE
+                );
+            }
             break;
         }
         if (validCount == 0) {
@@ -658,6 +996,8 @@ TfdProcessFrame(
         if (validCount == 3) {
             // Re-touched with 3 fingers within delay window: continue long drag!
             State->Phase = TFD_STATE_DRAGGING;
+            State->TwoFingerGraceActive = TFD_FALSE;
+            State->TwoFingerGraceStartMs = 0;
             State->SyntheticContactId = (State->SyntheticContactId + 1U) & 0x0FU;
             State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
             State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
@@ -675,7 +1015,7 @@ TfdProcessFrame(
         }
 
         // validCount is 1 or 2: enter brief RETOUCH_PENDING window to distinguish
-        // staggered 3-finger landing from a single-finger tap or 1-2 finger gesture.
+        // staggered 3-finger landing from a single-finger tap/move or 2-finger scroll.
         State->Phase = TFD_STATE_RETOUCH_PENDING;
         State->RetouchStartMs = Input->NowMs;
         State->RetouchAnchorX = centroidX;
@@ -695,6 +1035,8 @@ TfdProcessFrame(
         if (validCount == 3) {
             // 3rd finger landed within grace window: continue long drag!
             State->Phase = TFD_STATE_DRAGGING;
+            State->TwoFingerGraceActive = TFD_FALSE;
+            State->TwoFingerGraceStartMs = 0;
             State->SyntheticContactId = (State->SyntheticContactId + 1U) & 0x0FU;
             State->SynthX = (TFD_I32)TfdClampCoord(centroidX, Config->MaxX);
             State->SynthY = (TFD_I32)TfdClampCoord(centroidY, Config->MaxY);
@@ -725,8 +1067,8 @@ TfdProcessFrame(
             } else {
                 TFD_I32 dx = centroidX - State->RetouchAnchorX;
                 TFD_I32 dy = centroidY - State->RetouchAnchorY;
-                if ((dx * dx + dy * dy) >= TFD_DEADZONE_SQ) {
-                    // User moved 1 or 2 fingers: release immediately.
+                if ((dx * dx + dy * dy) >= TFD_RETOUCH_MOVE_SQ) {
+                    // User moved 1 or 2 fingers: release immediately and preserve first frame.
                     shouldRelease = TFD_TRUE;
                 }
             }
@@ -735,6 +1077,16 @@ TfdProcessFrame(
                 State->Phase = TFD_STATE_IDLE;
                 State->PrevFingerCount = 0;
                 TfdFillButtonUpAction(Action, TFD_TIMER_STOP);
+                if (validCount == 1 || validCount == 2) {
+                    TfdQueuePendingFollowUp(
+                        State,
+                        valid,
+                        validCount,
+                        1,
+                        (TFD_U16)(Input->ScanTime + 10U),
+                        TFD_FALSE
+                    );
+                }
             } else {
                 TfdFillHoldEmptyAction(Action, TFD_TIMER_NONE, 0);
             }

@@ -190,6 +190,7 @@ struct BCM5974_CONFIG {
 typedef struct _MOCK_WAITLOCK {
 	pthread_mutex_t Mutex;
 	int IsInputStateLock;
+	int IsTfdLock;
 } MOCK_WAITLOCK, *WDFWAITLOCK;
 
 typedef struct _MOCK_MEMORY {
@@ -258,8 +259,10 @@ typedef struct _DEVICE_CONTEXT {
 	WDFQUEUE                     InputQueue;
 	const struct BCM5974_CONFIG* DeviceInfo;
 	BOOL                         IsWellspringModeOn;
-	BOOL                         IsSurfaceReportOn;
-	BOOL                         IsButtonReportOn;
+	volatile LONG                IsSurfaceReportOn;
+	volatile LONG                IsButtonReportOn;
+	volatile LONG                SurfaceReportGeneration;
+	volatile LONG                ButtonReportGeneration;
 	LARGE_INTEGER                PerfCounter;
 
 	WDFWAITLOCK                  InputStateLock;
@@ -289,6 +292,7 @@ VOID AmtPtpEvtUsbInterruptPipeReadComplete(WDFUSBPIPE Pipe, WDFMEMORY Buffer, si
 BOOLEAN AmtPtpEvtUsbInterruptReadersFailed(WDFUSBPIPE Pipe, NTSTATUS Status, USBD_STATUS UsbdStatus);
 NTSTATUS AmtPtpServiceTouchInputInterrupt(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
 NTSTATUS AmtPtpServiceTouchInputInterruptType5(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
+VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT DeviceContext);
 static inline INT AmtRawToInteger(_In_ USHORT x);
 
 /* -------------------------------------------------------------------------
@@ -316,6 +320,7 @@ typedef struct _PAUSE_GATE {
 } PAUSE_GATE;
 
 static PAUSE_GATE gBeforeInputLockGate;
+static PAUSE_GATE gBeforeTfdLockGate;
 
 static VOID PauseGateInit(PAUSE_GATE* g)
 {
@@ -383,6 +388,11 @@ static LONG InterlockedExchange(volatile LONG* target, LONG value)
 	return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
 }
 
+static LONG InterlockedIncrement(volatile LONG* target)
+{
+	return __atomic_add_fetch(target, 1, __ATOMIC_SEQ_CST);
+}
+
 static WDFDEVICE WdfObjectContextGetObject(PVOID ctx) { return ctx; }
 static PDEVICE_CONTEXT DeviceGetContext(WDFDEVICE dev) { return (PDEVICE_CONTEXT)dev; }
 static WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer) { return timer; }
@@ -404,6 +414,9 @@ static VOID WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER* timeout)
 	if (lock->IsInputStateLock) {
 		/* Pause hook right before acquiring InputStateLock. */
 		PauseGateHitIfTarget(&gBeforeInputLockGate);
+	} else if (lock->IsTfdLock) {
+		/* Pause hook right before acquiring ThreeFingerDragLock. */
+		PauseGateHitIfTarget(&gBeforeTfdLockGate);
 	}
 	pthread_mutex_lock(&lock->Mutex);
 }
@@ -536,6 +549,7 @@ static VOID InitMockDevice(
 	pthread_mutex_init(&inputLock->Mutex, NULL);
 	inputLock->IsInputStateLock = 1;
 	pthread_mutex_init(&tfdLock->Mutex, NULL);
+	tfdLock->IsTfdLock = 1;
 	pthread_rwlock_init(&ctx->SettingsLock, NULL);
 
 	ctx->DeviceInfo = &gMt2Config;
@@ -947,11 +961,125 @@ static VOID TestConcurrentUsbInterruptType5Stress(VOID)
 	printf("PASS: TestConcurrentUsbInterruptType5Stress\n");
 }
 
+/* -------------------------------------------------------------------------
+ * Test 4: Concurrent Surface/Button off-transition generation-counter race
+ * ------------------------------------------------------------------------- */
+
+static size_t BuildThreeFingerCombinedReport(
+	UCHAR* buf,
+	UCHAR button)
+{
+	struct TRACKPAD_COMBINED_REPORT_TYPE5* full = (struct TRACKPAD_COMBINED_REPORT_TYPE5*)buf;
+	struct TRACKPAD_FINGER_TYPE5* f;
+
+	memset(buf, 0, sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + 3 * sizeof(struct TRACKPAD_FINGER_TYPE5));
+	full->MTReport.ReportId = 0x31;
+	full->MTReport.Button = button;
+	full->MTReport.TimestampLow = 2;
+	full->MTReport.TimestampHigh = 0;
+
+	for (UCHAR i = 0; i < 3; i++) {
+		f = &full->MTReport.Fingers[i];
+		f->AbsoluteX = 200 + i * 200;
+		f->AbsoluteY = 100;
+		f->TouchMajor = 20;
+		f->TouchMinor = 18;
+		f->Size = 10;
+		f->Pressure = 30;
+		f->Id = (UCHAR)(i + 1);
+		f->State = 4;
+		f->Orientation = 4;
+		f->Finger = 2;
+	}
+
+	return sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + 3 * sizeof(struct TRACKPAD_FINGER_TYPE5);
+}
+
+static VOID TestConcurrentSurfaceAndButtonGenerationRace(VOID)
+{
+	DEVICE_CONTEXT ctx;
+	MOCK_QUEUE queue;
+	MOCK_WAITLOCK inputLock, tfdLock;
+	MOCK_REQUEST req;
+	SINGLE_COMPLETION_ARGS compArgs;
+	pthread_t t1;
+	PTP_REPORT_MT2 out;
+
+	// Case A: Frame samples Surface=TRUE & Button=TRUE, then pauses before
+	// ThreeFingerDragLock while host toggles Surface OFF -> ON and Button OFF -> ON.
+	// Generation mismatch MUST suppress stale contacts (and prevent arming TFD)
+	// and mask stale physical button press.
+	InitMockDevice(&ctx, &queue, &inputLock, &tfdLock);
+	PauseGateInit(&gBeforeInputLockGate);
+	PauseGateInit(&gBeforeTfdLockGate);
+
+	ctx.Settings.ThreeFingerDrag = TRUE;
+	InitMockRequest(&req);
+	MockQueuePush(&queue, &req);
+
+	memset(&compArgs, 0, sizeof(compArgs));
+	compArgs.Ctx = &ctx;
+	compArgs.PacketLen = BuildThreeFingerCombinedReport(compArgs.Packet, 1);
+
+	/* Arm pause on 2nd TfdLock acquire? No, 1st acquire is TryDeliverPendingRelease,
+	 * which happens BEFORE InputStateLock! So arm gBeforeInputLockGate first, then
+	 * once paused before InputStateLock, arm gBeforeTfdLockGate and release InputLock. */
+	pthread_mutex_lock(&gBeforeInputLockGate.Mutex);
+	gBeforeInputLockGate.Armed = 1;
+	gBeforeInputLockGate.Reached = 0;
+	gBeforeInputLockGate.Released = 0;
+	CHECK(pthread_create(&t1, NULL, RunSingleCompletion, &compArgs) == 0);
+	gBeforeInputLockGate.TargetThread = t1;
+	pthread_mutex_unlock(&gBeforeInputLockGate.Mutex);
+
+	PauseGateWaitUntilReached(&gBeforeInputLockGate);
+
+	/* Now arm gBeforeTfdLockGate so thread pauses AFTER InputStateLock (having sampled
+	 * Surface=TRUE, Button=TRUE, gen=0) and BEFORE ThreeFingerDragLock! */
+	pthread_mutex_lock(&gBeforeTfdLockGate.Mutex);
+	gBeforeTfdLockGate.Armed = 1;
+	gBeforeTfdLockGate.Reached = 0;
+	gBeforeTfdLockGate.Released = 0;
+	gBeforeTfdLockGate.TargetThread = t1;
+	pthread_mutex_unlock(&gBeforeTfdLockGate.Mutex);
+
+	PauseGateRelease(&gBeforeInputLockGate);
+	PauseGateWaitUntilReached(&gBeforeTfdLockGate);
+
+	/* Simulate concurrent REPORTID_FUNCSWITCH: Surface OFF->ON and Button OFF->ON */
+	InterlockedExchange(&ctx.IsButtonReportOn, FALSE);
+	InterlockedIncrement(&ctx.ButtonReportGeneration);
+	InterlockedExchange(&ctx.IsButtonReportOn, TRUE);
+
+	InterlockedExchange(&ctx.IsSurfaceReportOn, FALSE);
+	InterlockedIncrement(&ctx.SurfaceReportGeneration);
+	AmtPtpResetThreeFingerDrag(&ctx);
+	InterlockedExchange(&ctx.IsSurfaceReportOn, TRUE);
+
+	PauseGateRelease(&gBeforeTfdLockGate);
+	CHECK(pthread_join(t1, NULL) == 0);
+	CHECK(NT_SUCCESS(compArgs.Result));
+	PauseGateDisarm(&gBeforeInputLockGate);
+	PauseGateDisarm(&gBeforeTfdLockGate);
+
+	CHECK(__atomic_load_n(&req.Completed, __ATOMIC_ACQUIRE) == 1);
+	memcpy(&out, req.OutputMemory.Buffer, sizeof(out));
+	CHECK(out.ContactCount == 0);
+	CHECK(out.IsButtonClicked == 0);
+	CHECK(ctx.ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+
+	PauseGateDestroy(&gBeforeTfdLockGate);
+	PauseGateDestroy(&gBeforeInputLockGate);
+	DestroyMockDevice(&ctx, &queue, &inputLock, &tfdLock);
+	printf("PASS: TestConcurrentSurfaceAndButtonGenerationRace\n");
+}
+
 int main(void)
 {
 	TestDeterministicTwoCompletionReloadNoRollback();
 	TestDeterministicGenerationWraparound();
 	TestConcurrentUsbInterruptType5Stress();
+	TestConcurrentSurfaceAndButtonGenerationRace();
 
 	if (gFailures != 0) {
 		fprintf(stderr, "FAILED: %d check(s) failed out of %ld.\n", gFailures, (long)gChecks);
