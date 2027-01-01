@@ -12,6 +12,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
+using System.Xml.Linq;
 using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -323,6 +325,11 @@ namespace AmtPtpControlPanel.WinUI3
             if (IsKnownStatusMessage(trimmed))
                 return DiagnosticRedactor.Redact(trimmed);
 
+            if (TryParseXmlRecords(trimmed, out List<ParsedEventRecord> xmlRecords))
+            {
+                return FormatRelevantRecords(xmlRecords);
+            }
+
             string[] lines = trimmed.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
             if (TryParseStructuredRecords(lines, out List<ParsedEventRecord> records))
             {
@@ -339,7 +346,11 @@ namespace AmtPtpControlPanel.WinUI3
                 if (string.IsNullOrEmpty(line))
                     continue;
 
-                foreach (string device in ExtractSupportedAppleDevices(line))
+                string deviceScanLine = line.Contains("&amp;", StringComparison.OrdinalIgnoreCase)
+                    ? line.Replace("&amp;", "&", StringComparison.OrdinalIgnoreCase)
+                    : line;
+
+                foreach (string device in ExtractSupportedAppleDevices(deviceScanLine))
                 {
                     string projectedLine = $"Device: {device}";
                     if (seen.Add(projectedLine))
@@ -373,6 +384,159 @@ namespace AmtPtpControlPanel.WinUI3
 
             return false;
         }
+
+        private static bool TryParseXmlRecords(string text, out List<ParsedEventRecord> records)
+        {
+            records = new List<ParsedEventRecord>();
+
+            string candidate = text.TrimStart('\uFEFF').TrimStart();
+            if (!candidate.StartsWith("<", StringComparison.Ordinal))
+                return false;
+
+            XmlReaderSettings settings = new XmlReaderSettings
+            {
+                ConformanceLevel = ConformanceLevel.Fragment,
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                IgnoreComments = true,
+                IgnoreProcessingInstructions = true,
+                IgnoreWhitespace = true
+            };
+
+            try
+            {
+                using StringReader stringReader = new StringReader(candidate);
+                using XmlReader reader = XmlReader.Create(stringReader, settings);
+
+                reader.MoveToContent();
+                while (!reader.EOF)
+                {
+                    if (reader.NodeType == XmlNodeType.Element &&
+                        string.Equals(reader.LocalName, "Event", StringComparison.Ordinal))
+                    {
+                        if (XNode.ReadFrom(reader) is XElement eventElement)
+                        {
+                            records.Add(ParseXmlEventElement(eventElement));
+                        }
+                    }
+                    else
+                    {
+                        reader.Read();
+                    }
+                }
+            }
+            catch (XmlException)
+            {
+                records.Clear();
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                records.Clear();
+                return false;
+            }
+
+            return records.Count > 0;
+        }
+
+        private static ParsedEventRecord ParseXmlEventElement(XElement eventElement)
+        {
+            ParsedEventRecord record = new ParsedEventRecord();
+
+            XElement? systemElement = eventElement.Elements()
+                .FirstOrDefault(e => string.Equals(e.Name.LocalName, "System", StringComparison.Ordinal));
+            if (systemElement != null)
+            {
+                XElement? providerElement = systemElement.Elements()
+                    .FirstOrDefault(e => string.Equals(e.Name.LocalName, "Provider", StringComparison.Ordinal));
+                string? source = providerElement?.Attribute("Name")?.Value.Trim();
+                if (!string.IsNullOrEmpty(source) && SafeSourceRegex.IsMatch(source))
+                    record.Source = source;
+
+                XElement? timeCreatedElement = systemElement.Elements()
+                    .FirstOrDefault(e => string.Equals(e.Name.LocalName, "TimeCreated", StringComparison.Ordinal));
+                string? date = timeCreatedElement?.Attribute("SystemTime")?.Value.Trim();
+                if (!string.IsNullOrEmpty(date) && SafeDateRegex.IsMatch(date))
+                    record.Date = date;
+
+                XElement? eventIdElement = systemElement.Elements()
+                    .FirstOrDefault(e => string.Equals(e.Name.LocalName, "EventID", StringComparison.Ordinal));
+                string? eventId = eventIdElement?.Value.Trim();
+                if (!string.IsNullOrEmpty(eventId) && SafeEventIdRegex.IsMatch(eventId))
+                    record.EventId = eventId;
+
+                XElement? levelElement = systemElement.Elements()
+                    .FirstOrDefault(e => string.Equals(e.Name.LocalName, "Level", StringComparison.Ordinal));
+                string? rawLevel = levelElement?.Value.Trim();
+                if (!string.IsNullOrEmpty(rawLevel))
+                {
+                    string normalizedLevel = NormalizeXmlLevel(rawLevel);
+                    if (SafeLevelRegex.IsMatch(normalizedLevel))
+                        record.Level = normalizedLevel;
+                }
+            }
+
+            // Intentionally ignore <Computer>, <Security UserID="...">, <RenderingInfo>, and any free-text sections.
+            foreach (XElement eventDataElement in eventElement.Elements()
+                .Where(e => string.Equals(e.Name.LocalName, "EventData", StringComparison.Ordinal)))
+            {
+                foreach (XElement dataElement in eventDataElement.Elements()
+                    .Where(e => string.Equals(e.Name.LocalName, "Data", StringComparison.Ordinal)))
+                {
+                    string value = dataElement.Value.Trim();
+                    if (string.IsNullOrEmpty(value))
+                        continue;
+
+                    CollectStructuredSignals(record, value);
+
+                    string? name = dataElement.Attribute("Name")?.Value.Trim();
+                    if (string.IsNullOrEmpty(name))
+                        continue;
+
+                    if (string.Equals(name, "DriverName", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(name, "Driver Name", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrEmpty(record.DriverName) && SafeDriverNameRegex.IsMatch(value))
+                            record.DriverName = value;
+                    }
+                    else if (string.Equals(name, "ServiceName", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(name, "Service", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrEmpty(record.Service) && AllowedDiagnosticServices.Contains(value))
+                            record.Service = value;
+                    }
+                    else if (string.Equals(name, "ProblemStatus", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(name, "Problem Status", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrEmpty(record.ProblemStatus) && SafeCodeRegex.IsMatch(value))
+                            record.ProblemStatus = value;
+                    }
+                    else if (string.Equals(name, "Problem", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrEmpty(record.Problem) && SafeCodeRegex.IsMatch(value))
+                            record.Problem = value;
+                    }
+                    else if (string.Equals(name, "Status", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (string.IsNullOrEmpty(record.Status) && SafeCodeRegex.IsMatch(value))
+                            record.Status = value;
+                    }
+                }
+            }
+
+            return record;
+        }
+
+        private static string NormalizeXmlLevel(string rawLevel) => rawLevel switch
+        {
+            "0" => "LogAlways",
+            "1" => "Critical",
+            "2" => "Error",
+            "3" => "Warning",
+            "4" => "Information",
+            "5" => "Verbose",
+            _ => rawLevel
+        };
 
         private static bool TryParseStructuredRecords(string[] lines, out List<ParsedEventRecord> records)
         {
@@ -928,7 +1092,7 @@ namespace AmtPtpControlPanel.WinUI3
                 ProcessStartInfo psi = new ProcessStartInfo
                 {
                     FileName = "wevtutil.exe",
-                    Arguments = $"qe System /c:100 /rd:true /f:text /q:\"{xpath}\"",
+                    Arguments = $"qe System /c:100 /rd:true /f:xml /q:\"{xpath}\"",
                     RedirectStandardOutput = true,
                     RedirectStandardError = true,
                     UseShellExecute = false,
