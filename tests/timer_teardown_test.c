@@ -24,6 +24,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include <Driver.h>
+#include <wdf_fake_runtime.h>
 #include <pthread.h>
 #include <time.h>
 
@@ -37,64 +38,18 @@ static volatile LONG gChecksPassed = 0;
     __atomic_add_fetch(&gChecksPassed, 1, __ATOMIC_RELAXED); \
 } while (0)
 
-typedef enum _MOCK_OBJ_TYPE {
-    OBJ_DEVICE = 1,
-    OBJ_DRIVER,
-    OBJ_REQUEST,
-    OBJ_MEMORY,
-    OBJ_QUEUE,
-    OBJ_TARGET,
-    OBJ_TIMER,
-    OBJ_WORKITEM,
-    OBJ_LOOKASIDE,
-    OBJ_SPINLOCK,
-    OBJ_WAITLOCK
-} MOCK_OBJ_TYPE;
-
-typedef struct _MOCK_OBJECT {
-    MOCK_OBJ_TYPE Type;
-    struct _MOCK_OBJECT *Parent;
-    struct _MOCK_OBJECT *ChildMemory;
-    PVOID Context;
-    PUCHAR Buffer;
-    SIZE_T BufferSize;
-    BOOLEAN OwnsBuffer;
-    volatile LONG RefCount;
-    BOOLEAN Deleted;
-    BOOLEAN TargetStarted;
-    ULONG Ioctl;
-    NTSTATUS Status;
-    SIZE_T Information;
-    WDFMEMORY OutMemory;
-    PFN_WDF_REQUEST_COMPLETION_ROUTINE CompletionCb;
-    WDFCONTEXT CompletionCtx;
-    EVT_WDF_TIMER *TimerCb;
-    IRP Irp;
-    pthread_mutex_t SpinLock;
-
-    /* Timer tracking */
-    pthread_mutex_t TimerLock;
-    pthread_cond_t TimerCond;
-    BOOLEAN Armed;
-    LONGLONG LastDueTime;
-    LONG StartCalls;
-    LONG StopCalls;
-    LONG StopWaitTrueCalls;
-    LONG StopWaitFalseCalls;
-    LONG ActiveCallbacks;
-    LONG WaitersBlocked;
-    LONG ActiveStops;
-    LONG OverlappingStopCalls;
-    LONG StartDuringStopCalls;
-} MOCK_OBJECT;
-
-struct _IO_WORKITEM {
-    PDEVICE_OBJECT DeviceObject;
-    PIO_WORKITEM_ROUTINE Routine;
-    PVOID Context;
-};
-
-const UNICODE_STRING SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, NULL };
+#define OBJ_DEVICE   WDF_OBJ_DEVICE
+#define OBJ_DRIVER   WDF_OBJ_DRIVER
+#define OBJ_REQUEST  WDF_OBJ_REQUEST
+#define OBJ_MEMORY   WDF_OBJ_MEMORY
+#define OBJ_QUEUE    WDF_OBJ_QUEUE
+#define OBJ_TARGET   WDF_OBJ_IOTARGET
+#define OBJ_TIMER    WDF_OBJ_TIMER
+#define OBJ_WORKITEM WDF_OBJ_WORKITEM
+#define OBJ_LOOKASIDE WDF_OBJ_LOOKASIDE
+#define OBJ_SPINLOCK WDF_OBJ_SPINLOCK
+#define OBJ_WAITLOCK WDF_OBJ_WAITLOCK
+typedef WDF_FAKE_OBJ_TYPE MOCK_OBJ_TYPE;
 
 static __thread LONG tHeldSpinLocks = 0;
 
@@ -205,9 +160,12 @@ static VOID InitMockOnce(VOID)
     }
 }
 
+static VOID InstallTimerHooks(VOID);
+
 static VOID ResetMockState(VOID)
 {
     InitMockOnce();
+    InstallTimerHooks();
     __atomic_store_n(&gMock.QueuedUpstreamReads, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.QueueRetrieveCalls, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.RequeuedReadCalls, 0, __ATOMIC_SEQ_CST);
@@ -225,29 +183,20 @@ static VOID ResetMockState(VOID)
 
 static MOCK_OBJECT *AllocObj(MOCK_OBJ_TYPE type, MOCK_OBJECT *parent, SIZE_T ctxSize)
 {
-    MOCK_OBJECT *o = (MOCK_OBJECT *)calloc(1, sizeof(MOCK_OBJECT));
+    MOCK_OBJECT *o = WdfFakeAllocObject(type, parent);
     CHECK(o != NULL);
-    o->Type = type;
-    o->Parent = parent;
-    o->RefCount = 1;
     if (ctxSize > 0) {
         o->Context = calloc(1, ctxSize);
+        o->ContextSize = ctxSize;
+        o->OwnsContext = TRUE;
         CHECK(o->Context != NULL);
-    }
-    if (type == OBJ_TIMER) {
-        CHECK(pthread_mutex_init(&o->TimerLock, NULL) == 0);
-        CHECK(pthread_cond_init(&o->TimerCond, NULL) == 0);
     }
     return o;
 }
 
 static VOID FreeTimerObj(WDFTIMER timer)
 {
-    if (timer != NULL) {
-        pthread_cond_destroy(&timer->TimerCond);
-        pthread_mutex_destroy(&timer->TimerLock);
-        free(timer);
-    }
+    WdfFakeFreeObject(timer);
 }
 
 static VOID MockAddRef(MOCK_OBJECT *o)
@@ -265,32 +214,21 @@ static VOID MockRelease(MOCK_OBJECT *o)
     LONG r = InterlockedDecrement(&o->RefCount);
     CHECK(r >= 0);
     if (r == 0) {
-        if (o->OwnsBuffer && o->Buffer) {
-            free(o->Buffer);
-        }
-        if (o->Context) {
-            free(o->Context);
-        }
-        if (o->Type == OBJ_TIMER) {
-            pthread_cond_destroy(&o->TimerCond);
-            pthread_mutex_destroy(&o->TimerLock);
-        }
-        free(o);
+        WdfFakeFreeObject(o);
     }
 }
 
-/* Context accessor */
-PVOID MockGetContext(WDFOBJECT obj)
+/* Test-specific hooks over shared wdf_fake_runtime.c */
+static PVOID HookGetContext(WDFOBJECT obj)
 {
     CHECK(obj != NULL);
     return obj->Context;
 }
 
-/* WDF / Kernel stubs */
-VOID WdfObjectReference(WDFOBJECT obj) { MockAddRef(obj); }
-VOID WdfObjectDereference(WDFOBJECT obj) { MockRelease(obj); }
+static VOID HookObjectReference(WDFOBJECT obj) { MockAddRef(obj); }
+static VOID HookObjectDereference(WDFOBJECT obj) { MockRelease(obj); }
 
-VOID WdfObjectDelete(WDFOBJECT obj)
+static VOID HookObjectDelete(WDFOBJECT obj)
 {
     CHECK(obj != NULL && !obj->Deleted);
     if (obj->Type == OBJ_REQUEST && obj->ChildMemory != NULL) {
@@ -307,7 +245,7 @@ VOID WdfObjectDelete(WDFOBJECT obj)
     MockRelease(obj);
 }
 
-NTSTATUS WdfRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFREQUEST *req)
+static NTSTATUS HookRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFREQUEST *req)
 {
     UNREFERENCED_PARAMETER(target);
     if (attrs == WDF_NO_OBJECT_ATTRIBUTES) {
@@ -319,7 +257,7 @@ NTSTATUS WdfRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFR
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params)
+static NTSTATUS HookRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params)
 {
     CHECK(req != NULL && !req->Deleted);
     req->Status = params->Status;
@@ -327,84 +265,7 @@ NTSTATUS WdfRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfMemoryCreate(
-    PWDF_OBJECT_ATTRIBUTES attrs,
-    ULONG poolType,
-    ULONG poolTag,
-    SIZE_T bufferSize,
-    WDFMEMORY *mem,
-    PVOID *buffer)
-{
-    UNREFERENCED_PARAMETER(poolType);
-    UNREFERENCED_PARAMETER(poolTag);
-    WDFOBJECT parent = attrs ? attrs->ParentObject : NULL;
-    MOCK_OBJECT *m = AllocObj(OBJ_MEMORY, parent, 0);
-    m->Buffer = (PUCHAR)calloc(1, bufferSize);
-    CHECK(m->Buffer != NULL);
-    m->BufferSize = bufferSize;
-    m->OwnsBuffer = TRUE;
-    if (parent && parent->Type == OBJ_REQUEST) {
-        parent->ChildMemory = m;
-    }
-    if (buffer) {
-        *buffer = m->Buffer;
-    }
-    *mem = m;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfMemoryCreateFromLookaside(WDFLOOKASIDE lookaside, WDFMEMORY *mem)
-{
-    UNREFERENCED_PARAMETER(lookaside);
-    return WdfMemoryCreate(NULL, NonPagedPoolNx, 0, REPORT_BUFFER_SIZE, mem, NULL);
-}
-
-NTSTATUS WdfMemoryCreatePreallocated(
-    PWDF_OBJECT_ATTRIBUTES attrs,
-    PVOID buffer,
-    SIZE_T bufferSize,
-    WDFMEMORY *mem)
-{
-    WDFOBJECT parent = attrs ? attrs->ParentObject : NULL;
-    MOCK_OBJECT *m = AllocObj(OBJ_MEMORY, parent, 0);
-    m->Buffer = (PUCHAR)buffer;
-    m->BufferSize = bufferSize;
-    m->OwnsBuffer = FALSE;
-    if (parent && parent->Type == OBJ_REQUEST) {
-        parent->ChildMemory = m;
-    }
-    *mem = m;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfIoTargetFormatRequestForInternalIoctl(
-    WDFIOTARGET target,
-    WDFREQUEST req,
-    ULONG ioctl,
-    WDFMEMORY inMem,
-    PVOID inOff,
-    WDFMEMORY outMem,
-    PVOID outOff)
-{
-    UNREFERENCED_PARAMETER(target);
-    UNREFERENCED_PARAMETER(inMem);
-    UNREFERENCED_PARAMETER(inOff);
-    UNREFERENCED_PARAMETER(outOff);
-    req->Ioctl = ioctl;
-    req->OutMemory = outMem;
-    return STATUS_SUCCESS;
-}
-
-VOID WdfRequestSetCompletionRoutine(
-    WDFREQUEST req,
-    PFN_WDF_REQUEST_COMPLETION_ROUTINE cb,
-    WDFCONTEXT ctx)
-{
-    req->CompletionCb = cb;
-    req->CompletionCtx = ctx;
-}
-
-BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPTIONS opts)
+static BOOLEAN HookRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPTIONS opts)
 {
     if (opts && (opts->Flags & WDF_REQUEST_SEND_OPTION_SYNCHRONOUS)) {
         req->Status = STATUS_SUCCESS;
@@ -422,16 +283,13 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
     return FALSE;
 }
 
-NTSTATUS WdfRequestGetStatus(WDFREQUEST req) { return req->Status; }
-SIZE_T WdfRequestGetInformation(WDFREQUEST req)
+static SIZE_T HookRequestGetInformation(WDFREQUEST req)
 {
     PauseGateHit(&gMock.InputCompletionPause);
     return req->Information;
 }
-VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info) { if (req) req->Information = info; }
-PIRP WdfRequestWdmGetIrp(WDFREQUEST req) { return &req->Irp; }
 
-VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
+static VOID HookRequestComplete(WDFREQUEST req, NTSTATUS status)
 {
     if (status == STATUS_CANCELLED) {
         InterlockedIncrement(&gMock.CancelledReadCalls);
@@ -444,7 +302,7 @@ VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
     }
 }
 
-NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
+static NTSTATUS HookRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
 {
     UNREFERENCED_PARAMETER(req);
     UNREFERENCED_PARAMETER(queue);
@@ -452,7 +310,7 @@ NTSTATUS WdfRequestForwardToIoQueue(WDFREQUEST req, WDFQUEUE queue)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfRequestRequeue(WDFREQUEST req)
+static NTSTATUS HookRequestRequeue(WDFREQUEST req)
 {
     UNREFERENCED_PARAMETER(req);
     InterlockedIncrement(&gMock.RequeuedReadCalls);
@@ -460,43 +318,14 @@ NTSTATUS WdfRequestRequeue(WDFREQUEST req)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
-{
-    *mem = req->OutMemory;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes)
+static NTSTATUS HookMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes)
 {
     CHECK(mem != NULL && mem->Buffer != NULL && offset + numBytes <= mem->BufferSize);
     memcpy(mem->Buffer + offset, buf, numBytes);
     return STATUS_SUCCESS;
 }
 
-PVOID WdfMemoryGetBuffer(WDFMEMORY mem, SIZE_T *size)
-{
-    if (size) {
-        *size = mem->BufferSize;
-    }
-    return mem->Buffer;
-}
-
-VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
-{
-    UNREFERENCED_PARAMETER(dev);
-    UNREFERENCED_PARAMETER(action);
-}
-
-NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *config, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer)
-{
-    WDFOBJECT parent = attrs ? attrs->ParentObject : NULL;
-    MOCK_OBJECT *t = AllocObj(OBJ_TIMER, parent, 0);
-    t->TimerCb = config ? config->EvtTimerFunc : NULL;
-    *timer = t;
-    return STATUS_SUCCESS;
-}
-
-BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
+static BOOLEAN HookTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
     CHECK(timer != NULL && timer->Type == OBJ_TIMER);
     pthread_mutex_lock(&timer->TimerLock);
@@ -512,7 +341,7 @@ BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
     return wasArmed;
 }
 
-BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
+static BOOLEAN HookTimerStop(WDFTIMER timer, BOOLEAN wait)
 {
     CHECK(timer != NULL && timer->Type == OBJ_TIMER);
     if (wait) {
@@ -552,63 +381,45 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
     return wasArmed;
 }
 
-VOID WdfWorkItemEnqueue(WDFWORKITEM workItem) { UNREFERENCED_PARAMETER(workItem); }
-VOID WdfWorkItemFlush(WDFWORKITEM workItem) { UNREFERENCED_PARAMETER(workItem); }
-
-NTSTATUS WdfSpinLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFSPINLOCK *lock)
-{
-    MOCK_OBJECT *o = AllocObj(OBJ_SPINLOCK, attrs ? attrs->ParentObject : NULL, 0);
-    CHECK(pthread_mutex_init(&o->SpinLock, NULL) == 0);
-    *lock = o;
-    return STATUS_SUCCESS;
-}
-
-VOID WdfSpinLockAcquire(WDFSPINLOCK lock)
+static VOID HookSpinLockAcquire(WDFSPINLOCK lock)
 {
     CHECK(lock != NULL);
     if (lock == gMock.PauseBeforeAcquireLock) {
         PauseGateHit(&gMock.SpinLockPause);
     }
-    CHECK(pthread_mutex_lock(&lock->SpinLock) == 0);
+    CHECK(pthread_mutex_lock(&lock->Lock) == 0);
     tHeldSpinLocks++;
 }
 
-VOID WdfSpinLockRelease(WDFSPINLOCK lock)
+static VOID HookSpinLockRelease(WDFSPINLOCK lock)
 {
     CHECK(lock != NULL);
     CHECK(tHeldSpinLocks > 0);
     tHeldSpinLocks--;
-    CHECK(pthread_mutex_unlock(&lock->SpinLock) == 0);
+    CHECK(pthread_mutex_unlock(&lock->Lock) == 0);
 }
 
-NTSTATUS WdfWaitLockCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFWAITLOCK *lock)
-{
-    MOCK_OBJECT *o = AllocObj(OBJ_WAITLOCK, attrs ? attrs->ParentObject : NULL, 0);
-    CHECK(pthread_mutex_init(&o->SpinLock, NULL) == 0);
-    *lock = o;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
+static NTSTATUS HookWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER *timeout)
 {
     UNREFERENCED_PARAMETER(timeout);
     CHECK(lock != NULL);
-    CHECK(pthread_mutex_lock(&lock->SpinLock) == 0);
+    CHECK(pthread_mutex_lock(&lock->Lock) == 0);
     return STATUS_SUCCESS;
 }
 
-VOID WdfWaitLockRelease(WDFWAITLOCK lock)
+static VOID HookWaitLockRelease(WDFWAITLOCK lock)
 {
     CHECK(lock != NULL);
-    CHECK(pthread_mutex_unlock(&lock->SpinLock) == 0);
+    CHECK(pthread_mutex_unlock(&lock->Lock) == 0);
 }
 
-WDFDEVICE WdfWorkItemGetParentObject(WDFWORKITEM w) { return w ? w->Parent : gMock.ActiveDevice; }
-WDFDEVICE WdfTimerGetParentObject(WDFTIMER t) { return t ? t->Parent : gMock.ActiveDevice; }
-WDFDRIVER WdfGetDriver(VOID) { return gMock.ActiveDriver; }
-WDFDRIVER WdfDeviceGetDriver(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return gMock.ActiveDriver; }
+static WDFDRIVER HookGetDriver(VOID) { return gMock.ActiveDriver; }
+static WDFDRIVER HookDeviceGetDriver(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return gMock.ActiveDriver; }
+static WDFDEVICE HookWorkItemGetParentObject(WDFWORKITEM w) { return w ? w->Parent : gMock.ActiveDevice; }
+static WDFDEVICE HookTimerGetParentObject(WDFTIMER t) { return t ? t->Parent : gMock.ActiveDevice; }
+static WDFDEVICE HookFileObjectGetDevice(WDFFILEOBJECT f) { UNREFERENCED_PARAMETER(f); return gMock.ActiveDevice; }
 
-VOID WdfIoQueueGetState(WDFQUEUE q, ULONG *qReqs, ULONG *dReqs)
+static VOID HookIoQueueGetState(WDFQUEUE q, ULONG *qReqs, ULONG *dReqs)
 {
     UNREFERENCED_PARAMETER(q);
     LONG n = __atomic_load_n(&gMock.QueuedUpstreamReads, __ATOMIC_SEQ_CST);
@@ -620,7 +431,7 @@ static __thread MOCK_OBJECT tUpstreamReq;
 static __thread MOCK_OBJECT tUpstreamMem;
 static __thread UCHAR tUpstreamBuf[256];
 
-NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST *req)
+static NTSTATUS HookIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST *req)
 {
     UNREFERENCED_PARAMETER(q);
     InterlockedIncrement(&gMock.QueueRetrieveCalls);
@@ -643,7 +454,7 @@ NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST *req)
     return STATUS_SUCCESS;
 }
 
-NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(
+static NTSTATUS HookIoTargetSendInternalIoctlSynchronously(
     WDFIOTARGET t, WDFREQUEST r, ULONG ioctl, PWDF_MEMORY_DESCRIPTOR inD,
     PWDF_MEMORY_DESCRIPTOR outD, PWDF_REQUEST_SEND_OPTIONS o, PULONG_PTR b)
 {
@@ -661,26 +472,13 @@ NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(
     return STATUS_SUCCESS;
 }
 
-LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *f)
-{
-    UNREFERENCED_PARAMETER(f);
-    LARGE_INTEGER li = { .QuadPart = 1000 };
-    return li;
-}
-
-ULONGLONG KeQueryInterruptTime(VOID)
+static ULONGLONG HookQueryInterruptTime(VOID)
 {
     PauseGateHit(&gMock.TfdTimePause);
     return __atomic_load_n(&gMock.InterruptTime, __ATOMIC_SEQ_CST);
 }
 
-VOID WdfDeviceInitSetPnpPowerEventCallbacks(PWDFDEVICE_INIT i, WDF_PNPPOWER_EVENT_CALLBACKS *c)
-{
-    UNREFERENCED_PARAMETER(i);
-    UNREFERENCED_PARAMETER(c);
-}
-
-NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, WDFDEVICE *d)
+static NTSTATUS HookDeviceCreate(PWDFDEVICE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, WDFDEVICE *d)
 {
     UNREFERENCED_PARAMETER(i);
     UNREFERENCED_PARAMETER(a);
@@ -688,141 +486,22 @@ NTSTATUS WdfDeviceCreate(PWDFDEVICE_INIT *i, PWDF_OBJECT_ATTRIBUTES a, WDFDEVICE
     return STATUS_SUCCESS;
 }
 
-PDEVICE_OBJECT WdfDeviceWdmGetDeviceObject(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return &gMock.DummyDeviceObject; }
-PDEVICE_OBJECT WdfDeviceWdmGetPhysicalDevice(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return &gMock.DummyPdo; }
-PDEVICE_OBJECT WdfIoTargetWdmGetTargetDeviceObject(WDFIOTARGET t) { UNREFERENCED_PARAMETER(t); return &gMock.DummyDeviceObject; }
-NTSTATUS WdfDeviceCreateDeviceInterface(WDFDEVICE d, const int *g, PVOID r)
+static PWDFDEVICE_INIT HookControlDeviceInitAllocate(WDFDRIVER d, PCUNICODE_STRING s)
 {
-    UNREFERENCED_PARAMETER(d); UNREFERENCED_PARAMETER(g); UNREFERENCED_PARAMETER(r);
-    return STATUS_SUCCESS;
-}
-NTSTATUS WdfLookasideListCreate(PWDF_OBJECT_ATTRIBUTES a, SIZE_T s, ULONG p, PWDF_OBJECT_ATTRIBUTES m, ULONG t, WDFLOOKASIDE *l)
-{
-    UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(s); UNREFERENCED_PARAMETER(p);
-    UNREFERENCED_PARAMETER(m); UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(l);
-    return STATUS_SUCCESS;
-}
-NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *c, PWDF_OBJECT_ATTRIBUTES a, WDFWORKITEM *w)
-{
-    UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(w);
-    return STATUS_SUCCESS;
-}
-NTSTATUS WdfIoTargetCreate(WDFDEVICE d, PWDF_OBJECT_ATTRIBUTES a, WDFIOTARGET *t)
-{
-    UNREFERENCED_PARAMETER(a);
-    *t = AllocObj(OBJ_TARGET, d, 0);
-    return STATUS_SUCCESS;
-}
-NTSTATUS WdfIoTargetOpen(WDFIOTARGET t, PWDF_IO_TARGET_OPEN_PARAMS p)
-{
-    UNREFERENCED_PARAMETER(p);
-    __atomic_store_n(&t->TargetStarted, TRUE, __ATOMIC_RELEASE);
-    return STATUS_SUCCESS;
-}
-NTSTATUS WdfIoTargetStart(WDFIOTARGET t)
-{
-    __atomic_store_n(&t->TargetStarted, TRUE, __ATOMIC_RELEASE);
-    return STATUS_SUCCESS;
-}
-VOID WdfIoTargetPurge(WDFIOTARGET t, WDF_IO_TARGET_PURGE_IO_ACTION a)
-{
-    UNREFERENCED_PARAMETER(a);
-    if (t) {
-        __atomic_store_n(&t->TargetStarted, FALSE, __ATOMIC_RELEASE);
-    }
-}
-
-PWDFDEVICE_INIT WdfControlDeviceInitAllocate(WDFDRIVER d, PCUNICODE_STRING s)
-{
-    UNREFERENCED_PARAMETER(d); UNREFERENCED_PARAMETER(s);
+    UNREFERENCED_PARAMETER(d);
+    UNREFERENCED_PARAMETER(s);
     return (PWDFDEVICE_INIT)0x1;
 }
-VOID WdfDeviceInitFree(PWDFDEVICE_INIT i) { UNREFERENCED_PARAMETER(i); }
-VOID WdfDeviceInitSetExclusive(PWDFDEVICE_INIT i, BOOLEAN e) { UNREFERENCED_PARAMETER(i); UNREFERENCED_PARAMETER(e); }
-VOID WdfDeviceInitSetIoType(PWDFDEVICE_INIT i, ULONG t) { UNREFERENCED_PARAMETER(i); UNREFERENCED_PARAMETER(t); }
-NTSTATUS WdfDeviceInitAssignName(PWDFDEVICE_INIT i, PCUNICODE_STRING n) { UNREFERENCED_PARAMETER(i); UNREFERENCED_PARAMETER(n); return STATUS_SUCCESS; }
-VOID WdfDeviceInitSetFileObjectConfig(PWDFDEVICE_INIT i, PWDF_FILEOBJECT_CONFIG c, PWDF_OBJECT_ATTRIBUTES a)
-{
-    UNREFERENCED_PARAMETER(i); UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(a);
-}
-NTSTATUS WdfDeviceCreateSymbolicLink(WDFDEVICE d, PCUNICODE_STRING s) { UNREFERENCED_PARAMETER(d); UNREFERENCED_PARAMETER(s); return STATUS_SUCCESS; }
-VOID WdfControlFinishInitializing(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
-NTSTATUS WdfIoQueueCreate(WDFDEVICE d, PWDF_IO_QUEUE_CONFIG c, PWDF_OBJECT_ATTRIBUTES a, WDFQUEUE *q)
+
+static VOID HookDeviceInitFree(PWDFDEVICE_INIT i) { UNREFERENCED_PARAMETER(i); }
+static NTSTATUS HookIoQueueCreate(WDFDEVICE d, PWDF_IO_QUEUE_CONFIG c, PWDF_OBJECT_ATTRIBUTES a, WDFQUEUE *q)
 {
     UNREFERENCED_PARAMETER(d); UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(q);
     return STATUS_SUCCESS;
 }
-WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE q) { return q ? q->Parent : NULL; }
-NTSTATUS WdfRequestRetrieveInputBuffer(WDFREQUEST r, SIZE_T m, PVOID *b, SIZE_T *l)
-{
-    UNREFERENCED_PARAMETER(r); UNREFERENCED_PARAMETER(m); UNREFERENCED_PARAMETER(b); UNREFERENCED_PARAMETER(l);
-    return STATUS_INVALID_PARAMETER;
-}
-NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST r, SIZE_T m, PVOID *b, SIZE_T *l)
-{
-    UNREFERENCED_PARAMETER(r); UNREFERENCED_PARAMETER(m); UNREFERENCED_PARAMETER(b); UNREFERENCED_PARAMETER(l);
-    return STATUS_INVALID_PARAMETER;
-}
-VOID WdfRequestCompleteWithInformation(WDFREQUEST r, NTSTATUS s, SIZE_T i)
-{
-    UNREFERENCED_PARAMETER(r); UNREFERENCED_PARAMETER(s); UNREFERENCED_PARAMETER(i);
-}
-WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT f) { UNREFERENCED_PARAMETER(f); return gMock.ActiveDevice; }
-PIO_WORKITEM IoAllocateWorkItem(PDEVICE_OBJECT d) { UNREFERENCED_PARAMETER(d); return NULL; }
-VOID IoQueueWorkItem(PIO_WORKITEM w, PIO_WORKITEM_ROUTINE r, WORK_QUEUE_TYPE t, PVOID c)
-{
-    UNREFERENCED_PARAMETER(w); UNREFERENCED_PARAMETER(r); UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(c);
-}
-VOID IoFreeWorkItem(PIO_WORKITEM w) { UNREFERENCED_PARAMETER(w); }
-VOID ObReferenceObject(PVOID o) { UNREFERENCED_PARAMETER(o); }
-VOID ObDereferenceObject(PVOID o) { UNREFERENCED_PARAMETER(o); }
-NTSTATUS IoSetDevicePropertyData(PDEVICE_OBJECT p, const VOID *k, ULONG l, ULONG f, ULONG t, ULONG s, PVOID d)
-{
-    UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(k); UNREFERENCED_PARAMETER(l);
-    UNREFERENCED_PARAMETER(f); UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(s); UNREFERENCED_PARAMETER(d);
-    return STATUS_SUCCESS;
-}
+static PIO_WORKITEM HookIoAllocateWorkItem(PDEVICE_OBJECT d) { UNREFERENCED_PARAMETER(d); return NULL; }
 
-VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF r)
-{
-    pthread_mutex_lock(&gMock.RundownLock);
-    r->ActiveCount = 0;
-    r->RundownActive = 0;
-    pthread_mutex_unlock(&gMock.RundownLock);
-}
-VOID ExReInitializeRundownProtection(PEX_RUNDOWN_REF r) { ExInitializeRundownProtection(r); }
-BOOLEAN ExAcquireRundownProtection(PEX_RUNDOWN_REF r)
-{
-    BOOLEAN ok = FALSE;
-    pthread_mutex_lock(&gMock.RundownLock);
-    if (r->RundownActive == 0) {
-        r->ActiveCount++;
-        ok = TRUE;
-    }
-    pthread_mutex_unlock(&gMock.RundownLock);
-    return ok;
-}
-VOID ExReleaseRundownProtection(PEX_RUNDOWN_REF r)
-{
-    pthread_mutex_lock(&gMock.RundownLock);
-    CHECK(r->ActiveCount > 0);
-    r->ActiveCount--;
-    if (r->ActiveCount == 0 && r->RundownActive != 0) {
-        pthread_cond_broadcast(&gMock.RundownCond);
-    }
-    pthread_mutex_unlock(&gMock.RundownLock);
-}
-VOID ExWaitForRundownProtectionRelease(PEX_RUNDOWN_REF r)
-{
-    pthread_mutex_lock(&gMock.RundownLock);
-    r->RundownActive = 1;
-    while (r->ActiveCount > 0) {
-        pthread_cond_wait(&gMock.RundownCond, &gMock.RundownLock);
-    }
-    pthread_mutex_unlock(&gMock.RundownLock);
-}
-
-NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE dev)
+static NTSTATUS HookDetourWindowsHIDStack(WDFDEVICE dev)
 {
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     ctx->IsHidIoDetourCompleted = TRUE;
@@ -830,13 +509,51 @@ NTSTATUS PtpFilterDetourWindowsHIDStack(WDFDEVICE dev)
     ctx->HidIoTarget->TargetStarted = TRUE;
     return STATUS_SUCCESS;
 }
-NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); return STATUS_SUCCESS; }
-VOID PtpFilterReadSettings(PDRIVER_CONTEXT d)
+
+static VOID HookReadSettings(PDRIVER_CONTEXT d)
 {
     d->ThreeFingerDrag = TRUE;
     d->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
 }
-ULONG PtpFilterReadSettingValue(PWCHAR n, ULONG def) { UNREFERENCED_PARAMETER(n); return def; }
+
+static VOID InstallTimerHooks(VOID)
+{
+    WdfFakeRuntimeReset();
+    g_wdf_fake.Hooks.MockGetContext = HookGetContext;
+    g_wdf_fake.Hooks.WdfObjectReference = HookObjectReference;
+    g_wdf_fake.Hooks.WdfObjectDereference = HookObjectDereference;
+    g_wdf_fake.Hooks.WdfObjectDelete = HookObjectDelete;
+    g_wdf_fake.Hooks.WdfRequestCreate = HookRequestCreate;
+    g_wdf_fake.Hooks.WdfRequestReuse = HookRequestReuse;
+    g_wdf_fake.Hooks.WdfRequestSend = HookRequestSend;
+    g_wdf_fake.Hooks.WdfRequestGetInformation = HookRequestGetInformation;
+    g_wdf_fake.Hooks.WdfRequestComplete = HookRequestComplete;
+    g_wdf_fake.Hooks.WdfRequestForwardToIoQueue = HookRequestForwardToIoQueue;
+    g_wdf_fake.Hooks.WdfRequestRequeue = HookRequestRequeue;
+    g_wdf_fake.Hooks.WdfMemoryCopyFromBuffer = HookMemoryCopyFromBuffer;
+    g_wdf_fake.Hooks.WdfTimerStart = HookTimerStart;
+    g_wdf_fake.Hooks.WdfTimerStop = HookTimerStop;
+    g_wdf_fake.Hooks.WdfSpinLockAcquire = HookSpinLockAcquire;
+    g_wdf_fake.Hooks.WdfSpinLockRelease = HookSpinLockRelease;
+    g_wdf_fake.Hooks.WdfWaitLockAcquire = HookWaitLockAcquire;
+    g_wdf_fake.Hooks.WdfWaitLockRelease = HookWaitLockRelease;
+    g_wdf_fake.Hooks.WdfGetDriver = HookGetDriver;
+    g_wdf_fake.Hooks.WdfDeviceGetDriver = HookDeviceGetDriver;
+    g_wdf_fake.Hooks.WdfWorkItemGetParentObject = HookWorkItemGetParentObject;
+    g_wdf_fake.Hooks.WdfTimerGetParentObject = HookTimerGetParentObject;
+    g_wdf_fake.Hooks.WdfFileObjectGetDevice = HookFileObjectGetDevice;
+    g_wdf_fake.Hooks.WdfIoQueueGetState = HookIoQueueGetState;
+    g_wdf_fake.Hooks.WdfIoQueueRetrieveNextRequest = HookIoQueueRetrieveNextRequest;
+    g_wdf_fake.Hooks.WdfIoTargetSendInternalIoctlSynchronously = HookIoTargetSendInternalIoctlSynchronously;
+    g_wdf_fake.Hooks.KeQueryInterruptTime = HookQueryInterruptTime;
+    g_wdf_fake.Hooks.WdfDeviceCreate = HookDeviceCreate;
+    g_wdf_fake.Hooks.WdfControlDeviceInitAllocate = HookControlDeviceInitAllocate;
+    g_wdf_fake.Hooks.WdfDeviceInitFree = HookDeviceInitFree;
+    g_wdf_fake.Hooks.WdfIoQueueCreate = HookIoQueueCreate;
+    g_wdf_fake.Hooks.IoAllocateWorkItem = HookIoAllocateWorkItem;
+    g_wdf_fake.Hooks.PtpFilterDetourWindowsHIDStack = HookDetourWindowsHIDStack;
+    g_wdf_fake.Hooks.PtpFilterReadSettings = HookReadSettings;
+}
 
 /* Test device setup/teardown */
 static WDFDEVICE CreateTestDevice(VOID)
@@ -894,53 +611,27 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
             WdfObjectDelete(ctx->HidReadRequestPool[i].Request);
         }
     }
-    free(ctx->HidIoTarget);
-    free(ctx->HapticIoTarget);
-    free(ctx->Battery.Target);
+    WdfFakeFreeObject(ctx->HidIoTarget);
+    WdfFakeFreeObject(ctx->HapticIoTarget);
+    WdfFakeFreeObject(ctx->Battery.Target);
     FreeTimerObj(ctx->Battery.Timer);
-    if (ctx->Battery.Lock) {
-        pthread_mutex_destroy(&ctx->Battery.Lock->SpinLock);
-        free(ctx->Battery.Lock);
-    }
-    free(ctx->HidReadQueue);
-    free(ctx->HidReadBufferLookaside);
+    WdfFakeFreeObject(ctx->Battery.Lock);
+    WdfFakeFreeObject(ctx->HidReadQueue);
+    WdfFakeFreeObject(ctx->HidReadBufferLookaside);
     FreeTimerObj(ctx->HidTransportRecoveryTimer);
-    free(ctx->HidTransportRecoveryWorkItem);
-    free(ctx->HapticFeedbackWorkItem);
-    if (ctx->RecoveryLock) {
-        pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
-        free(ctx->RecoveryLock);
-    }
-    if (ctx->HapticFeedbackLock) {
-        pthread_mutex_destroy(&ctx->HapticFeedbackLock->SpinLock);
-        free(ctx->HapticFeedbackLock);
-    }
-    if (ctx->InputStateLock) {
-        pthread_mutex_destroy(&ctx->InputStateLock->SpinLock);
-        free(ctx->InputStateLock);
-    }
-    if (ctx->ThreeFingerDragLock) {
-        pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
-        free(ctx->ThreeFingerDragLock);
-    }
+    WdfFakeFreeObject(ctx->HidTransportRecoveryWorkItem);
+    WdfFakeFreeObject(ctx->HapticFeedbackWorkItem);
+    WdfFakeFreeObject(ctx->RecoveryLock);
+    WdfFakeFreeObject(ctx->HapticFeedbackLock);
+    WdfFakeFreeObject(ctx->InputStateLock);
+    WdfFakeFreeObject(ctx->ThreeFingerDragLock);
     FreeTimerObj(ctx->ThreeFingerDragTimer);
-    if (drvCtx->SettingsLock) {
-        pthread_mutex_destroy(&drvCtx->SettingsLock->SpinLock);
-        free(drvCtx->SettingsLock);
-    }
-    if (drvCtx->HapticLock) {
-        pthread_mutex_destroy(&drvCtx->HapticLock->SpinLock);
-        free(drvCtx->HapticLock);
-    }
-    if (drvCtx->ReloadLock) {
-        pthread_mutex_destroy(&drvCtx->ReloadLock->SpinLock);
-        free(drvCtx->ReloadLock);
-    }
+    WdfFakeFreeObject(drvCtx->SettingsLock);
+    WdfFakeFreeObject(drvCtx->HapticLock);
+    WdfFakeFreeObject(drvCtx->ReloadLock);
     CHECK(dev->RefCount == 1);
-    free(dev->Context);
-    free(dev);
-    free(gMock.ActiveDriver->Context);
-    free(gMock.ActiveDriver);
+    WdfFakeFreeObject(dev);
+    WdfFakeFreeObject(gMock.ActiveDriver);
 }
 
 /* Simulate KMDF firing a timer callback on a worker thread (tracking ActiveCallbacks

@@ -1,2 +1,0 @@
-/* Mock WPP trace header for compiling AmtPtpDeviceUsbUm/Hid.c in unit tests. */
-#pragma once

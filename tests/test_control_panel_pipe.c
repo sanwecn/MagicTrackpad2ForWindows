@@ -1,12 +1,11 @@
 /*
- * Self-contained unit test suite for AmtPtpDeviceUsbUm/ControlPanel.c.
- *
- * Build & run on Linux/macOS with gcc or clang:
- *   gcc   -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_control_panel_pipe.c -o /tmp/test_control_panel_pipe && /tmp/test_control_panel_pipe
- *   clang -Wall -Wextra -Werror -std=c99 -pthread -Itests/mock_win32 tests/test_control_panel_pipe.c -o /tmp/test_control_panel_pipe && /tmp/test_control_panel_pipe
+ * Unit test suite for AmtPtpDeviceUsbUm/ControlPanel.c using shared usb_umdf_shims.
  */
 
 #define _POSIX_C_SOURCE 200809L
+
+#include <driver.h>
+#include <usb_fake_runtime.h>
 
 #include <assert.h>
 #include <pthread.h>
@@ -16,187 +15,17 @@
 #include <string.h>
 #include <wchar.h>
 
-/* -------------------------------------------------------------------------
- * Minimal Win32 / WDF type & constant definitions for ControlPanel.c
- * ------------------------------------------------------------------------- */
+/* Protocol constants from AmtPtpDeviceUsbUm/ControlPanel.c */
+#define CONTROLPANEL_PIPE_IO_TIMEOUT_MS     1000
+#define CONTROLPANEL_CMD_RELOAD_SETTINGS    0x00
+#define CONTROLPANEL_CMD_GET_BATTERY_LEVEL  0x01
+#define CONTROLPANEL_CMD_ACTUATE            0x02
+#define CONTROLPANEL_STATUS_OK              0x00
+#define CONTROLPANEL_STATUS_FAIL            0xFF
+#define CONTROLPANEL_STATUS_UNKNOWN         0xFE
 
-#define _In_
-#define _Out_
-#define _Inout_
-#define _IRQL_requires_(x)
-#define PAGED_CODE() ((void)0)
-#define WINAPI
-
-typedef void VOID;
-typedef void* PVOID;
-typedef void* LPVOID;
-typedef const void* LPCVOID;
-typedef void* HANDLE;
-typedef int BOOL;
-typedef unsigned char BOOLEAN;
-typedef unsigned char UCHAR;
-typedef unsigned char BYTE;
-typedef unsigned short USHORT;
-typedef unsigned int UINT;
-typedef uint32_t UINT32;
-typedef uint32_t ULONG;
-typedef uint32_t DWORD;
-typedef int32_t LONG;
-typedef int32_t NTSTATUS;
-typedef uint64_t ULONGLONG;
-typedef int64_t LONGLONG;
-typedef const wchar_t* LPCWSTR;
-typedef const wchar_t* PCWSTR;
-typedef PVOID PSID;
-
-#define TRUE  1
-#define FALSE 0
-
-#define STATUS_SUCCESS           ((NTSTATUS)0x00000000)
-#define STATUS_NOT_SUPPORTED     ((NTSTATUS)0xC00000BB)
-#define STATUS_DEVICE_DATA_ERROR ((NTSTATUS)0xC000009C)
-#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
-#define NT_SUCCESS(st)           (((NTSTATUS)(st)) >= 0)
-
-#define INVALID_HANDLE_VALUE ((HANDLE)(intptr_t)-1)
-#define WDF_NO_HANDLE        ((PVOID)NULL)
-#define INFINITE             ((DWORD)0xFFFFFFFFu)
-
-#define WAIT_OBJECT_0  ((DWORD)0x00000000u)
-#define WAIT_TIMEOUT   ((DWORD)0x00000102u)
-#define WAIT_FAILED    ((DWORD)0xFFFFFFFFu)
-
-#define ERROR_SUCCESS            0u
-#define ERROR_ACCESS_DENIED      5u
-#define ERROR_BROKEN_PIPE        109u
-#define ERROR_NO_DATA            232u
-#define ERROR_PIPE_CONNECTED     535u
-#define ERROR_OPERATION_ABORTED  995u
-#define ERROR_IO_PENDING         997u
-#define ERROR_CANT_OPEN_ANONYMOUS 1347u
-
-#define PIPE_ACCESS_DUPLEX           0x00000003u
-#define FILE_FLAG_OVERLAPPED         0x40000000u
-#define FILE_FLAG_FIRST_PIPE_INSTANCE 0x00080000u
-#define PIPE_WAIT                    0x00000000u
-#define PIPE_TYPE_MESSAGE            0x00000004u
-#define PIPE_READMODE_MESSAGE        0x00000002u
-#define PIPE_REJECT_REMOTE_CLIENTS   0x00000008u
-#define PIPE_UNLIMITED_INSTANCES     255u
-
-#define SDDL_REVISION_1              1u
-
-#define SECURITY_NT_AUTHORITY        { { 0, 0, 0, 0, 0, 5 } }
-#define SECURITY_BUILTIN_DOMAIN_RID  0x00000020u
-#define DOMAIN_ALIAS_RID_ADMINS      0x00000220u
-#define SECURITY_LOCAL_SYSTEM_RID    0x00000012u
-
-#define TRACE_LEVEL_ERROR       2
-#define TRACE_LEVEL_WARNING     3
-#define TRACE_LEVEL_INFORMATION 4
-#define TRACE_DEVICE            1
-#define TraceEvents(level, flags, ...) ((void)(level), (void)(flags))
-
-#define RtlZeroMemory(dst, len) memset((dst), 0, (len))
-
-typedef union _LARGE_INTEGER {
-    LONGLONG QuadPart;
-} LARGE_INTEGER;
-
-typedef struct _SID_IDENTIFIER_AUTHORITY {
-    BYTE Value[6];
-} SID_IDENTIFIER_AUTHORITY;
-
-typedef struct _SECURITY_ATTRIBUTES {
-    DWORD  nLength;
-    LPVOID lpSecurityDescriptor;
-    BOOL   bInheritHandle;
-} SECURITY_ATTRIBUTES, *LPSECURITY_ATTRIBUTES;
-
-typedef struct _OVERLAPPED {
-    HANDLE hEvent;
-} OVERLAPPED, *LPOVERLAPPED;
-
-typedef PVOID WDFUSBDEVICE;
-
-typedef struct _WDF_MEMORY_DESCRIPTOR {
-    PVOID Buffer;
-    ULONG Size;
-} WDF_MEMORY_DESCRIPTOR, *PWDF_MEMORY_DESCRIPTOR;
-
-typedef struct _WDF_USB_CONTROL_SETUP_PACKET {
-    struct {
-        struct {
-            struct {
-                UCHAR Type;
-            } Request;
-        } bm;
-    } Packet;
-} WDF_USB_CONTROL_SETUP_PACKET, *PWDF_USB_CONTROL_SETUP_PACKET;
-
-typedef struct _WDF_REQUEST_SEND_OPTIONS {
-    ULONG    Size;
-    ULONG    Flags;
-    LONGLONG Timeout;
-} WDF_REQUEST_SEND_OPTIONS, *PWDF_REQUEST_SEND_OPTIONS;
-
-#define WDF_REQUEST_SEND_OPTION_TIMEOUT 0x00000001u
-#define WDF_REL_TIMEOUT_IN_SEC(Time)    ((LONGLONG)(Time) * -10000000LL)
-#define AMT_PTP_USB_CONTROL_TIMEOUT     WDF_REL_TIMEOUT_IN_SEC(3)
-
-#define BmRequestDeviceToHost 1
-#define BmRequestToInterface  1
-#define BmRequestClass        1
-
-#define WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(desc, buf, sz) \
-    do { (desc)->Buffer = (buf); (desc)->Size = (ULONG)(sz); } while (0)
-
-#define WDF_USB_CONTROL_SETUP_PACKET_INIT(pkt, dir, rec, req, val, idx) \
-    do { (void)(pkt); (void)(dir); (void)(rec); (void)(req); (void)(val); (void)(idx); } while (0)
-
-#define WDF_REQUEST_SEND_OPTIONS_INIT(opts, flags) \
-    do { \
-        RtlZeroMemory((opts), sizeof(WDF_REQUEST_SEND_OPTIONS)); \
-        (opts)->Size = sizeof(WDF_REQUEST_SEND_OPTIONS); \
-        (opts)->Flags = (flags); \
-    } while (0)
-
-#define WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(opts, timeout) \
-    do { \
-        (opts)->Flags |= WDF_REQUEST_SEND_OPTION_TIMEOUT; \
-        (opts)->Timeout = (timeout); \
-    } while (0)
-
-typedef struct _PTP_SETTINGS {
-    BOOL      ButtonDisabled;
-    ULONG     StopPressure;
-    ULONG     StopSize;
-    BOOL      IgnoreButtonFinger;
-    BOOL      IgnoreNearFingers;
-    BOOL      PalmRejection;
-    BOOL      InvertMovement;
-    ULONG     FeedbackClick;
-    ULONG     FeedbackRelease;
-    BOOL      ThreeFingerDrag;
-    ULONG     ThreeFingerDragReleaseDelayMs;
-    ULONGLONG Generation;
-} PTP_SETTINGS, *PPTP_SETTINGS;
-
-typedef struct _DEVICE_CONTEXT {
-    WDFUSBDEVICE   UsbDevice;
-    BOOL           IsMt2;
-    PTP_SETTINGS   Settings;
-    HANDLE         ControlPanelPipeThread;
-    HANDLE         ControlPanelPipeHandle;
-    HANDLE         BatteryPipeThread;
-    HANDLE         BatteryPipeHandle;
-    HANDLE         ControlPanelStopEvent;
-    volatile LONG  ControlPanelPipeRunning;
-} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
-
-#define AmtPtpIsMagicTrackpad2(ctx) ((ctx)->IsMt2)
-
-typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID);
+static const struct BCM5974_CONFIG g_mt2Config = { .tp_type = TYPE5 };
+static const struct BCM5974_CONFIG g_nonMt2Config = { .tp_type = TYPE4 };
 
 /* -------------------------------------------------------------------------
  * Deterministic Win32 / WDF Mock State
@@ -349,9 +178,11 @@ static struct {
 } g_mock;
 
 static __thread BOOL g_tlsImpersonating = FALSE;
+static void install_pipe_hooks(void);
 
 static void mock_reset(void)
 {
+    UsbFakeRuntimeReset();
     memset(&g_mock, 0, sizeof(g_mock));
     pthread_mutex_init(&g_mock.mu, NULL);
     pthread_mutex_init(&g_mock.settingsLock, NULL);
@@ -361,6 +192,7 @@ static void mock_reset(void)
     g_mock.feedbackReleaseSetting = 0x020218;
     g_mock.batteryLevel = 87;
     g_mock.fakeClockMs = 1000;
+    install_pipe_hooks();
 }
 
 static MOCK_EVENT* mock_event_create(BOOL manualReset, BOOL initialState)
@@ -380,28 +212,28 @@ static MOCK_EVENT* mock_event_create(BOOL manualReset, BOOL initialState)
 
 static __thread DWORD g_tlsLastError = 0;
 
-static DWORD GetLastError(void) { return g_tlsLastError; }
+static DWORD HookGetLastError(void) { return g_tlsLastError; }
 static void SetMockLastError(DWORD err) { g_tlsLastError = err; }
 
-static BOOL QueryPerformanceCounter(LARGE_INTEGER* out)
+static BOOL HookQueryPerformanceCounter(LARGE_INTEGER* out)
 {
     g_mock.fakeClockMs += 25;
     out->QuadPart = (LONGLONG)(g_mock.fakeClockMs * 1000);
     return TRUE;
 }
 
-static BOOL QueryPerformanceFrequency(LARGE_INTEGER* out)
+static BOOL HookQueryPerformanceFrequency(LARGE_INTEGER* out)
 {
     out->QuadPart = 1000000;
     return TRUE;
 }
 
-static void Sleep(DWORD ms)
+static void HookSleep(DWORD ms)
 {
     g_mock.fakeClockMs += ms;
 }
 
-static ULONG ReadSettingValue(LPCWSTR name, ULONG defaultValue)
+static ULONG HookReadSettingValue(PWCHAR name, ULONG defaultValue)
 {
     if (wcscmp(name, L"AllowNonAdminAccess") == 0) {
         return g_mock.allowNonAdminAccess;
@@ -415,7 +247,7 @@ static ULONG ReadSettingValue(LPCWSTR name, ULONG defaultValue)
     return defaultValue;
 }
 
-static NTSTATUS AmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpenFailure)
+static NTSTATUS HookAmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpenFailure)
 {
     MOCK_EVENT* notifyEv;
 
@@ -443,7 +275,7 @@ static NTSTATUS AmtPtpLoadSettings(PDEVICE_CONTEXT ctx, BOOLEAN useDefaultsOnOpe
     return STATUS_SUCCESS;
 }
 
-static VOID AmtPtpGetSettings(PDEVICE_CONTEXT ctx, PPTP_SETTINGS settings)
+static VOID HookAmtPtpGetSettings(PDEVICE_CONTEXT ctx, PPTP_SETTINGS settings)
 {
     assert(!g_tlsImpersonating);
     pthread_mutex_lock(&g_mock.settingsLock);
@@ -514,7 +346,7 @@ static NTSTATUS AmtPtpSetHapticFeedbackLocked(PDEVICE_CONTEXT ctx, ULONG click, 
     return status;
 }
 
-static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
+static NTSTATUS MockAmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
 {
     NTSTATUS status;
 
@@ -525,7 +357,7 @@ static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG 
     return status;
 }
 
-static NTSTATUS AmtPtpApplyHapticFeedback(PDEVICE_CONTEXT ctx)
+static NTSTATUS HookAmtPtpApplyHapticFeedback(PDEVICE_CONTEXT ctx)
 {
     PTP_SETTINGS settings;
     NTSTATUS status;
@@ -536,20 +368,20 @@ static NTSTATUS AmtPtpApplyHapticFeedback(PDEVICE_CONTEXT ctx)
     pthread_mutex_lock(&g_mock.mu);
     g_mock.applyHapticFeedbackCount++;
     pthread_mutex_unlock(&g_mock.mu);
-    AmtPtpGetSettings(ctx, &settings);
+    HookAmtPtpGetSettings(ctx, &settings);
     status = AmtPtpSetHapticFeedbackLocked(ctx, settings.FeedbackClick, settings.FeedbackRelease);
     pthread_mutex_unlock(&g_mock.hapticFeedbackLock);
     return status;
 }
 
-static VOID AmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
+static VOID HookAmtPtpResetThreeFingerDrag(PDEVICE_CONTEXT ctx)
 {
     (void)ctx;
     /* Must NEVER be called while impersonating a pipe client! */
     assert(!g_mock.impersonating);
 }
 
-static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
+static NTSTATUS HookAmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
 {
     (void)ctx;
     assert(!g_mock.impersonating);
@@ -558,9 +390,9 @@ static NTSTATUS AmtPtpActuate(PDEVICE_CONTEXT ctx, ULONG feedback)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
+static NTSTATUS HookUsbControlTransfer(
     WDFUSBDEVICE dev,
-    PVOID req,
+    WDFREQUEST req,
     PWDF_REQUEST_SEND_OPTIONS opts,
     PWDF_USB_CONTROL_SETUP_PACKET pkt,
     PWDF_MEMORY_DESCRIPTOR mem,
@@ -588,22 +420,7 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     return STATUS_SUCCESS;
 }
 
-static LONG InterlockedExchange(volatile LONG* target, LONG value)
-{
-    return __sync_lock_test_and_set(target, value);
-}
-
-static LONG InterlockedCompareExchange(volatile LONG* target, LONG exchange, LONG comparand)
-{
-    return __sync_val_compare_and_swap(target, comparand, exchange);
-}
-
-static PVOID InterlockedExchangePointer(PVOID volatile* target, PVOID value)
-{
-    return __sync_lock_test_and_set(target, value);
-}
-
-static BOOL AllocateAndInitializeSid(
+static BOOL HookAllocateAndInitializeSid(
     SID_IDENTIFIER_AUTHORITY* auth,
     BYTE subCount,
     DWORD sub0, DWORD sub1, DWORD sub2, DWORD sub3,
@@ -622,7 +439,7 @@ static BOOL AllocateAndInitializeSid(
     return TRUE;
 }
 
-static PVOID FreeSid(PSID pSid)
+static PVOID HookFreeSid(PSID pSid)
 {
     assert(pSid != NULL);
     free(pSid);
@@ -630,7 +447,7 @@ static PVOID FreeSid(PSID pSid)
     return NULL;
 }
 
-static BOOL ImpersonateNamedPipeClient(HANDLE hPipe)
+static BOOL HookImpersonateNamedPipeClient(HANDLE hPipe)
 {
     MOCK_SESSION* s;
     (void)hPipe;
@@ -649,7 +466,7 @@ static BOOL ImpersonateNamedPipeClient(HANDLE hPipe)
     return TRUE;
 }
 
-static BOOL CheckTokenMembership(HANDLE token, PSID sidToCheck, BOOL* isMember)
+static BOOL HookCheckTokenMembership(HANDLE token, PSID sidToCheck, BOOL* isMember)
 {
     MOCK_SID* sid = (MOCK_SID*)sidToCheck;
     (void)token;
@@ -670,7 +487,7 @@ static BOOL CheckTokenMembership(HANDLE token, PSID sidToCheck, BOOL* isMember)
     return TRUE;
 }
 
-static BOOL RevertToSelf(void)
+static BOOL HookRevertToSelf(void)
 {
     MOCK_SESSION* s;
     assert(g_tlsImpersonating);
@@ -686,7 +503,7 @@ static BOOL RevertToSelf(void)
     return TRUE;
 }
 
-static BOOL ConvertStringSecurityDescriptorToSecurityDescriptorW(
+static BOOL HookConvertStringSecurityDescriptorToSecurityDescriptorW(
     LPCWSTR sddl, DWORD rev, PVOID* outSd, ULONG* outLen)
 {
     (void)sddl; (void)rev; (void)outLen;
@@ -698,7 +515,7 @@ static BOOL ConvertStringSecurityDescriptorToSecurityDescriptorW(
     return TRUE;
 }
 
-static PVOID LocalFree(PVOID mem)
+static PVOID HookLocalFree(PVOID mem)
 {
     free(mem);
     pthread_mutex_lock(&g_mock.mu);
@@ -707,7 +524,7 @@ static PVOID LocalFree(PVOID mem)
     return NULL;
 }
 
-static HANDLE CreateEventW(PVOID sec, BOOL manualReset, BOOL initialState, LPCWSTR name)
+static HANDLE HookCreateEventW(LPSECURITY_ATTRIBUTES sec, BOOL manualReset, BOOL initialState, LPCWSTR name)
 {
     MOCK_EVENT* ev;
     (void)sec; (void)name;
@@ -718,7 +535,7 @@ static HANDLE CreateEventW(PVOID sec, BOOL manualReset, BOOL initialState, LPCWS
     return (HANDLE)ev;
 }
 
-static BOOL SetEvent(HANDLE hEvent)
+static BOOL HookSetEvent(HANDLE hEvent)
 {
     MOCK_EVENT* ev = (MOCK_EVENT*)hEvent;
     pthread_mutex_lock(&ev->mu);
@@ -728,7 +545,7 @@ static BOOL SetEvent(HANDLE hEvent)
     return TRUE;
 }
 
-static BOOL ResetEvent(HANDLE hEvent)
+static BOOL HookResetEvent(HANDLE hEvent)
 {
     MOCK_EVENT* ev = (MOCK_EVENT*)hEvent;
     pthread_mutex_lock(&ev->mu);
@@ -746,7 +563,7 @@ static BOOL is_target_pipe(HANDLE hPipe)
     return (isBattery == g_mock.testBatteryPipe) ? TRUE : FALSE;
 }
 
-static HANDLE CreateNamedPipeW(
+static HANDLE HookCreateNamedPipeW(
     LPCWSTR name, DWORD openMode, DWORD pipeMode, DWORD maxInst,
     DWORD outBuf, DWORD inBuf, DWORD defTimeout, LPSECURITY_ATTRIBUTES sec)
 {
@@ -770,7 +587,7 @@ static HANDLE CreateNamedPipeW(
     return isBattery ? (HANDLE)&g_batteryPipeToken : (HANDLE)&g_pipeToken;
 }
 
-static BOOL ConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
+static BOOL HookConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
 {
     MOCK_SESSION* s;
     if (!is_target_pipe(hPipe)) {
@@ -815,7 +632,7 @@ static BOOL ConnectNamedPipe(HANDLE hPipe, LPOVERLAPPED ov)
     return FALSE;
 }
 
-static BOOL ReadFile(HANDLE hPipe, LPVOID buf, DWORD len, DWORD* bytesRead, LPOVERLAPPED ov)
+static BOOL HookReadFile(HANDLE hPipe, LPVOID buf, DWORD len, DWORD* bytesRead, LPOVERLAPPED ov)
 {
     MOCK_SESSION* s;
     (void)hPipe; (void)ov;
@@ -873,7 +690,7 @@ static BOOL ReadFile(HANDLE hPipe, LPVOID buf, DWORD len, DWORD* bytesRead, LPOV
     return FALSE;
 }
 
-static BOOL WriteFile(HANDLE hPipe, LPCVOID buf, DWORD len, DWORD* bytesWritten, LPOVERLAPPED ov)
+static BOOL HookWriteFile(HANDLE hPipe, LPCVOID buf, DWORD len, DWORD* bytesWritten, LPOVERLAPPED ov)
 {
     MOCK_SESSION* s;
     (void)hPipe; (void)ov;
@@ -911,7 +728,7 @@ static BOOL WriteFile(HANDLE hPipe, LPCVOID buf, DWORD len, DWORD* bytesWritten,
     return FALSE;
 }
 
-static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL waitAll, DWORD timeoutMs)
+static DWORD HookWaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL waitAll, DWORD timeoutMs)
 {
     MOCK_EVENT* ioEv;
     MOCK_EVENT* stopEv;
@@ -957,7 +774,7 @@ static DWORD WaitForMultipleObjects(DWORD count, const HANDLE* handles, BOOL wai
     return WAIT_OBJECT_0 + 1;
 }
 
-static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
+static BOOL HookCancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
 {
     assert(ov != NULL);
     pthread_mutex_lock(&g_mock.mu);
@@ -976,7 +793,7 @@ static BOOL CancelIoEx(HANDLE hPipe, LPOVERLAPPED ov)
     return TRUE;
 }
 
-static BOOL GetOverlappedResult(HANDLE hPipe, LPOVERLAPPED ov, DWORD* transferred, BOOL wait)
+static BOOL HookGetOverlappedResult(HANDLE hPipe, LPOVERLAPPED ov, DWORD* transferred, BOOL wait)
 {
     if (!is_target_pipe(hPipe)) {
         *transferred = 0;
@@ -999,7 +816,7 @@ static BOOL GetOverlappedResult(HANDLE hPipe, LPOVERLAPPED ov, DWORD* transferre
     return TRUE;
 }
 
-static BOOL DisconnectNamedPipe(HANDLE hPipe)
+static BOOL HookDisconnectNamedPipe(HANDLE hPipe)
 {
     if (!is_target_pipe(hPipe)) {
         return TRUE;
@@ -1020,8 +837,11 @@ static void* mock_thread_trampoline(void* arg)
     return NULL;
 }
 
-static HANDLE CreateThread(
-    PVOID sec, size_t stackSize, LPTHREAD_START_ROUTINE fn,
+static MOCK_THREAD* g_activeThreads[8];
+static int g_activeThreadCount = 0;
+
+static HANDLE HookCreateThread(
+    LPSECURITY_ATTRIBUTES sec, size_t stackSize, LPTHREAD_START_ROUTINE fn,
     LPVOID param, DWORD flags, DWORD* tidOut)
 {
     MOCK_THREAD* th;
@@ -1031,10 +851,13 @@ static HANDLE CreateThread(
     th->fn = fn;
     th->arg = param;
     assert(pthread_create(&th->tid, NULL, mock_thread_trampoline, th) == 0);
+    pthread_mutex_lock(&g_mock.mu);
+    g_activeThreads[g_activeThreadCount++] = th;
+    pthread_mutex_unlock(&g_mock.mu);
     return (HANDLE)th;
 }
 
-static DWORD WaitForSingleObject(HANDLE hHandle, DWORD timeoutMs)
+static DWORD HookWaitForSingleObject(HANDLE hHandle, DWORD timeoutMs)
 {
     MOCK_THREAD* th = (MOCK_THREAD*)hHandle;
     (void)timeoutMs;
@@ -1045,26 +868,7 @@ static DWORD WaitForSingleObject(HANDLE hHandle, DWORD timeoutMs)
     return WAIT_OBJECT_0;
 }
 
-/* Track thread handles so CloseHandle cleans up threads, pipe handles, and events. */
-#define CloseHandle MockCloseHandle
-
-static MOCK_THREAD* g_activeThreads[8];
-static int g_activeThreadCount = 0;
-
-static HANDLE MockCreateThread(
-    PVOID sec, size_t stackSize, LPTHREAD_START_ROUTINE fn,
-    LPVOID param, DWORD flags, DWORD* tidOut)
-{
-    HANDLE h = CreateThread(sec, stackSize, fn, param, flags, tidOut);
-    pthread_mutex_lock(&g_mock.mu);
-    g_activeThreads[g_activeThreadCount++] = (MOCK_THREAD*)h;
-    pthread_mutex_unlock(&g_mock.mu);
-    return h;
-}
-
-#define CreateThread MockCreateThread
-
-static BOOL MockCloseHandle(HANDLE hHandle)
+static BOOL HookCloseHandle(HANDLE hHandle)
 {
     int i;
     if (hHandle == NULL || hHandle == INVALID_HANDLE_VALUE) {
@@ -1105,10 +909,41 @@ static BOOL MockCloseHandle(HANDLE hHandle)
     return TRUE;
 }
 
-/* -------------------------------------------------------------------------
- * Include the production ControlPanel.c directly under test
- * ------------------------------------------------------------------------- */
-#include "../AmtPtpDeviceUsbUm/ControlPanel.c"
+static void install_pipe_hooks(void)
+{
+    g_usb_fake.hooks.GetLastError = HookGetLastError;
+    g_usb_fake.hooks.QueryPerformanceCounter = HookQueryPerformanceCounter;
+    g_usb_fake.hooks.QueryPerformanceFrequency = HookQueryPerformanceFrequency;
+    g_usb_fake.hooks.Sleep = HookSleep;
+    g_usb_fake.hooks.ReadSettingValue = HookReadSettingValue;
+    g_usb_fake.hooks.LoadSettings = HookAmtPtpLoadSettings;
+    g_usb_fake.hooks.GetSettings = HookAmtPtpGetSettings;
+    g_usb_fake.hooks.ApplyHapticFeedback = HookAmtPtpApplyHapticFeedback;
+    g_usb_fake.hooks.ResetThreeFingerDrag = HookAmtPtpResetThreeFingerDrag;
+    g_usb_fake.hooks.Actuate = HookAmtPtpActuate;
+    g_usb_fake.hooks.UsbControlTransfer = HookUsbControlTransfer;
+    g_usb_fake.hooks.AllocateAndInitializeSid = HookAllocateAndInitializeSid;
+    g_usb_fake.hooks.FreeSid = HookFreeSid;
+    g_usb_fake.hooks.ImpersonateNamedPipeClient = HookImpersonateNamedPipeClient;
+    g_usb_fake.hooks.CheckTokenMembership = HookCheckTokenMembership;
+    g_usb_fake.hooks.RevertToSelf = HookRevertToSelf;
+    g_usb_fake.hooks.ConvertStringSecurityDescriptorToSecurityDescriptorW = HookConvertStringSecurityDescriptorToSecurityDescriptorW;
+    g_usb_fake.hooks.LocalFree = HookLocalFree;
+    g_usb_fake.hooks.CreateEventW = HookCreateEventW;
+    g_usb_fake.hooks.SetEvent = HookSetEvent;
+    g_usb_fake.hooks.ResetEvent = HookResetEvent;
+    g_usb_fake.hooks.CreateNamedPipeW = HookCreateNamedPipeW;
+    g_usb_fake.hooks.ConnectNamedPipe = HookConnectNamedPipe;
+    g_usb_fake.hooks.ReadFile = HookReadFile;
+    g_usb_fake.hooks.WriteFile = HookWriteFile;
+    g_usb_fake.hooks.WaitForMultipleObjects = HookWaitForMultipleObjects;
+    g_usb_fake.hooks.CancelIoEx = HookCancelIoEx;
+    g_usb_fake.hooks.GetOverlappedResult = HookGetOverlappedResult;
+    g_usb_fake.hooks.DisconnectNamedPipe = HookDisconnectNamedPipe;
+    g_usb_fake.hooks.CreateThread = HookCreateThread;
+    g_usb_fake.hooks.WaitForSingleObject = HookWaitForSingleObject;
+    g_usb_fake.hooks.CloseHandle = HookCloseHandle;
+}
 
 /* -------------------------------------------------------------------------
  * Test Helpers
@@ -1145,7 +980,7 @@ static void test_elevated_reload(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x060617;
@@ -1212,7 +1047,7 @@ static void test_ordinary_haptic_access(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.FeedbackClick = 0x040415;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x040415;
@@ -1261,7 +1096,7 @@ static void test_denied_reload(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
@@ -1315,7 +1150,7 @@ static void test_revert_to_self_failure_fails_closed(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
@@ -1382,7 +1217,7 @@ static void test_stalled_clients(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     g_mock.allowNonAdminAccess = 1;
 
     /* Session 0: Stalled client connects and never writes request (ReadFile times out) */
@@ -1444,7 +1279,7 @@ static void test_orderly_stop(void)
     /* Subcase A: Orderly stop while worker is waiting in ConnectNamedPipe */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     g_mock.blockConnectUntilStop = TRUE;
     waitEv = mock_event_create(TRUE, FALSE);
     g_mock.workerEnteredWaitEvent = waitEv;
@@ -1477,7 +1312,7 @@ static void test_orderly_stop(void)
     /* Subcase B: Orderly stop while worker is waiting on in-flight ReadFile */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
     g_mock.sessionCount = 1;
     g_mock.blockReadUntilStop = TRUE;
@@ -1526,7 +1361,7 @@ static void test_reload_haptic_and_load_outcomes(void)
      * and still advances Settings.Generation for non-haptic settings. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = FALSE;
+    ctx.DeviceInfo = &g_nonMt2Config;
     ctx.Settings.Generation = 1;
     g_mock.feedbackClickSetting = 0x050516;
     g_mock.feedbackReleaseSetting = 0x010112;
@@ -1561,7 +1396,7 @@ static void test_reload_haptic_and_load_outcomes(void)
      * while still advancing Settings.Generation so non-haptic settings reload. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.Generation = 1;
     g_mock.feedbackClickSetting = 0x070719;
     g_mock.feedbackReleaseSetting = 0x020214;
@@ -1596,7 +1431,7 @@ static void test_reload_haptic_and_load_outcomes(void)
      * settings and generation, and skips AmtPtpSetHapticFeedback. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.FeedbackClick = 0x030311;
     ctx.Settings.FeedbackRelease = 0x010109;
     ctx.Settings.Generation = 4;
@@ -1637,7 +1472,7 @@ static void test_battery_pipe_unprivileged_access(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     g_mock.allowNonAdminAccess = 0; /* Battery pipe must allow IU even when AllowNonAdminAccess == 0 */
     g_mock.testBatteryPipe = TRUE;
     g_mock.batteryLevel = 64;
@@ -1754,7 +1589,7 @@ static void test_concurrent_wellspring_reset_and_reload(void)
      * under HapticFeedbackLock and cannot overwrite them with stale values. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
+    ctx.DeviceInfo = &g_mt2Config;
     ctx.Settings.FeedbackClick = oldClick;
     ctx.Settings.FeedbackRelease = oldRelease;
     ctx.Settings.Generation = 1;
@@ -1825,7 +1660,7 @@ static void test_concurrent_wellspring_reset_and_reload(void)
 
         mock_reset();
         memset(&ctx, 0, sizeof(ctx));
-        ctx.IsMt2 = TRUE;
+        ctx.DeviceInfo = &g_mt2Config;
         ctx.Settings.FeedbackClick = oldClick;
         ctx.Settings.FeedbackRelease = oldRelease;
         ctx.Settings.Generation = 1;
@@ -1906,7 +1741,7 @@ static void test_concurrent_wellspring_reset_and_reload(void)
         assert(g_mock.lastFeedbackRelease == newRelease);
 
         /* Also verify direct AmtPtpSetHapticFeedback acquires HapticFeedbackLock cleanly */
-        assert(AmtPtpSetHapticFeedback(&ctx, newClick, newRelease) == STATUS_SUCCESS);
+        assert(MockAmtPtpSetHapticFeedback(&ctx, newClick, newRelease) == STATUS_SUCCESS);
         assert(g_mock.appliedPairCount == 3);
         assert(g_mock.interleavedHapticTransfers == 0);
         assert(g_mock.tornHapticPairs == 0);

@@ -12,6 +12,7 @@
 //   5. Type 5 enforces both DeviceContext->IsButtonReportOn and settings.ButtonDisabled.
 
 #include <driver.h>
+#include <usb_fake_runtime.h>
 #include <Mt2Decoder.h>
 
 #include <stdio.h>
@@ -45,7 +46,7 @@ static int g_failures = 0;
 } while (0)
 
 // ---------------------------------------------------------------------------
-// Deterministic WDF / Win32 mock state
+// Per-test fault-injection state wired into g_usb_fake.hooks
 // ---------------------------------------------------------------------------
 
 typedef struct _MOCK_MEMORY {
@@ -87,8 +88,179 @@ static int          g_setReleaseInProgressOnAcquire = 0;
 static LONGLONG     g_perfCounter = 10000;
 static DEVICE_CONTEXT* g_activeContext = NULL;
 
+static void EnqueueMockRequest(MOCK_REQUEST* req);
+
+static VOID HookWorkItemEnqueue(WDFWORKITEM WorkItem)
+{
+	UNREFERENCED_PARAMETER(WorkItem);
+	g_workItemEnqueueCalls++;
+}
+
+static PVOID HookMemoryGetBuffer(WDFMEMORY Memory, size_t* BufferSize)
+{
+	MOCK_MEMORY* m = (MOCK_MEMORY*)Memory;
+	if (BufferSize != NULL) {
+		*BufferSize = m->Size;
+	}
+	return m->Data;
+}
+
+static NTSTATUS HookIoQueueRetrieveNextRequest(WDFQUEUE Queue, WDFREQUEST* OutRequest)
+{
+	UNREFERENCED_PARAMETER(Queue);
+	g_queueRetrieveCalls++;
+	if (g_queue.Head >= g_queue.Tail) {
+		// Deliberately leave *OutRequest untouched (or sentinel) to verify driver
+		// does not rely on WDF zeroing *OutRequest on failure.
+		return STATUS_NO_MORE_ENTRIES;
+	}
+	MOCK_REQUEST* req = g_queue.Items[g_queue.Head++];
+	req->DequeuedCount++;
+	*OutRequest = (WDFREQUEST)req;
+	return STATUS_SUCCESS;
+}
+
+static BOOL HookQueryPerformanceCounter(LARGE_INTEGER* lpPerformanceCount)
+{
+	g_perfCounter += 1000;
+	lpPerformanceCount->QuadPart = g_perfCounter;
+	return TRUE;
+}
+
+static BOOL HookQueryPerformanceFrequency(LARGE_INTEGER* lpFrequency)
+{
+	lpFrequency->QuadPart = 1000000;
+	return TRUE;
+}
+
+static ULONGLONG HookGetTickCount64(VOID)
+{
+	return 1000;
+}
+
+static NTSTATUS HookRequestRetrieveOutputMemory(WDFREQUEST Request, WDFMEMORY* Memory)
+{
+	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
+	if (!NT_SUCCESS(g_retrieveMemStatus)) {
+		return g_retrieveMemStatus;
+	}
+	*Memory = (WDFMEMORY)&req->OutputMemory;
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS HookMemoryCopyFromBuffer(WDFMEMORY DestinationMemory, size_t DestinationOffset, PVOID Buffer, size_t NumBytesToCopyFrom)
+{
+	MOCK_MEMORY* m = (MOCK_MEMORY*)DestinationMemory;
+	if (!NT_SUCCESS(g_copyFromBufStatus)) {
+		return g_copyFromBufStatus;
+	}
+	if (DestinationOffset + NumBytesToCopyFrom > m->Size) {
+		return STATUS_BUFFER_TOO_SMALL;
+	}
+	memcpy(m->Data + DestinationOffset, Buffer, NumBytesToCopyFrom);
+	return STATUS_SUCCESS;
+}
+
+static VOID HookRequestSetInformation(WDFREQUEST Request, size_t Information)
+{
+	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
+	req->Information = Information;
+}
+
+static VOID HookRequestComplete(WDFREQUEST Request, NTSTATUS Status)
+{
+	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
+	if (req == NULL) {
+		fprintf(stderr, "FAIL: WdfRequestComplete called with NULL request!\n");
+		g_failures++;
+		return;
+	}
+	req->CompletedCount++;
+	req->CompletedStatus = Status;
+	g_totalCompletedCalls++;
+	if (req->CompletedCount > 1) {
+		g_doubleCompleteCount++;
+	}
+}
+
+static NTSTATUS HookRequestRequeue(WDFREQUEST Request)
+{
+	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
+	if (!NT_SUCCESS(g_requeueStatus)) {
+		return g_requeueStatus;
+	}
+	req->RequeuedCount++;
+	if (g_queue.Head > 0) {
+		g_queue.Items[--g_queue.Head] = req;
+	} else {
+		EnqueueMockRequest(req);
+	}
+	return STATUS_SUCCESS;
+}
+
+static NTSTATUS HookWaitLockAcquire(WDFWAITLOCK Lock, LONGLONG* Timeout)
+{
+	UNREFERENCED_PARAMETER(Timeout);
+	if (g_activeContext != NULL && Lock == g_activeContext->ThreeFingerDragLock) {
+		g_waitLockAcquireCalls++;
+		if (g_setReleaseInProgressOnAcquire > 0 && g_waitLockAcquireCalls == g_setReleaseInProgressOnAcquire) {
+			g_activeContext->ThreeFingerDragState.PendingReleaseInProgress = TFD_TRUE;
+		}
+		if (g_setPendingReleaseOnAcquire > 0 && g_waitLockAcquireCalls == g_setPendingReleaseOnAcquire) {
+			g_activeContext->ThreeFingerDragState.PendingRelease = TFD_TRUE;
+			g_activeContext->ThreeFingerDragState.PendingReleaseScanTime = 77;
+		}
+	}
+	return STATUS_SUCCESS;
+}
+
+static VOID HookWaitLockRelease(WDFWAITLOCK Lock)
+{
+	UNREFERENCED_PARAMETER(Lock);
+}
+
+static WDFOBJECT HookTimerGetParentObject(WDFTIMER Timer)
+{
+	UNREFERENCED_PARAMETER(Timer);
+	return (WDFOBJECT)g_activeContext;
+}
+
+static BOOLEAN HookTimerStart(WDFTIMER Timer, LONGLONG DueTime)
+{
+	UNREFERENCED_PARAMETER(Timer);
+	UNREFERENCED_PARAMETER(DueTime);
+	g_timerStartCalls++;
+	return TRUE;
+}
+
+static BOOLEAN HookTimerStop(WDFTIMER Timer, BOOLEAN Wait)
+{
+	UNREFERENCED_PARAMETER(Timer);
+	UNREFERENCED_PARAMETER(Wait);
+	g_timerStopCalls++;
+	return TRUE;
+}
+
 static void ResetMockState(void)
 {
+	UsbFakeRuntimeReset();
+	g_usb_fake.hooks.WorkItemEnqueue = HookWorkItemEnqueue;
+	g_usb_fake.hooks.MemoryGetBuffer = HookMemoryGetBuffer;
+	g_usb_fake.hooks.IoQueueRetrieveNextRequest = HookIoQueueRetrieveNextRequest;
+	g_usb_fake.hooks.QueryPerformanceCounter = HookQueryPerformanceCounter;
+	g_usb_fake.hooks.QueryPerformanceFrequency = HookQueryPerformanceFrequency;
+	g_usb_fake.hooks.GetTickCount64 = HookGetTickCount64;
+	g_usb_fake.hooks.RequestRetrieveOutputMemory = HookRequestRetrieveOutputMemory;
+	g_usb_fake.hooks.MemoryCopyFromBuffer = HookMemoryCopyFromBuffer;
+	g_usb_fake.hooks.RequestSetInformation = HookRequestSetInformation;
+	g_usb_fake.hooks.RequestComplete = HookRequestComplete;
+	g_usb_fake.hooks.RequestRequeue = HookRequestRequeue;
+	g_usb_fake.hooks.WaitLockAcquire = HookWaitLockAcquire;
+	g_usb_fake.hooks.WaitLockRelease = HookWaitLockRelease;
+	g_usb_fake.hooks.TimerGetParentObject = HookTimerGetParentObject;
+	g_usb_fake.hooks.TimerStart = HookTimerStart;
+	g_usb_fake.hooks.TimerStop = HookTimerStop;
+
 	memset(&g_queue, 0, sizeof(g_queue));
 	g_retrieveMemStatus = STATUS_SUCCESS;
 	g_copyFromBufStatus = STATUS_SUCCESS;
@@ -122,199 +294,6 @@ static void EnqueueMockRequest(MOCK_REQUEST* req)
 static int QueuePendingCount(void)
 {
 	return g_queue.Tail - g_queue.Head;
-}
-
-// ---------------------------------------------------------------------------
-// Mocked WDF / Win32 implementations
-// ---------------------------------------------------------------------------
-
-PDEVICE_CONTEXT DeviceGetContext(WDFDEVICE Device)
-{
-	return (PDEVICE_CONTEXT)Device;
-}
-
-NTSTATUS WdfUsbTargetPipeConfigContinuousReader(WDFUSBPIPE Pipe, PWDF_USB_CONTINUOUS_READER_CONFIG Config)
-{
-	UNREFERENCED_PARAMETER(Pipe);
-	UNREFERENCED_PARAMETER(Config);
-	return STATUS_SUCCESS;
-}
-
-WDFDEVICE WdfObjectContextGetObject(WDFCONTEXT Context)
-{
-	return (WDFDEVICE)Context;
-}
-
-LONG InterlockedCompareExchange(volatile LONG* Destination, LONG Exchange, LONG Comparand)
-{
-	LONG prev = *Destination;
-	if (prev == Comparand) {
-		*Destination = Exchange;
-	}
-	return prev;
-}
-
-LONG InterlockedExchange(volatile LONG* Target, LONG Value)
-{
-	LONG prev = *Target;
-	*Target = Value;
-	return prev;
-}
-
-VOID WdfWorkItemEnqueue(WDFWORKITEM WorkItem)
-{
-	UNREFERENCED_PARAMETER(WorkItem);
-	g_workItemEnqueueCalls++;
-}
-
-PVOID WdfMemoryGetBuffer(WDFMEMORY Memory, size_t* BufferSize)
-{
-	MOCK_MEMORY* m = (MOCK_MEMORY*)Memory;
-	if (BufferSize != NULL) {
-		*BufferSize = m->Size;
-	}
-	return m->Data;
-}
-
-NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE Queue, WDFREQUEST* OutRequest)
-{
-	UNREFERENCED_PARAMETER(Queue);
-	g_queueRetrieveCalls++;
-	if (g_queue.Head >= g_queue.Tail) {
-		// Deliberately leave *OutRequest untouched (or sentinel) to verify driver
-		// does not rely on WDF zeroing *OutRequest on failure.
-		return STATUS_NO_MORE_ENTRIES;
-	}
-	MOCK_REQUEST* req = g_queue.Items[g_queue.Head++];
-	req->DequeuedCount++;
-	*OutRequest = (WDFREQUEST)req;
-	return STATUS_SUCCESS;
-}
-
-BOOL QueryPerformanceCounter(LARGE_INTEGER* lpPerformanceCount)
-{
-	g_perfCounter += 1000;
-	lpPerformanceCount->QuadPart = g_perfCounter;
-	return TRUE;
-}
-
-BOOL QueryPerformanceFrequency(LARGE_INTEGER* lpFrequency)
-{
-	lpFrequency->QuadPart = 1000000;
-	return TRUE;
-}
-
-ULONGLONG GetTickCount64(VOID)
-{
-	return 1000;
-}
-
-NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST Request, WDFMEMORY* Memory)
-{
-	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
-	if (!NT_SUCCESS(g_retrieveMemStatus)) {
-		return g_retrieveMemStatus;
-	}
-	*Memory = (WDFMEMORY)&req->OutputMemory;
-	return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY DestinationMemory, size_t DestinationOffset, PVOID Buffer, size_t NumBytesToCopyFrom)
-{
-	MOCK_MEMORY* m = (MOCK_MEMORY*)DestinationMemory;
-	if (!NT_SUCCESS(g_copyFromBufStatus)) {
-		return g_copyFromBufStatus;
-	}
-	if (DestinationOffset + NumBytesToCopyFrom > m->Size) {
-		return STATUS_BUFFER_TOO_SMALL;
-	}
-	memcpy(m->Data + DestinationOffset, Buffer, NumBytesToCopyFrom);
-	return STATUS_SUCCESS;
-}
-
-VOID WdfRequestSetInformation(WDFREQUEST Request, size_t Information)
-{
-	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
-	req->Information = Information;
-}
-
-VOID WdfRequestComplete(WDFREQUEST Request, NTSTATUS Status)
-{
-	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
-	if (req == NULL) {
-		fprintf(stderr, "FAIL: WdfRequestComplete called with NULL request!\n");
-		g_failures++;
-		return;
-	}
-	req->CompletedCount++;
-	req->CompletedStatus = Status;
-	g_totalCompletedCalls++;
-	if (req->CompletedCount > 1) {
-		g_doubleCompleteCount++;
-	}
-}
-
-NTSTATUS WdfRequestRequeue(WDFREQUEST Request)
-{
-	MOCK_REQUEST* req = (MOCK_REQUEST*)Request;
-	if (!NT_SUCCESS(g_requeueStatus)) {
-		return g_requeueStatus;
-	}
-	req->RequeuedCount++;
-	if (g_queue.Head > 0) {
-		g_queue.Items[--g_queue.Head] = req;
-	} else {
-		EnqueueMockRequest(req);
-	}
-	return STATUS_SUCCESS;
-}
-
-NTSTATUS WdfWaitLockAcquire(WDFWAITLOCK Lock, LONGLONG* Timeout)
-{
-	UNREFERENCED_PARAMETER(Timeout);
-	if (g_activeContext != NULL && Lock == g_activeContext->ThreeFingerDragLock) {
-		g_waitLockAcquireCalls++;
-		if (g_setReleaseInProgressOnAcquire > 0 && g_waitLockAcquireCalls == g_setReleaseInProgressOnAcquire) {
-			g_activeContext->ThreeFingerDragState.PendingReleaseInProgress = TFD_TRUE;
-		}
-		if (g_setPendingReleaseOnAcquire > 0 && g_waitLockAcquireCalls == g_setPendingReleaseOnAcquire) {
-			g_activeContext->ThreeFingerDragState.PendingRelease = TFD_TRUE;
-			g_activeContext->ThreeFingerDragState.PendingReleaseScanTime = 77;
-		}
-	}
-	return STATUS_SUCCESS;
-}
-
-VOID WdfWaitLockRelease(WDFWAITLOCK Lock)
-{
-	UNREFERENCED_PARAMETER(Lock);
-}
-
-WDFDEVICE WdfTimerGetParentObject(WDFTIMER Timer)
-{
-	UNREFERENCED_PARAMETER(Timer);
-	return (WDFDEVICE)g_activeContext;
-}
-
-BOOLEAN WdfTimerStart(WDFTIMER Timer, LONGLONG DueTime)
-{
-	UNREFERENCED_PARAMETER(Timer);
-	UNREFERENCED_PARAMETER(DueTime);
-	g_timerStartCalls++;
-	return TRUE;
-}
-
-BOOLEAN WdfTimerStop(WDFTIMER Timer, BOOLEAN Wait)
-{
-	UNREFERENCED_PARAMETER(Timer);
-	UNREFERENCED_PARAMETER(Wait);
-	g_timerStopCalls++;
-	return TRUE;
-}
-
-VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS Settings)
-{
-	*Settings = DeviceContext->Settings;
 }
 
 // ---------------------------------------------------------------------------

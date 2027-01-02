@@ -15,6 +15,7 @@
 //   6. Unsupported reportId -> STATUS_NOT_SUPPORTED with Information == 0
 
 #include <Driver.h>
+#include <wdf_fake_runtime.h>
 
 static int gChecksPassed = 0;
 static int gResetThreeFingerDragCalls = 0;
@@ -28,85 +29,7 @@ static WDFDEVICE gLastResetDevice = NULL;
     gChecksPassed++; \
 } while (0)
 
-typedef struct _MOCK_OBJECT {
-    PVOID Context;
-    size_t OutputBufferLength;
-    size_t InputBufferLength;
-    IRP Irp;
-    SIZE_T Information;
-    int SetInfoCalls;
-} MOCK_OBJECT;
-
-PVOID MockGetContext(WDFOBJECT obj)
-{
-    return obj ? obj->Context : NULL;
-}
-
-VOID WdfRequestGetParameters(WDFREQUEST req, PWDF_REQUEST_PARAMETERS params)
-{
-    params->Parameters.DeviceIoControl.OutputBufferLength = req->OutputBufferLength;
-    params->Parameters.DeviceIoControl.InputBufferLength = req->InputBufferLength;
-}
-
-PIRP WdfRequestWdmGetIrp(WDFREQUEST req)
-{
-    return &req->Irp;
-}
-
-VOID WdfRequestSetInformation(WDFREQUEST req, SIZE_T info)
-{
-    req->Information = info;
-    req->SetInfoCalls++;
-}
-
-/* Minimal stubs for other routines in Hid.c not exercised by this suite */
-NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY *mem)
-{
-    UNREFERENCED_PARAMETER(req);
-    *mem = NULL;
-    return STATUS_NOT_SUPPORTED;
-}
-
-NTSTATUS WdfRequestRetrieveOutputBuffer(WDFREQUEST req, SIZE_T minSize, PVOID *buf, SIZE_T *len)
-{
-    UNREFERENCED_PARAMETER(req);
-    UNREFERENCED_PARAMETER(minSize);
-    *buf = NULL;
-    if (len != NULL) {
-        *len = 0;
-    }
-    return STATUS_NOT_SUPPORTED;
-}
-
-NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, SIZE_T offset, PVOID buf, SIZE_T numBytes)
-{
-    UNREFERENCED_PARAMETER(mem);
-    UNREFERENCED_PARAMETER(offset);
-    UNREFERENCED_PARAMETER(buf);
-    UNREFERENCED_PARAMETER(numBytes);
-    return STATUS_NOT_SUPPORTED;
-}
-
-VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST req)
-{
-    UNREFERENCED_PARAMETER(req);
-}
-
-BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPTIONS opts)
-{
-    UNREFERENCED_PARAMETER(req);
-    UNREFERENCED_PARAMETER(target);
-    UNREFERENCED_PARAMETER(opts);
-    return FALSE;
-}
-
-NTSTATUS WdfRequestGetStatus(WDFREQUEST req)
-{
-    UNREFERENCED_PARAMETER(req);
-    return STATUS_UNSUCCESSFUL;
-}
-
-VOID PtpFilterResetThreeFingerDrag(WDFDEVICE dev)
+static VOID HookResetThreeFingerDrag(WDFDEVICE dev)
 {
     gResetThreeFingerDragCalls++;
     gLastResetDevice = dev;
@@ -119,8 +42,8 @@ static VOID InitMockRequest(
     PVOID userBuffer)
 {
     memset(req, 0, sizeof(*req));
-    req->OutputBufferLength = outputLen;
-    req->InputBufferLength = inputLen;
+    req->Params.Parameters.DeviceIoControl.OutputBufferLength = outputLen;
+    req->Params.Parameters.DeviceIoControl.InputBufferLength = inputLen;
     req->Irp.UserBuffer = userBuffer;
 }
 
@@ -423,6 +346,9 @@ int main(void)
 {
     DEVICE_CONTEXT devCtx;
     MOCK_OBJECT dev;
+
+    WdfFakeRuntimeReset();
+    g_wdf_fake.Hooks.PtpFilterResetThreeFingerDrag = HookResetThreeFingerDrag;
 
     memset(&devCtx, 0, sizeof(devCtx));
     memset(&dev, 0, sizeof(dev));
