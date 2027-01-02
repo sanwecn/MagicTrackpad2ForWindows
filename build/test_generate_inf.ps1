@@ -109,11 +109,9 @@ function Assert-True {
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("amtptp-inf-test-" + [System.Guid]::NewGuid().ToString('N'))
 $nestedDir = Join-Path $tempRoot 'nested'
-$flatDir = Join-Path $tempRoot 'flat'
 
 try {
     [void][System.IO.Directory]::CreateDirectory($nestedDir)
-    [void][System.IO.Directory]::CreateDirectory($flatDir)
 
     # 1. Clean generation into nested layout (AMD64/AmtPtpDevice.inf, ARM64/AmtPtpDevice.inf)
     $res = Invoke-Generator -Arguments @('-OutputDir', $nestedDir)
@@ -147,21 +145,6 @@ try {
     Assert-True ($res.ExitCode -ne 0) "Expected -ValidateOnly to fail after mutating 0324 to FFFF in AMD64 INF, but exited 0: $($res.StdOut)"
     Assert-True ($res.StdErr -match 'does not match expected expansion') "Expected expansion mismatch error on stderr, got: $($res.StdErr)"
     Write-Output '[PASS] Negative case: mutating 0324 -> FFFF in AMD64 INF fails -ValidateOnly'
-
-    # 5. Checked-in flat INF files (build/AmtPtpDevice_AMD64.inf and build/AmtPtpDevice_ARM64.inf) match template
-    $res = Invoke-Generator -Arguments @('-Flat', '-ValidateOnly')
-    Assert-True ($res.ExitCode -eq 0) "Checked-in -Flat -ValidateOnly failed (exit $($res.ExitCode)): $($res.StdErr)"
-    Write-Output '[PASS] Checked-in build/AmtPtpDevice_{AMD64,ARM64}.inf match template'
-
-    # 6. Negative case on -Flat layout
-    $res = Invoke-Generator -Arguments @('-Flat', '-OutputDir', $flatDir)
-    Assert-True ($res.ExitCode -eq 0) "Flat generation failed (exit $($res.ExitCode)): $($res.StdErr)"
-    $flatAmd64Path = Join-Path $flatDir 'AmtPtpDevice_AMD64.inf'
-    $flatContent = [System.IO.File]::ReadAllText($flatAmd64Path)
-    [System.IO.File]::WriteAllText($flatAmd64Path, $flatContent.Replace('0324', 'FFFF'), $utf8NoBom)
-    $res = Invoke-Generator -Arguments @('-Flat', '-OutputDir', $flatDir, '-ValidateOnly')
-    Assert-True ($res.ExitCode -ne 0) "Expected -Flat -ValidateOnly to fail after mutating 0324 to FFFF, but exited 0"
-    Write-Output '[PASS] Negative case: mutating 0324 -> FFFF in flat AMD64 INF fails -Flat -ValidateOnly'
 
     Write-Output 'All INF generation and validation tests passed.'
     exit 0

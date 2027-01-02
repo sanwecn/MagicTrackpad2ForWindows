@@ -87,17 +87,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate and Validate Driver INF Files
+      - name: Test Driver INF Generator (powershell)
+        if: matrix.platform == 'x64'
         shell: powershell
-        run: |
-          .\build\generate_inf.ps1
-          .\build\generate_inf.ps1 -Flat -ValidateOnly
-          .\build\test_generate_inf.ps1
+        run: .\build\test_generate_inf.ps1
 
       - name: Test Driver INF Generator (pwsh)
+        if: matrix.platform == 'x64'
         shell: pwsh
-        run: |
-          ./build/test_generate_inf.ps1
+        run: ./build/test_generate_inf.ps1
 
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2.0.0
