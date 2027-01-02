@@ -23,7 +23,7 @@ PtpFilterArmRecoveryTimerForEpoch(
 
 	WdfSpinLockAcquire(DeviceContext->RecoveryLock);
 	if (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) == ExpectedEpoch) {
-		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
+		(void)PtpFilterArmRecoveryTimerLocked(DeviceContext, Timeout, PtpRecoveryArmIfIdle);
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
@@ -49,7 +49,7 @@ PtpFilterScheduleTransportRecovery(
 		InterlockedIncrement(&DeviceContext->TransportFailureGeneration);
 		DeviceContext->ActiveEpochTransportReads = 0;
 		PtpFilterAdvanceHapticGeneration(DeviceContext);
-		WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+		(void)PtpFilterArmRecoveryTimerLocked(DeviceContext, WDF_REL_TIMEOUT_IN_SEC(3), PtpRecoveryArmForce);
 		shouldResetDrag = TRUE;
 	}
 	WdfSpinLockRelease(DeviceContext->RecoveryLock);
@@ -88,7 +88,7 @@ PtpFilterHandleSpuriousTransportRead(
 			InterlockedIncrement(&DeviceContext->TransportFailureGeneration);
 			DeviceContext->ActiveEpochTransportReads = 0;
 			PtpFilterAdvanceHapticGeneration(DeviceContext);
-			WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(3));
+			(void)PtpFilterArmRecoveryTimerLocked(DeviceContext, WDF_REL_TIMEOUT_IN_SEC(3), PtpRecoveryArmForce);
 			backedOff = TRUE;
 		}
 	}
@@ -607,7 +607,7 @@ PtpFilterInputParseMT2Report(
 	{
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Malformed input received. Length = %llu. Attempt to reconfigure the device.", BufferLength);
 		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
-		PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
+		PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_MS(PTP_RECOVERY_INPUT_TRIGGER_MS));
 		return;
 	}
 
@@ -924,7 +924,7 @@ PtpFilterInputParseReport(
 			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
 				"%!FUNC! Mouse Packet - Setting Wellspring mode");
 			PtpFilterResetThreeFingerDrag(DeviceContext->Device);
-			PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
+			PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_MS(PTP_RECOVERY_INPUT_TRIGGER_MS));
 		}
 		break;
 

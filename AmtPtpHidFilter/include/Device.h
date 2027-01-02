@@ -58,6 +58,23 @@ typedef struct _BATTERY_CONTEXT {
 // from immediate work-item retries to timer-backed recovery.
 #define PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD 4L
 
+// Recovery timer scheduling parameters (milliseconds / shift cap).
+// Unexpected 0x02 mouse reports and malformed MT2 packets arm recovery with a short
+// debounce timeout when no timer is queued; failed PtpFilterConfigureMultiTouch calls
+// retry with bounded exponential backoff: 250 ms, 500 ms, 1000 ms, 2000 ms (cap).
+#define PTP_RECOVERY_INPUT_TRIGGER_MS 150UL
+#define PTP_RECOVERY_RETRY_INITIAL_MS 250UL
+#define PTP_RECOVERY_RETRY_MAX_SHIFT  3UL
+
+typedef enum _PTP_RECOVERY_TIMER_ARM_MODE {
+    // Only arm when idle (ConfigurationInProgress == 0 and RecoveryTimerArmed == FALSE).
+    PtpRecoveryArmIfIdle = 0,
+    // Arm when idle, or reschedule if already armed with a strictly later deadline.
+    PtpRecoveryArmIfEarlier = 1,
+    // Unconditionally arm/reset to the requested timeout (epoch start or outage backoff).
+    PtpRecoveryArmForce = 2
+} PTP_RECOVERY_TIMER_ARM_MODE;
+
 typedef struct _HID_READ_REQUEST_SLOT {
     WDFREQUEST Request;
     WDFMEMORY Memory;
@@ -112,6 +129,12 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG ActiveEpochTransportReads;
     // Set while PtpFilterRecoveryTimerCallback is configuring the device.
     volatile LONG ConfigurationInProgress;
+    // Guarded by RecoveryLock: tracks whether HidTransportRecoveryTimer is currently
+    // queued for the active PowerEpoch, its monotonic 100ns deadline (KeQueryInterruptTime),
+    // and consecutive PtpFilterConfigureMultiTouch failures for bounded exponential backoff.
+    BOOLEAN RecoveryTimerArmed;
+    ULONGLONG RecoveryTimerDeadline100ns;
+    ULONG RecoveryRetryCount;
     // Set while HapticFeedbackWorkItem is queued or running.
     volatile LONG HapticFeedbackInProgress;
     // Serializes 0xF2 0x22/0x23 haptic configuration writes, AppliedFeedback* state,
@@ -231,6 +254,52 @@ PtpFilterAdvanceHapticGeneration(
         generation = InterlockedIncrement(&DeviceContext->HapticGeneration);
     }
     return generation;
+}
+
+// Arms HidTransportRecoveryTimer with idempotent anti-pushout gating.
+// Caller MUST hold DeviceContext->RecoveryLock.
+_IRQL_requires_max_(DISPATCH_LEVEL)
+FORCEINLINE
+BOOLEAN
+PtpFilterArmRecoveryTimerLocked(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_ LONGLONG Timeout,
+    _In_ PTP_RECOVERY_TIMER_ARM_MODE Mode
+)
+{
+    ULONGLONG now100ns;
+    ULONGLONG delay100ns;
+    ULONGLONG newDeadline100ns;
+
+    if (DeviceContext->HidTransportRecoveryTimer == NULL ||
+        (InterlockedCompareExchange(&DeviceContext->PowerEpoch, 0, 0) & 1) == 0) {
+        return FALSE;
+    }
+
+    delay100ns = (Timeout < 0) ? ((ULONGLONG)(-(Timeout + 1)) + 1ULL) : 0ULL;
+    now100ns = KeQueryInterruptTime();
+    newDeadline100ns = (now100ns > (~0ULL - delay100ns)) ? ~0ULL : (now100ns + delay100ns);
+
+    if (Mode == PtpRecoveryArmIfIdle) {
+        if (InterlockedCompareExchange(&DeviceContext->ConfigurationInProgress, 0, 0) != 0 ||
+            DeviceContext->RecoveryTimerArmed) {
+            return FALSE;
+        }
+    }
+    else if (Mode == PtpRecoveryArmIfEarlier) {
+        if (InterlockedCompareExchange(&DeviceContext->ConfigurationInProgress, 0, 0) != 0) {
+            return FALSE;
+        }
+        if (DeviceContext->RecoveryTimerArmed &&
+            newDeadline100ns >= DeviceContext->RecoveryTimerDeadline100ns) {
+            return FALSE;
+        }
+    }
+
+    DeviceContext->RecoveryTimerArmed = TRUE;
+    DeviceContext->RecoveryTimerDeadline100ns = newDeadline100ns;
+    WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, Timeout);
+    return TRUE;
 }
 
 NTSTATUS

@@ -1564,6 +1564,142 @@ static VOID TestConcurrentTimerAndPowerTransitionStress(VOID)
     printf("PASS: TestConcurrentTimerAndPowerTransitionStress\n");
 }
 
+static void *RecoveryTimerStressThread(void *arg)
+{
+    STRESS_ARGS *a = (STRESS_ARGS *)arg;
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(a->Device);
+    while (!__atomic_load_n(&a->Stop, __ATOMIC_ACQUIRE)) {
+        WDFTIMER t = ctx->HidTransportRecoveryTimer;
+        pthread_mutex_lock(&t->TimerLock);
+        t->ActiveCallbacks++;
+        pthread_mutex_unlock(&t->TimerLock);
+
+        PtpFilterRecoveryTimerCallback(t);
+
+        pthread_mutex_lock(&t->TimerLock);
+        t->ActiveCallbacks--;
+        if (t->ActiveCallbacks == 0) {
+            pthread_cond_broadcast(&t->TimerCond);
+        }
+        pthread_mutex_unlock(&t->TimerLock);
+    }
+    return NULL;
+}
+
+static VOID InjectMouse02Completion(PDEVICE_CONTEXT ctx, LONG epoch, LONG gen)
+{
+    WDFREQUEST req = AllocObj(OBJ_REQUEST, ctx->Device, sizeof(WORKER_REQUEST_CONTEXT));
+    WDFMEMORY mem = AllocObj(OBJ_MEMORY, ctx->HidReadBufferLookaside, 0);
+    mem->Buffer = (PUCHAR)calloc(1, sizeof(MOUSE_REPORT));
+    CHECK(mem->Buffer != NULL);
+    mem->BufferSize = sizeof(MOUSE_REPORT);
+    mem->OwnsBuffer = TRUE;
+    mem->Buffer[0] = 0x02;
+    req->OutMemory = mem;
+    req->Information = sizeof(MOUSE_REPORT);
+
+    PWORKER_REQUEST_CONTEXT rctx = (PWORKER_REQUEST_CONTEXT)req->Context;
+    rctx->DeviceContext = ctx;
+    rctx->RequestMemory = mem;
+    rctx->PoolSlot = NULL;
+    rctx->PowerEpoch = epoch;
+    rctx->TransportFailureGeneration = gen;
+
+    WDF_REQUEST_COMPLETION_PARAMS params;
+    memset(&params, 0, sizeof(params));
+    params.IoStatus.Status = STATUS_SUCCESS;
+    params.IoStatus.Information = sizeof(MOUSE_REPORT);
+    params.Parameters.Ioctl.Output.Buffer = mem;
+
+    InterlockedIncrement(&ctx->OutstandingTransportReads);
+    PtpFilterInputRequestCompletionCallback(req, ctx->HidIoTarget, &params, rctx);
+}
+
+static void *Mouse02StormStressThread(void *arg)
+{
+    STRESS_ARGS *a = (STRESS_ARGS *)arg;
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(a->Device);
+    ULONG iter = 0;
+    while (!__atomic_load_n(&a->Stop, __ATOMIC_ACQUIRE)) {
+        LONG epoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+        LONG gen = InterlockedCompareExchange(&ctx->TransportFailureGeneration, 0, 0);
+        /* Occasionally stamp a prior epoch to exercise stale cross-epoch rejection. */
+        if ((iter & 7U) == 0 && epoch >= 2) {
+            epoch -= 2;
+        }
+        InjectMouse02Completion(ctx, epoch, gen);
+        iter++;
+    }
+    return NULL;
+}
+
+/* Test 5: Concurrent 0x02 mouse storm, PtpFilterRecoveryTimerCallback, and
+ * PtpFilterSelfManagedIoSuspend / Restart / Cleanup.
+ * Verifies under normal, ASan, and TSan builds:
+ *   - No data races on RecoveryTimerArmed / RecoveryTimerDeadline100ns / RecoveryRetryCount
+ *   - No WdfTimerStop(..., TRUE) while holding any spinlock
+ *   - No cross-epoch arming after suspend or cleanup */
+static VOID TestConcurrentMouseStormRecoveryAndPowerTransitions(VOID)
+{
+    ResetMockState();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    /* Keep QueuedUpstreamReads = 0 so recovery replenishment does not trigger
+     * synthetic WdfRequestSend failures in this timer-focused harness. */
+    __atomic_store_n(&gMock.QueuedUpstreamReads, 0, __ATOMIC_SEQ_CST);
+
+    STRESS_ARGS args = { dev, 0 };
+    pthread_t recThread, mouseThread;
+    CHECK(pthread_create(&recThread, NULL, RecoveryTimerStressThread, &args) == 0);
+    CHECK(pthread_create(&mouseThread, NULL, Mouse02StormStressThread, &args) == 0);
+
+    for (int i = 0; i < 200; i++) {
+        __atomic_add_fetch(&gMock.InterruptTime, 110000ULL, __ATOMIC_RELAXED);
+        CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+        WdfSpinLockAcquire(ctx->RecoveryLock);
+        CHECK(ctx->RecoveryTimerArmed == FALSE);
+        CHECK(ctx->RecoveryRetryCount == 0);
+        WdfSpinLockRelease(ctx->RecoveryLock);
+        pthread_mutex_lock(&ctx->HidTransportRecoveryTimer->TimerLock);
+        CHECK(ctx->HidTransportRecoveryTimer->Armed == FALSE);
+        pthread_mutex_unlock(&ctx->HidTransportRecoveryTimer->TimerLock);
+        CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    }
+
+    __atomic_store_n(&args.Stop, 1, __ATOMIC_RELEASE);
+    CHECK(pthread_join(recThread, NULL) == 0);
+    CHECK(pthread_join(mouseThread, NULL) == 0);
+
+    LONG activeEpochBeforeCleanup = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    LONG genBeforeCleanup = InterlockedCompareExchange(&ctx->TransportFailureGeneration, 0, 0);
+    PtpFilterSelfManagedIoCleanup(dev);
+
+    WdfSpinLockAcquire(ctx->RecoveryLock);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->RecoveryRetryCount == 0);
+    WdfSpinLockRelease(ctx->RecoveryLock);
+
+    pthread_mutex_lock(&ctx->HidTransportRecoveryTimer->TimerLock);
+    CHECK(ctx->HidTransportRecoveryTimer->Armed == FALSE);
+    CHECK(ctx->HidTransportRecoveryTimer->StopWaitTrueCalls >= 1);
+    LONG startsAfterCleanup = ctx->HidTransportRecoveryTimer->StartCalls;
+    pthread_mutex_unlock(&ctx->HidTransportRecoveryTimer->TimerLock);
+
+    /* Late 0x02 completions with the prior active epoch must never re-arm after cleanup. */
+    for (int i = 0; i < 20; i++) {
+        InjectMouse02Completion(ctx, activeEpochBeforeCleanup, genBeforeCleanup);
+    }
+    pthread_mutex_lock(&ctx->HidTransportRecoveryTimer->TimerLock);
+    CHECK(ctx->HidTransportRecoveryTimer->Armed == FALSE);
+    CHECK(ctx->HidTransportRecoveryTimer->StartCalls == startsAfterCleanup);
+    pthread_mutex_unlock(&ctx->HidTransportRecoveryTimer->TimerLock);
+
+    DestroyTestDevice(dev);
+    printf("PASS: TestConcurrentMouseStormRecoveryAndPowerTransitions\n");
+}
+
 int main(void)
 {
     TestBatteryCleanupDrainsMidTick();
@@ -1572,6 +1708,7 @@ int main(void)
     TestD0ExitStillFlushesPendingThreeFingerDragRelease();
     TestThreeFingerDragNoOverlappingStopsDuringSyncDrain();
     TestConcurrentTimerAndPowerTransitionStress();
+    TestConcurrentMouseStormRecoveryAndPowerTransitions();
     printf("PASSED: %ld checks across all timer teardown and power-transition scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

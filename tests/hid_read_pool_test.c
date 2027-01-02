@@ -143,6 +143,8 @@ static struct {
     LONG RequestSendCalls;
     LONG TimerStartCalls;
     LONG TimerStopCalls;
+    LONG RecoveryTimerStartCalls;
+    LONGLONG LastRecoveryTimerDueTime;
     LONG TfdTimerStartCalls;
     LONG TfdTimerStopCalls;
     LONG TfdTimerBlockingStopCalls;
@@ -236,6 +238,8 @@ static VOID ResetMockCounters(VOID)
     gMock.RequestSendCalls = 0;
     gMock.TimerStartCalls = 0;
     gMock.TimerStopCalls = 0;
+    gMock.RecoveryTimerStartCalls = 0;
+    gMock.LastRecoveryTimerDueTime = -1;
     gMock.TfdTimerStartCalls = 0;
     gMock.TfdTimerStopCalls = 0;
     gMock.TfdTimerBlockingStopCalls = 0;
@@ -771,11 +775,15 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
-    UNREFERENCED_PARAMETER(dueTime);
     __atomic_store_n(&gMock.LastTimerStarted, timer, __ATOMIC_SEQ_CST);
     InterlockedIncrement(&gMock.TimerStartCalls);
     if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
         PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
+        if (devCtx != NULL && timer == devCtx->HidTransportRecoveryTimer) {
+            CHECK(IsSpinLockHeldByCurrentThread(devCtx->RecoveryLock));
+            InterlockedIncrement(&gMock.RecoveryTimerStartCalls);
+            __atomic_store_n(&gMock.LastRecoveryTimerDueTime, dueTime, __ATOMIC_SEQ_CST);
+        }
         if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
             CHECK(IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
             CHECK(!devCtx->ThreeFingerDragTimerStopping);
@@ -791,6 +799,15 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
     InterlockedIncrement(&gMock.TimerStopCalls);
     if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
         PDEVICE_CONTEXT devCtx = PtpFilterGetContext(timer->Parent);
+        if (devCtx != NULL && timer == devCtx->HidTransportRecoveryTimer) {
+            if (wait) {
+                CHECK(!IsSpinLockHeldByCurrentThread(devCtx->RecoveryLock));
+                CHECK(devCtx->ThreeFingerDragLock == NULL ||
+                      !IsSpinLockHeldByCurrentThread(devCtx->ThreeFingerDragLock));
+            } else {
+                CHECK(IsSpinLockHeldByCurrentThread(devCtx->RecoveryLock));
+            }
+        }
         if (devCtx != NULL && timer == devCtx->ThreeFingerDragTimer) {
             if (wait) {
                 BOOLEAN stopping;
@@ -4308,6 +4325,314 @@ static VOID TestThreeFingerDragTimerLockSerialization(VOID)
     printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
 }
 
+/* Test 20: Wake-window 90Hz 0x02 mouse packet storm must NOT starve recovery timer.
+ * Verifies:
+ *   - PtpFilterSelfManagedIoInit and PtpFilterSelfManagedIoRestart arm HidTransportRecoveryTimer
+ *     immediately with WDF_REL_TIMEOUT_IN_MS(0) (0 ms async passive-level dispatch).
+ *   - 90 consecutive 0x02 mouse reports at ~11 ms intervals do not re-call WdfTimerStart
+ *     or push out the deadline.
+ *   - PtpFilterRecoveryTimerCallback clears RecoveryTimerArmed and replenishes transport
+ *     reads back to full upstream queue depth.
+ *   - Steady-state 0x02 reports when unarmed arm the timer once with PTP_RECOVERY_INPUT_TRIGGER_MS
+ *     and subsequent 0x02 reports do not re-arm it. */
+static VOID TestWakeWindowMousePacketStormDoesNotStarveRecovery(VOID)
+{
+    ResetMockCounters();
+    gMock.InterruptTime = 1000ULL * 10000ULL;
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    UCHAR mouseReport[sizeof(MOUSE_REPORT)];
+    memset(mouseReport, 0, sizeof(mouseReport));
+    mouseReport[0] = 0x02;
+
+    /* Part 1: Startup window (PtpFilterSelfManagedIoInit) */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+    CHECK(ctx->RecoveryTimerArmed == TRUE);
+    CHECK(ctx->RecoveryRetryCount == 0);
+
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+
+    /* Inject 90 frames of 0x02 mouse reports spaced ~11 ms apart. */
+    for (int i = 0; i < 90; i++) {
+        gMock.InterruptTime += 11ULL * 10000ULL;
+        if (gMock.InFlightCount == 0) {
+            PtpFilterInputReplenishTransportRequests(dev);
+        }
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+        CHECK(gMock.RecoveryTimerStartCalls == 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+        CHECK(ctx->RecoveryTimerArmed == TRUE);
+    }
+    /* Drain remaining in-flight read as 0x02 so ActiveEpochTransportReads drops to 0. */
+    while (gMock.InFlightCount > 0) {
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    }
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(gMock.QueuedUpstreamReads == 2);
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+
+    /* Recovery timer fires -> configures multitouch and refills read pipeline to depth 2. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->RecoveryRetryCount == 0);
+    CHECK(ctx->DeviceConfigured == TRUE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+
+    /* Part 2: Suspend + Restart wake window */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->RecoveryRetryCount == 0);
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_CANCELLED, NULL, 0);
+    }
+
+    gMock.RecoveryTimerStartCalls = 0;
+    gMock.LastRecoveryTimerDueTime = -1;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+    CHECK(ctx->RecoveryTimerArmed == TRUE);
+
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    for (int i = 0; i < 90; i++) {
+        gMock.InterruptTime += 11ULL * 10000ULL;
+        if (gMock.InFlightCount == 0) {
+            PtpFilterInputReplenishTransportRequests(dev);
+        }
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+        CHECK(gMock.RecoveryTimerStartCalls == 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+    }
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    }
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+
+    /* Part 3: Steady-state unarmed 0x02 storm arms exactly once with short timeout. */
+    gMock.RecoveryTimerStartCalls = 0;
+    gMock.LastRecoveryTimerDueTime = -1;
+    for (int i = 0; i < 10; i++) {
+        gMock.InterruptTime += 11ULL * 10000ULL;
+        if (gMock.InFlightCount == 0) {
+            PtpFilterInputReplenishTransportRequests(dev);
+        }
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+        CHECK(gMock.RecoveryTimerStartCalls == 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(PTP_RECOVERY_INPUT_TRIGGER_MS));
+        CHECK(ctx->RecoveryTimerArmed == TRUE);
+    }
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    }
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_CANCELLED, NULL, 0);
+    }
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestWakeWindowMousePacketStormDoesNotStarveRecovery\n");
+}
+
+/* Test 21: Malformed MT2 (0x31) packet storm respects RecoveryTimerArmed and ConfigurationInProgress. */
+static VOID TestMalformedMt2StormGatedRecoveryTimer(VOID)
+{
+    ResetMockCounters();
+    gMock.InterruptTime = 2000ULL * 10000ULL;
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    UCHAR shortMt2[3] = { 0x31, 0x01, 0x02 };
+    UCHAR unalignedMt2[sizeof(TRACKPAD_REPORT_TYPE5) + 3];
+    memset(unalignedMt2, 0, sizeof(unalignedMt2));
+    unalignedMt2[0] = 0x31;
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+    CHECK(ctx->RecoveryTimerArmed == TRUE);
+
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+
+    /* Sub-case A: While timer is already armed, malformed MT2 storm causes 0 re-arms. */
+    for (int i = 0; i < 20; i++) {
+        gMock.InterruptTime += 11ULL * 10000ULL;
+        if (gMock.InFlightCount == 0) {
+            PtpFilterInputReplenishTransportRequests(dev);
+        }
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        if ((i & 1) == 0) {
+            CompleteTransportRequest(req, STATUS_SUCCESS, shortMt2, sizeof(shortMt2));
+        } else {
+            CompleteTransportRequest(req, STATUS_SUCCESS, unalignedMt2, sizeof(unalignedMt2));
+        }
+        CHECK(gMock.RecoveryTimerStartCalls == 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+    }
+
+    /* Fire recovery timer so RecoveryTimerArmed becomes FALSE. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+
+    /* Sub-case B: While timer is unarmed, malformed MT2 storm arms exactly once. */
+    gMock.RecoveryTimerStartCalls = 0;
+    gMock.LastRecoveryTimerDueTime = -1;
+    for (int i = 0; i < 20; i++) {
+        gMock.InterruptTime += 11ULL * 10000ULL;
+        if (gMock.InFlightCount == 0) {
+            PtpFilterInputReplenishTransportRequests(dev);
+        }
+        WDFREQUEST req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, unalignedMt2, sizeof(unalignedMt2));
+        CHECK(gMock.RecoveryTimerStartCalls == 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(PTP_RECOVERY_INPUT_TRIGGER_MS));
+        CHECK(ctx->RecoveryTimerArmed == TRUE);
+    }
+
+    /* Sub-case C: While ConfigurationInProgress != 0 (and timer unarmed), malformed
+     * MT2 and 0x02 packets do not arm the timer. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    gMock.RecoveryTimerStartCalls = 0;
+    WdfSpinLockAcquire(ctx->RecoveryLock);
+    InterlockedExchange(&ctx->ConfigurationInProgress, 1);
+    WdfSpinLockRelease(ctx->RecoveryLock);
+
+    if (gMock.InFlightCount == 0) {
+        PtpFilterInputReplenishTransportRequests(dev);
+    }
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, shortMt2, sizeof(shortMt2));
+    CHECK(gMock.RecoveryTimerStartCalls == 0);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+
+    WdfSpinLockAcquire(ctx->RecoveryLock);
+    InterlockedExchange(&ctx->ConfigurationInProgress, 0);
+    WdfSpinLockRelease(ctx->RecoveryLock);
+
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_CANCELLED, NULL, 0);
+    }
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestMalformedMt2StormGatedRecoveryTimer\n");
+}
+
+/* Test 22: Bounded exponential backoff (250, 500, 1000, 2000, 2000 ms) and reset on
+ * success or PowerEpoch transition. */
+static VOID TestRecoveryBackoffAndReset(VOID)
+{
+    ResetMockCounters();
+    gMock.InterruptTime = 3000ULL * 10000ULL;
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    UCHAR mouseReport[sizeof(MOUSE_REPORT)];
+    memset(mouseReport, 0, sizeof(mouseReport));
+    mouseReport[0] = 0x02;
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+
+    gMock.QueuedUpstreamReads = 2;
+
+    /* Simulate 5 consecutive PtpFilterConfigureMultiTouch failures. */
+    static const ULONG expectedMs[5] = { 250UL, 500UL, 1000UL, 2000UL, 2000UL };
+    gMock.FailRequestSend = TRUE;
+    for (ULONG i = 0; i < 5; i++) {
+        gMock.InterruptTime += (ULONGLONG)expectedMs[i] * 10000ULL;
+        LONG startsBefore = gMock.RecoveryTimerStartCalls;
+        PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+        CHECK(gMock.RecoveryTimerStartCalls == startsBefore + 1);
+        CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(expectedMs[i]));
+        CHECK(ctx->RecoveryRetryCount == i + 1);
+        CHECK(ctx->RecoveryTimerArmed == TRUE);
+    }
+
+    /* 0x02 mouse packet arriving during 2000 ms backoff must not shorten or re-arm timer. */
+    gMock.FailRequestSend = FALSE;
+    PtpFilterInputReplenishTransportRequests(dev);
+    LONG startsBeforeMouse = gMock.RecoveryTimerStartCalls;
+    CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    CHECK(gMock.RecoveryTimerStartCalls == startsBeforeMouse);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(2000));
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_SUCCESS, mouseReport, sizeof(mouseReport));
+    }
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+
+    /* Next recovery succeeds -> RecoveryRetryCount resets to 0 and read depth refills to 2. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryRetryCount == 0);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->DeviceConfigured == TRUE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+
+    /* Force 3 failures again, then verify Suspend + Restart resets backoff and arms 0 ms. */
+    gMock.FailRequestSend = TRUE;
+    for (ULONG i = 0; i < 3; i++) {
+        PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    }
+    CHECK(ctx->RecoveryRetryCount == 3);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(1000));
+    gMock.FailRequestSend = FALSE;
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(ctx->RecoveryRetryCount == 0);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_CANCELLED, NULL, 0);
+    }
+
+    gMock.RecoveryTimerStartCalls = 0;
+    gMock.LastRecoveryTimerDueTime = -1;
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(ctx->RecoveryRetryCount == 0);
+    CHECK(ctx->RecoveryTimerArmed == TRUE);
+    CHECK(gMock.RecoveryTimerStartCalls == 1);
+    CHECK(gMock.LastRecoveryTimerDueTime == WDF_REL_TIMEOUT_IN_MS(0));
+
+    /* First recovery after restart succeeds and replenishes full read depth. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->RecoveryRetryCount == 0);
+    CHECK(ctx->RecoveryTimerArmed == FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+
+    while (gMock.InFlightCount > 0) {
+        CompleteTransportRequest(DequeueInFlight(), STATUS_CANCELLED, NULL, 0);
+    }
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestRecoveryBackoffAndReset\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -4329,6 +4654,9 @@ int main(void)
     TestConsecutiveSpuriousBackoffResetsThreeFingerDrag();
     TestThreeFingerDragSurvivesStartupConfigTimer();
     TestThreeFingerDragTimerLockSerialization();
+    TestWakeWindowMousePacketStormDoesNotStarveRecovery();
+    TestMalformedMt2StormGatedRecoveryTimer();
+    TestRecoveryBackoffAndReset();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
