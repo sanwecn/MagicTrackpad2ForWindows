@@ -789,6 +789,226 @@ static void TestType5ButtonReportGating(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Type 5 ButtonReport = 0 resets and gates three-finger drag
+// ---------------------------------------------------------------------------
+
+static void FeedUsbType5Frame(
+	DEVICE_CONTEXT* ctx,
+	UCHAR button,
+	UINT32 timestamp,
+	const TRACKPAD_FINGER_TYPE5* fingers,
+	size_t fingerCount,
+	MOCK_REQUEST* outReq
+)
+{
+	size_t pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + fingerCount * sizeof(TRACKPAD_FINGER_TYPE5);
+	UCHAR* pkt = AllocType5Packet(pktLen, 0x31, button, timestamp, fingers, fingerCount);
+	InitMockRequest(outReq, (int)timestamp);
+	EnqueueMockRequest(outReq);
+	NTSTATUS st = AmtPtpServiceTouchInputInterruptType5(ctx, pkt, pktLen);
+	free(pkt);
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "usb tfd: frame status");
+	CHECK_EQ_INT(outReq->CompletedCount, 1, "usb tfd: frame completed once");
+}
+
+static void TestType5ButtonReportOffThreeFingerDragGating(void)
+{
+	// Path A: ButtonReport = 0, SurfaceReport = 1 before 3-finger gesture.
+	// 3 fingers moving past deadzone must keep IsButtonClicked == 0 and TFD IDLE,
+	// while reporting 3 surface contacts normally.
+	{
+		DEVICE_CONTEXT ctx;
+		MOCK_REQUEST req;
+		const PTP_REPORT_MT2* report;
+
+		ResetMockState();
+		InitDeviceContext(&ctx, &g_type5Config);
+		ctx.Settings.ThreeFingerDrag = TRUE;
+		ctx.Settings.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+		ctx.IsButtonReportOn = FALSE;
+		ctx.IsSurfaceReportOn = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 f1[3] = {
+			MakeFinger(-2678, -1479, 1, 0x4, 80, 10), // (1000, 1000)
+			MakeFinger(-2478, -1479, 2, 0x4, 80, 10), // (1200, 1000)
+			MakeFinger(-2278, -1479, 3, 0x4, 80, 10), // (1400, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 100, f1, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "USB Path A: frame1 keeps TFD IDLE");
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB Path A: frame1 IsButtonClicked == 0");
+		CHECK_EQ_INT(report->ContactCount, 3, "USB Path A: frame1 passes through 3 contacts");
+		CHECK_EQ_INT(report->Contacts[0].X, 1000, "USB Path A: frame1 contact0 X");
+		CHECK_EQ_INT(report->Contacts[0].Y, 1000, "USB Path A: frame1 contact0 Y");
+
+		TRACKPAD_FINGER_TYPE5 f2[3] = {
+			MakeFinger(-2578, -1479, 1, 0x4, 80, 10), // (1100, 1000)
+			MakeFinger(-2378, -1479, 2, 0x4, 80, 10), // (1300, 1000)
+			MakeFinger(-2178, -1479, 3, 0x4, 80, 10), // (1500, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 110, f2, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "USB Path A: frame2 keeps TFD IDLE");
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB Path A: frame2 IsButtonClicked == 0");
+		CHECK_EQ_INT(report->ContactCount, 3, "USB Path A: frame2 passes through 3 contacts");
+		CHECK_EQ_INT(report->Contacts[0].X, 1100, "USB Path A: frame2 contact0 X");
+		CHECK_EQ_INT(report->Contacts[0].Y, 1000, "USB Path A: frame2 contact0 Y");
+	}
+
+	// Path B: Enter TFD_STATE_DRAGGING under ButtonReport = 1, then turn ButtonReport = 0
+	// (leaving SurfaceReport = 1). Verify TFD resets to IDLE, stops timer, delivers button-up,
+	// subsequent 3-finger frames stay IsButtonClicked == 0 with contacts intact, and re-enabling
+	// ButtonReport = 1 allows a fresh 3-finger drag.
+	{
+		DEVICE_CONTEXT ctx;
+		MOCK_REQUEST req;
+		MOCK_REQUEST releaseReq;
+		const PTP_REPORT_MT2* report;
+
+		ResetMockState();
+		InitDeviceContext(&ctx, &g_type5Config);
+		ctx.Settings.ThreeFingerDrag = TRUE;
+		ctx.Settings.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+		TRACKPAD_FINGER_TYPE5 f1[3] = {
+			MakeFinger(-2678, -1479, 1, 0x4, 80, 10), // (1000, 1000)
+			MakeFinger(-2478, -1479, 2, 0x4, 80, 10), // (1200, 1000)
+			MakeFinger(-2278, -1479, 3, 0x4, 80, 10), // (1400, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 200, f1, 3, &req);
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "USB Path B: frame1 enters ARMED");
+
+		TRACKPAD_FINGER_TYPE5 f2[3] = {
+			MakeFinger(-2578, -1479, 1, 0x4, 80, 10), // (1100, 1000)
+			MakeFinger(-2378, -1479, 2, 0x4, 80, 10), // (1300, 1000)
+			MakeFinger(-2178, -1479, 3, 0x4, 80, 10), // (1500, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 210, f2, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "USB Path B: frame2 enters DRAGGING");
+		CHECK_EQ_INT(report->IsButtonClicked, 1, "USB Path B: active drag IsButtonClicked == 1");
+
+		// Simulate REPORTID_FUNCSWITCH(ButtonReport = 0, SurfaceReport = 1)
+		InitMockRequest(&releaseReq, 215);
+		EnqueueMockRequest(&releaseReq);
+		int stopsBefore = g_timerStopCalls;
+		ctx.IsButtonReportOn = FALSE;
+		AmtPtpResetThreeFingerDrag(&ctx);
+		CHECK(g_timerStopCalls > stopsBefore, "USB Path B: WdfTimerStop called on reset");
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "USB Path B: TFD reset to IDLE");
+		CHECK_EQ_INT(releaseReq.CompletedCount, 1, "USB Path B: button-up release delivered");
+		report = (const PTP_REPORT_MT2*)releaseReq.OutputMemory.Data;
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB Path B: button-up IsButtonClicked == 0");
+		CHECK_EQ_INT(report->ContactCount, 0, "USB Path B: button-up ContactCount == 0");
+
+		// Subsequent 3-finger frame while ButtonReport = 0 must NOT re-enter drag
+		TRACKPAD_FINGER_TYPE5 f3[3] = {
+			MakeFinger(-2478, -1479, 1, 0x4, 80, 10), // (1200, 1000)
+			MakeFinger(-2278, -1479, 2, 0x4, 80, 10), // (1400, 1000)
+			MakeFinger(-2078, -1479, 3, 0x4, 80, 10), // (1600, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 220, f3, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "USB Path B: stays IDLE while ButtonReport=0");
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB Path B: post-switch IsButtonClicked == 0");
+		CHECK_EQ_INT(report->ContactCount, 3, "USB Path B: post-switch 3 contacts preserved");
+
+		// Re-enable ButtonReport = 1 and verify new 3-finger drag works
+		ctx.IsButtonReportOn = TRUE;
+		FeedUsbType5Frame(&ctx, 0, 230, f3, 3, &req);
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "USB Path B: re-enabled enters ARMED");
+
+		TRACKPAD_FINGER_TYPE5 f4[3] = {
+			MakeFinger(-2378, -1479, 1, 0x4, 80, 10), // (1300, 1000)
+			MakeFinger(-2178, -1479, 2, 0x4, 80, 10), // (1500, 1000)
+			MakeFinger(-1978, -1479, 3, 0x4, 80, 10), // (1700, 1000)
+		};
+		FeedUsbType5Frame(&ctx, 0, 240, f4, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "USB Path B: re-enabled enters DRAGGING");
+		CHECK_EQ_INT(report->IsButtonClicked, 1, "USB Path B: re-enabled IsButtonClicked == 1");
+	}
+
+	// Edge case: ButtonReport = 0 while in TFD_STATE_LIFT_DELAY resets state and cancels timer.
+	{
+		DEVICE_CONTEXT ctx;
+		MOCK_REQUEST req;
+		MOCK_REQUEST releaseReq;
+		const PTP_REPORT_MT2* report;
+
+		ResetMockState();
+		InitDeviceContext(&ctx, &g_type5Config);
+		ctx.Settings.ThreeFingerDrag = TRUE;
+		ctx.Settings.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+		TRACKPAD_FINGER_TYPE5 f1[3] = {
+			MakeFinger(-2678, -1479, 1, 0x4, 80, 10),
+			MakeFinger(-2478, -1479, 2, 0x4, 80, 10),
+			MakeFinger(-2278, -1479, 3, 0x4, 80, 10),
+		};
+		TRACKPAD_FINGER_TYPE5 f2[3] = {
+			MakeFinger(-2578, -1479, 1, 0x4, 80, 10),
+			MakeFinger(-2378, -1479, 2, 0x4, 80, 10),
+			MakeFinger(-2178, -1479, 3, 0x4, 80, 10),
+		};
+		FeedUsbType5Frame(&ctx, 0, 300, f1, 3, &req);
+		FeedUsbType5Frame(&ctx, 0, 310, f2, 3, &req);
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "USB LiftDelay: entered DRAGGING");
+
+		// Lift all fingers -> enters LIFT_DELAY
+		FeedUsbType5Frame(&ctx, 0, 320, NULL, 0, &req);
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_LIFT_DELAY, "USB LiftDelay: entered LIFT_DELAY");
+
+		InitMockRequest(&releaseReq, 325);
+		EnqueueMockRequest(&releaseReq);
+		int stopsBefore = g_timerStopCalls;
+		ctx.IsButtonReportOn = FALSE;
+		AmtPtpResetThreeFingerDrag(&ctx);
+		CHECK(g_timerStopCalls > stopsBefore, "USB LiftDelay: WdfTimerStop called");
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "USB LiftDelay: reset to IDLE");
+		CHECK_EQ_INT(releaseReq.CompletedCount, 1, "USB LiftDelay: button-up delivered");
+		report = (const PTP_REPORT_MT2*)releaseReq.OutputMemory.Data;
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB LiftDelay: button-up IsButtonClicked == 0");
+	}
+
+	// Independent semantics: ButtonDisabled = TRUE with IsButtonReportOn = TRUE
+	// suppresses physical click while still allowing three-finger drag.
+	{
+		DEVICE_CONTEXT ctx;
+		MOCK_REQUEST req;
+		const PTP_REPORT_MT2* report;
+
+		ResetMockState();
+		InitDeviceContext(&ctx, &g_type5Config);
+		ctx.Settings.ButtonDisabled = TRUE;
+		ctx.Settings.ThreeFingerDrag = TRUE;
+		ctx.Settings.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+		ctx.IsButtonReportOn = TRUE;
+
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-2678, -1479, 1, 0x4, 80, 10) };
+		FeedUsbType5Frame(&ctx, 1, 400, oneFinger, 1, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(report->IsButtonClicked, 0, "USB ButtonDisabled: physical click suppressed");
+
+		TRACKPAD_FINGER_TYPE5 f1[3] = {
+			MakeFinger(-2678, -1479, 1, 0x4, 80, 10),
+			MakeFinger(-2478, -1479, 2, 0x4, 80, 10),
+			MakeFinger(-2278, -1479, 3, 0x4, 80, 10),
+		};
+		TRACKPAD_FINGER_TYPE5 f2[3] = {
+			MakeFinger(-2578, -1479, 1, 0x4, 80, 10),
+			MakeFinger(-2378, -1479, 2, 0x4, 80, 10),
+			MakeFinger(-2178, -1479, 3, 0x4, 80, 10),
+		};
+		FeedUsbType5Frame(&ctx, 0, 410, f1, 3, &req);
+		FeedUsbType5Frame(&ctx, 0, 420, f2, 3, &req);
+		report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+		CHECK_EQ_INT(ctx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "USB ButtonDisabled: TFD still enters DRAGGING");
+		CHECK_EQ_INT(report->IsButtonClicked, 1, "USB ButtonDisabled: TFD still emits IsButtonClicked == 1");
+	}
+}
+
 int main(void)
 {
 	TestLegacyRequestCompletionPaths();
@@ -796,6 +1016,7 @@ int main(void)
 	TestType5PreDequeueValidation();
 	TestType5RawNBoundsAndAsan();
 	TestType5ButtonReportGating();
+	TestType5ButtonReportOffThreeFingerDragGating();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d of %d checks failed.\n", g_failures, g_checks);

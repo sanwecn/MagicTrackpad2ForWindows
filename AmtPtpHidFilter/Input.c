@@ -582,6 +582,7 @@ PtpFilterInputParseMT2Report(
 	const TRACKPAD_REPORT_TYPE5* mt_report;
 	UINT32 timestamp;
 	BOOLEAN isSurfaceReportOn;
+	BOOLEAN isButtonReportOn;
 	LONG surfaceReportGeneration;
 	LONG buttonReportGeneration;
 	AMT_MT2_AXIS_BOUNDS bounds;
@@ -654,8 +655,8 @@ PtpFilterInputParseMT2Report(
 	// button-off (which clears IsButtonReportOn before incrementing
 	// ButtonReportGeneration) cannot be paired with a pre-off TRUE flag.
 	buttonReportGeneration = InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0);
-	if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
-		settingsSnapshot.ButtonDisabled) {
+	isButtonReportOn = (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) != FALSE);
+	if (!isButtonReportOn || settingsSnapshot.ButtonDisabled) {
 		ptpOutputReport.IsButtonClicked = 0;
 	}
 
@@ -772,10 +773,12 @@ PtpFilterInputParseMT2Report(
 			TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
 			deliverPendingNow = TRUE;
 		} else {
-			if (InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
+			if (!isButtonReportOn ||
+				InterlockedCompareExchange(&DeviceContext->IsButtonReportOn, 0, 0) == FALSE ||
 				InterlockedCompareExchange(&DeviceContext->ButtonReportGeneration, 0, 0) != buttonReportGeneration) {
 				buttonSuppressed = TRUE;
 				tfdInput.PhysicalButton = 0;
+				tfdConfig.Enabled = TFD_FALSE;
 			}
 
 			if (isSurfaceReportOn) {
@@ -848,7 +851,7 @@ PtpFilterInputParseMT2Report(
 		} else if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 			RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
 			ptpOutputReport.ContactCount = tfdAction.Report.ContactCount;
-			ptpOutputReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+			ptpOutputReport.IsButtonClicked = buttonSuppressed ? 0 : tfdAction.Report.IsButtonClicked;
 			ptpOutputReport.MechanicalForce = tfdAction.Report.MechanicalForce;
 			if (tfdAction.Report.ContactCount == 1) {
 				ptpOutputReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;

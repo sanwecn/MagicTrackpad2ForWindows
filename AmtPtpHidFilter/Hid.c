@@ -370,6 +370,9 @@ PtpFilterSetHidFeatures(
 		if (!surfaceReportOn)
 		{
 			InterlockedIncrement(&deviceContext->SurfaceReportGeneration);
+		}
+		if (!buttonReportOn || !surfaceReportOn)
+		{
 			PtpFilterResetThreeFingerDrag(Device);
 		}
 

@@ -979,7 +979,7 @@ AmtPtpSetFeatures(
 			deviceContext->IsButtonReportOn = secInput->ButtonReport;
 			deviceContext->IsSurfaceReportOn = secInput->SurfaceReport;
 
-			if (!deviceContext->IsSurfaceReportOn) {
+			if (!deviceContext->IsSurfaceReportOn || !deviceContext->IsButtonReportOn) {
 				AmtPtpResetThreeFingerDrag(deviceContext);
 			}
 

@@ -395,7 +395,7 @@ static VOID TestSetFeatureValidation(WDFDEVICE dev)
             CHECK(status == STATUS_SUCCESS);
             CHECK(req.Information == 0);
             CHECK(req.SetInfoCalls == 0);
-            if (surf == 0) {
+            if (btn == 0 || surf == 0) {
                 CHECK(gResetThreeFingerDragCalls == 1);
                 CHECK(gLastResetDevice == dev);
             } else {
