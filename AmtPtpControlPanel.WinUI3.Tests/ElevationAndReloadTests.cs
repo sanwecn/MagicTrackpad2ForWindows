@@ -60,11 +60,6 @@ public sealed class ElevationAndReloadTests
         AssertEqual(result.Usb.Status, TransportReloadStatus.NotAttempted, "UAC cancel USB not attempted");
         AssertEqual(result.Bluetooth.Status, TransportReloadStatus.NotAttempted, "UAC cancel BT not attempted");
         Assert(capturedPayload != null && !File.Exists(capturedPayload), "Inline payload must not create files on disk");
-
-        ApplyFeedback feedback = ElevationHelper.BuildApplyFeedback(result, allowNonAdminChanged: false, Fallback);
-        AssertEqual(feedback.Severity, ApplyStatusSeverity.Informational, "UAC cancel feedback severity");
-        AssertEqual(feedback.RetryAction, ApplyRetryAction.None, "UAC cancel feedback retry action");
-        Assert(feedback.Message.Contains("canceled", StringComparison.OrdinalIgnoreCase), "UAC cancel message");
     }
 
     [Fact]
@@ -72,7 +67,7 @@ public sealed class ElevationAndReloadTests
     {
         TrackpadSettings settings = CreateValidSettings();
 
-        // USB fails, Bluetooth succeeds -> saved + PartialSuccess("USB")
+        // USB fails, Bluetooth succeeds -> saved + PartialSuccess
         ApplyResult usbFailBtOk = ElevationHelper.ApplySettingsInProcess(
             settings,
             _ => { },
@@ -80,13 +75,14 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.Succeeded());
         AssertEqual(usbFailBtOk.Outcome, ApplyOutcome.PartialSuccess, "USB failed + BT succeeded outcome");
         AssertEqual(usbFailBtOk.SettingsSaved, true, "USB failed + BT succeeded saved");
-        AssertEqual(usbFailBtOk.GetFailedTransportsDisplay(), "USB", "USB failed display");
-        ApplyFeedback usbFeedback = ElevationHelper.BuildApplyFeedback(usbFailBtOk, allowNonAdminChanged: false, Fallback);
+        AssertEqual(usbFailBtOk.Usb.Status, TransportReloadStatus.Failed, "USB failed status");
+        AssertEqual(usbFailBtOk.Bluetooth.Status, TransportReloadStatus.Succeeded, "BT succeeded status");
+        ApplyFeedback usbFeedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(usbFailBtOk.ReloadResult!.Value, allowNonAdminChanged: false, Fallback);
         AssertEqual(usbFeedback.Severity, ApplyStatusSeverity.Error, "USB partial success severity");
         AssertEqual(usbFeedback.RetryAction, ApplyRetryAction.RetryReload, "USB partial success retry action");
         Assert(usbFeedback.Message.Contains("USB"), "USB partial success message mentions USB");
 
-        // USB fails, Bluetooth not present -> saved + PartialSuccess("USB")
+        // USB fails, Bluetooth not present -> saved + PartialSuccess
         ApplyResult usbFailBtAbsent = ElevationHelper.ApplySettingsInProcess(
             settings,
             _ => { },
@@ -94,9 +90,10 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.NotPresent());
         AssertEqual(usbFailBtAbsent.Outcome, ApplyOutcome.PartialSuccess, "USB failed + BT absent outcome");
         AssertEqual(usbFailBtAbsent.SettingsSaved, true, "USB failed + BT absent saved");
-        AssertEqual(usbFailBtAbsent.GetFailedTransportsDisplay(), "USB", "USB failed + BT absent display");
+        AssertEqual(usbFailBtAbsent.Usb.Status, TransportReloadStatus.Failed, "USB failed + BT absent USB status");
+        AssertEqual(usbFailBtAbsent.Bluetooth.Status, TransportReloadStatus.NotPresent, "USB failed + BT absent BT status");
 
-        // USB succeeds, Bluetooth fails -> saved + PartialSuccess("Bluetooth")
+        // USB succeeds, Bluetooth fails -> saved + PartialSuccess
         ApplyResult usbOkBtFail = ElevationHelper.ApplySettingsInProcess(
             settings,
             _ => { },
@@ -104,13 +101,14 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.Failed("BT rejected", 5));
         AssertEqual(usbOkBtFail.Outcome, ApplyOutcome.PartialSuccess, "USB succeeded + BT failed outcome");
         AssertEqual(usbOkBtFail.SettingsSaved, true, "USB succeeded + BT failed saved");
-        AssertEqual(usbOkBtFail.GetFailedTransportsDisplay(), "Bluetooth", "BT failed display");
-        ApplyFeedback btFeedback = ElevationHelper.BuildApplyFeedback(usbOkBtFail, allowNonAdminChanged: false, Fallback);
+        AssertEqual(usbOkBtFail.Usb.Status, TransportReloadStatus.Succeeded, "USB succeeded status");
+        AssertEqual(usbOkBtFail.Bluetooth.Status, TransportReloadStatus.Failed, "BT failed status");
+        ApplyFeedback btFeedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(usbOkBtFail.ReloadResult!.Value, allowNonAdminChanged: false, Fallback);
         AssertEqual(btFeedback.Severity, ApplyStatusSeverity.Error, "BT partial success severity");
         AssertEqual(btFeedback.RetryAction, ApplyRetryAction.RetryReload, "BT partial success retry action");
         Assert(btFeedback.Message.Contains("Bluetooth"), "BT partial success message mentions Bluetooth");
 
-        // USB not present, Bluetooth fails -> saved + PartialSuccess("Bluetooth")
+        // USB not present, Bluetooth fails -> saved + PartialSuccess
         ApplyResult usbAbsentBtFail = ElevationHelper.ApplySettingsInProcess(
             settings,
             _ => { },
@@ -118,9 +116,10 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.Failed("BT rejected", 5));
         AssertEqual(usbAbsentBtFail.Outcome, ApplyOutcome.PartialSuccess, "USB absent + BT failed outcome");
         AssertEqual(usbAbsentBtFail.SettingsSaved, true, "USB absent + BT failed saved");
-        AssertEqual(usbAbsentBtFail.GetFailedTransportsDisplay(), "Bluetooth", "USB absent + BT failed display");
+        AssertEqual(usbAbsentBtFail.Usb.Status, TransportReloadStatus.NotPresent, "USB absent + BT failed USB status");
+        AssertEqual(usbAbsentBtFail.Bluetooth.Status, TransportReloadStatus.Failed, "USB absent + BT failed BT status");
 
-        // Both fail -> saved + PartialSuccess("USB, Bluetooth")
+        // Both fail -> saved + PartialSuccess
         ApplyResult bothFail = ElevationHelper.ApplySettingsInProcess(
             settings,
             _ => { },
@@ -128,7 +127,8 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.Failed("BT rejected"));
         AssertEqual(bothFail.Outcome, ApplyOutcome.PartialSuccess, "Both failed outcome");
         AssertEqual(bothFail.SettingsSaved, true, "Both failed saved");
-        AssertEqual(bothFail.GetFailedTransportsDisplay(), "USB, Bluetooth", "Both failed display");
+        AssertEqual(bothFail.Usb.Status, TransportReloadStatus.Failed, "Both failed USB status");
+        AssertEqual(bothFail.Bluetooth.Status, TransportReloadStatus.Failed, "Both failed BT status");
 
         // Absent device on one or both sides without failures -> Succeeded
         ApplyResult usbAbsentBtOk = ElevationHelper.ApplySettingsInProcess(
@@ -138,7 +138,7 @@ public sealed class ElevationAndReloadTests
             () => TransportReloadResult.Succeeded());
         AssertEqual(usbAbsentBtOk.Outcome, ApplyOutcome.Succeeded, "USB absent + BT ok outcome");
         AssertEqual(usbAbsentBtOk.SettingsSaved, true, "USB absent + BT ok saved");
-        ApplyFeedback okFeedback = ElevationHelper.BuildApplyFeedback(usbAbsentBtOk, allowNonAdminChanged: false, Fallback);
+        ApplyFeedback okFeedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(usbAbsentBtOk.ReloadResult!.Value, allowNonAdminChanged: false, Fallback);
         AssertEqual(okFeedback.Severity, ApplyStatusSeverity.Success, "Success feedback severity");
         AssertEqual(okFeedback.RetryAction, ApplyRetryAction.None, "Success feedback retry action");
 
@@ -174,14 +174,14 @@ public sealed class ElevationAndReloadTests
             _ => Task.FromResult(new DeviceReloadResult(true, false, DeviceIpcFailureKind.None, DeviceIpcFailureKind.TimedOut)));
         AssertEqual(timedOutBt.Outcome, ApplyOutcome.PartialSuccess, "Async timed out BT is PartialSuccess");
         AssertEqual(timedOutBt.SettingsSaved, true, "Async timed out BT keeps SettingsSaved");
-        AssertEqual(timedOutBt.GetFailedTransportsDisplay(), "Bluetooth", "Async timed out BT display");
+        AssertEqual(timedOutBt.Bluetooth.Status, TransportReloadStatus.Failed, "Async timed out BT failed");
 
         ApplyResult deviceErrorUsb = await ElevationHelper.ApplySettingsInProcessAsync(
             settings,
             (_, _) => Task.CompletedTask,
             _ => Task.FromResult(new DeviceReloadResult(false, false, DeviceIpcFailureKind.DeviceError, DeviceIpcFailureKind.Disconnected)));
         AssertEqual(deviceErrorUsb.Outcome, ApplyOutcome.PartialSuccess, "Async device error USB is PartialSuccess");
-        AssertEqual(deviceErrorUsb.GetFailedTransportsDisplay(), "USB", "Async device error USB display");
+        AssertEqual(deviceErrorUsb.Usb.Status, TransportReloadStatus.Failed, "Async device error USB failed");
     }
 
     [Fact]
@@ -341,9 +341,7 @@ public sealed class ElevationAndReloadTests
         ApplyResult reloadCancelled = await ElevationHelper.ReloadSettingsElevatedAsync(
             () => throw new Win32Exception(1223, "The operation was canceled by the user."));
         AssertEqual(reloadCancelled.Outcome, ApplyOutcome.Cancelled, "Reload-only UAC cancel outcome");
-        ApplyFeedback cancelFeedback = ElevationHelper.BuildApplyFeedback(
-            reloadCancelled,
-            allowNonAdminChanged: false,
+        ApplyFeedback cancelFeedback = ApplyOutcomeEvaluator.EvaluateElevationCancelled(
             Fallback,
             ApplyRetryAction.RetryReload);
         AssertEqual(cancelFeedback.Severity, ApplyStatusSeverity.Informational, "Reload-only cancel severity");
@@ -574,7 +572,6 @@ public sealed class ElevationAndReloadTests
         AssertEqual(usbTimedOutResult.Outcome, ApplyOutcome.PartialSuccess, "USB timeout reports PartialSuccess");
         AssertEqual(usbTimedOutResult.Usb.Status, TransportReloadStatus.Failed, "USB timeout marks USB Failed");
         AssertEqual(usbTimedOutResult.Bluetooth.Status, TransportReloadStatus.Succeeded, "USB timeout preserves BT Succeeded");
-        AssertEqual(usbTimedOutResult.GetFailedTransportsDisplay(), "USB", "USB timeout display");
         AssertEqual(usbTimedOutResult.ReloadResult!.Value.UsbFailureKind, DeviceIpcFailureKind.TimedOut, "USB timeout preserves TimedOut kind");
 
         // 2. Save succeeds + USB succeeds + BT DeviceIoControl hangs (times out) -> saved result reaches user as PartialSuccess("Bluetooth")
@@ -596,7 +593,6 @@ public sealed class ElevationAndReloadTests
         AssertEqual(btTimedOutResult.Outcome, ApplyOutcome.PartialSuccess, "BT timeout reports PartialSuccess");
         AssertEqual(btTimedOutResult.Usb.Status, TransportReloadStatus.Succeeded, "BT timeout preserves USB Succeeded");
         AssertEqual(btTimedOutResult.Bluetooth.Status, TransportReloadStatus.Failed, "BT timeout marks BT Failed");
-        AssertEqual(btTimedOutResult.GetFailedTransportsDisplay(), "Bluetooth", "BT timeout display");
         AssertEqual(btTimedOutResult.ReloadResult!.Value.BluetoothFailureKind, DeviceIpcFailureKind.TimedOut, "BT timeout preserves TimedOut kind");
 
         // 3. Save succeeds + BOTH USB and BT time out -> bounded completion with PartialSuccess("USB, Bluetooth")
@@ -618,7 +614,8 @@ public sealed class ElevationAndReloadTests
 
         AssertEqual(bothTimedOutResult.SettingsSaved, true, "Both timed out still reports SettingsSaved");
         AssertEqual(bothTimedOutResult.Outcome, ApplyOutcome.PartialSuccess, "Both timed out reports PartialSuccess");
-        AssertEqual(bothTimedOutResult.GetFailedTransportsDisplay(), "USB, Bluetooth", "Both timed out display");
+        AssertEqual(bothTimedOutResult.Usb.Status, TransportReloadStatus.Failed, "Both timed out marks USB Failed");
+        AssertEqual(bothTimedOutResult.Bluetooth.Status, TransportReloadStatus.Failed, "Both timed out marks BT Failed");
         Assert(sw.Elapsed < TimeSpan.FromSeconds(2), $"Both reload timeouts should complete promptly, took {sw.ElapsedMilliseconds}ms");
     }
 

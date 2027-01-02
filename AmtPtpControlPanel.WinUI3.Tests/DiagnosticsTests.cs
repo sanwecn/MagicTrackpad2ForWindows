@@ -1298,12 +1298,7 @@ public sealed class DiagnosticsTests
             OsVersion = "Windows 11 (Build 26100)",
             Architecture = "OS=X64, Process=X64",
             ControlPanelVersion = "1.0.0-test",
-            ConnectionProbe = new BatteryProbeResult
-            {
-                State = ConnectionState.Error,
-                Transport = "USB",
-                ErrorDetail = $@"Failed reading C:\Users\{fakeProfile}\Documents\state.txt and C:\Users\{otherApostropheProfile}\Downloads\driver.zip for USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix}"
-            },
+            ConnectionProbe = DeviceStatusSnapshot.Unavailable with { BluetoothAccessDenied = true },
             Devices = new[] { usbDevice, btDevice },
             Settings = new DriverSettingsSnapshot
             {
@@ -1324,7 +1319,7 @@ public sealed class DiagnosticsTests
                 $@"Device USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} started from C:\Users\{fakeProfile}\Documents and C:\Users\{otherCommaProfile}\Downloads\driver.zip and C:\Users\{otherParenProfile}\Downloads\driver.zip (BTHENUM\DEV_{fakeBtMac}\7&1111&0&{fakeBtMac}_C00000000)."
             }),
             SetupApiExcerpt = setupApiExcerpt,
-            RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} (installer: C:\Users\{otherParenProfile}\Downloads\driver.zip)"
+            RecoveryLog = $@"[12:00:00] Target: [USB] USB\VID_05AC&PID_0324&MI_01\{fakeUsbSuffix} (state: C:\Users\{fakeProfile}\Documents\state.txt, installer: C:\Users\{otherParenProfile}\Downloads\driver.zip)"
         };
 
         void AssertNoLeaks(string label, string content)
@@ -1588,7 +1583,7 @@ public sealed class DiagnosticsTests
             bluetoothSucceeded: false,
             usbFailureKind: DeviceIpcFailureKind.None,
             bluetoothFailureKind: DeviceIpcFailureKind.TimedOut);
-        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOkBtTimeout), "Warning must not be cleared when USB succeeds but Bluetooth times out.");
+        AssertTrue(ApplyOutcomeEvaluator.ShouldShowReloadWarning(usbOkBtTimeout), "Warning must not be cleared when USB succeeds but Bluetooth times out.");
 
         // Bluetooth succeeded but USB timed out -> warning MUST stay open.
         var btOkUsbTimeout = new DeviceReloadResult(
@@ -1596,7 +1591,7 @@ public sealed class DiagnosticsTests
             bluetoothSucceeded: true,
             usbFailureKind: DeviceIpcFailureKind.TimedOut,
             bluetoothFailureKind: DeviceIpcFailureKind.None);
-        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(btOkUsbTimeout), "Warning must not be cleared when Bluetooth succeeds but USB times out.");
+        AssertTrue(ApplyOutcomeEvaluator.ShouldShowReloadWarning(btOkUsbTimeout), "Warning must not be cleared when Bluetooth succeeds but USB times out.");
 
         // USB succeeded but Bluetooth reported a driver error -> warning MUST stay open.
         var usbOkBtError = new DeviceReloadResult(
@@ -1604,7 +1599,7 @@ public sealed class DiagnosticsTests
             bluetoothSucceeded: false,
             usbFailureKind: DeviceIpcFailureKind.None,
             bluetoothFailureKind: DeviceIpcFailureKind.DeviceError);
-        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOkBtError), "Warning must not be cleared when Bluetooth fails with DeviceError.");
+        AssertTrue(ApplyOutcomeEvaluator.ShouldShowReloadWarning(usbOkBtError), "Warning must not be cleared when Bluetooth fails with DeviceError.");
 
         // Neither connected -> warning MUST stay open.
         var neitherConnected = new DeviceReloadResult(
@@ -1612,7 +1607,7 @@ public sealed class DiagnosticsTests
             bluetoothSucceeded: false,
             usbFailureKind: DeviceIpcFailureKind.Disconnected,
             bluetoothFailureKind: DeviceIpcFailureKind.Disconnected);
-        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(neitherConnected), "Warning must be shown when neither driver responded.");
+        AssertTrue(ApplyOutcomeEvaluator.ShouldShowReloadWarning(neitherConnected), "Warning must be shown when neither driver responded.");
 
         // Clean single-transport or dual-transport reload -> warning clears.
         var usbOnlyClean = new DeviceReloadResult(
@@ -1620,18 +1615,18 @@ public sealed class DiagnosticsTests
             bluetoothSucceeded: false,
             usbFailureKind: DeviceIpcFailureKind.None,
             bluetoothFailureKind: DeviceIpcFailureKind.Disconnected);
-        AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOnlyClean), "Warning should clear when USB succeeds and Bluetooth is simply disconnected.");
+        AssertFalse(ApplyOutcomeEvaluator.ShouldShowReloadWarning(usbOnlyClean), "Warning should clear when USB succeeds and Bluetooth is simply disconnected.");
 
         var bothClean = new DeviceReloadResult(
             usbSucceeded: true,
             bluetoothSucceeded: true,
             usbFailureKind: DeviceIpcFailureKind.None,
             bluetoothFailureKind: DeviceIpcFailureKind.None);
-        AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(bothClean), "Warning should clear when both transports succeed.");
+        AssertFalse(ApplyOutcomeEvaluator.ShouldShowReloadWarning(bothClean), "Warning should clear when both transports succeed.");
     }
 
     [Fact]
-    public async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
+    public async Task TestDiagnosticsProbeUsesSharedIpcClientAndFormatsSnapshots()
     {
         // 1. Bluetooth connected (preferred over USB)
         var btConnectedClient = new DeviceIpcClient(
@@ -1642,15 +1637,10 @@ public sealed class DiagnosticsTests
                 battery: new IoctlResult(true, 88u, 0, false, DeviceIpcFailureKind.None),
                 reload: new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true, DeviceIpcFailureKind.Disconnected)));
 
-        BatteryProbeResult btProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, btConnectedClient);
-        AssertEqual(ConnectionState.Connected, btProbe.State, "BT probe should report Connected.");
-        AssertEqual("Bluetooth", btProbe.Transport, "BT probe should prefer Bluetooth transport.");
+        DeviceStatusSnapshot btProbe = await DiagnosticsService.ProbeConnectionStatusAsync(CancellationToken.None, btConnectedClient);
+        AssertEqual(DeviceConnectionState.Connected, btProbe.State, "BT probe should report Connected.");
+        AssertEqual(DeviceBatterySource.Bluetooth, btProbe.Transport, "BT probe should prefer Bluetooth transport.");
         AssertEqual(88u, btProbe.BatteryLevel, "BT probe should return Bluetooth battery level.");
-
-        DriverReloadResult reloadResult = await TrackpadDeviceProbe.ReloadDriversAsync(CancellationToken.None, btConnectedClient);
-        AssertTrue(reloadResult.UsbReloaded, "ReloadDriversAsync should surface USB reload success.");
-        AssertFalse(reloadResult.BluetoothReloaded, "ReloadDriversAsync should surface BT reload failure.");
-        AssertTrue(reloadResult.AnyReloaded, "AnyReloaded should be true when USB succeeded.");
 
         // 2. USB fallback when Bluetooth disconnected
         var usbFallbackClient = new DeviceIpcClient(
@@ -1661,9 +1651,9 @@ public sealed class DiagnosticsTests
                 battery: IoctlResult.CreateDisconnected(),
                 reload: IoctlResult.CreateDisconnected()));
 
-        BatteryProbeResult usbProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, usbFallbackClient);
-        AssertEqual(ConnectionState.Connected, usbProbe.State, "USB fallback should report Connected.");
-        AssertEqual("USB", usbProbe.Transport, "USB fallback should report USB transport.");
+        DeviceStatusSnapshot usbProbe = await DiagnosticsService.ProbeConnectionStatusAsync(CancellationToken.None, usbFallbackClient);
+        AssertEqual(DeviceConnectionState.Connected, usbProbe.State, "USB fallback should report Connected.");
+        AssertEqual(DeviceBatterySource.Usb, usbProbe.Transport, "USB fallback should report USB transport.");
         AssertEqual(65u, usbProbe.BatteryLevel, "USB fallback should return USB battery level.");
 
         // 3. Disconnected when both transports report Disconnected
@@ -1675,11 +1665,10 @@ public sealed class DiagnosticsTests
                 battery: IoctlResult.CreateDisconnected(),
                 reload: IoctlResult.CreateDisconnected()));
 
-        BatteryProbeResult disconnectedProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, disconnectedClient);
-        AssertEqual(ConnectionState.Disconnected, disconnectedProbe.State, "Both disconnected should report Disconnected.");
-        AssertFalse(disconnectedProbe.TimedOut, "Disconnected should not report TimedOut.");
+        DeviceStatusSnapshot disconnectedProbe = await DiagnosticsService.ProbeConnectionStatusAsync(CancellationToken.None, disconnectedClient);
+        AssertEqual(DeviceConnectionState.Disconnected, disconnectedProbe.State, "Both disconnected should report Disconnected.");
 
-        // 4. Timeout reported as Error with TimedOut=true
+        // 4. Timeout reported as Unavailable
         var timeoutClient = new DeviceIpcClient(
             new FakeUsbTransport(
                 battery: new UsbPipeResult(false, 0u, "Timed out.", DeviceIpcFailureKind.TimedOut),
@@ -1688,12 +1677,10 @@ public sealed class DiagnosticsTests
                 battery: IoctlResult.CreateDisconnected(),
                 reload: IoctlResult.CreateDisconnected()));
 
-        BatteryProbeResult timeoutProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, timeoutClient);
-        AssertEqual(ConnectionState.Error, timeoutProbe.State, "Timeout should report Error state.");
-        AssertTrue(timeoutProbe.TimedOut, "Timeout probe should set TimedOut=true.");
-        AssertEqual(DeviceIpcFailureKind.TimedOut, timeoutProbe.FailureKind, "Timeout probe should preserve FailureKind.");
+        DeviceStatusSnapshot timeoutProbe = await DiagnosticsService.ProbeConnectionStatusAsync(CancellationToken.None, timeoutClient);
+        AssertEqual(DeviceConnectionState.Unavailable, timeoutProbe.State, "Timeout should report Unavailable state.");
 
-        // 5. DeviceError reported as Error
+        // 5. DeviceError reported as Unavailable
         var errorClient = new DeviceIpcClient(
             new FakeUsbTransport(
                 battery: new UsbPipeResult(false, 0u, "Untrusted pipe server.", DeviceIpcFailureKind.DeviceError),
@@ -1702,9 +1689,44 @@ public sealed class DiagnosticsTests
                 battery: IoctlResult.CreateDisconnected(),
                 reload: IoctlResult.CreateDisconnected()));
 
-        BatteryProbeResult errorProbe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, errorClient);
-        AssertEqual(ConnectionState.Error, errorProbe.State, "DeviceError should report Error state.");
-        AssertFalse(errorProbe.TimedOut, "DeviceError should not report TimedOut.");
+        DeviceStatusSnapshot errorProbe = await DiagnosticsService.ProbeConnectionStatusAsync(CancellationToken.None, errorClient);
+        AssertEqual(DeviceConnectionState.Unavailable, errorProbe.State, "DeviceError should report Unavailable state.");
+
+        // 6. Formatting edge cases: null, Connected (Bluetooth Windows), WarmingUp, Disconnected, Unavailable
+        string nullSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle { ConnectionProbe = null });
+        AssertTrue(nullSummary.Contains("State: Not probed", StringComparison.Ordinal), "Null snapshot should render Not probed.");
+        using (JsonDocument nullJson = JsonDocument.Parse(DiagnosticsService.FormatDevicesJson(new DiagnosticsBundle { ConnectionProbe = null })))
+        {
+            AssertEqual(JsonValueKind.Null, nullJson.RootElement.GetProperty("ConnectionProbe").ValueKind, "Null snapshot should serialize as null.");
+        }
+
+        DeviceStatusSnapshot winBtSnapshot = new DeviceStatusSnapshot(DeviceConnectionState.Connected, DeviceBatterySource.Bluetooth, 77u, DateTime.UtcNow)
+        {
+            UsesWindowsBattery = true
+        };
+        string winBtSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle { ConnectionProbe = winBtSnapshot });
+        AssertTrue(winBtSummary.Contains("State: Connected", StringComparison.Ordinal), "Connected summary should include state.");
+        AssertTrue(winBtSummary.Contains("Transport: Bluetooth (Windows)", StringComparison.Ordinal), "Windows battery snapshot should format Bluetooth (Windows).");
+        AssertTrue(winBtSummary.Contains("Battery: 77%", StringComparison.Ordinal), "Connected summary should include battery.");
+
+        DeviceStatusSnapshot warmingSnapshot = new DeviceStatusSnapshot(DeviceConnectionState.WarmingUp, DeviceBatterySource.Bluetooth, null, null);
+        string warmingSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle { ConnectionProbe = warmingSnapshot });
+        AssertTrue(warmingSummary.Contains("State: WarmingUp", StringComparison.Ordinal), "WarmingUp summary should include state.");
+        AssertTrue(warmingSummary.Contains("Transport: Bluetooth", StringComparison.Ordinal), "WarmingUp summary should include Bluetooth transport.");
+
+        string disconnectedSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle { ConnectionProbe = DeviceStatusSnapshot.Disconnected });
+        AssertTrue(disconnectedSummary.Contains("State: Disconnected", StringComparison.Ordinal), "Disconnected summary should include state.");
+        AssertFalse(disconnectedSummary.Contains("Error:", StringComparison.Ordinal), "Disconnected summary should not emit an Error line.");
+
+        string unavailableSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle { ConnectionProbe = DeviceStatusSnapshot.Unavailable });
+        AssertTrue(unavailableSummary.Contains("State: Unavailable", StringComparison.Ordinal), "Unavailable summary should include state.");
+        AssertTrue(unavailableSummary.Contains("Error: Device status unavailable.", StringComparison.Ordinal), "Unavailable summary should include generic detail.");
+
+        string accessDeniedSummary = DiagnosticsService.FormatPlainTextSummary(new DiagnosticsBundle
+        {
+            ConnectionProbe = DeviceStatusSnapshot.Unavailable with { BluetoothAccessDenied = true }
+        });
+        AssertTrue(accessDeniedSummary.Contains("AllowNonAdminAccess", StringComparison.Ordinal), "Access denied summary should mention AllowNonAdminAccess.");
     }
 
     private sealed class FakeUsbTransport : IUsbDeviceTransport

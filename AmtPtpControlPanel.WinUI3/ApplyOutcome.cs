@@ -213,6 +213,13 @@ namespace AmtPtpControlPanel.WinUI3
                 ApplyRetryAction.RetryReload);
         }
 
+        public static bool ShouldShowReloadWarning(DeviceReloadResult reload)
+        {
+            bool usbFailed = IsFailure(reload.UsbSucceeded, reload.UsbFailureKind);
+            bool btFailed = reload.BluetoothFailed || IsFailure(reload.BluetoothSucceeded, reload.BluetoothFailureKind);
+            return !reload.AnySucceeded || usbFailed || btFailed;
+        }
+
         private static bool IsFailure(bool succeeded, DeviceIpcFailureKind failureKind)
         {
             return !succeeded

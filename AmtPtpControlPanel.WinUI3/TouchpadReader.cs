@@ -117,7 +117,6 @@ namespace AmtPtpControlPanel.WinUI3
         private IntPtr _buffer;
         private int _bufferSize;
         private long _lastErrorReportTick = long.MinValue;
-        private int _runtimeErrorCount;
 
         public TouchpadReader()
         {
@@ -132,7 +131,6 @@ namespace AmtPtpControlPanel.WinUI3
         public bool HasConnectedTouchpad { get; private set; }
         public int LastErrorCode { get; private set; }
         public string? LastErrorMessage { get; private set; }
-        public int RuntimeErrorCount => _runtimeErrorCount;
 
         internal int ActiveSubclassHandleCount
         {
@@ -160,7 +158,6 @@ namespace AmtPtpControlPanel.WinUI3
             LastErrorCode = 0;
             LastErrorMessage = null;
             _lastErrorReportTick = long.MinValue;
-            _runtimeErrorCount = 0;
 
             GCHandle handle;
             bool reused;
@@ -695,7 +692,6 @@ namespace AmtPtpControlPanel.WinUI3
 
         private void ReportRuntimeError(Exception ex)
         {
-            _runtimeErrorCount++;
             LastErrorMessage = ex.Message;
 
             long now = Environment.TickCount64;

@@ -171,7 +171,6 @@
                                     VerticalAlignment="Center"
                                     Text="Device &amp; Battery" />
                                 <TextBlock
-                                    x:Name="DeviceStatusSeparator"
                                     Text="&#x00B7;"
                                     Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                     VerticalAlignment="Center" />
@@ -229,7 +228,6 @@
 
                 <!-- Click feedback (unified) -->
                 <Expander
-                    x:Name="ClickFeedbackExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="True">
@@ -398,7 +396,6 @@
 
                 <!-- Lift finger behavior -->
                 <Expander
-                    x:Name="LiftFingerExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="False">
@@ -554,7 +551,6 @@
 
                 <!-- Touch and advanced options -->
                 <Expander
-                    x:Name="OtherOptionsExpander"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
                     IsExpanded="False">
@@ -635,7 +631,6 @@
                         </CheckBox>
 
                         <Grid
-                            x:Name="ThreeFingerDragDelayPanel"
                             Padding="28,0,0,0"
                             ColumnSpacing="8">
                             <Grid.ColumnDefinitions>
@@ -1024,7 +1019,6 @@
                                             TextWrapping="Wrap" />
 
                                         <Border
-                                            x:Name="RestartTargetsContainer"
                                             Padding="12"
                                             CornerRadius="6"
                                             BorderThickness="1"

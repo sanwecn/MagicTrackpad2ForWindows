@@ -31,7 +31,6 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/LiveViewLifecycle.cs" Link="LiveViewLifecycle.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/WindowMinSizeSubclass.cs" Link="WindowMinSizeSubclass.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/PnpDeviceService.cs" Link="PnpDeviceService.cs" />
-    <Compile Include="../AmtPtpControlPanel.WinUI3/TrackpadDeviceProbe.cs" Link="TrackpadDeviceProbe.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
   </ItemGroup>

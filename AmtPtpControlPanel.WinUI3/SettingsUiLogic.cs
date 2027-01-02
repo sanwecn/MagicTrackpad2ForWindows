@@ -135,22 +135,6 @@ namespace AmtPtpControlPanel.WinUI3
             bool palmRejection,
             bool ignoreButtonFinger,
             bool invertMovement,
-            bool allowNonAdminAccess,
-            Func<string, string, string> t) =>
-            FormatAdvancedOptionsSummary(
-                ignoreNearFingers,
-                palmRejection,
-                ignoreButtonFinger,
-                invertMovement,
-                threeFingerDrag: false,
-                allowNonAdminAccess,
-                t);
-
-        public static string FormatAdvancedOptionsSummary(
-            bool ignoreNearFingers,
-            bool palmRejection,
-            bool ignoreButtonFinger,
-            bool invertMovement,
             bool threeFingerDrag,
             bool allowNonAdminAccess,
             Func<string, string, string> t)

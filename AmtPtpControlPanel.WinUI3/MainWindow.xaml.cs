@@ -1745,7 +1745,7 @@ namespace AmtPtpControlPanel.WinUI3
                 !context.ElevationCancelled &&
                 context.ReloadResult is DeviceReloadResult reloadResult)
             {
-                bool showWarning = TrackpadDeviceProbe.ShouldShowReloadWarning(reloadResult);
+                bool showWarning = ApplyOutcomeEvaluator.ShouldShowReloadWarning(reloadResult);
                 if (showWarning)
                 {
                     bool anyReloaded = reloadResult.UsbSucceeded || reloadResult.BluetoothSucceeded;
@@ -1947,42 +1947,6 @@ namespace AmtPtpControlPanel.WinUI3
                         break;
                     }
             }
-        }
-
-        private static BatteryProbeResult? ToBatteryProbeResult(DeviceStatusSnapshot snapshot)
-        {
-            return snapshot.State switch
-            {
-                DeviceConnectionState.Connected when snapshot.BatteryLevel is uint level => new BatteryProbeResult
-                {
-                    State = ConnectionState.Connected,
-                    Transport = snapshot.Transport switch
-                    {
-                        DeviceBatterySource.Bluetooth => snapshot.UsesWindowsBattery ? "Bluetooth (Windows)" : "Bluetooth",
-                        DeviceBatterySource.Usb => "USB",
-                        _ => null
-                    },
-                    BatteryLevel = level,
-                    FailureKind = DeviceIpcFailureKind.None,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                DeviceConnectionState.Unavailable => new BatteryProbeResult
-                {
-                    State = ConnectionState.Error,
-                    ErrorDetail = snapshot.BluetoothAccessDenied
-                        ? "Bluetooth status requires administrator privileges or AllowNonAdminAccess."
-                        : "Device status unavailable.",
-                    FailureKind = DeviceIpcFailureKind.DeviceError,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                DeviceConnectionState.Disconnected => new BatteryProbeResult
-                {
-                    State = ConnectionState.Disconnected,
-                    FailureKind = DeviceIpcFailureKind.Disconnected,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                _ => null
-            };
         }
 
         private async void RefreshDiagnosticsButton_Click(object sender, RoutedEventArgs e)
@@ -2492,7 +2456,7 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
-                    ToBatteryProbeResult(_deviceStatus),
+                    _deviceStatus,
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
                     _recoveryLog.ToString());
 
@@ -2534,7 +2498,7 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
-                    ToBatteryProbeResult(_deviceStatus),
+                    _deviceStatus,
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
                     _recoveryLog.ToString());
 
