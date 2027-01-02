@@ -9,9 +9,6 @@
 
 typedef UCHAR HID_REPORT_DESCRIPTOR, *PHID_REPORT_DESCRIPTOR;
 
-#ifndef _STATIC_HID_REGISTRY_H_
-#define _STATIC_HID_REGISTRY_H_
-
 static HID_REPORT_DESCRIPTOR PtpReportDescriptorMagicTrackpad2[] = {
 	AAPL_MAGIC_TRACKPAD2_PTP_TLC,
 	AAPL_PTP_WINDOWS_CONFIGURATION_TLC,
@@ -28,5 +25,3 @@ static HID_DESCRIPTOR PtpDefaultHidDescriptorMagicTrackpad2 = {
 		sizeof(PtpReportDescriptorMagicTrackpad2),		// bDescriptorLength
 	},
 };
-
-#endif

@@ -143,14 +143,9 @@ HKR,,FriendlyName,,%AmtPtpDeviceUsbUm.DeviceDesc%
 HKR,,"LowerFilters",0x00010008,"WUDFRd" ; FLG_ADDREG_TYPE_MULTI_SZ | FLG_ADDREG_APPEND
 
 [Strings]
-REG_MULTI_SZ = 0x00010000
-SPSVCINST_ASSOCSERVICE = 0x00000002
 ManufacturerName = "Bingxing Wang, Vito Plantamura"
-ClassName = "Universal Serial Bus devices"
 DiskName = "AmtPtpDeviceUsbKm Installation Disk"
 AmtPtpDeviceUsbUm.DeviceDesc = "Apple USB Precision Touchpad Device (User-mode)"
-AmtPtpHidRootDevice.DeviceDesc = "Apple Multi-touch Trackpad HID Device"
 AmtPtpHidFilter.DeviceDesc = "Apple Multi-touch Trackpad HID Filter"
 AmtPtpHidFilter.NullDeviceDesc = "Apple Multi-touch Auxiliary Services"
 AmtPtpHidFilter.SVCDESC = "Apple Multi-touch Trackpad HID Filter Service"
-WudfRdDisplayName = "Windows Driver Foundation - User-mode Driver Framework Reflector"

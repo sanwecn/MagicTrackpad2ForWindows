@@ -188,9 +188,7 @@ PtpFilterEvtIoDeviceControl(
 	WDFDRIVER driver;
 	PDRIVER_CONTEXT driverContext;
 
-    UNREFERENCED_PARAMETER(Queue);
     UNREFERENCED_PARAMETER(OutputBufferLength);
-	UNREFERENCED_PARAMETER(InputBufferLength);
 	
 	controlDevice = WdfIoQueueGetDevice(Queue);
 	driver = WdfDeviceGetDriver(controlDevice);

@@ -189,14 +189,13 @@ PtpFilterGetHidFeatures(
 )
 {
 	NTSTATUS status = STATUS_SUCCESS;
-	PDEVICE_CONTEXT deviceContext;
-	
 	WDF_REQUEST_PARAMETERS requestParameters;
 	size_t reportSize;
 	PHID_XFER_PACKET hidContent;
 
+	UNREFERENCED_PARAMETER(Device);
+
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_HID, "%!FUNC! Entry");
-	deviceContext = PtpFilterGetContext(Device);
 
 	WDF_REQUEST_PARAMETERS_INIT(&requestParameters);
 	WdfRequestGetParameters(Request, &requestParameters);
