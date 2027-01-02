@@ -74,7 +74,9 @@ static WDFREQUEST g_NextHidReadRequest = NULL;
 static int g_CompletedCount = 0;
 static int g_RequeuedCount = 0;
 static ULONGLONG g_MockNowMs = 100ULL;
+static int g_TimerStartCount = 0;
 static int g_TimerStopCount = 0;
+static int g_WorkItemEnqueueCount = 0;
 
 // Deterministic pause hook triggered right after InputStateLock is released
 // (after PtpFilterInputParseMT2Report samples IsSurfaceReportOn and decodes
@@ -217,6 +219,9 @@ BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
 	UNREFERENCED_PARAMETER(timer);
 	UNREFERENCED_PARAMETER(dueTime);
+	pthread_mutex_lock(&g_MockStateMutex);
+	g_TimerStartCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
 	return TRUE;
 }
 
@@ -238,7 +243,13 @@ NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attr
 	return STATUS_SUCCESS;
 }
 
-VOID WdfWorkItemEnqueue(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
+VOID WdfWorkItemEnqueue(WDFWORKITEM wi)
+{
+	UNREFERENCED_PARAMETER(wi);
+	pthread_mutex_lock(&g_MockStateMutex);
+	g_WorkItemEnqueueCount++;
+	pthread_mutex_unlock(&g_MockStateMutex);
+}
 VOID WdfWorkItemFlush(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
 
 VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { if (r) memset(r, 0, sizeof(*r)); }
@@ -619,7 +630,9 @@ static VOID SetupBluetoothDevice(VOID)
 	g_NextHidReadRequest = NULL;
 	g_RequeuedCount = 0;
 	g_MockNowMs = 100ULL;
+	g_TimerStartCount = 0;
 	g_TimerStopCount = 0;
+	g_WorkItemEnqueueCount = 0;
 	pthread_mutex_unlock(&g_MockStateMutex);
 
 	pthread_mutex_lock(&g_PauseMutex);
@@ -1463,6 +1476,213 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 	}
 }
 
+static BOOLEAN FeedRawReport(
+	const UCHAR *rawBuf,
+	SIZE_T rawLen,
+	PTP_REPORT *outReport
+)
+{
+	UCHAR localBuf[REPORT_BUFFER_SIZE];
+	struct _MOCK_OBJECT outReq;
+	struct _MOCK_OBJECT inMem;
+	struct _MOCK_OBJECT inReq;
+	HID_READ_REQUEST_SLOT slot;
+	WORKER_REQUEST_CONTEXT workCtx;
+	WDF_REQUEST_COMPLETION_PARAMS params;
+
+	if (rawLen > sizeof(localBuf)) {
+		return FALSE;
+	}
+	if (rawLen > 0) {
+		memcpy(localBuf, rawBuf, rawLen);
+	}
+
+	memset(&outReq, 0, sizeof(outReq));
+	if (outReport != NULL) {
+		memset(outReport, 0xCC, sizeof(*outReport));
+		outReq.buffer = outReport;
+		outReq.bufferSize = sizeof(*outReport);
+		pthread_mutex_lock(&g_MockStateMutex);
+		g_NextHidReadRequest = &outReq;
+		pthread_mutex_unlock(&g_MockStateMutex);
+	}
+
+	memset(&inMem, 0, sizeof(inMem));
+	inMem.buffer = localBuf;
+	inMem.bufferSize = rawLen;
+
+	memset(&inReq, 0, sizeof(inReq));
+	inReq.info = rawLen;
+	inReq.status = STATUS_SUCCESS;
+
+	memset(&slot, 0, sizeof(slot));
+	slot.OwnerMask = HID_READ_SLOT_COMPLETION_OWNED;
+
+	memset(&workCtx, 0, sizeof(workCtx));
+	workCtx.DeviceContext = &g_DeviceCtx;
+	workCtx.RequestMemory = &inMem;
+	workCtx.PoolSlot = &slot;
+	workCtx.PowerEpoch = InterlockedCompareExchange(&g_DeviceCtx.PowerEpoch, 0, 0);
+	workCtx.TransportFailureGeneration = InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0);
+
+	memset(&params, 0, sizeof(params));
+	params.IoStatus.Status = STATUS_SUCCESS;
+	params.Parameters.Ioctl.Output.Buffer = &inMem;
+
+	InterlockedIncrement(&g_DeviceCtx.OutstandingTransportReads);
+	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
+
+	pthread_mutex_lock(&g_MockStateMutex);
+	if (g_NextHidReadRequest == &outReq) {
+		g_NextHidReadRequest = NULL;
+	}
+	pthread_mutex_unlock(&g_MockStateMutex);
+
+	return outReq.completed && NT_SUCCESS(outReq.status) && outReq.info == sizeof(PTP_REPORT);
+}
+
+static VOID TestMouseReportBoundedParsing(VOID)
+{
+	// 1. 1024-byte (REPORT_BUFFER_SIZE) all-0x02 buffer must terminate in O(1)
+	//    stack space and follow the spurious transport read path instead of
+	//    recursing or completing an upstream PTP report.
+	{
+		SetupBluetoothDevice();
+		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+
+		UCHAR allMouseBuf[REPORT_BUFFER_SIZE];
+		memset(allMouseBuf, 0x02, sizeof(allMouseBuf));
+
+		PTP_REPORT rep;
+		CHECK(!FeedRawReport(allMouseBuf, sizeof(allMouseBuf), &rep),
+			"All-0x02 1024B buffer must not complete an upstream PTP report");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 0, 0), 1,
+			"All-0x02 1024B buffer increments ConsecutiveEmptyReads via spurious path");
+		CHECK_EQ_U32(g_WorkItemEnqueueCount, 1,
+			"All-0x02 1024B buffer enqueues recovery work item via spurious path");
+		CHECK_EQ_U32(g_TimerStartCount, 0,
+			"Single all-0x02 1024B buffer does not immediately arm recovery timer");
+
+		// Repeating until PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD backs off to recovery timer
+		for (LONG i = 1; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD; i++) {
+			CHECK(!FeedRawReport(allMouseBuf, sizeof(allMouseBuf), &rep),
+				"Repeated all-0x02 1024B buffer must not complete upstream report");
+		}
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.DeviceConfigured, 0, 0), FALSE,
+			"Repeated all-0x02 1024B buffers back off DeviceConfigured to FALSE");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0), 1,
+			"Repeated all-0x02 1024B buffers advance TransportFailureGeneration");
+		CHECK_EQ_U32(g_TimerStartCount, 1,
+			"Repeated all-0x02 1024B buffers arm recovery timer on backoff");
+	}
+
+	// 2. Valid 0x02 + 0x31 combined buffer (8-byte MOUSE_REPORT + valid MT2 report)
+	//    must strip the prepended mouse report and complete the upstream PTP report.
+	{
+		SetupBluetoothDevice();
+		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+		InterlockedExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 2);
+
+		UCHAR combinedBuf[sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5)];
+		memset(combinedBuf, 0, sizeof(combinedBuf));
+
+		MOUSE_REPORT *mouse = (MOUSE_REPORT *)combinedBuf;
+		mouse->ReportId = 0x02;
+		mouse->Button = 0;
+
+		TRACKPAD_REPORT_TYPE5 *mt = (TRACKPAD_REPORT_TYPE5 *)(combinedBuf + sizeof(MOUSE_REPORT));
+		mt->ReportId = 0x31;
+		mt->Button = 1;
+		mt->TimestampLow = 0x10;
+		mt->TimestampHigh = 0x08;
+
+		TRACKPAD_FINGER_TYPE5 finger = MakeFinger(-1278, 879, 5, 4, 80); // (2400, 1600)
+		memcpy(combinedBuf + sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5), &finger, sizeof(finger));
+
+		PTP_REPORT rep;
+		CHECK(FeedRawReport(combinedBuf, sizeof(combinedBuf), &rep),
+			"Valid 0x02 + 0x31 combined report must complete upstream PTP report");
+		CHECK_EQ_U32(rep.ReportID, REPORTID_MULTITOUCH,
+			"Valid 0x02 + 0x31 ReportID == REPORTID_MULTITOUCH");
+		CHECK_EQ_U32(rep.ContactCount, 1,
+			"Valid 0x02 + 0x31 ContactCount == 1");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1,
+			"Valid 0x02 + 0x31 IsButtonClicked == 1");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 0, 0), 0,
+			"Valid 0x02 + 0x31 resets ConsecutiveEmptyReads to 0");
+		CHECK_EQ_U32(g_TimerStartCount, 0,
+			"Valid 0x02 + 0x31 does not arm recovery timer");
+		CHECK_EQ_U32(g_WorkItemEnqueueCount, 0,
+			"Valid 0x02 + 0x31 does not enqueue spurious recovery work item");
+	}
+
+	// 3. Pure 8-byte 0x02 mouse report (BufferLength == sizeof(MOUSE_REPORT))
+	//    must NOT advance the buffer and must trigger Wellspring recovery.
+	{
+		SetupBluetoothDevice();
+		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+		InterlockedExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 3);
+
+		MOUSE_REPORT mouse;
+		memset(&mouse, 0, sizeof(mouse));
+		mouse.ReportId = 0x02;
+
+		PTP_REPORT rep;
+		CHECK(!FeedRawReport((const UCHAR *)&mouse, sizeof(mouse), &rep),
+			"Pure 8-byte 0x02 mouse report must not complete upstream PTP report");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 0, 0), 0,
+			"Pure 8-byte 0x02 mouse report resets ConsecutiveEmptyReads to 0");
+		CHECK_EQ_U32(g_TimerStartCount, 1,
+			"Pure 8-byte 0x02 mouse report arms Wellspring recovery timer");
+		CHECK_EQ_U32(g_WorkItemEnqueueCount, 0,
+			"Pure 8-byte 0x02 mouse report does not enter spurious read path");
+	}
+
+	// 4. Truncated 0x02 mouse reports (BufferLength < sizeof(MOUSE_REPORT))
+	//    must not underflow BufferLength and must trigger Wellspring recovery.
+	{
+		const SIZE_T truncatedLens[] = { 1, 4, sizeof(MOUSE_REPORT) - 1 };
+		for (size_t i = 0; i < sizeof(truncatedLens) / sizeof(truncatedLens[0]); i++) {
+			SetupBluetoothDevice();
+			InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+			InterlockedExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 2);
+
+			UCHAR truncBuf[sizeof(MOUSE_REPORT)];
+			memset(truncBuf, 0x02, sizeof(truncBuf));
+
+			PTP_REPORT rep;
+			CHECK(!FeedRawReport(truncBuf, truncatedLens[i], &rep),
+				"Truncated 0x02 report must not complete upstream PTP report");
+			CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.ConsecutiveEmptyReads, 0, 0), 0,
+				"Truncated 0x02 report resets ConsecutiveEmptyReads to 0");
+			CHECK_EQ_U32(g_TimerStartCount, 1,
+				"Truncated 0x02 report arms Wellspring recovery timer");
+			CHECK_EQ_U32(g_WorkItemEnqueueCount, 0,
+				"Truncated 0x02 report does not enter spurious read path");
+		}
+	}
+
+	// 5. Valid prepended 0x02 followed by a truncated 0x31 payload (< sizeof(TRACKPAD_REPORT_TYPE5))
+	//    must be safely intercepted by PtpFilterInputParseMT2Report's length check.
+	{
+		SetupBluetoothDevice();
+		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+
+		UCHAR shortMtBuf[sizeof(MOUSE_REPORT) + 2];
+		memset(shortMtBuf, 0, sizeof(shortMtBuf));
+		shortMtBuf[0] = 0x02;
+		shortMtBuf[sizeof(MOUSE_REPORT)] = 0x31;
+
+		PTP_REPORT rep;
+		CHECK(!FeedRawReport(shortMtBuf, sizeof(shortMtBuf), &rep),
+			"0x02 + truncated 0x31 must not complete upstream PTP report");
+		CHECK_EQ_U32(g_TimerStartCount, 1,
+			"0x02 + truncated 0x31 arms recovery timer via MT2 length check");
+		CHECK_EQ_U32(g_WorkItemEnqueueCount, 0,
+			"0x02 + truncated 0x31 does not enter spurious read path");
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
@@ -1470,6 +1690,7 @@ int main(void)
 	TestHidFeaturePacketValidation();
 	TestSurfaceOffResetsActiveThreeFingerDrag();
 	TestPausedFrameSurfaceOffRace();
+	TestMouseReportBoundedParsing();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);
