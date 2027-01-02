@@ -2,14 +2,13 @@
 //
 // Compiles the real AmtPtpDeviceUsbUm/InputInterrupt.c and common/ThreeFingerDrag.c
 // against deterministic WDF/Win32 shims to verify:
-//   1. Legacy AmtPtpServiceTouchInputInterrupt completes dequeued WDFREQUEST on all error paths.
-//   2. Type 5 AmtPtpServiceTouchInputInterruptType5 completes dequeued WDFREQUEST on all error paths
+//   1. Type 5 AmtPtpServiceTouchInputInterruptType5 completes dequeued WDFREQUEST on all error paths
 //      and never double-completes on success, requeue, or synthetic button-up delivery.
-//   3. Type 5 validates buffer length >= 12 and MTReport.ReportId == 0x31 before dequeuing.
-//   4. Type 5 computes raw_n from sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) (12 bytes),
+//   2. Type 5 validates buffer length >= 12 and MTReport.ReportId == 0x31 before dequeuing.
+//   3. Type 5 computes raw_n from sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) (12 bytes),
 //      preventing heap-buffer-overflow on short/unaligned packets while keeping 12-byte 0-finger
 //      and valid 12 + 9*N packets exact.
-//   5. Type 5 enforces both DeviceContext->IsButtonReportOn and settings.ButtonDisabled.
+//   4. Type 5 enforces both DeviceContext->IsButtonReportOn and settings.ButtonDisabled.
 
 #include <driver.h>
 #include <Mt2Decoder.h>
@@ -321,32 +320,13 @@ VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS S
 // Helpers to initialize DEVICE_CONTEXT and build packets
 // ---------------------------------------------------------------------------
 
-static const struct BCM5974_CONFIG g_type2Config = {
-	USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI,
-	USB_DEVICE_ID_APPLE_WELLSPRING5_ISO,
-	USB_DEVICE_ID_APPLE_WELLSPRING5_JIS,
-	HAS_INTEGRATED_BUTTON,
-	0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-	0x81, DATAFORMAT(TYPE2),
-	{ SN_PRESSURE, 0, 300 },
-	{ SN_WIDTH, 0, 2048 },
-	{ SN_COORD, -4415, 5050 },
-	{ SN_COORD, -55, 6680 },
-	{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-};
-
 static const struct BCM5974_CONFIG g_type5Config = {
 	USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
 	USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
 	USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
-	HAS_INTEGRATED_BUTTON,
-	0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-	0x83, DATAFORMAT(TYPE5),
-	{ SN_PRESSURE, 0, 300 },
-	{ SN_WIDTH, 0, 2048 },
-	{ SN_COORD, -3678, 3934 },
-	{ SN_COORD, -2479, 2586 },
-	{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+	DATAFORMAT(TYPE5),
+	{ -3678, 3934 },
+	{ -2479, 2586 }
 };
 
 static int g_dummyLock = 1;
@@ -432,66 +412,6 @@ static UCHAR* AllocType5Packet(
 			fingerCount * sizeof(TRACKPAD_FINGER_TYPE5));
 	}
 	return buf;
-}
-
-// ---------------------------------------------------------------------------
-// Test 1: Legacy AmtPtpServiceTouchInputInterrupt request lifecycle & leak paths
-// ---------------------------------------------------------------------------
-
-static void TestLegacyRequestCompletionPaths(void)
-{
-	DEVICE_CONTEXT ctx;
-	MOCK_REQUEST req;
-	UCHAR packet[HEADER_TYPE2 + FSIZE_TYPE2];
-	NTSTATUS st;
-
-	memset(packet, 0, sizeof(packet));
-
-	// 1a. Queue empty -> returns error, zero completions
-	ResetMockState();
-	InitDeviceContext(&ctx, &g_type2Config);
-	st = AmtPtpServiceTouchInputInterrupt(&ctx, packet, sizeof(packet));
-	CHECK_EQ_INT(st, STATUS_NO_MORE_ENTRIES, "legacy: empty queue status");
-	CHECK_EQ_INT(g_totalCompletedCalls, 0, "legacy: empty queue completes 0 requests");
-
-	// 1b. WdfRequestRetrieveOutputMemory fails -> dequeued request completed once with error
-	ResetMockState();
-	InitDeviceContext(&ctx, &g_type2Config);
-	InitMockRequest(&req, 1);
-	EnqueueMockRequest(&req);
-	g_retrieveMemStatus = STATUS_INVALID_BUFFER_SIZE;
-	st = AmtPtpServiceTouchInputInterrupt(&ctx, packet, sizeof(packet));
-	CHECK_EQ_INT(st, STATUS_INVALID_BUFFER_SIZE, "legacy: RetrieveOutputMemory failure status");
-	CHECK_EQ_INT(req.DequeuedCount, 1, "legacy: request dequeued once");
-	CHECK_EQ_INT(req.CompletedCount, 1, "legacy: RetrieveOutputMemory failure completes request once");
-	CHECK_EQ_INT(req.CompletedStatus, STATUS_INVALID_BUFFER_SIZE, "legacy: RetrieveOutputMemory completion status");
-	CHECK_EQ_INT(g_doubleCompleteCount, 0, "legacy: zero double completions");
-
-	// 1c. WdfMemoryCopyFromBuffer fails -> dequeued request completed once with error
-	ResetMockState();
-	InitDeviceContext(&ctx, &g_type2Config);
-	InitMockRequest(&req, 2);
-	EnqueueMockRequest(&req);
-	g_copyFromBufStatus = STATUS_BUFFER_TOO_SMALL;
-	st = AmtPtpServiceTouchInputInterrupt(&ctx, packet, sizeof(packet));
-	CHECK_EQ_INT(st, STATUS_BUFFER_TOO_SMALL, "legacy: CopyFromBuffer failure status");
-	CHECK_EQ_INT(req.DequeuedCount, 1, "legacy: request dequeued once");
-	CHECK_EQ_INT(req.CompletedCount, 1, "legacy: CopyFromBuffer failure completes request once");
-	CHECK_EQ_INT(req.CompletedStatus, STATUS_BUFFER_TOO_SMALL, "legacy: CopyFromBuffer completion status");
-	CHECK_EQ_INT(g_doubleCompleteCount, 0, "legacy: zero double completions");
-
-	// 1d. Success -> request completed once with STATUS_SUCCESS and sizeof(PTP_REPORT)
-	ResetMockState();
-	InitDeviceContext(&ctx, &g_type2Config);
-	InitMockRequest(&req, 3);
-	EnqueueMockRequest(&req);
-	packet[BUTTON_TYPE2] = 1;
-	st = AmtPtpServiceTouchInputInterrupt(&ctx, packet, sizeof(packet));
-	CHECK_EQ_INT(st, STATUS_SUCCESS, "legacy: success status");
-	CHECK_EQ_INT(req.CompletedCount, 1, "legacy: success completes request once");
-	CHECK_EQ_INT(req.CompletedStatus, STATUS_SUCCESS, "legacy: success completion status");
-	CHECK_EQ_INT(req.Information, sizeof(PTP_REPORT), "legacy: success info size");
-	CHECK_EQ_INT(g_doubleCompleteCount, 0, "legacy: zero double completions");
 }
 
 // ---------------------------------------------------------------------------
@@ -791,7 +711,6 @@ static void TestType5ButtonReportGating(void)
 
 int main(void)
 {
-	TestLegacyRequestCompletionPaths();
 	TestType5RequestCompletionPaths();
 	TestType5PreDequeueValidation();
 	TestType5RawNBoundsAndAsan();

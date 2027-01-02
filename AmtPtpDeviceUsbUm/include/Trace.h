@@ -17,7 +17,6 @@ DEFINE_GUID(GUID_DEVINTERFACE_AmtPtpDevice,
     WPP_DEFINE_CONTROL_GUID(												\
         AmtPtpDriverTraceGuid, (efc3ce99,43ff,4b59,afe4,c856e1afd8b0),		\
 																			\
-        WPP_DEFINE_BIT(AMTPTPDRIVER_ALL_INFO)								\
         WPP_DEFINE_BIT(TRACE_DRIVER)										\
         WPP_DEFINE_BIT(TRACE_DEVICE)										\
         WPP_DEFINE_BIT(TRACE_QUEUE)											\
@@ -42,7 +41,6 @@ DEFINE_GUID(GUID_DEVINTERFACE_AmtPtpDevice,
 // Trace function.
 //
 // begin_wpp config
-// FUNC Trace{FLAG=MYDRIVER_ALL_INFO}(LEVEL, MSG, ...);
 // FUNC TraceEvents(LEVEL, FLAGS, MSG, ...);
 // end_wpp
 //

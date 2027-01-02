@@ -31,12 +31,6 @@ typedef struct _DEVICE_CONTEXT
 
 	const struct BCM5974_CONFIG *DeviceInfo;
 
-	ULONG                       UsbDeviceTraits;
-
-	UCHAR						PressureQualLevel;
-	UCHAR						SgContactSizeQualLevel;
-	UCHAR						MuContactSizeQualLevel;
-
 	BOOL                        IsWellspringModeOn;
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
@@ -45,8 +39,6 @@ typedef struct _DEVICE_CONTEXT
 	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.
 	// Lock order: WellspringModeLock -> HapticFeedbackLock -> SettingsLock.
 	WDFWAITLOCK                 WellspringModeLock;
-
-	LARGE_INTEGER				PerfCounter;
 
 	// Guarded by InputStateLock. Lock order: InputStateLock -> SettingsLock.
 	WDFWAITLOCK                 InputStateLock;
@@ -113,14 +105,6 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
 #define AMT_PTP_EMERG_RESET_RETRY_DELAY WDF_REL_TIMEOUT_IN_SEC(1)
 
 //
-// Only the Magic Trackpad 2 family (TYPE5: PIDs 0x0265 and 0x0324) has haptic
-// feedback and a battery. The older MacBook trackpads must not receive those
-// vendor requests. DeviceInfo is always set once EvtDevicePrepareHardware has
-// succeeded, so no NULL check is needed here.
-//
-#define AmtPtpIsMagicTrackpad2(DeviceContext) ((DeviceContext)->DeviceInfo->tp_type == TYPE5)
-
-//
 // Function to initialize the device's queues and callbacks
 //
 NTSTATUS
@@ -163,14 +147,6 @@ NTSTATUS
 AmtPtpSetWellspringMode(
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ BOOL IsWellspringModeOn
-);
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpSetHapticFeedback(
-	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ ULONG FeedbackClick,
-	_In_ ULONG FeedbackRelease
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -231,24 +207,10 @@ AmtPtpEvtUsbInterruptReadersFailed(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-AmtPtpServiceTouchInputInterrupt(
-	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ UCHAR* Buffer,
-	_In_ size_t NumBytesTransferred
-);
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
 AmtPtpServiceTouchInputInterruptType5(
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ UCHAR* Buffer,
 	_In_ size_t NumBytesTransferred
-);
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpEmergResetDevice(
-	_In_ PDEVICE_CONTEXT DeviceContext
 );
 
 EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;
@@ -320,11 +282,6 @@ NTSTATUS
 RequestGetHidXferPacketToWriteToDevice(
 	_In_  WDFREQUEST        Request,
 	_Out_ HID_XFER_PACKET  *Packet
-);
-
-// Helper function for numberic operation
-static inline INT AmtRawToInteger(
-	_In_ USHORT x
 );
 
 EXTERN_C_END

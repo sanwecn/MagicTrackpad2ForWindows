@@ -62,15 +62,6 @@ AmtPtpReadBatteryLevel(
 
 	*BatteryLevel = 0;
 
-	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DEVICE,
-			"%!FUNC! Device family has no battery, skipping"
-		);
-		return STATUS_NOT_SUPPORTED;
-	}
-
 	RtlZeroMemory(buffer, sizeof(buffer));
 
 	//
@@ -508,11 +499,6 @@ AmtPtpRunPipeServer(
                         AmtPtpResetThreeFingerDrag(devCtx);
                     }
                     st = AmtPtpApplyHapticFeedback(devCtx);
-                    if (st == STATUS_NOT_SUPPORTED) {
-                        // Non-MT2 USB touchpads do not support haptics; non-haptic
-                        // settings were already reloaded via AmtPtpLoadSettings.
-                        st = STATUS_SUCCESS;
-                    }
                 }
 
                 response[0] = NT_SUCCESS(st)

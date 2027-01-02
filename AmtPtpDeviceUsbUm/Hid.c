@@ -47,88 +47,6 @@ AmtPtpGetHidDescriptor(
 	}
 
 	switch (pContext->DeviceDescriptor.idProduct) {
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_JIS:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Request HID Report Descriptor for MacBook Family, Wellspring 3 Series"
-			);
-
-			szHidDescriptor = AmtPtp3DefaultHidDescriptor.bLength;
-			pSelectedHidDescriptor = &AmtPtp3DefaultHidDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_JIS:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Request HID Report Descriptor for MacBook Family, Wellspring 5/5A Series"
-			);
-
-			szHidDescriptor = AmtPtp5DefaultHidDescriptor.bLength;
-			pSelectedHidDescriptor = &AmtPtp5DefaultHidDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_JIS:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Request HID Report Descriptor for MacBook Family, Wellspring 6/6A Series"
-			);
-
-			szHidDescriptor = AmtPtp6DefaultHidDescriptor.bLength;
-			pSelectedHidDescriptor = &AmtPtp6DefaultHidDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_JIS:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Request HID Report Descriptor for MacBook Family, Wellspring 7/7A Series"
-			);
-
-			szHidDescriptor = AmtPtp7aDefaultHidDescriptor.bLength;
-			pSelectedHidDescriptor = &AmtPtp7aDefaultHidDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_ISO:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Request HID Report Descriptor for MacBook Family, Wellspring 8 Series"
-			);
-
-			szHidDescriptor = AmtPtp8DefaultHidDescriptor.bLength;
-			pSelectedHidDescriptor = &AmtPtp8DefaultHidDescriptor;
-			break;
-		}
 		case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2:
 		case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC:
 		{
@@ -286,58 +204,6 @@ AmtPtpGetReportDescriptor(
 	}
 
 	switch (pContext->DeviceDescriptor.idProduct) {
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING3_JIS:
-		{
-			szHidDescriptor = AmtPtp3DefaultHidDescriptor.DescriptorList[0].wReportLength;
-			pSelectedHidDescriptor = AmtPtp3ReportDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING5A_JIS:
-		{
-			szHidDescriptor = AmtPtp5DefaultHidDescriptor.DescriptorList[0].wReportLength;
-			pSelectedHidDescriptor = AmtPtp5ReportDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING6A_JIS:
-		{
-			szHidDescriptor = AmtPtp6DefaultHidDescriptor.DescriptorList[0].wReportLength;
-			pSelectedHidDescriptor = AmtPtp6ReportDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING7A_JIS:
-		{
-			szHidDescriptor = AmtPtp7aDefaultHidDescriptor.DescriptorList[0].wReportLength;
-			pSelectedHidDescriptor = AmtPtp7aReportDescriptor;
-			break;
-		}
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_ISO:
-		case USB_DEVICE_ID_APPLE_WELLSPRING8_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_JIS:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_ANSI:
-		case USB_DEVICE_ID_APPLE_WELLSPRING9_ISO:
-		{
-			szHidDescriptor = AmtPtp8DefaultHidDescriptor.DescriptorList[0].wReportLength;
-			pSelectedHidDescriptor = AmtPtp8ReportDescriptor;
-			break;
-		}
 		case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2:
 		case USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC:
 		{
@@ -582,9 +448,10 @@ AmtPtpReportFeatures(
 {
 
 	NTSTATUS status;
-	PDEVICE_CONTEXT deviceContext;
 	HID_XFER_PACKET packet;
 	size_t reportSize;
+
+	UNREFERENCED_PARAMETER(Device);
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION, 
@@ -593,7 +460,6 @@ AmtPtpReportFeatures(
 	);
 
 	status = STATUS_SUCCESS;
-	deviceContext = DeviceGetContext(Device);
 
 	status = RequestGetHidXferPacketToReadFromDevice(
 		Request, 
@@ -695,45 +561,6 @@ AmtPtpReportFeatures(
 
 			WdfRequestSetInformation(
 				Request, 
-				reportSize
-			);
-			break;
-		}
-		case REPORTID_UMAPP_CONF:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is requested"
-			);
-
-			// Size sanity check
-			reportSize = sizeof(PTP_USERMODEAPP_CONF_REPORT);
-			if (packet.reportBufferLen < reportSize) {
-				status = STATUS_INVALID_BUFFER_SIZE;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is too small."
-				);
-				goto exit;
-			}
-
-			PPTP_USERMODEAPP_CONF_REPORT confReport = (PPTP_USERMODEAPP_CONF_REPORT)packet.reportBuffer;
-			
-			confReport->ReportID = REPORTID_UMAPP_CONF;
-			confReport->MultipleContactSizeQualificationLevel = deviceContext->MuContactSizeQualLevel;
-			confReport->SingleContactSizeQualificationLevel = deviceContext->SgContactSizeQualLevel;
-			confReport->PressureQualificationLevel = deviceContext->PressureQualLevel;
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is fulfilled"
-			);
-
-			WdfRequestSetInformation(
-				Request,
 				reportSize
 			);
 			break;
@@ -1001,65 +828,6 @@ AmtPtpSetFeatures(
 				TRACE_DRIVER, 
 				"%!FUNC! Report REPORTID_FUNCSWITCH is fulfilled"
 			);
-			break;
-		}
-		case REPORTID_UMAPP_CONF:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is requested"
-			);
-
-			if (packet.reportBuffer == NULL) {
-				status = STATUS_INVALID_PARAMETER;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is NULL"
-				);
-				goto exit;
-			}
-
-			reportSize = sizeof(PTP_USERMODEAPP_CONF_REPORT);
-			if (packet.reportBufferLen < reportSize) {
-				status = STATUS_INVALID_BUFFER_SIZE;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is too small"
-				);
-				goto exit;
-			}
-
-			PPTP_USERMODEAPP_CONF_REPORT umConfInput = (PPTP_USERMODEAPP_CONF_REPORT) packet.reportBuffer;
-
-			// Set value
-			deviceContext->SgContactSizeQualLevel = umConfInput->SingleContactSizeQualificationLevel;
-			deviceContext->MuContactSizeQualLevel = umConfInput->MultipleContactSizeQualificationLevel;
-			deviceContext->PressureQualLevel = umConfInput->PressureQualificationLevel;
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF requested PressureQual = %d, SgSize = %d, MuSize = %d",
-				umConfInput->PressureQualificationLevel,
-				umConfInput->SingleContactSizeQualificationLevel,
-				umConfInput->MultipleContactSizeQualificationLevel
-			);
-
-			// Report back
-			WdfRequestSetInformation(
-				Request,
-				reportSize
-			);
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is fulfilled"
-			);
-
 			break;
 		}
 		default:

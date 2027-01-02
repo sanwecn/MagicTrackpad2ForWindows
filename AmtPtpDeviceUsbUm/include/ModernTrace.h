@@ -19,8 +19,6 @@ EXTERN_C_END
 
 #define EVENT_DRIVER_FUNCTIONAL		"DriverFunctionalEvent"
 #define EVENT_DEVICE_IDENTIFICATION "DeviceIdentificationEvent"
-#define EVENT_DEVICE_USBOPERATION	"DeviceUsbOperationEvent"
-#define EVENT_INPUT_DIAGNOSTICS		"InputDiagnosticsEvent"
 
 #define EVENT_DRIVER_FUNC_SUBTYPE			"Subtype"
 #define EVENT_DRIVER_FUNC_SUBTYPE_CRITFAIL	"CriticalFailure"

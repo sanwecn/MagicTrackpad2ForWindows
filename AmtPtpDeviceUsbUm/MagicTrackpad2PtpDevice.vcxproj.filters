@@ -58,24 +58,6 @@
     <ClInclude Include="include\StaticHidRegistry.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="include\DeviceFamily\Wellspring3.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
-    <ClInclude Include="include\DeviceFamily\Wellspring5.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
-    <ClInclude Include="include\DeviceFamily\Wellspring6.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
-    <ClInclude Include="include\DeviceFamily\Wellspring7A.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
-    <ClInclude Include="include\DeviceFamily\Wellspring8.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
-    <ClInclude Include="include\DeviceFamily\WellspringCommon.h">
-      <Filter>Device Specific Metadata Files</Filter>
-    </ClInclude>
     <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>

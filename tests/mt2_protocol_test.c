@@ -23,7 +23,6 @@ extern USHORT TestGetUsbDeviceVid(void);
 extern USHORT TestGetUsbDeviceVersion(void);
 extern size_t TestGetUsbSizePtpContactMt2(void);
 extern size_t TestGetUsbSizePtpReportMt2(void);
-extern size_t TestGetUsbSizePtpContactLegacy(void);
 extern size_t TestGetUsbSizeTrackpadFingerType5(void);
 extern size_t TestGetUsbSizeTrackpadReportType5(void);
 extern size_t TestGetUsbSizeTrackpadCombinedType5(void);
@@ -484,7 +483,6 @@ static VOID TestDescriptorsAndPacking(void)
 	// Packing across both driver include graphs
 	CHECK_EQ_U32(TestGetUsbSizePtpContactMt2(), 21, "USB sizeof(PTP_CONTACT_MT2)");
 	CHECK_EQ_U32(TestGetUsbSizePtpReportMt2(), 112, "USB sizeof(PTP_REPORT_MT2)");
-	CHECK_EQ_U32(TestGetUsbSizePtpContactLegacy(), 9, "USB sizeof(legacy PTP_CONTACT)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadFingerType5(), 9, "USB sizeof(TRACKPAD_FINGER_TYPE5)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadReportType5(), 4, "USB sizeof(TRACKPAD_REPORT_TYPE5)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadCombinedType5(), 12, "USB sizeof(TRACKPAD_COMBINED_REPORT_TYPE5)");
@@ -502,21 +500,21 @@ static VOID TestDescriptorsAndPacking(void)
 	CHECK_EQ_U32(TestGetUsbDeviceVersion(), 0x01, "USB DEVICE_VERSION");
 	CHECK_EQ_U32(TestGetBtDeviceVersion(), 0x100, "BT DEVICE_VERSION");
 
-	// USB generated HID report descriptor (822 bytes)
+	// USB generated HID report descriptor (799 bytes, identical to BT MT2 descriptor)
 	size_t usbDescLen = 0;
 	const UCHAR* usbDesc = TestGetUsbMt2ReportDescriptor(&usbDescLen);
-	CHECK_EQ_U32(usbDescLen, sizeof(EXPECTED_USB_MT2_DESCRIPTOR), "USB descriptor byte length");
-	CHECK_EQ_U32(TestGetUsbMt2HidDescriptorLength(), sizeof(EXPECTED_USB_MT2_DESCRIPTOR), "USB HID_DESCRIPTOR wReportLength");
-	if (usbDescLen == sizeof(EXPECTED_USB_MT2_DESCRIPTOR)) {
+	CHECK_EQ_U32(usbDescLen, sizeof(EXPECTED_BT_MT2_DESCRIPTOR), "USB descriptor byte length");
+	CHECK_EQ_U32(TestGetUsbMt2HidDescriptorLength(), sizeof(EXPECTED_BT_MT2_DESCRIPTOR), "USB HID_DESCRIPTOR wReportLength");
+	if (usbDescLen == sizeof(EXPECTED_BT_MT2_DESCRIPTOR)) {
 		size_t diffIdx = 0;
 		for (; diffIdx < usbDescLen; diffIdx++) {
-			if (usbDesc[diffIdx] != EXPECTED_USB_MT2_DESCRIPTOR[diffIdx]) break;
+			if (usbDesc[diffIdx] != EXPECTED_BT_MT2_DESCRIPTOR[diffIdx]) break;
 		}
 		CHECK(diffIdx == usbDescLen,
 			"USB descriptor mismatch at byte %zu: actual=0x%02x expected=0x%02x",
 			diffIdx,
 			diffIdx < usbDescLen ? usbDesc[diffIdx] : 0,
-			diffIdx < usbDescLen ? EXPECTED_USB_MT2_DESCRIPTOR[diffIdx] : 0);
+			diffIdx < usbDescLen ? EXPECTED_BT_MT2_DESCRIPTOR[diffIdx] : 0);
 	}
 
 	// Bluetooth generated HID report descriptor (799 bytes)
@@ -536,10 +534,10 @@ static VOID TestDescriptorsAndPacking(void)
 			diffIdx < btDescLen ? EXPECTED_BT_MT2_DESCRIPTOR[diffIdx] : 0);
 	}
 
-	// USB descriptor must be BT descriptor (799 bytes) + 23-byte usermode config TLC
-	CHECK(usbDescLen == btDescLen + 23, "USB descriptor should be BT descriptor + 23 bytes");
-	if (usbDescLen >= btDescLen) {
-		CHECK(memcmp(usbDesc, btDesc, btDescLen) == 0, "USB descriptor prefix differs from BT descriptor");
+	// USB and BT MT2 descriptors must be byte-for-byte identical (799 bytes)
+	CHECK(usbDescLen == btDescLen, "USB descriptor should match BT descriptor length");
+	if (usbDescLen == btDescLen) {
+		CHECK(memcmp(usbDesc, btDesc, btDescLen) == 0, "USB descriptor differs from BT descriptor");
 	}
 
 	// HQA certification blob (256 bytes) in both transports
