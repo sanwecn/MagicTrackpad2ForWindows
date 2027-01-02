@@ -897,6 +897,8 @@ PtpFilterInputParseMT2Report(
 	}
 }
 
+#define MAX_PREPEND_MOUSE_REPORTS 4
+
 static
 VOID
 PtpFilterInputParseReport(
@@ -907,25 +909,43 @@ PtpFilterInputParseReport(
 	_In_ LONG TransportFailureGeneration
 )
 {
-	UCHAR reportId = Buffer[0];
+	ULONG skippedMouseReports = 0;
+	UCHAR reportId;
+
+	if (BufferLength == 0) {
+		return;
+	}
+
+	// USB devices can prepend a mouse report before the MT2 report; skip over
+	// prepended mouse reports iteratively with a strict bound so a malformed
+	// all-0x02 buffer cannot recurse on the kernel stack or loop excessively.
+	while (BufferLength > sizeof(MOUSE_REPORT) &&
+		Buffer[0] == 0x2 &&
+		skippedMouseReports < MAX_PREPEND_MOUSE_REPORTS)
+	{
+		Buffer += sizeof(MOUSE_REPORT);
+		BufferLength -= sizeof(MOUSE_REPORT);
+		skippedMouseReports++;
+	}
+
+	if (Buffer[0] == 0x2 && skippedMouseReports >= MAX_PREPEND_MOUSE_REPORTS)
+	{
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
+			"%!FUNC! Excessive prepended mouse reports (%lu); treating as spurious transport read",
+			skippedMouseReports);
+		PtpFilterHandleSpuriousTransportRead(DeviceContext, PowerEpoch, TransportFailureGeneration);
+		return;
+	}
+
+	reportId = Buffer[0];
 
 	switch (reportId) {
 	case 0x2: // Mouse report
-		// USB devices have mouse reports prepended, so skip over it to get to next input report
-		if (BufferLength > sizeof(MOUSE_REPORT))
-		{
-			Buffer += sizeof(MOUSE_REPORT);
-			BufferLength -= sizeof(MOUSE_REPORT);
-			PtpFilterInputParseReport(Buffer, BufferLength, DeviceContext, PowerEpoch, TransportFailureGeneration);
-		}
-		else
-		{
-			InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
-			TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
-				"%!FUNC! Mouse Packet - Setting Wellspring mode");
-			PtpFilterResetThreeFingerDrag(DeviceContext->Device);
-			PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
-		}
+		InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
+		TraceEvents(TRACE_LEVEL_WARNING, TRACE_INPUT,
+			"%!FUNC! Mouse Packet - Setting Wellspring mode");
+		PtpFilterResetThreeFingerDrag(DeviceContext->Device);
+		PtpFilterArmRecoveryTimerForEpoch(DeviceContext, PowerEpoch, WDF_REL_TIMEOUT_IN_SEC(3));
 		break;
 
 	case 0x31: // MT2 report
