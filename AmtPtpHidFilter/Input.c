@@ -359,11 +359,12 @@ PtpFilterInputIssueTransportRequest(
 		}
 		WdfSpinLockRelease(deviceContext->RecoveryLock);
 
-		// Retry after 3 seconds, in case this is a transportation issue (skip on cancellation).
+		// Retry after 3 seconds, in case this is a transportation issue.
+		// PtpFilterScheduleTransportRecovery validates under RecoveryLock that
+		// PowerEpoch is still the active odd epoch, generation matches, and
+		// DeviceConfigured is TRUE, so cancellations from D0 exit or teardown stay silent.
 		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfRequestSend failed, status = %!STATUS!", sendStatus);
-		if (sendStatus != STATUS_CANCELLED) {
-			PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, transportGeneration);
-		}
+		PtpFilterScheduleTransportRecovery(deviceContext, powerEpoch, transportGeneration);
 
 		if (poolSlot != NULL) {
 			InterlockedExchange(&poolSlot->OwnerMask, HID_READ_SLOT_FREE);
@@ -1006,12 +1007,6 @@ PtpFilterInputRequestCompletionCallback(
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
 			"Ignoring stale transport read: %!STATUS! (epoch %ld != %ld, gen %ld != %ld)",
 			ioStatus, requestEpoch, currentEpoch, requestGeneration, currentGeneration);
-		goto cleanup;
-	}
-
-	// Cancelled reads (e.g. D0 exit, target stop/purge, or teardown) must not schedule recovery.
-	if (ioStatus == STATUS_CANCELLED) {
-		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "Transport read cancelled");
 		goto cleanup;
 	}
 
