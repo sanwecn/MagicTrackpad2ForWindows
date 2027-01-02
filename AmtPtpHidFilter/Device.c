@@ -508,6 +508,47 @@ PtpFilterHapticTargetRestart(
     return status;
 }
 
+static NTSTATUS
+PtpFilterQueryDeviceAttributes(
+    _In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+    NTSTATUS status;
+    WDF_MEMORY_DESCRIPTOR hidAttributeMemoryDescriptor;
+    HID_DEVICE_ATTRIBUTES deviceAttributes;
+
+    PAGED_CODE();
+
+    if (DeviceContext->HidIoTarget == NULL) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! HidIoTarget is not initialized");
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    // Request device attribute descriptor for self-identification.
+    RtlZeroMemory(&deviceAttributes, sizeof(deviceAttributes));
+    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
+        &hidAttributeMemoryDescriptor,
+        (PVOID)&deviceAttributes,
+        sizeof(deviceAttributes)
+    );
+
+    status = WdfIoTargetSendInternalIoctlSynchronously(
+        DeviceContext->HidIoTarget, NULL,
+        IOCTL_HID_GET_DEVICE_ATTRIBUTES,
+        NULL, &hidAttributeMemoryDescriptor, NULL, NULL);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfIoTargetSendInternalIoctlSynchronously failed, Status = %!STATUS!", status);
+        return status;
+    }
+
+    DeviceContext->VendorID = deviceAttributes.VendorID;
+    DeviceContext->ProductID = deviceAttributes.ProductID;
+    DeviceContext->VersionNumber = deviceAttributes.VersionNumber;
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", DeviceContext->VendorID,
+        DeviceContext->ProductID, DeviceContext->VersionNumber);
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS
 PtpFilterSelfManagedIoInit(
     _In_ WDFDEVICE Device
@@ -516,8 +557,6 @@ PtpFilterSelfManagedIoInit(
     NTSTATUS status;
     PDEVICE_CONTEXT deviceContext;
     PDRIVER_CONTEXT driverContext;
-    WDF_MEMORY_DESCRIPTOR hidAttributeMemoryDescriptor;
-    HID_DEVICE_ATTRIBUTES deviceAttributes;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
@@ -572,27 +611,10 @@ PtpFilterSelfManagedIoInit(
     }
 
     // Request device attribute descriptor for self-identification.
-    RtlZeroMemory(&deviceAttributes, sizeof(deviceAttributes));
-    WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
-        &hidAttributeMemoryDescriptor,
-        (PVOID)&deviceAttributes,
-        sizeof(deviceAttributes)
-    );
-
-    status = WdfIoTargetSendInternalIoctlSynchronously(
-        deviceContext->HidIoTarget, NULL,
-        IOCTL_HID_GET_DEVICE_ATTRIBUTES,
-        NULL, &hidAttributeMemoryDescriptor, NULL, NULL);
+    status = PtpFilterQueryDeviceAttributes(deviceContext);
     if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! WdfIoTargetSendInternalIoctlSynchronously failed, Status = %!STATUS!", status);
         goto exit;
     }
-
-    deviceContext->VendorID = deviceAttributes.VendorID;
-    deviceContext->ProductID = deviceAttributes.ProductID;
-    deviceContext->VersionNumber = deviceAttributes.VersionNumber;
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", deviceContext->VendorID,
-        deviceContext->ProductID, deviceContext->VersionNumber);
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
@@ -709,6 +731,17 @@ PtpFilterSelfManagedIoRestart(
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! HID detour should already complete here");
         status = STATUS_INVALID_STATE_TRANSITION;
         goto exit;
+    }
+
+    // PnP resource rebalance re-runs PtpFilterPrepareHardware (clearing the cached IDs)
+    // and then resumes via EvtDeviceSelfManagedIoRestart rather than Init. Re-query
+    // device attributes on demand so ordinary D3->D0 resume pays no extra IOCTL.
+    if (deviceContext->VendorID == 0 || deviceContext->ProductID == 0) {
+        status = PtpFilterQueryDeviceAttributes(deviceContext);
+        if (!NT_SUCCESS(status)) {
+            TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterQueryDeviceAttributes failed, Status = %!STATUS!", status);
+            goto exit;
+        }
     }
 
     // As in self-managed IO init, do not block the power-up path on the pad:
