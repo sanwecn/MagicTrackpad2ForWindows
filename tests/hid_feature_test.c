@@ -19,6 +19,10 @@
 static int gChecksPassed = 0;
 static int gResetThreeFingerDragCalls = 0;
 static WDFDEVICE gLastResetDevice = NULL;
+static int gScheduleHapticApplyCalls = 0;
+static BOOLEAN gLastSchedulePersist = FALSE;
+static int gScheduleManualTriggerCalls = 0;
+static ULONG gLastManualFeedback = 0;
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -37,9 +41,47 @@ typedef struct _MOCK_OBJECT {
     int SetInfoCalls;
 } MOCK_OBJECT;
 
+static DRIVER_CONTEXT gDriverCtx;
+static MOCK_OBJECT gDriverObj;
+
 PVOID MockGetContext(WDFOBJECT obj)
 {
     return obj ? obj->Context : NULL;
+}
+
+WDFDRIVER WdfDeviceGetDriver(WDFDEVICE dev)
+{
+    UNREFERENCED_PARAMETER(dev);
+    return &gDriverObj;
+}
+
+VOID WdfSpinLockAcquire(WDFSPINLOCK lock)
+{
+    UNREFERENCED_PARAMETER(lock);
+}
+
+VOID WdfSpinLockRelease(WDFSPINLOCK lock)
+{
+    UNREFERENCED_PARAMETER(lock);
+}
+
+VOID PtpFilterScheduleHapticFeedbackApply(
+    WDFDEVICE Device,
+    BOOLEAN PersistToRegistry)
+{
+    UNREFERENCED_PARAMETER(Device);
+    gScheduleHapticApplyCalls++;
+    gLastSchedulePersist = PersistToRegistry;
+}
+
+NTSTATUS PtpFilterScheduleManualTrigger(
+    WDFDEVICE Device,
+    ULONG Feedback)
+{
+    UNREFERENCED_PARAMETER(Device);
+    gScheduleManualTriggerCalls++;
+    gLastManualFeedback = Feedback;
+    return STATUS_SUCCESS;
 }
 
 VOID WdfRequestGetParameters(WDFREQUEST req, PWDF_REQUEST_PARAMETERS params)
@@ -238,7 +280,7 @@ static VOID TestGetFeatureValidation(WDFDEVICE dev)
         CHECK(req.SetInfoCalls == 1);
         CHECK(caps->ReportID == REPORTID_DEVICE_CAPS);
         CHECK(caps->MaximumContactPoints == PTP_MAX_CONTACT_POINTS);
-        CHECK(caps->ButtonType == PTP_BUTTON_TYPE_CLICK_PAD);
+        CHECK(caps->ButtonType == PTP_BUTTON_TYPE_PRESSURE_PAD);
         free(caps);
     }
 
@@ -419,10 +461,240 @@ static VOID TestSetFeatureValidation(WDFDEVICE dev)
     }
 }
 
+static VOID TestHapticsFeatureAndWriteReports(WDFDEVICE dev)
+{
+    PDEVICE_CONTEXT devCtx = PtpFilterGetContext(dev);
+    MOCK_OBJECT req;
+    HID_XFER_PACKET pkt;
+    NTSTATUS status;
+
+    /* Initialize default haptics state as PtpFilterCreateDevice does */
+    devCtx->ButtonPressThreshold = HAPTICS_DEFAULT_THRESHOLD;
+    devCtx->HapticsAutoTrigger = HAPTICS_WAVEFORM_CLICK;
+    devCtx->HapticsIntensity = AmtPtpHapticsIntensityFromFeedback(PTP_DEFAULT_FEEDBACK_CLICK);
+    devCtx->HapticsLastSyncedFeedbackClick = (LONG)PTP_DEFAULT_FEEDBACK_CLICK;
+    PtpFilterPublishHapticSettings(&gDriverCtx, PTP_DEFAULT_FEEDBACK_CLICK, PTP_DEFAULT_FEEDBACK_RELEASE);
+
+    /* 1. Waveform List GET (short buffer -> STATUS_INVALID_BUFFER_SIZE, valid -> 8 waveforms) */
+    {
+        UCHAR shortBuf[4] = { 0 };
+        pkt.reportId = REPORTID_HAPTICS_WAVEFORM_LIST;
+        pkt.reportBuffer = shortBuf;
+        pkt.reportBufferLen = sizeof(shortBuf);
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        CHECK(PtpFilterGetHidFeatures(dev, &req) == STATUS_INVALID_BUFFER_SIZE);
+
+        PTP_HAPTICS_WAVEFORM_LIST_REPORT listReport;
+        memset(&listReport, 0, sizeof(listReport));
+        pkt.reportBuffer = (PUCHAR)&listReport;
+        pkt.reportBufferLen = sizeof(listReport);
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        status = PtpFilterGetHidFeatures(dev, &req);
+        CHECK(status == STATUS_SUCCESS);
+        CHECK(req.Information == sizeof(listReport));
+        CHECK(listReport.ReportID == REPORTID_HAPTICS_WAVEFORM_LIST);
+        CHECK(listReport.Waveforms[0] == HAPTICS_WAVEFORM_CLICK);
+        CHECK(listReport.Waveforms[1] == HAPTICS_WAVEFORM_PRESS);
+        CHECK(listReport.Waveforms[2] == HAPTICS_WAVEFORM_RELEASE);
+        CHECK(listReport.Waveforms[7] == HAPTICS_WAVEFORM_STEP);
+    }
+
+    /* 2. Duration List GET */
+    {
+        PTP_HAPTICS_DURATION_LIST_REPORT durReport;
+        memset(&durReport, 0, sizeof(durReport));
+        pkt.reportId = REPORTID_HAPTICS_DURATION_LIST;
+        pkt.reportBuffer = (PUCHAR)&durReport;
+        pkt.reportBufferLen = sizeof(durReport);
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        status = PtpFilterGetHidFeatures(dev, &req);
+        CHECK(status == STATUS_SUCCESS);
+        CHECK(req.Information == sizeof(durReport));
+        CHECK(durReport.ReportID == REPORTID_HAPTICS_DURATION_LIST);
+        for (size_t i = 0; i < PTP_HAPTICS_WAVEFORM_COUNT; i++) {
+            CHECK(durReport.Durations[i] > 0);
+        }
+    }
+
+    /* 3. Button Press Threshold GET/SET + clamping */
+    {
+        PTP_BUTTON_PRESS_THRESHOLD_REPORT thr;
+        memset(&thr, 0, sizeof(thr));
+        pkt.reportId = REPORTID_BUTTON_PRESS_THRESHOLD;
+        pkt.reportBuffer = (PUCHAR)&thr;
+        pkt.reportBufferLen = sizeof(thr);
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        CHECK(PtpFilterGetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(thr.Threshold == HAPTICS_DEFAULT_THRESHOLD);
+
+        thr.ReportID = REPORTID_BUTTON_PRESS_THRESHOLD;
+        thr.Threshold = 150;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(devCtx->ButtonPressThreshold == 100);
+
+        thr.Threshold = 0;
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        CHECK(PtpFilterGetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(thr.Threshold == 100);
+    }
+
+    /* 4. Intensity SET/GET + bidirectional sync with FeedbackClick/FeedbackRelease */
+    {
+        PTP_HAPTICS_INTENSITY_REPORT rep;
+        rep.ReportID = REPORTID_HAPTICS_INTENSITY;
+        rep.Intensity = 75;
+        pkt.reportId = REPORTID_HAPTICS_INTENSITY;
+        pkt.reportBuffer = (PUCHAR)&rep;
+        pkt.reportBufferLen = sizeof(rep);
+        gScheduleHapticApplyCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleHapticApplyCalls == 1);
+        CHECK(gLastSchedulePersist == TRUE);
+        ULONG curClick = 0, curRelease = 0;
+        PtpFilterReadHapticSettings(&gDriverCtx, &curClick, &curRelease);
+        CHECK(curClick != 0);
+        CHECK(curRelease != 0);
+        CHECK(devCtx->HapticsIntensity == 75);
+
+        /* External Control Panel update to FeedbackClick is reflected on GET */
+        ULONG expectedClick = 0, expectedRelease = 0;
+        AmtPtpHapticsFeedbackFromIntensity(40, &expectedClick, &expectedRelease);
+        PtpFilterPublishHapticSettings(&gDriverCtx, expectedClick, expectedRelease);
+
+        rep.Intensity = 0;
+        InitMockRequest(&req, sizeof(HID_XFER_PACKET), 0, &pkt);
+        CHECK(PtpFilterGetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(rep.Intensity == AmtPtpHapticsIntensityFromFeedback(expectedClick));
+
+        /* Restore 75% and verify Auto Trigger mute (NONE) -> 0 and unmute (CLICK) -> non-zero */
+        rep.Intensity = 75;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_SUCCESS);
+
+        PTP_HAPTICS_AUTO_TRIGGER_REPORT autoRep;
+        autoRep.ReportID = REPORTID_HAPTICS_AUTO_TRIGGER;
+        autoRep.Waveform = HAPTICS_WAVEFORM_NONE;
+        pkt.reportId = REPORTID_HAPTICS_AUTO_TRIGGER;
+        pkt.reportBuffer = (PUCHAR)&autoRep;
+        pkt.reportBufferLen = sizeof(autoRep);
+        gScheduleHapticApplyCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleHapticApplyCalls == 1);
+        PtpFilterReadHapticSettings(&gDriverCtx, &curClick, &curRelease);
+        CHECK(curClick == MT2_FEEDBACK_CLICK_SILENT);
+        CHECK(curRelease == MT2_FEEDBACK_RELEASE_SILENT);
+
+        /* Invalid Auto Trigger waveform rejected */
+        autoRep.Waveform = 0x1999;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_INVALID_PARAMETER);
+
+        /* Re-enable CLICK restores non-zero feedback */
+        autoRep.Waveform = HAPTICS_WAVEFORM_CLICK;
+        gScheduleHapticApplyCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterSetHidFeatures(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleHapticApplyCalls == 1);
+        PtpFilterReadHapticSettings(&gDriverCtx, &curClick, &curRelease);
+        CHECK(curClick != 0);
+    }
+
+    /* 5. PtpFilterWriteReport (Manual Trigger Output Report) */
+    {
+        PTP_HAPTICS_MANUAL_TRIGGER_REPORT trig;
+        memset(&trig, 0, sizeof(trig));
+
+        /* IOCTL buffer too small */
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET) - 1, &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_BUFFER_TOO_SMALL);
+
+        /* NULL UserBuffer */
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), NULL);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_INVALID_DEVICE_REQUEST);
+
+        /* NULL reportBuffer */
+        pkt.reportId = REPORTID_HAPTICS_MANUAL_TRIGGER;
+        pkt.reportBuffer = NULL;
+        pkt.reportBufferLen = sizeof(trig);
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_INVALID_PARAMETER);
+
+        /* Short reportBuffer */
+        UCHAR shortTrig[2] = { REPORTID_HAPTICS_MANUAL_TRIGGER, 0 };
+        pkt.reportBuffer = shortTrig;
+        pkt.reportBufferLen = sizeof(shortTrig);
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_INVALID_BUFFER_SIZE);
+
+        /* Unsupported reportId */
+        pkt.reportId = 0xFE;
+        pkt.reportBuffer = (PUCHAR)&trig;
+        pkt.reportBufferLen = sizeof(trig);
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_NOT_SUPPORTED);
+
+        /* All 8 supported waveforms schedule actuation with clamped non-zero feedback */
+        USHORT list[PTP_HAPTICS_WAVEFORM_COUNT];
+        AmtPtpHapticsFillWaveformList(list);
+        pkt.reportId = REPORTID_HAPTICS_MANUAL_TRIGGER;
+        pkt.reportBuffer = (PUCHAR)&trig;
+        pkt.reportBufferLen = sizeof(trig);
+        for (size_t i = 0; i < PTP_HAPTICS_WAVEFORM_COUNT; i++) {
+            trig.ReportID = REPORTID_HAPTICS_MANUAL_TRIGGER;
+            trig.Waveform = list[i];
+            trig.Intensity = 100;
+            gScheduleManualTriggerCalls = 0;
+            gLastManualFeedback = 0;
+            InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+            CHECK(PtpFilterWriteReport(dev, &req) == STATUS_SUCCESS);
+            CHECK(req.Information == sizeof(trig));
+            CHECK(gScheduleManualTriggerCalls == 1);
+            CHECK(gLastManualFeedback != 0);
+            CHECK(((gLastManualFeedback >> 8) & 0xFFUL) <= MT2_ACTUATE_BYTE5_MAX);
+            CHECK(((gLastManualFeedback >> 16) & 0xFFUL) <= MT2_ACTUATE_BYTE10_MAX);
+        }
+
+        /* NONE and STOP succeed without actuating */
+        trig.Waveform = HAPTICS_WAVEFORM_NONE;
+        gScheduleManualTriggerCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleManualTriggerCalls == 0);
+
+        trig.Waveform = HAPTICS_WAVEFORM_STOP;
+        gScheduleManualTriggerCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleManualTriggerCalls == 0);
+
+        /* Unknown waveform rejected */
+        trig.Waveform = 0x1999;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_NOT_SUPPORTED);
+
+        /* Intensity 0% -> succeeds without actuating */
+        devCtx->HapticsIntensity = 0;
+        devCtx->HapticsLastSyncedFeedbackClick = 0;
+        PtpFilterPublishHapticSettings(&gDriverCtx, 0, 0);
+        trig.Waveform = HAPTICS_WAVEFORM_CLICK;
+        gScheduleManualTriggerCalls = 0;
+        InitMockRequest(&req, 0, sizeof(HID_XFER_PACKET), &pkt);
+        CHECK(PtpFilterWriteReport(dev, &req) == STATUS_SUCCESS);
+        CHECK(gScheduleManualTriggerCalls == 0);
+    }
+}
+
 int main(void)
 {
     DEVICE_CONTEXT devCtx;
     MOCK_OBJECT dev;
+
+    memset(&gDriverCtx, 0, sizeof(gDriverCtx));
+    memset(&gDriverObj, 0, sizeof(gDriverObj));
+    gDriverObj.Context = &gDriverCtx;
 
     memset(&devCtx, 0, sizeof(devCtx));
     memset(&dev, 0, sizeof(dev));
@@ -430,6 +702,7 @@ int main(void)
 
     TestGetFeatureValidation(&dev);
     TestSetFeatureValidation(&dev);
+    TestHapticsFeatureAndWriteReports(&dev);
 
     printf("hid_feature_test: all %d checks passed.\n", gChecksPassed);
     return 0;

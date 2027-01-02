@@ -33,6 +33,7 @@
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
+#include <wchar.h>
 
 /* Driver callbacks defined in Device.c / ControlDevice.c */
 extern VOID PtpFilterEvtDeviceContextCleanup(WDFOBJECT DeviceObject);
@@ -268,6 +269,9 @@ static VOID FreeObj(MOCK_OBJECT *o)
     }
     if (o->Type == OBJ_DEVICE && o->Context != NULL) {
         PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)o->Context;
+        if (ctx->HapticsManualTriggerWorkItem) {
+            WdfObjectDelete(ctx->HapticsManualTriggerWorkItem);
+        }
         if (ctx->HapticIoTarget) {
             WdfObjectDelete(ctx->HapticIoTarget);
             ctx->HapticIoTarget = NULL;
@@ -989,6 +993,20 @@ NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(
 }
 
 PIRP WdfRequestWdmGetIrp(WDFREQUEST req) { return &req->Irp; }
+
+VOID WdfRequestGetParameters(WDFREQUEST req, PWDF_REQUEST_PARAMETERS params)
+{
+    memset(params, 0, sizeof(*params));
+    if (req != NULL) {
+        params->Parameters.DeviceIoControl.InputBufferLength = req->InputLen;
+        params->Parameters.DeviceIoControl.OutputBufferLength = req->OutputLen;
+    }
+}
+
+VOID WdfRequestFormatRequestUsingCurrentType(WDFREQUEST req)
+{
+    UNREFERENCED_PARAMETER(req);
+}
 LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER *freq)
 {
     UNREFERENCED_PARAMETER(freq);
@@ -1144,6 +1162,20 @@ ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
 {
     UNREFERENCED_PARAMETER(SettingName);
     return DefaultValue;
+}
+
+NTSTATUS PtpFilterWriteSettingValue(PWCHAR SettingName, ULONG Value)
+{
+    pthread_mutex_lock(&gMock.StateLock);
+    if (SettingName != NULL) {
+        if (wcscmp(SettingName, L"FeedbackClick") == 0) {
+            gMock.RegClick = Value;
+        } else if (wcscmp(SettingName, L"FeedbackRelease") == 0) {
+            gMock.RegRelease = Value;
+        }
+    }
+    pthread_mutex_unlock(&gMock.StateLock);
+    return STATUS_SUCCESS;
 }
 
 /* Matches AmtPtpHidFilter/Driver.c: stamps read sequence before querying registry,
@@ -2365,6 +2397,66 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
         (unsigned long long)recoveryMs);
 }
 
+static VOID TestWin11HapticsIntensityPersistsAcrossSuspendResumeAndReconnect(VOID)
+{
+    ResetMockState();
+    WDFDRIVER drv = CreateTestDriver();
+    WDFDEVICE dev = CreateTestTrackpad(drv);
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+
+    /* Initial startup applies gen 1 (0x010101) */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(ctx->AppliedFeedbackClick == 0x010101UL);
+
+    /* Windows 11 Sets Intensity = 80 via IOCTL_HID_SET_FEATURE */
+    ULONG expectedClick = 0, expectedRelease = 0;
+    AmtPtpHapticsFeedbackFromIntensity(80, &expectedClick, &expectedRelease);
+
+    PTP_HAPTICS_INTENSITY_REPORT setRep;
+    setRep.ReportID = REPORTID_HAPTICS_INTENSITY;
+    setRep.Intensity = 80;
+    HID_XFER_PACKET pkt = { (PUCHAR)&setRep, sizeof(setRep), REPORTID_HAPTICS_INTENSITY };
+    MOCK_OBJECT req;
+    memset(&req, 0, sizeof(req));
+    req.InputLen = sizeof(HID_XFER_PACKET);
+    req.Irp.UserBuffer = &pkt;
+    CHECK(NT_SUCCESS(PtpFilterSetHidFeatures(dev, &req)));
+
+    /* Run deferred haptic workitem -> persists to registry and applies to device */
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.RegClick == expectedClick);
+    CHECK(gMock.RegRelease == expectedRelease);
+    CHECK(ctx->AppliedFeedbackClick == expectedClick);
+    CHECK(ctx->AppliedFeedbackRelease == expectedRelease);
+
+    /* Simulate sleep/wake + Bluetooth reconnect recovery (reads from registry) */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+
+    /* Persisted 80% intensity must be replayed, not overwritten by stale 0x010101 */
+    CHECK(ctx->AppliedFeedbackClick == expectedClick);
+    CHECK(ctx->AppliedFeedbackRelease == expectedRelease);
+
+    PTP_HAPTICS_INTENSITY_REPORT getRep;
+    memset(&getRep, 0, sizeof(getRep));
+    pkt.reportBuffer = (PUCHAR)&getRep;
+    pkt.reportBufferLen = sizeof(getRep);
+    memset(&req, 0, sizeof(req));
+    req.OutputLen = sizeof(HID_XFER_PACKET);
+    req.Irp.UserBuffer = &pkt;
+    CHECK(NT_SUCCESS(PtpFilterGetHidFeatures(dev, &req)));
+    CHECK(getRep.Intensity == 80);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestTrackpad(dev);
+    DestroyTestDriver(drv);
+    printf("PASS: TestWin11HapticsIntensityPersistsAcrossSuspendResumeAndReconnect\n");
+}
+
 int main(void)
 {
     TestSlowReloadDoesNotBlockBattery();
@@ -2377,6 +2469,7 @@ int main(void)
     TestRemovalAndReconnectDeletesAndRecreatesControlAndBatteryDevices();
     TestNewApplyWhileRecoveryIsWaiting();
     TestStaleRecoveryAndInitReadRejectedAcrossNewerReload();
+    TestWin11HapticsIntensityPersistsAcrossSuspendResumeAndReconnect();
     printf("PASSED: %ld checks across all haptic reload, power-transition, removal/reconnect, and recovery scenarios.\n",
         (long)gChecksPassed);
     return 0;

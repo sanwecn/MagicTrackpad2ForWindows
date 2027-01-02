@@ -11,12 +11,14 @@
 #include <WindowsHidCommon.h>
 #include <MagicTrackpad2Descriptor.h>
 #include <PtpProtocol.h>
+#include <HapticsCommon.h>
 #include <Mt2Decoder.h>
 
 #include "golden_descriptors.h"
 
 // Exports from usb_descriptor_tu.c (compiled with AmtPtpDeviceUsbUm/include)
 extern const UCHAR* TestGetUsbMt2ReportDescriptor(size_t* OutLen);
+extern const UCHAR* TestGetUsbWellspringDescriptor(int Family, size_t* OutLen);
 extern USHORT TestGetUsbMt2HidDescriptorLength(void);
 extern const UCHAR* TestGetUsbHqaBlob(size_t* OutLen);
 extern USHORT TestGetUsbDeviceVid(void);
@@ -536,10 +538,14 @@ static VOID TestDescriptorsAndPacking(void)
 			diffIdx < btDescLen ? EXPECTED_BT_MT2_DESCRIPTOR[diffIdx] : 0);
 	}
 
-	// USB descriptor must be BT descriptor (799 bytes) + 23-byte usermode config TLC
+	// USB descriptor must be BT descriptor + 23-byte usermode config TLC inserted before Haptics TLC
+	static const UCHAR hapticsTlc[] = { AAPL_MAGIC_TRACKPAD2_HAPTICS_TLC };
 	CHECK(usbDescLen == btDescLen + 23, "USB descriptor should be BT descriptor + 23 bytes");
-	if (usbDescLen >= btDescLen) {
-		CHECK(memcmp(usbDesc, btDesc, btDescLen) == 0, "USB descriptor prefix differs from BT descriptor");
+	if (usbDescLen == btDescLen + 23 && btDescLen > sizeof(hapticsTlc)) {
+		size_t prefixLen = btDescLen - sizeof(hapticsTlc);
+		CHECK(memcmp(usbDesc, btDesc, prefixLen) == 0, "USB descriptor prefix differs from BT descriptor");
+		CHECK(memcmp(usbDesc + usbDescLen - sizeof(hapticsTlc), btDesc + prefixLen, sizeof(hapticsTlc)) == 0,
+			"USB trailing Haptics TLC differs from BT Haptics TLC");
 	}
 
 	// HQA certification blob (256 bytes) in both transports
@@ -1140,6 +1146,233 @@ static VOID TestPointerLockProtectionOnThirdFinger(void)
 	}
 }
 
+// ============================================================================
+// Test 10: HID report descriptor parser & Windows 11 Haptics contract
+// ============================================================================
+
+typedef struct _HID_DESC_SUMMARY {
+	BOOLEAN ValidBytes;
+	BOOLEAN BalancedCollections;
+	int     TopLevelCollections;
+	BOOLEAN HasSimpleHapticsTlc;
+	BOOLEAN HasWaveformList;
+	BOOLEAN HasDurationList;
+	BOOLEAN HasAutoTriggerFeature;
+	BOOLEAN HasIntensityFeature;
+	BOOLEAN HasManualTriggerOutput;
+	BOOLEAN HasButtonPressThreshold;
+} HID_DESC_SUMMARY;
+
+static VOID ParseHidDescriptor(const UCHAR* desc, size_t len, HID_DESC_SUMMARY* out)
+{
+	size_t i = 0;
+	int depth = 0;
+	UINT32 usagePage = 0;
+	UINT32 currentUsage = 0;
+	UINT32 reportId = 0;
+
+	memset(out, 0, sizeof(*out));
+	out->ValidBytes = TRUE;
+
+	while (i < len) {
+		UCHAR prefix = desc[i++];
+		if (prefix == 0xFE) {
+			// Long item (not used in our descriptors)
+			if (i + 2 > len) { out->ValidBytes = FALSE; return; }
+			UCHAR dataSize = desc[i];
+			i += 2;
+			if (i + dataSize > len) { out->ValidBytes = FALSE; return; }
+			i += dataSize;
+			continue;
+		}
+
+		UCHAR bSize = prefix & 0x03;
+		UCHAR bType = (prefix >> 2) & 0x03;
+		UCHAR bTag  = (prefix >> 4) & 0x0F;
+		size_t dataLen = (bSize == 3) ? 4 : bSize;
+		if (i + dataLen > len) {
+			out->ValidBytes = FALSE;
+			return;
+		}
+
+		UINT32 val = 0;
+		for (size_t b = 0; b < dataLen; b++) {
+			val |= ((UINT32)desc[i + b]) << (8 * b);
+		}
+		i += dataLen;
+
+		if (bType == 1) {
+			// Global items
+			if (bTag == 0x0) {
+				usagePage = val;
+			} else if (bTag == 0x8) {
+				reportId = val;
+			}
+		} else if (bType == 2) {
+			// Local items
+			if (bTag == 0x0) {
+				currentUsage = val;
+			}
+		} else if (bType == 0) {
+			// Main items
+			if (bTag == 0xA) {
+				// Collection
+				if (depth == 0) {
+					out->TopLevelCollections++;
+					if (usagePage == 0x0E && currentUsage == 0x01 && val == 0x01) {
+						out->HasSimpleHapticsTlc = TRUE;
+					}
+				}
+				if (usagePage == 0x0E && currentUsage == 0x10 && val == 0x02) {
+					out->HasWaveformList = TRUE;
+				}
+				if (usagePage == 0x0E && currentUsage == 0x11 && val == 0x02) {
+					out->HasDurationList = TRUE;
+				}
+				depth++;
+			} else if (bTag == 0xC) {
+				// End Collection
+				depth--;
+				if (depth < 0) {
+					out->ValidBytes = FALSE;
+					return;
+				}
+			} else if (bTag == 0xB) {
+				// Feature
+				if (usagePage == 0x0D && currentUsage == 0xB0 && reportId == REPORTID_BUTTON_PRESS_THRESHOLD) {
+					out->HasButtonPressThreshold = TRUE;
+				}
+				if (usagePage == 0x0E && currentUsage == 0x20 && reportId == REPORTID_HAPTICS_AUTO_TRIGGER) {
+					out->HasAutoTriggerFeature = TRUE;
+				}
+				if (usagePage == 0x0E && currentUsage == 0x23 && reportId == REPORTID_HAPTICS_INTENSITY) {
+					out->HasIntensityFeature = TRUE;
+				}
+			} else if (bTag == 0x9) {
+				// Output
+				if (usagePage == 0x0E && currentUsage == 0x21 && reportId == REPORTID_HAPTICS_MANUAL_TRIGGER) {
+					out->HasManualTriggerOutput = TRUE;
+				}
+			}
+		}
+	}
+
+	out->BalancedCollections = (depth == 0) ? TRUE : FALSE;
+}
+
+static VOID TestHidDescriptorParserAndHapticsContract(void)
+{
+	size_t btLen = 0, usbLen = 0;
+	const UCHAR* btDesc = TestGetBtMt2ReportDescriptor(&btLen);
+	const UCHAR* usbDesc = TestGetUsbMt2ReportDescriptor(&usbLen);
+	HID_DESC_SUMMARY btSum, usbSum;
+
+	ParseHidDescriptor(btDesc, btLen, &btSum);
+	CHECK(btSum.ValidBytes, "BT MT2 descriptor bytes valid");
+	CHECK(btSum.BalancedCollections, "BT MT2 descriptor balanced collections");
+	CHECK_EQ_U32(btSum.TopLevelCollections, 3, "BT MT2 TLC count (PTP + Config + Haptics)");
+	CHECK(btSum.HasSimpleHapticsTlc, "BT MT2 exposes Simple Haptics Controller (0x0E/0x01)");
+	CHECK(btSum.HasWaveformList, "BT MT2 exposes Waveform List (0x10)");
+	CHECK(btSum.HasDurationList, "BT MT2 exposes Duration List (0x11)");
+	CHECK(btSum.HasAutoTriggerFeature, "BT MT2 exposes Auto Trigger Feature (0x20)");
+	CHECK(btSum.HasIntensityFeature, "BT MT2 exposes Intensity Feature (0x23)");
+	CHECK(btSum.HasManualTriggerOutput, "BT MT2 exposes Manual Trigger Output (0x21)");
+	CHECK(btSum.HasButtonPressThreshold, "BT MT2 exposes Button Press Threshold (0x0D/0xB0)");
+
+	ParseHidDescriptor(usbDesc, usbLen, &usbSum);
+	CHECK(usbSum.ValidBytes, "USB MT2 descriptor bytes valid");
+	CHECK(usbSum.BalancedCollections, "USB MT2 descriptor balanced collections");
+	CHECK_EQ_U32(usbSum.TopLevelCollections, 4, "USB MT2 TLC count (PTP + Config + UMApp + Haptics)");
+	CHECK(usbSum.HasSimpleHapticsTlc, "USB MT2 exposes Simple Haptics Controller (0x0E/0x01)");
+	CHECK(usbSum.HasWaveformList, "USB MT2 exposes Waveform List (0x10)");
+	CHECK(usbSum.HasDurationList, "USB MT2 exposes Duration List (0x11)");
+	CHECK(usbSum.HasAutoTriggerFeature, "USB MT2 exposes Auto Trigger Feature (0x20)");
+	CHECK(usbSum.HasIntensityFeature, "USB MT2 exposes Intensity Feature (0x23)");
+	CHECK(usbSum.HasManualTriggerOutput, "USB MT2 exposes Manual Trigger Output (0x21)");
+	CHECK(usbSum.HasButtonPressThreshold, "USB MT2 exposes Button Press Threshold (0x0D/0xB0)");
+
+	// Legacy Wellspring 3/5/6/7a/8 descriptors must remain untouched and NOT expose Haptics or 0xB0
+	const int families[] = { 3, 5, 6, 7, 8 };
+	for (size_t k = 0; k < sizeof(families) / sizeof(families[0]); k++) {
+		size_t wLen = 0;
+		const UCHAR* wDesc = TestGetUsbWellspringDescriptor(families[k], &wLen);
+		HID_DESC_SUMMARY wSum;
+		CHECK(wDesc != NULL && wLen > 0, "Wellspring descriptor present");
+		ParseHidDescriptor(wDesc, wLen, &wSum);
+		CHECK(wSum.ValidBytes, "Wellspring descriptor bytes valid");
+		CHECK(wSum.BalancedCollections, "Wellspring descriptor balanced collections");
+		CHECK(!wSum.HasSimpleHapticsTlc, "Wellspring must NOT expose Simple Haptics Controller");
+		CHECK(!wSum.HasButtonPressThreshold, "Wellspring must NOT expose Button Press Threshold");
+	}
+}
+
+static VOID TestHapticsCommonMappings(void)
+{
+	ULONG click = 0, release = 0;
+
+	// Exact preset anchors
+	AmtPtpHapticsFeedbackFromIntensity(0, &click, &release);
+	CHECK_EQ_U32(click, MT2_FEEDBACK_CLICK_SILENT, "Intensity 0% click");
+	CHECK_EQ_U32(release, MT2_FEEDBACK_RELEASE_SILENT, "Intensity 0% release");
+	CHECK_EQ_U32(AmtPtpHapticsIntensityFromFeedback(click), 0, "Inverse 0%");
+
+	AmtPtpHapticsFeedbackFromIntensity(33, &click, &release);
+	CHECK_EQ_U32(click, MT2_FEEDBACK_CLICK_LIGHT, "Intensity 33% click (light)");
+	CHECK_EQ_U32(AmtPtpHapticsIntensityFromFeedback(click), 33, "Inverse 33%");
+
+	AmtPtpHapticsFeedbackFromIntensity(66, &click, &release);
+	CHECK_EQ_U32(click, MT2_FEEDBACK_CLICK_MEDIUM, "Intensity 66% click (medium)");
+	CHECK_EQ_U32(AmtPtpHapticsIntensityFromFeedback(click), 66, "Inverse 66%");
+
+	AmtPtpHapticsFeedbackFromIntensity(100, &click, &release);
+	CHECK_EQ_U32(click, MT2_FEEDBACK_CLICK_FIRM, "Intensity 100% click (firm)");
+	CHECK_EQ_U32(release, MT2_FEEDBACK_RELEASE_FIRM, "Intensity 100% release (firm)");
+	CHECK_EQ_U32(AmtPtpHapticsIntensityFromFeedback(click), 100, "Inverse 100%");
+
+	// Monotonicity & safety clamps across 0..100
+	ULONG prevB0 = 0, prevB1 = 0, prevB2 = 0;
+	UCHAR prevInv = 0;
+	for (UCHAR pct = 0; pct <= 100; pct++) {
+		AmtPtpHapticsFeedbackFromIntensity(pct, &click, &release);
+		ULONG b0 = (click >> 0) & 0xFFUL;
+		ULONG b1 = (click >> 8) & 0xFFUL;
+		ULONG b2 = (click >> 16) & 0xFFUL;
+		UCHAR inv = AmtPtpHapticsIntensityFromFeedback(click);
+		CHECK(b0 >= prevB0 && b1 >= prevB1 && b2 >= prevB2, "Feedback bytes monotonic at pct=%u", pct);
+		CHECK(inv >= prevInv, "Inverse intensity monotonic at pct=%u", pct);
+		CHECK(b1 <= MT2_ACTUATE_BYTE5_MAX && b2 <= MT2_ACTUATE_BYTE10_MAX, "Safety clamp at pct=%u", pct);
+		prevB0 = b0; prevB1 = b1; prevB2 = b2; prevInv = inv;
+	}
+
+	// Waveform list & Manual Trigger mapping
+	USHORT list[PTP_HAPTICS_WAVEFORM_COUNT];
+	USHORT durs[PTP_HAPTICS_WAVEFORM_COUNT];
+	AmtPtpHapticsFillWaveformList(list);
+	AmtPtpHapticsFillDurationList(durs);
+	for (size_t i = 0; i < PTP_HAPTICS_WAVEFORM_COUNT; i++) {
+		ULONG fb = 0;
+		CHECK(AmtPtpHapticsIsSupportedWaveform(list[i]), "Waveform list entry supported");
+		CHECK(durs[i] > 0, "Duration list entry positive");
+		CHECK(AmtPtpHapticsWaveformToFeedback(list[i], 100, &fb), "Waveform maps at 100%%");
+		CHECK(fb != 0, "Waveform feedback non-zero at 100%%");
+		CHECK(((fb >> 8) & 0xFFUL) <= MT2_ACTUATE_BYTE5_MAX, "Waveform byte5 clamped");
+		CHECK(((fb >> 16) & 0xFFUL) <= MT2_ACTUATE_BYTE10_MAX, "Waveform byte10 clamped");
+
+		ULONG fbZero = 1;
+		CHECK(AmtPtpHapticsWaveformToFeedback(list[i], 0, &fbZero), "Waveform maps at 0%%");
+		CHECK_EQ_U32(fbZero, 0, "Waveform feedback zero at 0%");
+	}
+
+	// NONE / STOP -> valid no-op (feedback == 0), unknown waveform -> rejected (FALSE)
+	ULONG fbNoop = 0x123456UL;
+	CHECK(AmtPtpHapticsWaveformToFeedback(HAPTICS_WAVEFORM_NONE, 100, &fbNoop) && fbNoop == 0, "WAVEFORM_NONE is no-op");
+	CHECK(AmtPtpHapticsWaveformToFeedback(HAPTICS_WAVEFORM_STOP, 100, &fbNoop) && fbNoop == 0, "WAVEFORM_STOP is no-op");
+	CHECK(!AmtPtpHapticsWaveformToFeedback(0x1999, 100, &fbNoop), "Unknown waveform rejected");
+
+	// Explicit clamp verification for over-limit values
+	CHECK_EQ_U32(AmtPtpHapticsClampFeedback(0xFF99AAUL), 0x4020AAUL, "Safety clamp caps byte5<=0x20 and byte10<=0x40");
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -1151,6 +1384,8 @@ int main(void)
 	TestTransportSpecificsAndSettingsMatrix();
 	TestUpperCoordinateClamping();
 	TestPointerLockProtectionOnThirdFinger();
+	TestHidDescriptorParserAndHapticsContract();
+	TestHapticsCommonMappings();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

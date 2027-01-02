@@ -3,6 +3,7 @@
 #pragma once
 
 #include <PtpProtocol.h>
+#include <HapticsCommon.h>
 #include "../../common/ThreeFingerDrag.h"
 
 EXTERN_C_START
@@ -93,6 +94,7 @@ typedef struct _DEVICE_CONTEXT
     WDFTIMER    HidTransportRecoveryTimer;
     WDFWORKITEM HidTransportRecoveryWorkItem;
     WDFWORKITEM HapticFeedbackWorkItem;
+    WDFWORKITEM HapticsManualTriggerWorkItem;
     // Serializes PowerEpoch transitions, DeviceConfigured updates, and ownership of
     // HidTransportRecoveryTimer / HidTransportRecoveryWorkItem / HapticFeedbackWorkItem
     // between power transitions and concurrent I/O completions or recovery callbacks.
@@ -114,6 +116,15 @@ typedef struct _DEVICE_CONTEXT
     volatile LONG ConfigurationInProgress;
     // Set while HapticFeedbackWorkItem is queued or running.
     volatile LONG HapticFeedbackInProgress;
+    // Windows 11 Simple Haptics Controller & Pressure-pad state (DISPATCH_LEVEL safe).
+    volatile LONG HapticsAutoTrigger;
+    volatile LONG HapticsIntensity;
+    volatile LONG ButtonPressThreshold;
+    volatile LONG HapticsLastSyncedFeedbackClick;
+    volatile LONG HapticsPersistPending;
+    volatile LONG PendingManualTriggerFeedback;
+    volatile LONG ManualTriggerInProgress;
+    ULONGLONG     LastManualTriggerTime;
     // Serializes 0xF2 0x22/0x23 haptic configuration writes, AppliedFeedback* state,
     // and the HapticFeedbackEnabled teardown guard on this device.
     WDFWAITLOCK HapticFeedbackLock;
@@ -219,6 +230,19 @@ PtpFilterRecoveryTimerCallback(
 );
 
 EVT_WDF_WORKITEM PtpFilterHapticWorkItemCallback;
+EVT_WDF_WORKITEM PtpFilterHapticsManualTriggerWorkItemCallback;
+
+VOID
+PtpFilterScheduleHapticFeedbackApply(
+    _In_ WDFDEVICE Device,
+    _In_ BOOLEAN PersistToRegistry
+);
+
+NTSTATUS
+PtpFilterScheduleManualTrigger(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG Feedback
+);
 
 FORCEINLINE
 LONG

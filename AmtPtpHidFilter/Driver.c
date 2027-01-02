@@ -157,6 +157,47 @@ exit:
     return value;
 }
 
+NTSTATUS
+PtpFilterWriteSettingValue(
+    _In_ PWCHAR SettingName,
+    _In_ ULONG Value
+)
+{
+    WDFKEY key = NULL;
+    NTSTATUS status;
+    UNICODE_STRING valueName;
+
+    PAGED_CODE();
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry (%ws = 0x%08X)", SettingName, Value);
+
+    status = WdfDriverOpenParametersRegistryKey(
+        WdfGetDriver(),
+        KEY_WRITE,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &key
+    );
+
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS!", status);
+        goto exit;
+    }
+
+    RtlInitUnicodeString(&valueName, SettingName);
+
+    status = WdfRegistryAssignULong(key, &valueName, Value);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "%!FUNC! WdfRegistryAssignULong failed with %!STATUS!", status);
+    }
+
+exit:
+    if (key != NULL) {
+        WdfRegistryClose(key);
+    }
+
+    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit: %!STATUS!", status);
+    return status;
+}
+
 VOID
 PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext

@@ -12,6 +12,55 @@ static const UCHAR PtpHqaCertificationBlob[] = { DEFAULT_PTP_HQA_BLOB };
 C_ASSERT(sizeof(PtpHqaCertificationBlob) == RTL_FIELD_SIZE(PTP_DEVICE_HQA_CERTIFICATION_REPORT, CertificationBlob));
 
 _IRQL_requires_(PASSIVE_LEVEL)
+static UCHAR
+AmtPtpGetCurrentHapticsIntensity(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	PTP_SETTINGS settings;
+
+	AmtPtpGetSettings(DeviceContext, &settings);
+	if (settings.FeedbackClick != DeviceContext->HapticsLastSyncedFeedbackClick) {
+		return AmtPtpHapticsIntensityFromFeedback(settings.FeedbackClick);
+	}
+	if (DeviceContext->HapticsIntensity > HAPTICS_INTENSITY_MAX) {
+		return (UCHAR)HAPTICS_INTENSITY_MAX;
+	}
+	return DeviceContext->HapticsIntensity;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static USHORT
+AmtPtpGetCurrentAutoTrigger(
+	_In_ PDEVICE_CONTEXT DeviceContext
+)
+{
+	if (DeviceContext->HapticsAutoTrigger == 0) {
+		return (USHORT)HAPTICS_WAVEFORM_CLICK;
+	}
+	return DeviceContext->HapticsAutoTrigger;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+AmtPtpApplyHapticsState(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ USHORT AutoTrigger,
+	_In_ UCHAR Intensity
+)
+{
+	ULONG feedbackClick = MT2_FEEDBACK_CLICK_SILENT;
+	ULONG feedbackRelease = MT2_FEEDBACK_RELEASE_SILENT;
+
+	if (AutoTrigger != HAPTICS_WAVEFORM_NONE && Intensity > 0) {
+		AmtPtpHapticsFeedbackFromIntensity(Intensity, &feedbackClick, &feedbackRelease);
+	}
+
+	DeviceContext->HapticsLastSyncedFeedbackClick = feedbackClick;
+	return AmtPtpUpdateHapticSettings(DeviceContext, feedbackClick, feedbackRelease);
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpGetHidDescriptor(
 	_In_ WDFDEVICE Device,
@@ -635,7 +684,9 @@ AmtPtpReportFeatures(
 			PPTP_DEVICE_CAPS_FEATURE_REPORT capsReport = (PPTP_DEVICE_CAPS_FEATURE_REPORT) packet.reportBuffer;
 
 			capsReport->MaximumContactPoints = PTP_MAX_CONTACT_POINTS;
-			capsReport->ButtonType = PTP_BUTTON_TYPE_CLICK_PAD;
+			capsReport->ButtonType = AmtPtpIsMagicTrackpad2(deviceContext)
+				? PTP_BUTTON_TYPE_PRESSURE_PAD
+				: PTP_BUTTON_TYPE_CLICK_PAD;
 			capsReport->ReportID = REPORTID_DEVICE_CAPS;
 
 			TraceEvents(
@@ -736,6 +787,120 @@ AmtPtpReportFeatures(
 				Request,
 				reportSize
 			);
+			break;
+		}
+		case REPORTID_BUTTON_PRESS_THRESHOLD:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_BUTTON_PRESS_THRESHOLD_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_BUTTON_PRESS_THRESHOLD_REPORT threshReport = (PPTP_BUTTON_PRESS_THRESHOLD_REPORT)packet.reportBuffer;
+			UCHAR threshold = deviceContext->ButtonPressThreshold;
+			if (threshold > HAPTICS_THRESHOLD_MAX) {
+				threshold = (UCHAR)HAPTICS_THRESHOLD_MAX;
+			}
+			threshReport->ReportID = REPORTID_BUTTON_PRESS_THRESHOLD;
+			threshReport->Threshold = threshold;
+			WdfRequestSetInformation(Request, reportSize);
+			break;
+		}
+		case REPORTID_HAPTICS_WAVEFORM_LIST:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_WAVEFORM_LIST_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_WAVEFORM_LIST_REPORT listReport = (PPTP_HAPTICS_WAVEFORM_LIST_REPORT)packet.reportBuffer;
+			listReport->ReportID = REPORTID_HAPTICS_WAVEFORM_LIST;
+			AmtPtpHapticsFillWaveformList(listReport->Waveforms);
+			WdfRequestSetInformation(Request, reportSize);
+			break;
+		}
+		case REPORTID_HAPTICS_DURATION_LIST:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_DURATION_LIST_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_DURATION_LIST_REPORT durReport = (PPTP_HAPTICS_DURATION_LIST_REPORT)packet.reportBuffer;
+			durReport->ReportID = REPORTID_HAPTICS_DURATION_LIST;
+			AmtPtpHapticsFillDurationList(durReport->Durations);
+			WdfRequestSetInformation(Request, reportSize);
+			break;
+		}
+		case REPORTID_HAPTICS_AUTO_TRIGGER:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_AUTO_TRIGGER_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_AUTO_TRIGGER_REPORT autoReport = (PPTP_HAPTICS_AUTO_TRIGGER_REPORT)packet.reportBuffer;
+			autoReport->ReportID = REPORTID_HAPTICS_AUTO_TRIGGER;
+			autoReport->Waveform = AmtPtpGetCurrentAutoTrigger(deviceContext);
+			WdfRequestSetInformation(Request, reportSize);
+			break;
+		}
+		case REPORTID_HAPTICS_INTENSITY:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_INTENSITY_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_INTENSITY_REPORT intensityReport = (PPTP_HAPTICS_INTENSITY_REPORT)packet.reportBuffer;
+			intensityReport->ReportID = REPORTID_HAPTICS_INTENSITY;
+			intensityReport->Intensity = AmtPtpGetCurrentHapticsIntensity(deviceContext);
+			WdfRequestSetInformation(Request, reportSize);
 			break;
 		}
 		default:
@@ -1062,6 +1227,91 @@ AmtPtpSetFeatures(
 
 			break;
 		}
+		case REPORTID_BUTTON_PRESS_THRESHOLD:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_BUTTON_PRESS_THRESHOLD_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_BUTTON_PRESS_THRESHOLD_REPORT threshReport = (PPTP_BUTTON_PRESS_THRESHOLD_REPORT)packet.reportBuffer;
+			UCHAR threshold = threshReport->Threshold;
+			if (threshold > HAPTICS_THRESHOLD_MAX) {
+				threshold = (UCHAR)HAPTICS_THRESHOLD_MAX;
+			}
+			deviceContext->ButtonPressThreshold = threshold;
+			WdfRequestSetInformation(Request, reportSize);
+			break;
+		}
+		case REPORTID_HAPTICS_AUTO_TRIGGER:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_AUTO_TRIGGER_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_AUTO_TRIGGER_REPORT autoReport = (PPTP_HAPTICS_AUTO_TRIGGER_REPORT)packet.reportBuffer;
+			if (!AmtPtpHapticsIsValidAutoTrigger(autoReport->Waveform)) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+
+			UCHAR intensity = AmtPtpGetCurrentHapticsIntensity(deviceContext);
+			deviceContext->HapticsAutoTrigger = autoReport->Waveform;
+			status = AmtPtpApplyHapticsState(deviceContext, autoReport->Waveform, intensity);
+			if (NT_SUCCESS(status)) {
+				WdfRequestSetInformation(Request, reportSize);
+			}
+			break;
+		}
+		case REPORTID_HAPTICS_INTENSITY:
+		{
+			if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+			if (packet.reportBuffer == NULL) {
+				status = STATUS_INVALID_PARAMETER;
+				goto exit;
+			}
+			reportSize = sizeof(PTP_HAPTICS_INTENSITY_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			PPTP_HAPTICS_INTENSITY_REPORT intensityReport = (PPTP_HAPTICS_INTENSITY_REPORT)packet.reportBuffer;
+			UCHAR intensity = intensityReport->Intensity;
+			if (intensity > HAPTICS_INTENSITY_MAX) {
+				intensity = (UCHAR)HAPTICS_INTENSITY_MAX;
+			}
+
+			USHORT autoTrigger = AmtPtpGetCurrentAutoTrigger(deviceContext);
+			deviceContext->HapticsIntensity = intensity;
+			status = AmtPtpApplyHapticsState(deviceContext, autoTrigger, intensity);
+			if (NT_SUCCESS(status)) {
+				WdfRequestSetInformation(Request, reportSize);
+			}
+			break;
+		}
 		default:
 			TraceEvents(
 				TRACE_LEVEL_INFORMATION, 
@@ -1081,4 +1331,124 @@ exit:
 	);
 	return status;
 
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpSetOutputReport(
+	_In_ WDFDEVICE Device,
+	_In_ WDFREQUEST Request,
+	_In_ ULONG IoControlCode
+)
+{
+	NTSTATUS        status = STATUS_SUCCESS;
+	HID_XFER_PACKET packet;
+	PDEVICE_CONTEXT deviceContext;
+	size_t          reportSize;
+
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Entry"
+	);
+
+	deviceContext = DeviceGetContext(Device);
+	if (!AmtPtpIsMagicTrackpad2(deviceContext)) {
+		status = STATUS_NOT_SUPPORTED;
+		goto exit;
+	}
+
+	if (IoControlCode == IOCTL_UMDF_HID_SET_OUTPUT_REPORT) {
+		status = RequestGetHidXferPacketToWriteToDevice(Request, &packet);
+		if (!NT_SUCCESS(status)) {
+			goto exit;
+		}
+	} else {
+		WDFMEMORY inputMemory;
+		size_t inputBufferLength = 0;
+		PVOID inputBuffer;
+
+		status = WdfRequestRetrieveInputMemory(Request, &inputMemory);
+		if (!NT_SUCCESS(status)) {
+			goto exit;
+		}
+		inputBuffer = WdfMemoryGetBuffer(inputMemory, &inputBufferLength);
+		if (inputBuffer == NULL || inputBufferLength < sizeof(UCHAR)) {
+			status = STATUS_INVALID_BUFFER_SIZE;
+			goto exit;
+		}
+		packet.reportId = *(PUCHAR)inputBuffer;
+		packet.reportBuffer = (PUCHAR)inputBuffer;
+		packet.reportBufferLen = (ULONG)inputBufferLength;
+	}
+
+	if (packet.reportBuffer == NULL) {
+		status = STATUS_INVALID_PARAMETER;
+		goto exit;
+	}
+
+	switch (packet.reportId)
+	{
+		case REPORTID_HAPTICS_MANUAL_TRIGGER:
+		{
+			PPTP_HAPTICS_MANUAL_TRIGGER_REPORT manualReport;
+			UCHAR deviceIntensity;
+			UCHAR reqIntensity;
+			UCHAR effectiveIntensity;
+			ULONG feedback = 0;
+			ULONGLONG nowMs;
+
+			reportSize = sizeof(PTP_HAPTICS_MANUAL_TRIGGER_REPORT);
+			if (packet.reportBufferLen < reportSize) {
+				status = STATUS_INVALID_BUFFER_SIZE;
+				goto exit;
+			}
+
+			manualReport = (PPTP_HAPTICS_MANUAL_TRIGGER_REPORT)packet.reportBuffer;
+			deviceIntensity = AmtPtpGetCurrentHapticsIntensity(deviceContext);
+			reqIntensity = manualReport->Intensity;
+			if (reqIntensity > HAPTICS_INTENSITY_MAX) {
+				reqIntensity = (UCHAR)HAPTICS_INTENSITY_MAX;
+			}
+
+			if (reqIntensity == 0 || deviceIntensity == 0) {
+				effectiveIntensity = 0;
+			} else {
+				ULONG scaled = ((ULONG)reqIntensity * (ULONG)deviceIntensity + 50UL) / 100UL;
+				effectiveIntensity = (UCHAR)(scaled > 0 ? scaled : 1UL);
+			}
+
+			if (!AmtPtpHapticsWaveformToFeedback(manualReport->Waveform, effectiveIntensity, &feedback)) {
+				status = STATUS_NOT_SUPPORTED;
+				goto exit;
+			}
+
+			if (feedback != 0) {
+				nowMs = GetTickCount64();
+				if (deviceContext->LastManualTriggerTimeMs == 0 ||
+					nowMs < deviceContext->LastManualTriggerTimeMs ||
+					(nowMs - deviceContext->LastManualTriggerTimeMs) >= HAPTICS_MIN_ACTUATE_INTERVAL_MS) {
+					deviceContext->LastManualTriggerTimeMs = nowMs;
+					status = AmtPtpActuate(deviceContext, feedback);
+				}
+			}
+
+			if (NT_SUCCESS(status)) {
+				WdfRequestSetInformation(Request, reportSize);
+			}
+			break;
+		}
+		default:
+			status = STATUS_NOT_SUPPORTED;
+			goto exit;
+	}
+
+exit:
+	TraceEvents(
+		TRACE_LEVEL_INFORMATION,
+		TRACE_DRIVER,
+		"%!FUNC! Exit: %!STATUS!",
+		status
+	);
+	return status;
 }

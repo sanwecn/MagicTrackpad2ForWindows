@@ -22,6 +22,7 @@
 
 #include <Driver.h>
 #include <pthread.h>
+#include <wchar.h>
 
 static volatile LONG gChecksPassed = 0;
 
@@ -1382,6 +1383,17 @@ ULONG PtpFilterReadSettingValue(PWCHAR SettingName, ULONG DefaultValue)
 {
     UNREFERENCED_PARAMETER(SettingName);
     return DefaultValue;
+}
+NTSTATUS PtpFilterWriteSettingValue(PWCHAR SettingName, ULONG Value)
+{
+    if (SettingName != NULL) {
+        if (wcscmp(SettingName, L"FeedbackClick") == 0) {
+            __atomic_store_n(&gMock.RegistryFeedbackClick, Value, __ATOMIC_SEQ_CST);
+        } else if (wcscmp(SettingName, L"FeedbackRelease") == 0) {
+            __atomic_store_n(&gMock.RegistryFeedbackRelease, Value, __ATOMIC_SEQ_CST);
+        }
+    }
+    return STATUS_SUCCESS;
 }
 
 static WDFDEVICE CreateTestDevice(VOID)

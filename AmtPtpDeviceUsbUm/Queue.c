@@ -181,6 +181,12 @@ AmtPtpDeviceEvtIoDeviceControl(
 			break;
 		case IOCTL_HID_WRITE_REPORT:
 		case IOCTL_UMDF_HID_SET_OUTPUT_REPORT:
+			status = AmtPtpSetOutputReport(
+				device,
+				Request,
+				IoControlCode
+			);
+			break;
 		case IOCTL_UMDF_HID_GET_INPUT_REPORT:
 		case IOCTL_HID_ACTIVATE_DEVICE:
 		case IOCTL_HID_DEACTIVATE_DEVICE:

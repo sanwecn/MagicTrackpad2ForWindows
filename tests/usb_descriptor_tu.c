@@ -13,6 +13,18 @@ const UCHAR* TestGetUsbMt2ReportDescriptor(size_t* OutLen)
 	return AmtPtpMt2ReportDescriptor;
 }
 
+const UCHAR* TestGetUsbWellspringDescriptor(int Family, size_t* OutLen)
+{
+	switch (Family) {
+	case 3: *OutLen = sizeof(AmtPtp3ReportDescriptor); return AmtPtp3ReportDescriptor;
+	case 5: *OutLen = sizeof(AmtPtp5ReportDescriptor); return AmtPtp5ReportDescriptor;
+	case 6: *OutLen = sizeof(AmtPtp6ReportDescriptor); return AmtPtp6ReportDescriptor;
+	case 7: *OutLen = sizeof(AmtPtp7aReportDescriptor); return AmtPtp7aReportDescriptor;
+	case 8: *OutLen = sizeof(AmtPtp8ReportDescriptor); return AmtPtp8ReportDescriptor;
+	default: *OutLen = 0; return NULL;
+	}
+}
+
 USHORT TestGetUsbMt2HidDescriptorLength(void)
 {
 	return AmtPtpMt2DefaultHidDescriptor.DescriptorList[0].wReportLength;

@@ -183,6 +183,12 @@ PtpFilterReadSettingValue(
 	_In_ ULONG DefaultValue
 );
 
+NTSTATUS
+PtpFilterWriteSettingValue(
+	_In_ PWCHAR SettingName,
+	_In_ ULONG Value
+);
+
 // Common entry points
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD PtpFilterEvtDeviceAdd;
