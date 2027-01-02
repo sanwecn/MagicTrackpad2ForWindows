@@ -421,6 +421,33 @@ WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer)
     return timer->Parent;
 }
 
+NTSTATUS WdfTimerCreate(WDF_TIMER_CONFIG *config, PWDF_OBJECT_ATTRIBUTES attrs, WDFTIMER *timer)
+{
+    UNREFERENCED_PARAMETER(config);
+    WDFOBJECT parent = attrs ? attrs->ParentObject : NULL;
+    *timer = AllocObj(OBJ_TIMER, parent, 0);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *config, PWDF_OBJECT_ATTRIBUTES attrs, WDFWORKITEM *workItem)
+{
+    UNREFERENCED_PARAMETER(config);
+    WDFOBJECT parent = attrs ? attrs->ParentObject : NULL;
+    *workItem = AllocObj(OBJ_WORKITEM, parent, 0);
+    return STATUS_SUCCESS;
+}
+
+VOID WdfWorkItemFlush(WDFWORKITEM workItem)
+{
+    UNREFERENCED_PARAMETER(workItem);
+}
+
+NTSTATUS PtpFilterConfigureMultiTouch(WDFDEVICE dev)
+{
+    UNREFERENCED_PARAMETER(dev);
+    return STATUS_SUCCESS;
+}
+
 /* ---- Helpers for building valid MT2 0x31 packets ---- */
 
 static VOID BuildMt2Packet(
@@ -548,11 +575,11 @@ static void *CompletionWorkerThread(void *arg)
             rctx->DeviceContext = ctx;
             rctx->RequestMemory = mem;
             rctx->PoolSlot = NULL;
-            rctx->PowerEpoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+            rctx->PowerEpoch = InterlockedCompareExchange(&ctx->Recovery.PowerEpoch, 0, 0);
             req->OutputMemory = mem;
             req->CompletionRoutine = PtpFilterInputRequestCompletionCallback;
             req->CompletionContext = rctx;
-            InterlockedIncrement(&ctx->OutstandingTransportReads);
+            InterlockedIncrement(&ctx->Recovery.OutstandingTransportReads);
         }
 
         SIZE_T pktLen = 0;
@@ -670,17 +697,17 @@ static VOID TestConcurrentMt2CompletionsSettingsAndReplenish(VOID)
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidIoTarget = AllocObj(OBJ_TARGET, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
-    ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
-    ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
+    ctx->Recovery.HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
+    ctx->Recovery.HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->Recovery.RecoveryLock)));
     ctx->IsSurfaceReportOn = TRUE;
     ctx->IsButtonReportOn = TRUE;
     ctx->PrevPtpReportAux1.Id = (UINT32)-1;
     ctx->PrevPtpReportAux2.Id = (UINT32)-1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
-    TfdInit(&ctx->ThreeFingerDragState);
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
-    ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
+    TfdInit(&ctx->ThreeFingerDrag.ThreeFingerDragState);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDrag.ThreeFingerDragLock)));
+    ctx->ThreeFingerDrag.ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
 
     /* Allocate pool slots so both pooled and lookaside paths are exercised. */
     for (ULONG i = 0; i < HID_READ_REQUEST_POOL_SIZE; i++) {
@@ -692,8 +719,8 @@ static VOID TestConcurrentMt2CompletionsSettingsAndReplenish(VOID)
         InterlockedExchange(&ctx->HidReadRequestPool[i].OwnerMask, HID_READ_SLOT_FREE);
     }
 
-    InterlockedExchange(&ctx->PowerEpoch, 1);
-    InterlockedExchange(&ctx->DeviceConfigured, TRUE);
+    InterlockedExchange(&ctx->Recovery.PowerEpoch, 1);
+    InterlockedExchange(&ctx->Recovery.DeviceConfigured, TRUE);
 
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
@@ -748,7 +775,7 @@ static VOID TestConcurrentMt2CompletionsSettingsAndReplenish(VOID)
     }
     gAtDispatchLevel = FALSE;
 
-    CHECK(InterlockedCompareExchange(&ctx->OutstandingTransportReads, 0, 0) == 0);
+    CHECK(InterlockedCompareExchange(&ctx->Recovery.OutstandingTransportReads, 0, 0) == 0);
     CHECK(InterlockedCompareExchange(&gMock.DeviceFailedCalls, 0, 0) == 0);
     CHECK(InterlockedCompareExchange(&gMock.CompletedUpstreamReports, 0, 0) >= 64);
 
@@ -765,12 +792,12 @@ static VOID TestConcurrentMt2CompletionsSettingsAndReplenish(VOID)
         FreeObj(ctx->HidReadRequestPool[i].Request);
     }
 
-    FreeObj(ctx->ThreeFingerDragTimer);
-    FreeObj(ctx->ThreeFingerDragLock);
+    FreeObj(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
+    FreeObj(ctx->ThreeFingerDrag.ThreeFingerDragLock);
     FreeObj(ctx->InputStateLock);
-    FreeObj(ctx->RecoveryLock);
-    FreeObj(ctx->HidTransportRecoveryWorkItem);
-    FreeObj(ctx->HidTransportRecoveryTimer);
+    FreeObj(ctx->Recovery.RecoveryLock);
+    FreeObj(ctx->Recovery.HidTransportRecoveryWorkItem);
+    FreeObj(ctx->Recovery.HidTransportRecoveryTimer);
     FreeObj(ctx->HidReadBufferLookaside);
     FreeObj(ctx->HidIoTarget);
     FreeObj(ctx->HidReadQueue);

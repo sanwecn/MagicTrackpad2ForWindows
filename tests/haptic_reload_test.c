@@ -268,9 +268,9 @@ static VOID FreeObj(MOCK_OBJECT *o)
     }
     if (o->Type == OBJ_DEVICE && o->Context != NULL) {
         PDEVICE_CONTEXT ctx = (PDEVICE_CONTEXT)o->Context;
-        if (ctx->HapticIoTarget) {
-            WdfObjectDelete(ctx->HapticIoTarget);
-            ctx->HapticIoTarget = NULL;
+        if (ctx->Haptic.HapticIoTarget) {
+            WdfObjectDelete(ctx->Haptic.HapticIoTarget);
+            ctx->Haptic.HapticIoTarget = NULL;
         }
         if (ctx->HidIoTarget) {
             WdfObjectDelete(ctx->HidIoTarget);
@@ -284,20 +284,20 @@ static VOID FreeObj(MOCK_OBJECT *o)
                 WdfObjectDelete(ctx->HidReadRequestPool[i].Request);
             }
         }
-        if (ctx->RecoveryLock) {
-            WdfObjectDelete(ctx->RecoveryLock);
+        if (ctx->Recovery.RecoveryLock) {
+            WdfObjectDelete(ctx->Recovery.RecoveryLock);
         }
-        if (ctx->HapticFeedbackLock) {
-            WdfObjectDelete(ctx->HapticFeedbackLock);
+        if (ctx->Haptic.HapticFeedbackLock) {
+            WdfObjectDelete(ctx->Haptic.HapticFeedbackLock);
         }
         if (ctx->InputStateLock) {
             WdfObjectDelete(ctx->InputStateLock);
         }
-        if (ctx->ThreeFingerDragLock) {
-            WdfObjectDelete(ctx->ThreeFingerDragLock);
+        if (ctx->ThreeFingerDrag.ThreeFingerDragLock) {
+            WdfObjectDelete(ctx->ThreeFingerDrag.ThreeFingerDragLock);
         }
-        if (ctx->ThreeFingerDragTimer) {
-            WdfObjectDelete(ctx->ThreeFingerDragTimer);
+        if (ctx->ThreeFingerDrag.ThreeFingerDragTimer) {
+            WdfObjectDelete(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
         }
         if (ctx->HidReadQueue) {
             WdfObjectDelete(ctx->HidReadQueue);
@@ -305,14 +305,14 @@ static VOID FreeObj(MOCK_OBJECT *o)
         if (ctx->HidReadBufferLookaside) {
             WdfObjectDelete(ctx->HidReadBufferLookaside);
         }
-        if (ctx->HidTransportRecoveryTimer) {
-            WdfObjectDelete(ctx->HidTransportRecoveryTimer);
+        if (ctx->Recovery.HidTransportRecoveryTimer) {
+            WdfObjectDelete(ctx->Recovery.HidTransportRecoveryTimer);
         }
-        if (ctx->HidTransportRecoveryWorkItem) {
-            WdfObjectDelete(ctx->HidTransportRecoveryWorkItem);
+        if (ctx->Recovery.HidTransportRecoveryWorkItem) {
+            WdfObjectDelete(ctx->Recovery.HidTransportRecoveryWorkItem);
         }
-        if (ctx->HapticFeedbackWorkItem) {
-            WdfObjectDelete(ctx->HapticFeedbackWorkItem);
+        if (ctx->Haptic.HapticFeedbackWorkItem) {
+            WdfObjectDelete(ctx->Haptic.HapticFeedbackWorkItem);
         }
     }
     if (o->Type == OBJ_CONTROL_DEVICE) {
@@ -678,7 +678,7 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
     target->InFlightOnTarget++;
     pthread_mutex_unlock(&target->Lock);
 
-    LONG startEpoch = __atomic_load_n(&devCtx->PowerEpoch, __ATOMIC_SEQ_CST);
+    LONG startEpoch = __atomic_load_n(&devCtx->Recovery.PowerEpoch, __ATOMIC_SEQ_CST);
 
     pthread_mutex_lock(&gMock.StateLock);
     if (gMock.ExpectNoHapticIo && (isClick || isRelease || isActuate)) {
@@ -761,7 +761,7 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
         pthread_mutex_unlock(&target->Lock);
     }
 
-    LONG endEpoch = __atomic_load_n(&devCtx->PowerEpoch, __ATOMIC_SEQ_CST);
+    LONG endEpoch = __atomic_load_n(&devCtx->Recovery.PowerEpoch, __ATOMIC_SEQ_CST);
 
     pthread_mutex_lock(&target->Lock);
     target->InFlightOnTarget--;
@@ -914,7 +914,7 @@ VOID WdfWorkItemEnqueue(WDFWORKITEM workItem)
 {
     if (workItem != NULL && workItem->Parent != NULL && workItem->Parent->Type == OBJ_DEVICE) {
         PDEVICE_CONTEXT ctx = PtpFilterGetContext(workItem->Parent);
-        if (workItem == ctx->HapticFeedbackWorkItem) {
+        if (workItem == ctx->Haptic.HapticFeedbackWorkItem) {
             pthread_mutex_lock(&gMock.StateLock);
             gMock.HapticWorkItemEnqueues++;
             gMock.PendingHapticWorkItem = workItem;
@@ -1131,6 +1131,8 @@ NTSTATUS PtpFilterIoQueueInitialize(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); re
 VOID PtpFilterInputReplenishTransportRequests(WDFDEVICE d) { UNREFERENCED_PARAMETER(d); }
 VOID PtpFilterWorkItemCallback(WDFWORKITEM w) { UNREFERENCED_PARAMETER(w); }
 VOID PtpFilterThreeFingerDragTimerCallback(WDFTIMER t) { UNREFERENCED_PARAMETER(t); }
+VOID PtpFilterReopenThreeFingerDragTimer(PDEVICE_CONTEXT d) { UNREFERENCED_PARAMETER(d); }
+VOID PtpFilterStopThreeFingerDragTimer(PDEVICE_CONTEXT d, BOOLEAN w) { UNREFERENCED_PARAMETER(d); UNREFERENCED_PARAMETER(w); }
 
 VOID PtpFilterResetThreeFingerDrag(WDFDEVICE Device)
 {
@@ -1272,21 +1274,21 @@ static WDFDEVICE CreateTestTrackpad(WDFDRIVER drv)
     WDFDEVICE dev = AllocObj(OBJ_DEVICE, drv, sizeof(DEVICE_CONTEXT));
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     ctx->Device = dev;
-    ctx->HapticGeneration = 1;
-    ExInitializeRundownProtection(&ctx->HapticRundown);
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
-    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
+    ctx->Haptic.HapticGeneration = 1;
+    ExInitializeRundownProtection(&ctx->Haptic.HapticRundown);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->Recovery.RecoveryLock)));
+    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->Haptic.HapticFeedbackLock)));
     ctx->PrevPtpReportAux1.Id = (UINT32)-1;
     ctx->PrevPtpReportAux2.Id = (UINT32)-1;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
-    TfdInit(&ctx->ThreeFingerDragState);
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
-    ctx->ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
+    TfdInit(&ctx->ThreeFingerDrag.ThreeFingerDragState);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDrag.ThreeFingerDragLock)));
+    ctx->ThreeFingerDrag.ThreeFingerDragTimer = AllocObj(OBJ_TIMER, dev, 0);
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
-    ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
-    ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
-    ctx->HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->Recovery.HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
+    ctx->Recovery.HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->Haptic.HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
     PtpFilterHapticTrackpadAdded(drv);
     return dev;
 }
@@ -1482,7 +1484,7 @@ static VOID TestSimultaneousReloadAndSuspendNoEpochCrossing(VOID)
     WDFDEVICE dev = CreateTestTrackpad(drv);
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
-    CHECK((ctx->PowerEpoch & 1) == 1);
+    CHECK((ctx->Recovery.PowerEpoch & 1) == 1);
 
     pthread_mutex_lock(&gMock.StateLock);
     gMock.HapticDelayMs = 2000;
@@ -1502,10 +1504,10 @@ static VOID TestSimultaneousReloadAndSuspendNoEpochCrossing(VOID)
     ULONGLONG suspendMs = NowMs() - t0;
 
     CHECK(suspendMs < 200);
-    CHECK(ctx->HapticStopped == 1);
+    CHECK(ctx->Haptic.HapticStopped == 1);
     CHECK(dctx->HapticTrackpad == NULL);
     CHECK(dctx->BatteryTrackpad == NULL);
-    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK((ctx->Recovery.PowerEpoch & 1) == 0);
 
     CHECK(pthread_join(ta, NULL) == 0);
     CHECK(pthread_join(tb, NULL) == 0);
@@ -1529,7 +1531,7 @@ static VOID TestSimultaneousReloadAndSuspendNoEpochCrossing(VOID)
     pthread_mutex_unlock(&gMock.StateLock);
 
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
-    CHECK((ctx->PowerEpoch & 1) == 1);
+    CHECK((ctx->Recovery.PowerEpoch & 1) == 1);
     CHECK(dctx->HapticTrackpad == dev);
     CHECK(dctx->BatteryTrackpad == dev);
 
@@ -1584,7 +1586,7 @@ static VOID RunReloadDisconnectCase(BOOLEAN suspendBeforeCleanup)
     ULONGLONG stopMs = NowMs() - t0;
 
     CHECK(stopMs < 200);
-    CHECK(ctx->HapticStopped == 1);
+    CHECK(ctx->Haptic.HapticStopped == 1);
     CHECK(dctx->HapticTrackpad == NULL);
     CHECK(dctx->BatteryTrackpad == NULL);
 
@@ -1626,7 +1628,7 @@ static VOID TestFailedRestartCannotAdmitIoAndBatteryIndependent(VOID)
 
     gMock.FailTargetOpen = TRUE;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
-    CHECK(ctx->HapticIoTarget == NULL);
+    CHECK(ctx->Haptic.HapticIoTarget == NULL);
     CHECK(dctx->HapticTrackpad == NULL);
     CHECK(dctx->BatteryTrackpad == dev);
 
@@ -1662,7 +1664,7 @@ static VOID TestFailedRestartCannotAdmitIoAndBatteryIndependent(VOID)
     gMock.ExpectNoHapticIo = TRUE;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
     CHECK(dctx->HapticTrackpad == NULL);
-    CHECK(ctx->HapticStopped == 1);
+    CHECK(ctx->Haptic.HapticStopped == 1);
     CHECK(dctx->BatteryTrackpad == dev);
 
     /* Failed restart must admit neither reload nor actuation */
@@ -1683,7 +1685,7 @@ static VOID TestFailedRestartCannotAdmitIoAndBatteryIndependent(VOID)
     gMock.ExpectNoHapticIo = FALSE;
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
     CHECK(dctx->HapticTrackpad == dev);
-    CHECK(ctx->HapticStopped == 0);
+    CHECK(ctx->Haptic.HapticStopped == 0);
 
     SetMockRegistryGen(9);
     CHECK(NT_SUCCESS(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL)));
@@ -1867,7 +1869,7 @@ static VOID TestAbortedReloadOnRejectedReleaseNotOverlap(VOID)
     CHECK(pthread_create(&thSuspend, NULL, SuspendWorkerFn, &susp) == 0);
 
     /* Wait until HapticIoTarget has been purged by suspend */
-    WDFIOTARGET target = ctx->HapticIoTarget;
+    WDFIOTARGET target = ctx->Haptic.HapticIoTarget;
     for (;;) {
         pthread_mutex_lock(&target->Lock);
         BOOLEAN purged = target->TargetPurged;
@@ -2065,10 +2067,10 @@ static VOID TestNewApplyWhileRecoveryIsWaiting(VOID)
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
 
     /* Subcase 9a: simulate transport failure -> recovery waiting (DeviceConfigured == FALSE) */
-    WdfSpinLockAcquire(ctx->RecoveryLock);
-    InterlockedExchange(&ctx->DeviceConfigured, FALSE);
+    WdfSpinLockAcquire(ctx->Recovery.RecoveryLock);
+    InterlockedExchange(&ctx->Recovery.DeviceConfigured, FALSE);
     PtpFilterAdvanceHapticGeneration(ctx);
-    WdfSpinLockRelease(ctx->RecoveryLock);
+    WdfSpinLockRelease(ctx->Recovery.RecoveryLock);
 
     SetMockRegistryGen(31);
     gMock.RegThreeFingerDrag = FALSE;
@@ -2078,29 +2080,29 @@ static VOID TestNewApplyWhileRecoveryIsWaiting(VOID)
     CHECK(gMock.FeatureSendsCompleted == 0);
 
     /* Recovery timer fires -> configures multitouch (0xF1), advances generation, enqueues worker */
-    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterRecoveryTimerCallback(ctx->Recovery.HidTransportRecoveryTimer);
     CHECK(gMock.MultiTouchConfigSends == 1);
-    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->Recovery.DeviceConfigured != FALSE);
     CHECK(gMock.HapticWorkItemEnqueues == 1);
-    CHECK(gMock.PendingHapticWorkItem == ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.PendingHapticWorkItem == ctx->Haptic.HapticFeedbackWorkItem);
 
     /* Deferred haptic worker runs and applies the new Apply's settings (gen 31) */
-    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    PtpFilterHapticWorkItemCallback(ctx->Haptic.HapticFeedbackWorkItem);
     CHECK(gMock.FeatureSendsCompleted == 2);
     CHECK(gMock.LastCompletedClickGen == 31);
     CHECK(gMock.LastCompletedReleaseGen == 31);
-    CHECK(ctx->AppliedFeedbackClick == 0x1F1F1FUL);
-    CHECK(ctx->AppliedFeedbackRelease == 0x1F1F1FUL);
+    CHECK(ctx->Haptic.AppliedFeedbackClick == 0x1F1F1FUL);
+    CHECK(ctx->Haptic.AppliedFeedbackRelease == 0x1F1F1FUL);
 
     /* Subsequent identical Apply is a no-op (0 additional 0xF2 writes) */
     CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS);
     CHECK(gMock.FeatureSendsCompleted == 2);
 
     /* Subcase 9b: recovery waiting again, new Apply (gen 32) succeeds before recovery fires */
-    WdfSpinLockAcquire(ctx->RecoveryLock);
-    InterlockedExchange(&ctx->DeviceConfigured, FALSE);
+    WdfSpinLockAcquire(ctx->Recovery.RecoveryLock);
+    InterlockedExchange(&ctx->Recovery.DeviceConfigured, FALSE);
     PtpFilterAdvanceHapticGeneration(ctx);
-    WdfSpinLockRelease(ctx->RecoveryLock);
+    WdfSpinLockRelease(ctx->Recovery.RecoveryLock);
 
     SetMockRegistryGen(32);
     CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS);
@@ -2109,11 +2111,11 @@ static VOID TestNewApplyWhileRecoveryIsWaiting(VOID)
     CHECK(gMock.LastCompletedReleaseGen == 32);
 
     /* Recovery timer fires (0xF1 may reset pad haptics -> generation advances -> worker re-applies gen 32) */
-    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    PtpFilterRecoveryTimerCallback(ctx->Recovery.HidTransportRecoveryTimer);
     CHECK(gMock.MultiTouchConfigSends == 2);
     CHECK(gMock.HapticWorkItemEnqueues == 2);
 
-    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    PtpFilterHapticWorkItemCallback(ctx->Haptic.HapticFeedbackWorkItem);
     CHECK(gMock.FeatureSendsCompleted == 6);
     CHECK(gMock.LastCompletedClickGen == 32);
     CHECK(gMock.LastCompletedReleaseGen == 32);
@@ -2203,7 +2205,7 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     gMock.AllowSettingsReadPublish = FALSE;
     pthread_mutex_unlock(&gMock.StateLock);
 
-    RECOVERY_WORKER_ARG recArg = { ctx->HidTransportRecoveryTimer };
+    RECOVERY_WORKER_ARG recArg = { ctx->Recovery.HidTransportRecoveryTimer };
     pthread_t recThread;
     CHECK(pthread_create(&recThread, NULL, RecoveryTimerWorker, &recArg) == 0);
 
@@ -2224,8 +2226,8 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     CHECK(SendControlIoctl(IOCTL_PTPFILTER_RELOAD_SETTINGS, NULL, 0, NULL, 0, NULL) == STATUS_SUCCESS);
     CHECK(gMock.LastCompletedClickGen == 32);
     CHECK(gMock.LastCompletedReleaseGen == 32);
-    CHECK(ctx->AppliedFeedbackClick == 0x202020UL);
-    CHECK(ctx->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(ctx->Haptic.AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx->Haptic.AppliedFeedbackRelease == 0x202020UL);
     CHECK(dctx->ThreeFingerDrag == TRUE);
     CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
 
@@ -2239,10 +2241,10 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     CHECK(gMock.StaleSettingsReadsRejected == 1);
     CHECK(gMock.MultiTouchConfigSends == 1);
     CHECK(gMock.HapticWorkItemEnqueues == 1);
-    CHECK(gMock.PendingHapticWorkItem == ctx->HapticFeedbackWorkItem);
+    CHECK(gMock.PendingHapticWorkItem == ctx->Haptic.HapticFeedbackWorkItem);
 
     /* Run the queued deferred haptic worker: must stay at gen 32 (never regress to 31) */
-    PtpFilterHapticWorkItemCallback(ctx->HapticFeedbackWorkItem);
+    PtpFilterHapticWorkItemCallback(ctx->Haptic.HapticFeedbackWorkItem);
 
     ULONG pubClick = 0;
     ULONG pubRelease = 0;
@@ -2251,8 +2253,8 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     CHECK(pubRelease == 0x202020UL);
     CHECK(gMock.LastCompletedClickGen == 32);
     CHECK(gMock.LastCompletedReleaseGen == 32);
-    CHECK(ctx->AppliedFeedbackClick == 0x202020UL);
-    CHECK(ctx->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(ctx->Haptic.AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx->Haptic.AppliedFeedbackRelease == 0x202020UL);
     CHECK(dctx->ThreeFingerDrag == TRUE);
     CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
 
@@ -2307,12 +2309,12 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
 
     /* Recovery + deferred haptic worker on dev2 must apply gen 32 */
-    PtpFilterRecoveryTimerCallback(ctx2->HidTransportRecoveryTimer);
-    PtpFilterHapticWorkItemCallback(ctx2->HapticFeedbackWorkItem);
+    PtpFilterRecoveryTimerCallback(ctx2->Recovery.HidTransportRecoveryTimer);
+    PtpFilterHapticWorkItemCallback(ctx2->Haptic.HapticFeedbackWorkItem);
     CHECK(gMock.LastCompletedClickGen == 32);
     CHECK(gMock.LastCompletedReleaseGen == 32);
-    CHECK(ctx2->AppliedFeedbackClick == 0x202020UL);
-    CHECK(ctx2->AppliedFeedbackRelease == 0x202020UL);
+    CHECK(ctx2->Haptic.AppliedFeedbackClick == 0x202020UL);
+    CHECK(ctx2->Haptic.AppliedFeedbackRelease == 0x202020UL);
     CHECK(dctx->ThreeFingerDrag == TRUE);
     CHECK(dctx->ThreeFingerDragReleaseDelayMs == 350);
 
@@ -2336,7 +2338,7 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
 
     /* While RELOAD_SETTINGS holds ReloadLock inside a 150ms 0xF2 write, recovery must finish 0xF1 promptly */
     ULONGLONG t0 = NowMs();
-    PtpFilterRecoveryTimerCallback(ctx2->HidTransportRecoveryTimer);
+    PtpFilterRecoveryTimerCallback(ctx2->Recovery.HidTransportRecoveryTimer);
     ULONGLONG recoveryMs = NowMs() - t0;
     CHECK(recoveryMs < 100);
 
@@ -2347,11 +2349,11 @@ static VOID TestStaleRecoveryAndInitReadRejectedAcrossNewerReload(VOID)
     gMock.HapticDelayMs = 0;
     pthread_mutex_unlock(&gMock.StateLock);
 
-    PtpFilterHapticWorkItemCallback(ctx2->HapticFeedbackWorkItem);
+    PtpFilterHapticWorkItemCallback(ctx2->Haptic.HapticFeedbackWorkItem);
     CHECK(gMock.LastCompletedClickGen == 33);
     CHECK(gMock.LastCompletedReleaseGen == 33);
-    CHECK(ctx2->AppliedFeedbackClick == 0x212121UL);
-    CHECK(ctx2->AppliedFeedbackRelease == 0x212121UL);
+    CHECK(ctx2->Haptic.AppliedFeedbackClick == 0x212121UL);
+    CHECK(ctx2->Haptic.AppliedFeedbackRelease == 0x212121UL);
     CHECK(dctx->ThreeFingerDrag == FALSE);
     CHECK(dctx->ThreeFingerDragReleaseDelayMs == 150);
     CHECK(gMock.CrossEpochWrites == 0);

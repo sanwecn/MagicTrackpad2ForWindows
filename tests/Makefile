@@ -15,17 +15,17 @@ TARGET := mt2_protocol_test
 OBJS   := usb_descriptor_tu.o bt_descriptor_tu.o mt2_protocol_test.o
 
 POOL_TARGET := hid_read_pool_test
-POOL_OBJS   := hid_pool_device.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o hid_read_pool_test.o
+POOL_OBJS   := hid_pool_device.o hid_pool_haptics.o hid_pool_recovery.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o hid_read_pool_test.o
 POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 
 RELOAD_TARGET := haptic_reload_test
-RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
+RELOAD_OBJS   := hid_pool_device.o hid_pool_haptics.o hid_pool_recovery.o haptic_reload_control.o haptic_reload_test.o
 
 BT_PARITY_TARGET := bt_parity_test
-BT_PARITY_OBJS   := hid_pool_device.o hid_pool_input.o bt_parity_hid.o bt_parity_test.o
+BT_PARITY_OBJS   := hid_pool_device.o hid_pool_haptics.o hid_pool_recovery.o hid_pool_input.o bt_parity_hid.o bt_parity_test.o
 
 TIMER_TARGET := timer_teardown_test
-TIMER_OBJS   := hid_pool_device.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o timer_teardown_test.o
+TIMER_OBJS   := hid_pool_device.o hid_pool_haptics.o hid_pool_recovery.o hid_pool_input.o hid_pool_control.o hid_pool_battery.o timer_teardown_test.o
 
 HID_FEATURE_TARGET := hid_feature_test
 HID_FEATURE_OBJS   := hid_feature_hid.o hid_feature_test.o
@@ -38,7 +38,7 @@ USB_POWER_TARGET := usb_power_recovery_test
 USB_POWER_INC    := -Imock_win32 -Iwin_shims -I../AmtPtpDeviceUsbUm/include -I../common/include
 
 CONCURRENCY_TARGET := input_concurrency_test
-CONCURRENCY_OBJS   := hid_pool_input.o input_concurrency_test.o
+CONCURRENCY_OBJS   := hid_pool_input.o hid_pool_recovery.o input_concurrency_test.o
 
 USB_CONCURRENCY_TARGET := usb_input_concurrency_test
 
@@ -76,6 +76,13 @@ $(TARGET): $(OBJS)
 
 hid_pool_device.o: ../AmtPtpHidFilter/Device.c ../AmtPtpHidFilter/include/Device.h $(POOL_SHIMS)
 	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Device.c -o $@
+
+hid_pool_haptics.o: ../AmtPtpHidFilter/Haptics.c ../AmtPtpHidFilter/include/Device.h $(POOL_SHIMS) wdf_shims/Haptics.tmh
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Haptics.c -o $@
+
+hid_pool_recovery.o: ../AmtPtpHidFilter/Recovery.c ../AmtPtpHidFilter/include/Device.h \
+	../AmtPtpHidFilter/include/Input.h $(POOL_SHIMS) wdf_shims/Recovery.tmh
+	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) $(POOL_INC) -c ../AmtPtpHidFilter/Recovery.c -o $@
 
 hid_pool_input.o: ../AmtPtpHidFilter/Input.c ../AmtPtpHidFilter/include/Device.h \
 	../AmtPtpHidFilter/include/Input.h ../common/include/Mt2Decoder.h $(POOL_SHIMS)

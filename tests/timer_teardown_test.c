@@ -853,29 +853,29 @@ static WDFDEVICE CreateTestDevice(VOID)
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
     ctx->Device = dev;
     ctx->WdmDeviceObject = &gMock.DummyDeviceObject;
-    ExInitializeRundownProtection(&ctx->HapticRundown);
+    ExInitializeRundownProtection(&ctx->Haptic.HapticRundown);
     ctx->HidReadQueue = AllocObj(OBJ_QUEUE, dev, 0);
     ctx->HidReadBufferLookaside = AllocObj(OBJ_LOOKASIDE, dev, 0);
-    ctx->HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
-    ctx->HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
-    ctx->HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
-    ctx->HapticGeneration = 1;
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->RecoveryLock)));
-    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->HapticFeedbackLock)));
+    ctx->Recovery.HidTransportRecoveryTimer = AllocObj(OBJ_TIMER, dev, 0);
+    ctx->Recovery.HidTransportRecoveryWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->Haptic.HapticFeedbackWorkItem = AllocObj(OBJ_WORKITEM, dev, 0);
+    ctx->Haptic.HapticGeneration = 1;
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->Recovery.RecoveryLock)));
+    CHECK(NT_SUCCESS(WdfWaitLockCreate(NULL, &ctx->Haptic.HapticFeedbackLock)));
     ctx->PrevPtpReportAux1.Id = (UINT32)-1;
     ctx->PrevPtpReportAux2.Id = (UINT32)-1;
     ctx->IsSurfaceReportOn = TRUE;
     ctx->IsButtonReportOn = TRUE;
     CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->InputStateLock)));
-    TfdInit(&ctx->ThreeFingerDragState);
-    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDragLock)));
+    TfdInit(&ctx->ThreeFingerDrag.ThreeFingerDragState);
+    CHECK(NT_SUCCESS(WdfSpinLockCreate(NULL, &ctx->ThreeFingerDrag.ThreeFingerDragLock)));
     {
         WDF_TIMER_CONFIG tc;
         WDF_OBJECT_ATTRIBUTES ta;
         WDF_TIMER_CONFIG_INIT(&tc, PtpFilterThreeFingerDragTimerCallback);
         WDF_OBJECT_ATTRIBUTES_INIT(&ta);
         ta.ParentObject = dev;
-        CHECK(NT_SUCCESS(WdfTimerCreate(&tc, &ta, &ctx->ThreeFingerDragTimer)));
+        CHECK(NT_SUCCESS(WdfTimerCreate(&tc, &ta, &ctx->ThreeFingerDrag.ThreeFingerDragTimer)));
     }
     gMock.ActiveDriver = drv;
     gMock.ActiveDevice = dev;
@@ -895,7 +895,7 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
         }
     }
     free(ctx->HidIoTarget);
-    free(ctx->HapticIoTarget);
+    free(ctx->Haptic.HapticIoTarget);
     free(ctx->Battery.Target);
     FreeTimerObj(ctx->Battery.Timer);
     if (ctx->Battery.Lock) {
@@ -904,26 +904,26 @@ static VOID DestroyTestDevice(WDFDEVICE dev)
     }
     free(ctx->HidReadQueue);
     free(ctx->HidReadBufferLookaside);
-    FreeTimerObj(ctx->HidTransportRecoveryTimer);
-    free(ctx->HidTransportRecoveryWorkItem);
-    free(ctx->HapticFeedbackWorkItem);
-    if (ctx->RecoveryLock) {
-        pthread_mutex_destroy(&ctx->RecoveryLock->SpinLock);
-        free(ctx->RecoveryLock);
+    FreeTimerObj(ctx->Recovery.HidTransportRecoveryTimer);
+    free(ctx->Recovery.HidTransportRecoveryWorkItem);
+    free(ctx->Haptic.HapticFeedbackWorkItem);
+    if (ctx->Recovery.RecoveryLock) {
+        pthread_mutex_destroy(&ctx->Recovery.RecoveryLock->SpinLock);
+        free(ctx->Recovery.RecoveryLock);
     }
-    if (ctx->HapticFeedbackLock) {
-        pthread_mutex_destroy(&ctx->HapticFeedbackLock->SpinLock);
-        free(ctx->HapticFeedbackLock);
+    if (ctx->Haptic.HapticFeedbackLock) {
+        pthread_mutex_destroy(&ctx->Haptic.HapticFeedbackLock->SpinLock);
+        free(ctx->Haptic.HapticFeedbackLock);
     }
     if (ctx->InputStateLock) {
         pthread_mutex_destroy(&ctx->InputStateLock->SpinLock);
         free(ctx->InputStateLock);
     }
-    if (ctx->ThreeFingerDragLock) {
-        pthread_mutex_destroy(&ctx->ThreeFingerDragLock->SpinLock);
-        free(ctx->ThreeFingerDragLock);
+    if (ctx->ThreeFingerDrag.ThreeFingerDragLock) {
+        pthread_mutex_destroy(&ctx->ThreeFingerDrag.ThreeFingerDragLock->SpinLock);
+        free(ctx->ThreeFingerDrag.ThreeFingerDragLock);
     }
-    FreeTimerObj(ctx->ThreeFingerDragTimer);
+    FreeTimerObj(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
     if (drvCtx->SettingsLock) {
         pthread_mutex_destroy(&drvCtx->SettingsLock->SpinLock);
         free(drvCtx->SettingsLock);
@@ -1013,10 +1013,10 @@ static VOID EnterThreeFingerDragLiftDelay(PDEVICE_CONTEXT ctx, TFD_U64 baseMs)
         frame.Contacts[i].TipSwitch = 1;
         frame.Contacts[i].Confidence = 1;
     }
-    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
-    TfdInit(&ctx->ThreeFingerDragState);
-    TfdProcessFrame(&ctx->ThreeFingerDragState, &cfg, &frame, &action);
-    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
+    WdfSpinLockAcquire(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    TfdInit(&ctx->ThreeFingerDrag.ThreeFingerDragState);
+    TfdProcessFrame(&ctx->ThreeFingerDrag.ThreeFingerDragState, &cfg, &frame, &action);
+    WdfSpinLockRelease(ctx->ThreeFingerDrag.ThreeFingerDragLock);
 
     /* Frame 2: 3 fingers move beyond deadzone (+80 X, +40 Y) -> enters DRAGGING */
     frame.NowMs = baseMs + 10;
@@ -1025,23 +1025,23 @@ static VOID EnterThreeFingerDragLiftDelay(PDEVICE_CONTEXT ctx, TFD_U64 baseMs)
         frame.Contacts[i].X = (TFD_U16)(1080 + i * 200);
         frame.Contacts[i].Y = 2040;
     }
-    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
-    TfdProcessFrame(&ctx->ThreeFingerDragState, &cfg, &frame, &action);
-    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
-    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
+    WdfSpinLockAcquire(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    TfdProcessFrame(&ctx->ThreeFingerDrag.ThreeFingerDragState, &cfg, &frame, &action);
+    WdfSpinLockRelease(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragState.Phase == TFD_STATE_DRAGGING);
 
     /* Frame 3: all fingers lifted -> enters LIFT_DELAY and requests timer start */
     memset(&frame, 0, sizeof(frame));
     frame.NowMs = baseMs + 20;
     frame.ScanTime = 300;
     frame.ContactCount = 0;
-    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
-    TfdProcessFrame(&ctx->ThreeFingerDragState, &cfg, &frame, &action);
+    WdfSpinLockAcquire(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    TfdProcessFrame(&ctx->ThreeFingerDrag.ThreeFingerDragState, &cfg, &frame, &action);
     if (action.TimerAction == TFD_TIMER_START) {
-        WdfTimerStart(ctx->ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
+        WdfTimerStart(ctx->ThreeFingerDrag.ThreeFingerDragTimer, WDF_REL_TIMEOUT_IN_MS(action.TimerDelayMs));
     }
-    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
-    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    WdfSpinLockRelease(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
     CHECK(action.TimerAction == TFD_TIMER_START);
 }
 
@@ -1159,14 +1159,14 @@ static VOID TestThreeFingerDragTimerSuspendAndCleanup(VOID)
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
 
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
-    CHECK((ctx->PowerEpoch & 1) != 0);
+    CHECK((ctx->Recovery.PowerEpoch & 1) != 0);
 
     /* 2a: Active-state timeout delivers pending button-up via HidReadQueue. */
     EnterThreeFingerDragLiftDelay(ctx, 1000ULL);
     __atomic_store_n(&gMock.QueuedUpstreamReads, 2, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.InterruptTime, (1000ULL + 20ULL + TFD_DEFAULT_RELEASE_DELAY_MS + 10ULL) * 10000ULL, __ATOMIC_SEQ_CST);
 
-    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDragTimer);
+    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
     CHECK(__atomic_load_n(&gMock.CompletedButtonUpCalls, __ATOMIC_SEQ_CST) == 1);
     CHECK(__atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST) == 1);
 
@@ -1178,19 +1178,19 @@ static VOID TestThreeFingerDragTimerSuspendAndCleanup(VOID)
 
     PauseGateArm(&gMock.TfdTimePause);
     pthread_t tfdThread;
-    CHECK(pthread_create(&tfdThread, NULL, RunTimerCallbackThread, ctx->ThreeFingerDragTimer) == 0);
+    CHECK(pthread_create(&tfdThread, NULL, RunTimerCallbackThread, ctx->ThreeFingerDrag.ThreeFingerDragTimer) == 0);
     PauseGateWaitUntilPaused(&gMock.TfdTimePause);
 
     LONG queueCallsBeforeSuspend = __atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST);
-    LONG tfdStartsBeforeSuspend = ctx->ThreeFingerDragTimer->StartCalls;
+    LONG tfdStartsBeforeSuspend = ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartCalls;
 
     pthread_t suspendThread;
     CHECK(pthread_create(&suspendThread, NULL, SuspendThread, dev) == 0);
-    WaitUntilTimerWaiterBlocked(ctx->ThreeFingerDragTimer);
+    WaitUntilTimerWaiterBlocked(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
 
     /* PowerEpoch is closed and ThreeFingerDragTimer is waiting for callback exit. */
-    CHECK((ctx->PowerEpoch & 1) == 0);
-    CHECK(ctx->ThreeFingerDragTimer->StopWaitTrueCalls >= 1);
+    CHECK((ctx->Recovery.PowerEpoch & 1) == 0);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitTrueCalls >= 1);
 
     /* Release callback: it acquires ThreeFingerDragLock, sees even PowerEpoch, and
      * neither re-arms ThreeFingerDragTimer nor touches HidReadQueue. */
@@ -1198,14 +1198,14 @@ static VOID TestThreeFingerDragTimerSuspendAndCleanup(VOID)
     CHECK(pthread_join(tfdThread, NULL) == 0);
     CHECK(pthread_join(suspendThread, NULL) == 0);
 
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->StartCalls == tfdStartsBeforeSuspend);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartCalls == tfdStartsBeforeSuspend);
     CHECK(__atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST) == queueCallsBeforeSuspend);
 
     /* Direct callback invocation while suspended must also be a no-op. */
-    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDragTimer);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->StartCalls == tfdStartsBeforeSuspend);
+    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartCalls == tfdStartsBeforeSuspend);
     CHECK(__atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST) == queueCallsBeforeSuspend);
 
     /* 2c: Restart, re-arm 3FD, then run SelfManagedIoCleanup. */
@@ -1214,26 +1214,26 @@ static VOID TestThreeFingerDragTimerSuspendAndCleanup(VOID)
     __atomic_store_n(&gMock.InterruptTime, (3000ULL + 20ULL + TFD_DEFAULT_RELEASE_DELAY_MS + 10ULL) * 10000ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.QueuedUpstreamReads, 3, __ATOMIC_SEQ_CST);
 
-    LONG tfdWaitCallsBeforeCleanup = ctx->ThreeFingerDragTimer->StopWaitTrueCalls;
+    LONG tfdWaitCallsBeforeCleanup = ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitTrueCalls;
     LONG batWaitCallsBeforeCleanup = ctx->Battery.Timer->StopWaitTrueCalls;
     LONG queueCallsBeforeCleanup = __atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST);
-    LONG tfdStartsBeforeCleanup = ctx->ThreeFingerDragTimer->StartCalls;
+    LONG tfdStartsBeforeCleanup = ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartCalls;
     LONG batStartsBeforeCleanup = ctx->Battery.Timer->StartCalls;
 
     PtpFilterSelfManagedIoCleanup(dev);
 
-    CHECK(ctx->ThreeFingerDragTimer->StopWaitTrueCalls == tfdWaitCallsBeforeCleanup + 1);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitTrueCalls == tfdWaitCallsBeforeCleanup + 1);
     CHECK(ctx->Battery.Timer->StopWaitTrueCalls == batWaitCallsBeforeCleanup + 1);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
     CHECK(ctx->Battery.Timer->Armed == FALSE);
 
     /* Post-cleanup callback invocations must neither re-arm nor access HidReadQueue. */
-    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDragTimer);
+    PtpFilterThreeFingerDragTimerCallback(ctx->ThreeFingerDrag.ThreeFingerDragTimer);
     ctx->Battery.Timer->TimerCb(ctx->Battery.Timer);
 
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
     CHECK(ctx->Battery.Timer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->StartCalls == tfdStartsBeforeCleanup);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartCalls == tfdStartsBeforeCleanup);
     CHECK(ctx->Battery.Timer->StartCalls == batStartsBeforeCleanup);
     CHECK(__atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST) == queueCallsBeforeCleanup);
 
@@ -1257,7 +1257,7 @@ static VOID TestD0ExitStillFlushesPendingThreeFingerDragRelease(VOID)
     /* One read completed with synthetic button-up, remaining two cancelled. */
     CHECK(__atomic_load_n(&gMock.CompletedButtonUpCalls, __ATOMIC_SEQ_CST) == 1);
     CHECK(__atomic_load_n(&gMock.CancelledReadCalls, __ATOMIC_SEQ_CST) == 2);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
 
     PtpFilterSelfManagedIoCleanup(dev);
     DestroyTestDevice(dev);
@@ -1293,7 +1293,7 @@ static void *RunInputCompletionThread(void *arg)
     reqCtx->PoolSlot = NULL;
     reqCtx->PowerEpoch = a->PowerEpoch;
 
-    InterlockedIncrement(&a->DeviceContext->OutstandingTransportReads);
+    InterlockedIncrement(&a->DeviceContext->Recovery.OutstandingTransportReads);
 
     memset(&params, 0, sizeof(params));
     params.IoStatus.Status = STATUS_SUCCESS;
@@ -1343,14 +1343,14 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
 
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
-    CHECK((ctx->PowerEpoch & 1) != 0);
-    CHECK(ctx->ThreeFingerDragTimerStopping == FALSE);
+    CHECK((ctx->Recovery.PowerEpoch & 1) != 0);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimerStopping == FALSE);
 
     /* Drive 3FD into LIFT_DELAY so ThreeFingerDragTimer is armed. */
     EnterThreeFingerDragLiftDelay(ctx, 5000ULL);
     __atomic_store_n(&gMock.InterruptTime, (5000ULL + 25ULL) * 10000ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.QueuedUpstreamReads, 4, __ATOMIC_SEQ_CST);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == TRUE);
 
     /* Launch a valid 0x31 MT2 report completion (physical button click -> TFD_TIMER_STOP)
      * and pause it right AFTER it passes the PowerEpoch check in
@@ -1358,7 +1358,7 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     INPUT_COMPLETION_ARGS compArgs;
     memset(&compArgs, 0, sizeof(compArgs));
     compArgs.DeviceContext = ctx;
-    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->Recovery.PowerEpoch, 0, 0);
     {
         TRACKPAD_REPORT_TYPE5 mt;
         memset(&mt, 0, sizeof(mt));
@@ -1374,7 +1374,7 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     PauseGateWaitUntilPaused(&gMock.InputCompletionPause);
 
     /* Now start SelfManagedIoSuspend and pause it INSIDE WdfTimerStop(ThreeFingerDragTimer, TRUE). */
-    __atomic_store_n(&gMock.PauseSyncStopTimer, ctx->ThreeFingerDragTimer, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMock.PauseSyncStopTimer, ctx->ThreeFingerDrag.ThreeFingerDragTimer, __ATOMIC_RELEASE);
     PauseGateArm(&gMock.SyncStopPause);
     pthread_t suspendThread;
     CHECK(pthread_create(&suspendThread, NULL, SuspendThread, dev) == 0);
@@ -1383,16 +1383,16 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     /* Confirm synchronous stop is actively in progress and stopping gate is published. */
     LONG stopsBefore = 0, stopFalseBefore = 0, startsBefore = 0;
     LONG activeStops = 0, overlapping = 0, startsDuringStop = 0;
-    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+    ReadTimerCounters(ctx->ThreeFingerDrag.ThreeFingerDragTimer,
                       &stopsBefore, &stopFalseBefore, &startsBefore,
                       &activeStops, &overlapping, &startsDuringStop);
     CHECK(activeStops == 1);
     CHECK(overlapping == 0);
     CHECK(startsDuringStop == 0);
 
-    WdfSpinLockAcquire(ctx->ThreeFingerDragLock);
-    CHECK(ctx->ThreeFingerDragTimerStopping == TRUE);
-    WdfSpinLockRelease(ctx->ThreeFingerDragLock);
+    WdfSpinLockAcquire(ctx->ThreeFingerDrag.ThreeFingerDragLock);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimerStopping == TRUE);
+    WdfSpinLockRelease(ctx->ThreeFingerDrag.ThreeFingerDragLock);
 
     /* 1) Release the late pre-suspend MT2 completion (already past its initial epoch
      * check): under ThreeFingerDragLock, PtpFilterInputParseMT2Report rechecks
@@ -1404,12 +1404,12 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     CHECK(pthread_join(compThread, NULL) == 0);
 
     LONG stopsAfterComp = 0, stopFalseAfterComp = 0, startsAfterComp = 0;
-    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+    ReadTimerCounters(ctx->ThreeFingerDrag.ThreeFingerDragTimer,
                       &stopsAfterComp, &stopFalseAfterComp, &startsAfterComp,
                       &activeStops, &overlapping, &startsDuringStop);
     CHECK(__atomic_load_n(&gMock.RequeuedReadCalls, __ATOMIC_SEQ_CST) == requeuedBeforeComp + 1);
     CHECK(__atomic_load_n(&gMock.QueuedUpstreamReads, __ATOMIC_SEQ_CST) == queuedBeforeComp);
-    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragState.Phase == TFD_STATE_LIFT_DELAY);
     CHECK(activeStops == 1);
     CHECK(stopsAfterComp == stopsBefore);
     CHECK(stopFalseAfterComp == stopFalseBefore);
@@ -1422,10 +1422,10 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     PtpFilterResetThreeFingerDrag(dev);
 
     LONG stopsAfterReset = 0, stopFalseAfterReset = 0, startsAfterReset = 0;
-    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+    ReadTimerCounters(ctx->ThreeFingerDrag.ThreeFingerDragTimer,
                       &stopsAfterReset, &stopFalseAfterReset, &startsAfterReset,
                       &activeStops, &overlapping, &startsDuringStop);
-    CHECK(ctx->ThreeFingerDragState.Phase == TFD_STATE_IDLE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragState.Phase == TFD_STATE_IDLE);
     CHECK(activeStops == 1);
     CHECK(stopsAfterReset == stopsBefore);
     CHECK(stopFalseAfterReset == stopFalseBefore);
@@ -1438,42 +1438,42 @@ static VOID TestThreeFingerDragNoOverlappingStopsDuringSyncDrain(VOID)
     PauseGateRelease(&gMock.SyncStopPause);
     CHECK(pthread_join(suspendThread, NULL) == 0);
 
-    ReadTimerCounters(ctx->ThreeFingerDragTimer,
+    ReadTimerCounters(ctx->ThreeFingerDrag.ThreeFingerDragTimer,
                       NULL, NULL, NULL,
                       &activeStops, &overlapping, &startsDuringStop);
     CHECK(activeStops == 0);
     CHECK(overlapping == 0);
     CHECK(startsDuringStop == 0);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimerStopping == TRUE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimerStopping == TRUE);
 
     /* 3) Reopen on the next active epoch via SelfManagedIoRestart and confirm normal
      * TFD_TIMER_STOP and PtpFilterResetThreeFingerDrag timer stops work again. */
     CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
-    CHECK((ctx->PowerEpoch & 1) != 0);
-    CHECK(ctx->ThreeFingerDragTimerStopping == FALSE);
+    CHECK((ctx->Recovery.PowerEpoch & 1) != 0);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimerStopping == FALSE);
 
     EnterThreeFingerDragLiftDelay(ctx, 6000ULL);
     __atomic_store_n(&gMock.InterruptTime, (6000ULL + 25ULL) * 10000ULL, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.QueuedUpstreamReads, 4, __ATOMIC_SEQ_CST);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == TRUE);
 
-    LONG stopFalseBeforeActive = ctx->ThreeFingerDragTimer->StopWaitFalseCalls;
-    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    LONG stopFalseBeforeActive = ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitFalseCalls;
+    compArgs.PowerEpoch = InterlockedCompareExchange(&ctx->Recovery.PowerEpoch, 0, 0);
     CHECK(pthread_create(&compThread, NULL, RunInputCompletionThread, &compArgs) == 0);
     CHECK(pthread_join(compThread, NULL) == 0);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 1);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 1);
 
     EnterThreeFingerDragLiftDelay(ctx, 7000ULL);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == TRUE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == TRUE);
     PtpFilterResetThreeFingerDrag(dev);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 2);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StopWaitFalseCalls == stopFalseBeforeActive + 2);
 
     PtpFilterSelfManagedIoCleanup(dev);
-    CHECK(ctx->ThreeFingerDragTimer->OverlappingStopCalls == 0);
-    CHECK(ctx->ThreeFingerDragTimer->StartDuringStopCalls == 0);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->OverlappingStopCalls == 0);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->StartDuringStopCalls == 0);
     DestroyTestDevice(dev);
     printf("PASS: TestThreeFingerDragNoOverlappingStopsDuringSyncDrain\n");
 }
@@ -1510,7 +1510,7 @@ static void *TfdStressThread(void *arg)
     STRESS_ARGS *a = (STRESS_ARGS *)arg;
     PDEVICE_CONTEXT ctx = PtpFilterGetContext(a->Device);
     while (!__atomic_load_n(&a->Stop, __ATOMIC_ACQUIRE)) {
-        WDFTIMER t = ctx->ThreeFingerDragTimer;
+        WDFTIMER t = ctx->ThreeFingerDrag.ThreeFingerDragTimer;
         pthread_mutex_lock(&t->TimerLock);
         t->ActiveCallbacks++;
         pthread_mutex_unlock(&t->TimerLock);
@@ -1546,7 +1546,7 @@ static VOID TestConcurrentTimerAndPowerTransitionStress(VOID)
         __atomic_add_fetch(&gMock.InterruptTime, 500000ULL, __ATOMIC_RELAXED);
         CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
         CHECK(ctx->Battery.Timer->Armed == FALSE);
-        CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+        CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
         CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
     }
 
@@ -1557,7 +1557,7 @@ static VOID TestConcurrentTimerAndPowerTransitionStress(VOID)
     LONG queueCallsBeforeCleanup = __atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST);
     PtpFilterSelfManagedIoCleanup(dev);
     CHECK(ctx->Battery.Timer->Armed == FALSE);
-    CHECK(ctx->ThreeFingerDragTimer->Armed == FALSE);
+    CHECK(ctx->ThreeFingerDrag.ThreeFingerDragTimer->Armed == FALSE);
     CHECK(__atomic_load_n(&gMock.QueueRetrieveCalls, __ATOMIC_SEQ_CST) == queueCallsBeforeCleanup);
 
     DestroyTestDevice(dev);

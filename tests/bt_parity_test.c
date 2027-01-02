@@ -645,8 +645,8 @@ static VOID SetupBluetoothDevice(VOID)
 	g_DeviceCtx.X.max = 3934;
 	g_DeviceCtx.Y.min = -2479;
 	g_DeviceCtx.Y.max = 2586;
-	g_DeviceCtx.PowerEpoch = 1;
-	g_DeviceCtx.DeviceConfigured = FALSE; // prevent replenish loop during completion
+	g_DeviceCtx.Recovery.PowerEpoch = 1;
+	g_DeviceCtx.Recovery.DeviceConfigured = FALSE; // prevent replenish loop during completion
 }
 
 static NTSTATUS SendFuncSwitch(UCHAR buttonReport, UCHAR surfaceReport, ULONG reportBufLen)
@@ -720,15 +720,15 @@ static BOOLEAN FeedBtMt2Frame(
 	workCtx.DeviceContext = &g_DeviceCtx;
 	workCtx.RequestMemory = &inMem;
 	workCtx.PoolSlot = &slot;
-	workCtx.PowerEpoch = InterlockedCompareExchange(&g_DeviceCtx.PowerEpoch, 0, 0);
-	workCtx.TransportFailureGeneration = InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0);
+	workCtx.PowerEpoch = InterlockedCompareExchange(&g_DeviceCtx.Recovery.PowerEpoch, 0, 0);
+	workCtx.TransportFailureGeneration = InterlockedCompareExchange(&g_DeviceCtx.Recovery.TransportFailureGeneration, 0, 0);
 
 	WDF_REQUEST_COMPLETION_PARAMS params;
 	memset(&params, 0, sizeof(params));
 	params.IoStatus.Status = STATUS_SUCCESS;
 	params.Parameters.Ioctl.Output.Buffer = &inMem;
 
-	InterlockedIncrement(&g_DeviceCtx.OutstandingTransportReads);
+	InterlockedIncrement(&g_DeviceCtx.Recovery.OutstandingTransportReads);
 	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
 
 	return outReq.completed && NT_SUCCESS(outReq.status) && outReq.info == sizeof(PTP_REPORT);
@@ -763,7 +763,7 @@ static VOID TriggerTransportFailureRecovery(LONG expectedEpoch, LONG expectedGen
 
 	// Drives the production PtpFilterInputRequestCompletionCallback ->
 	// PtpFilterScheduleTransportRecovery(ctx, expectedEpoch, expectedGeneration) path.
-	InterlockedIncrement(&g_DeviceCtx.OutstandingTransportReads);
+	InterlockedIncrement(&g_DeviceCtx.Recovery.OutstandingTransportReads);
 	PtpFilterInputRequestCompletionCallback(&inReq, NULL, &params, &workCtx);
 }
 
@@ -952,7 +952,7 @@ static VOID StartActiveBtThreeFingerDrag(VOID)
 		MakeFinger(-2278, 1479, 3, 4, 80), // (1400, 1000)
 	};
 	CHECK(FeedBtMt2Frame(0x100, 0, f1, 3, &rep), "TFD frame1 armed");
-	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "TFD entered ARMED");
+	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "TFD entered ARMED");
 
 	// Frame 2: 3 fingers move > deadzone (100 units) -> TFD_STATE_DRAGGING with synthetic button-down
 	g_MockNowMs = 110ULL;
@@ -962,7 +962,7 @@ static VOID StartActiveBtThreeFingerDrag(VOID)
 		MakeFinger(-2178, 1479, 3, 4, 80), // (1500, 1000)
 	};
 	CHECK(FeedBtMt2Frame(0x110, 0, f2, 3, &rep), "TFD frame2 dragging");
-	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "TFD entered DRAGGING");
+	CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "TFD entered DRAGGING");
 	CHECK_EQ_U32(rep.IsButtonClicked, 1, "TFD active drag sets synthetic IsButtonClicked == 1");
 	CHECK_EQ_U32(rep.ContactCount, 1, "TFD active drag synthesizes 1-finger contact");
 }
@@ -987,8 +987,8 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		int stopsBefore = g_TimerStopCount;
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest A: Surface OFF");
 		CHECK(g_TimerStopCount > stopsBefore, "Subtest A: WdfTimerStop called on surface off");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD reset to IDLE");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest A: pending release immediately delivered");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_FALSE, "Subtest A: pending release immediately delivered");
 		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest A: queued read completed with button-up");
 		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest A: delivered release has IsButtonClicked == 0");
 		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest A: delivered release has ContactCount == 0");
@@ -999,7 +999,7 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
 		PTP_REPORT rep;
 		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest A: 1-finger frame after surface ON");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD stays IDLE");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest A: TFD stays IDLE");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest A: 1-finger frame has IsButtonClicked == 0 (no stale drag)");
 		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest A: 1-finger frame ContactCount == 1");
 		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Subtest A: 1-finger frame X passthrough");
@@ -1015,8 +1015,8 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		g_NextHidReadRequest = NULL;
 
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest B: Surface OFF with empty queue");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD reset to IDLE");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Subtest B: release queued while queue empty");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_TRUE, "Subtest B: release queued while queue empty");
 
 		// Next upstream HID read flushes the queued synthetic button-up
 		PTP_REPORT releaseRep;
@@ -1027,7 +1027,7 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		releaseReq.bufferSize = sizeof(releaseRep);
 		PtpFilterInputProcessRequest(&g_DeviceObj, &releaseReq);
 
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest B: pending release flushed on next HID read");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_FALSE, "Subtest B: pending release flushed on next HID read");
 		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "Subtest B: next HID read completed with button-up");
 		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "Subtest B: flushed release IsButtonClicked == 0");
 		CHECK_EQ_U32(releaseRep.ContactCount, 0, "Subtest B: flushed release ContactCount == 0");
@@ -1038,7 +1038,7 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
 		PTP_REPORT rep;
 		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest B: 1-finger frame after surface ON");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD stays IDLE");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest B: TFD stays IDLE");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest B: 1-finger frame IsButtonClicked == 0");
 		CHECK_EQ_U32(rep.ContactCount, 1, "Subtest B: 1-finger frame ContactCount == 1");
 		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Subtest B: 1-finger frame X passthrough");
@@ -1054,8 +1054,8 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		g_NextHidReadRequest = NULL;
 
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest C: Surface OFF");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest C: TFD reset to IDLE");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Subtest C: release queued");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Subtest C: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_TRUE, "Subtest C: release queued");
 
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Subtest C: Surface ON");
 
@@ -1063,7 +1063,7 @@ static VOID TestSurfaceOffResetsActiveThreeFingerDrag(VOID)
 		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
 		PTP_REPORT rep;
 		CHECK(FeedBtMt2Frame(0x500, 0, oneFinger, 1, &rep), "Subtest C: first frame delivers queued release");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Subtest C: pending release cleared");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_FALSE, "Subtest C: pending release cleared");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Subtest C: queued release IsButtonClicked == 0");
 		CHECK_EQ_U32(rep.ContactCount, 0, "Subtest C: queued release ContactCount == 0");
 
@@ -1156,14 +1156,14 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		// Complete surface-off switch while the pre-switch frame is paused
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 1: SendFuncSwitch(1, 0)");
 		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused race 1: Surface=0 before resume");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: IDLE after SendFuncSwitch(1, 0)");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: IDLE after SendFuncSwitch(1, 0)");
 
 		ResumePausedFrame();
 		CHECK(pthread_join(frameThread, NULL) == 0, "Paused race 1: pthread_join");
 
 		CHECK(args.Completed, "Paused race 1: pre-switch frame completed");
 		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), FALSE, "Paused race 1: Surface remains 0 after resume");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: pre-switch frame did NOT re-arm TFD");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: pre-switch frame did NOT re-arm TFD");
 		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 1: pre-switch frame contacts suppressed");
 		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused race 1: pre-switch frame button == 0");
 
@@ -1173,7 +1173,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-1278, 879, 9, 4, 80) }; // (2400, 1600)
 		PTP_REPORT rep;
 		CHECK(FeedBtMt2Frame(0x200, 0, oneFinger, 1, &rep), "Paused race 1: first frame after re-enable");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: TFD stays IDLE on 1-finger frame");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: TFD stays IDLE on 1-finger frame");
 		CHECK_EQ_U32(rep.IsButtonClicked, 0, "Paused race 1: first post-re-enable frame IsButtonClicked == 0");
 		CHECK_EQ_U32(rep.ContactCount, 1, "Paused race 1: first post-re-enable frame ContactCount == 1");
 		CHECK_EQ_U32(rep.Contacts[0].X, 2400, "Paused race 1: first post-re-enable frame X");
@@ -1206,7 +1206,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		WaitForFramePause();
 
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 2: SendFuncSwitch(1, 0)");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: IDLE after surface off");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: IDLE after surface off");
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 2: SendFuncSwitch(1, 1)");
 		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.IsSurfaceReportOn, 0, 0), TRUE, "Paused race 2: Surface=1 before resume");
 
@@ -1214,14 +1214,14 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK(pthread_join(frameThread, NULL) == 0, "Paused race 2: pthread_join");
 
 		CHECK(args.Completed, "Paused race 2: pre-switch frame completed");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: pre-switch frame did NOT re-arm after OFF->ON");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: pre-switch frame did NOT re-arm after OFF->ON");
 		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 2: pre-switch frame contacts suppressed after OFF->ON");
 
 		// First frame after re-enable (3-finger down -> ARMED, then move -> DRAGGING)
 		g_MockNowMs = 200ULL;
 		PTP_REPORT rep;
 		CHECK(FeedBtMt2Frame(0x200, 0, args.Fingers, 3, &rep), "Paused race 2: first 3-finger frame after re-enable");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "Paused race 2: first post-re-enable 3-finger frame arms TFD");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "Paused race 2: first post-re-enable 3-finger frame arms TFD");
 
 		g_MockNowMs = 210ULL;
 		TRACKPAD_FINGER_TYPE5 moved[3] = {
@@ -1230,7 +1230,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 			MakeFinger(-2178, 1479, 3, 4, 80), // (1500, 1000)
 		};
 		CHECK(FeedBtMt2Frame(0x210, 0, moved, 3, &rep), "Paused race 2: post-re-enable 3-finger drag move");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "Paused race 2: entered DRAGGING cleanly");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "Paused race 2: entered DRAGGING cleanly");
 		CHECK_EQ_U32(rep.IsButtonClicked, 1, "Paused race 2: synthetic drag button-down");
 		CHECK_EQ_U32(rep.ContactCount, 1, "Paused race 2: synthetic drag 1-finger contact");
 	}
@@ -1244,7 +1244,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 	{
 		SetupBluetoothDevice();
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused button-only: SendFuncSwitch(1, 0)");
-		InterlockedExchange(&g_DeviceCtx.DeviceConfigured, TRUE);
+		InterlockedExchange(&g_DeviceCtx.Recovery.DeviceConfigured, TRUE);
 		g_MockNowMs = 100ULL;
 
 		PAUSED_FRAME_ARGS args;
@@ -1265,8 +1265,8 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 
 		// Trigger production transport recovery while the button-only frame is paused
 		TriggerTransportFailureRecovery(1, 0);
-		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured cleared by recovery");
-		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.TransportFailureGeneration, 0, 0), 1, "Paused button-only: TransportFailureGeneration advanced to 1");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.Recovery.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured cleared by recovery");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.Recovery.TransportFailureGeneration, 0, 0), 1, "Paused button-only: TransportFailureGeneration advanced to 1");
 
 		ResumePausedFrame();
 		CHECK(pthread_join(frameThread, NULL) == 0, "Paused button-only: pthread_join");
@@ -1277,7 +1277,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 
 		CHECK(!args.Completed, "Paused button-only: stale Button=1 frame must NOT complete");
 		CHECK_EQ_U32(requeuedAfter, requeuedBefore + 1, "Paused button-only: stale Button=1 frame requeued upstream read");
-		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured remains FALSE");
+		CHECK_EQ_U32(InterlockedCompareExchange(&g_DeviceCtx.Recovery.DeviceConfigured, 0, 0), FALSE, "Paused button-only: DeviceConfigured remains FALSE");
 
 		// Fresh physical click/release on the new transport generation still completes cleanly
 		PTP_REPORT rep;
@@ -1437,14 +1437,14 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 
 		// HidReadQueue is empty because the paused frame already dequeued its request.
 		CHECK(NT_SUCCESS(SendFuncSwitch(0, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused pending release: SendFuncSwitch(0, 0)");
-		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused pending release: TFD reset to IDLE");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_TRUE, "Paused pending release: synthetic release queued");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused pending release: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_TRUE, "Paused pending release: synthetic release queued");
 
 		ResumePausedFrame();
 		CHECK(pthread_join(frameThread, NULL) == 0, "Paused pending release: pthread_join");
 
 		CHECK(args.Completed, "Paused pending release: resumed frame delivered pending release");
-		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "Paused pending release: pending release cleared");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDrag.ThreeFingerDragState), TFD_FALSE, "Paused pending release: pending release cleared");
 		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused pending release: delivered button-up IsButtonClicked == 0");
 		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused pending release: delivered button-up ContactCount == 0");
 

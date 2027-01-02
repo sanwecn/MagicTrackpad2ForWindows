@@ -106,7 +106,7 @@ static VOID BatteryTick(WDFTIMER timer)
         WdfSpinLockRelease(battery->Lock);
         return;
     }
-    if (context->ConfigurationInProgress) {
+    if (context->Recovery.ConfigurationInProgress) {
         WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_SEC(3));
         WdfSpinLockRelease(battery->Lock);
         return;
