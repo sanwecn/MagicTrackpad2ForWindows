@@ -19,7 +19,7 @@ POOL_OBJS   := hid_pool_device.o hid_pool_input.o hid_pool_control.o hid_pool_ba
 POOL_SHIMS  := $(wildcard wdf_shims/*.h) $(wildcard wdf_shims/*.tmh)
 
 RELOAD_TARGET := haptic_reload_test
-RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o haptic_reload_test.o
+RELOAD_OBJS   := hid_pool_device.o haptic_reload_control.o bt_parity_hid.o haptic_reload_test.o
 
 BT_PARITY_TARGET := bt_parity_test
 BT_PARITY_OBJS   := hid_pool_device.o hid_pool_input.o bt_parity_hid.o bt_parity_test.o

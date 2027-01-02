@@ -97,6 +97,8 @@ FilterEvtIoIntDeviceControl(
 		status = PtpFilterSetHidFeatures(queueContext->Device, Request);
 		break;
 	case IOCTL_HID_WRITE_REPORT:
+		status = PtpFilterWriteReport(queueContext->Device, Request);
+		break;
 	case IOCTL_UMDF_HID_SET_OUTPUT_REPORT:
 	case IOCTL_UMDF_HID_GET_INPUT_REPORT:
 	case IOCTL_HID_ACTIVATE_DEVICE:

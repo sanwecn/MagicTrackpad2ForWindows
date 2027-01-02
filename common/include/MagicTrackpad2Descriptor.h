@@ -145,4 +145,80 @@
 		REPORT_SIZE, 0x08, \
 		REPORT_COUNT_2, 0x00, 0x01, \
 		FEATURE, 0x02, \
+		USAGE_PAGE, 0x0d, /* Usage Page: Digitizer */ \
+		REPORT_ID, REPORTID_BUTTON_PRESS_THRESHOLD, \
+		USAGE, 0xb0, /* Usage: Button Press Threshold */ \
+		LOGICAL_MINIMUM, 0x00, \
+		LOGICAL_MAXIMUM, 0x64, /* Logical Maximum: 100 */ \
+		REPORT_SIZE, 0x08, \
+		REPORT_COUNT, 0x01, \
+		FEATURE, 0x02, \
+	END_COLLECTION /* End Collection */
+
+#define AAPL_MAGIC_TRACKPAD2_HAPTICS_TLC \
+	USAGE_PAGE, 0x0e, /* Usage Page: Haptics */ \
+	USAGE, 0x01, /* Usage: Simple Haptics Controller */ \
+	BEGIN_COLLECTION, 0x01, /* Begin Collection: Application */ \
+		USAGE, 0x10, /* Usage: Waveform List */ \
+		BEGIN_COLLECTION, 0x02, /* Begin Collection: Logical */ \
+			REPORT_ID, REPORTID_HAPTICS_WAVEFORM_LIST, \
+			USAGE_PAGE, 0x0a, /* Usage Page: Ordinal */ \
+			USAGE_MINIMUM, 0x03, /* Ordinal 3 */ \
+			USAGE_MAXIMUM, 0x0a, /* Ordinal 10 (8 waveforms) */ \
+			LOGICAL_MINIMUM, 0x00, \
+			LOGICAL_MAXIMUM_2, 0xff, 0x2f, /* Logical Maximum: 0x2FFF */ \
+			REPORT_SIZE, 0x10, /* Report Size: 16 */ \
+			REPORT_COUNT, 0x08, /* Report Count: 8 */ \
+			FEATURE, 0x02, /* Feature: (Data, Var, Abs) */ \
+		END_COLLECTION, /* End Collection */ \
+		USAGE_PAGE, 0x0e, /* Usage Page: Haptics */ \
+		USAGE, 0x11, /* Usage: Duration List */ \
+		BEGIN_COLLECTION, 0x02, /* Begin Collection: Logical */ \
+			REPORT_ID, REPORTID_HAPTICS_DURATION_LIST, \
+			USAGE_PAGE, 0x0a, /* Usage Page: Ordinal */ \
+			USAGE_MINIMUM, 0x03, /* Ordinal 3 */ \
+			USAGE_MAXIMUM, 0x0a, /* Ordinal 10 (8 durations) */ \
+			LOGICAL_MINIMUM, 0x00, \
+			LOGICAL_MAXIMUM_2, 0xff, 0x7f, /* Logical Maximum: 32767 ms */ \
+			REPORT_SIZE, 0x10, /* Report Size: 16 */ \
+			REPORT_COUNT, 0x08, /* Report Count: 8 */ \
+			FEATURE, 0x02, /* Feature: (Data, Var, Abs) */ \
+		END_COLLECTION, /* End Collection */ \
+		USAGE_PAGE, 0x0e, /* Usage Page: Haptics */ \
+		REPORT_ID, REPORTID_HAPTICS_AUTO_TRIGGER, \
+		USAGE, 0x20, /* Usage: Auto Trigger */ \
+		LOGICAL_MINIMUM, 0x00, \
+		LOGICAL_MAXIMUM_2, 0xff, 0x2f, /* Logical Maximum: 0x2FFF */ \
+		REPORT_SIZE, 0x10, /* Report Size: 16 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		FEATURE, 0x02, /* Feature: (Data, Var, Abs) */ \
+		REPORT_ID, REPORTID_HAPTICS_INTENSITY, \
+		USAGE, 0x23, /* Usage: Intensity */ \
+		LOGICAL_MINIMUM, 0x00, \
+		LOGICAL_MAXIMUM, 0x64, /* Logical Maximum: 100 */ \
+		REPORT_SIZE, 0x08, /* Report Size: 8 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		FEATURE, 0x02, /* Feature: (Data, Var, Abs) */ \
+		REPORT_ID, REPORTID_HAPTICS_MANUAL_TRIGGER, \
+		USAGE, 0x21, /* Usage: Manual Trigger */ \
+		LOGICAL_MINIMUM, 0x00, \
+		LOGICAL_MAXIMUM_2, 0xff, 0x2f, /* Logical Maximum: 0x2FFF */ \
+		REPORT_SIZE, 0x10, /* Report Size: 16 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		OUTPUT, 0x02, /* Output: (Data, Var, Abs) */ \
+		USAGE, 0x23, /* Usage: Intensity */ \
+		LOGICAL_MAXIMUM, 0x64, /* Logical Maximum: 100 */ \
+		REPORT_SIZE, 0x08, /* Report Size: 8 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		OUTPUT, 0x02, /* Output: (Data, Var, Abs) */ \
+		USAGE, 0x24, /* Usage: Repeat Count */ \
+		LOGICAL_MAXIMUM_2, 0xff, 0x00, /* Logical Maximum: 255 */ \
+		REPORT_SIZE, 0x08, /* Report Size: 8 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		OUTPUT, 0x02, /* Output: (Data, Var, Abs) */ \
+		USAGE, 0x25, /* Usage: Retrigger Period */ \
+		LOGICAL_MAXIMUM_2, 0xff, 0x7f, /* Logical Maximum: 32767 ms */ \
+		REPORT_SIZE, 0x10, /* Report Size: 16 */ \
+		REPORT_COUNT, 0x01, /* Report Count: 1 */ \
+		OUTPUT, 0x02, /* Output: (Data, Var, Abs) */ \
 	END_COLLECTION /* End Collection */

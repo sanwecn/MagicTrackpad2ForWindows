@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wchar.h>
 
 /* ---- Minimal Windows / WDF types and SAL annotations ---- */
 #define EXTERN_C_START
@@ -80,6 +81,9 @@ typedef PVOID HANDLE;
 
 #define PagedPool 1
 #define KEY_READ 0x20019
+#define KEY_WRITE 0x20006
+#define IOCTL_UMDF_HID_SET_OUTPUT_REPORT 0x000B0002UL
+#define IOCTL_HID_WRITE_REPORT           0x000B0003UL
 
 typedef union _LARGE_INTEGER {
 	LONGLONG QuadPart;
@@ -393,6 +397,13 @@ typedef struct _MOCK_STATE {
 	int usbModeWriteCalls;
 	int usbModeWriteOnCalls;
 	int usbHapticWriteCalls;
+	int usbActuateCalls;
+	UCHAR lastActuateBuf[14];
+	int regWriteCalls;
+	ULONG regFeedbackClick;
+	ULONG regFeedbackRelease;
+	ULONGLONG mockTickMs;
+	USHORT mockProductId;
 	int resetThreeFingerDragCalls;
 	NTSTATUS usbControlStatus;
 	int failNextWellspringCalls;   /* number of upcoming Wellspring mode writes/reads to fail */
@@ -495,12 +506,20 @@ static DEVICE_CONTEXT *DeviceGetContext(WDFOBJECT obj)
 	return &g_mock.ctx;
 }
 
+static ULONGLONG GetTickCount64(void)
+{
+	return g_mock.mockTickMs;
+}
+
 static WDFDRIVER WdfGetDriver(void) { return (WDFDRIVER)1; }
 static NTSTATUS WdfDriverOpenParametersRegistryKey(WDFDRIVER d, ULONG a, PWDF_OBJECT_ATTRIBUTES attr, WDFKEY *k)
 {
 	UNREFERENCED_PARAMETER(d);
-	UNREFERENCED_PARAMETER(a);
 	UNREFERENCED_PARAMETER(attr);
+	if (a == KEY_WRITE) {
+		*k = (WDFKEY)0x7777;
+		return STATUS_SUCCESS;
+	}
 	*k = NULL;
 	return STATUS_UNSUCCESSFUL;
 }
@@ -510,6 +529,19 @@ static NTSTATUS WdfRegistryQueryULong(WDFKEY k, PUNICODE_STRING n, PULONG v)
 	UNREFERENCED_PARAMETER(n);
 	UNREFERENCED_PARAMETER(v);
 	return STATUS_UNSUCCESSFUL;
+}
+static NTSTATUS WdfRegistryAssignULong(WDFKEY k, PUNICODE_STRING n, ULONG v)
+{
+	UNREFERENCED_PARAMETER(k);
+	if (n != NULL && n->Buffer != NULL) {
+		if (wcscmp(n->Buffer, L"FeedbackClick") == 0) {
+			g_mock.regFeedbackClick = v;
+		} else if (wcscmp(n->Buffer, L"FeedbackRelease") == 0) {
+			g_mock.regFeedbackRelease = v;
+		}
+	}
+	g_mock.regWriteCalls++;
+	return STATUS_SUCCESS;
 }
 static void WdfRegistryClose(WDFKEY k) { UNREFERENCED_PARAMETER(k); }
 
@@ -681,7 +713,9 @@ static void WdfUsbTargetDeviceGetDeviceDescriptor(WDFUSBDEVICE u, USB_DEVICE_DES
 {
 	UNREFERENCED_PARAMETER(u);
 	desc->idVendor = USB_VENDOR_ID_APPLE;
-	desc->idProduct = USB_DEVICE_ID_APPLE_MAGICTRACKPAD2;
+	desc->idProduct = g_mock.mockProductId != 0
+		? g_mock.mockProductId
+		: USB_DEVICE_ID_APPLE_MAGICTRACKPAD2;
 }
 static NTSTATUS WdfUsbTargetDeviceRetrieveInformation(WDFUSBDEVICE u, WDF_USB_DEVICE_INFORMATION *info)
 {
@@ -812,9 +846,20 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 	pthread_mutex_lock(&g_mock.stateLock);
 	g_mock.usbControlTransferCalls++;
 
-	/* Haptic feature reports (0x0322 / 0x0323) */
+	/* Haptic feature reports (0x0322 / 0x0323) and actuation output report (0x0253) */
 	if (SetupPacket->Packet.wValue == 0x0322 || SetupPacket->Packet.wValue == 0x0323) {
 		g_mock.usbHapticWriteCalls++;
+		pthread_mutex_unlock(&g_mock.stateLock);
+		if (BytesTransferred != NULL) {
+			*BytesTransferred = MemoryDescriptor->BufferLength;
+		}
+		return STATUS_SUCCESS;
+	}
+	if (SetupPacket->Packet.wValue == 0x0253) {
+		g_mock.usbActuateCalls++;
+		if (MemoryDescriptor->Buffer != NULL && MemoryDescriptor->BufferLength >= sizeof(g_mock.lastActuateBuf)) {
+			memcpy(g_mock.lastActuateBuf, MemoryDescriptor->Buffer, sizeof(g_mock.lastActuateBuf));
+		}
 		pthread_mutex_unlock(&g_mock.stateLock);
 		if (BytesTransferred != NULL) {
 			*BytesTransferred = MemoryDescriptor->BufferLength;
@@ -1896,6 +1941,176 @@ static void Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch(void
 	printf("PASS: Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch\n");
 }
 
+static void ResetMockDeviceForProduct(USHORT productId)
+{
+	CleanupMockDevice();
+	memset(&g_mock, 0, sizeof(g_mock));
+	assert(pthread_mutex_init(&g_mock.stateLock, NULL) == 0);
+	g_mock.stateLockInitialized = TRUE;
+	PauseGateInit(&g_mock.pauseBeforeWellspringOnWrite);
+	PauseGateInit(&g_mock.pauseAfterWellspringOffLockRelease);
+	PauseGateInit(&g_mock.pauseAfterFailedEmergResetLockRelease);
+	PauseGateInit(&g_mock.pauseBeforeRetryTimerStart);
+	g_mock.usbControlStatus = STATUS_SUCCESS;
+	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
+	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
+	g_mock.runWorkItemOnFlush = TRUE;
+	g_mock.mockProductId = productId;
+
+	WDFDEVICE dev = (WDFDEVICE)&g_mock.ctx;
+	assert(NT_SUCCESS(AmtPtpCreateDevice((WDFDRIVER)1, NULL)));
+	assert(NT_SUCCESS(AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL)));
+	assert(g_mock.ctx.DeviceInfo != NULL);
+}
+
+static NTSTATUS SendGetFeature(UCHAR reportId, PVOID outBuf, size_t outLen)
+{
+	MOCK_REQUEST req;
+	UCHAR inReportId = reportId;
+	memset(&req, 0, sizeof(req));
+	/* UMDF HID GET_FEATURE stores reportId in inputBuffer[0] */
+	req.inMem.buf = &inReportId;
+	req.inMem.len = sizeof(inReportId);
+	req.outMem.buf = outBuf;
+	req.outMem.len = outLen;
+	return AmtPtpReportFeatures((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req);
+}
+
+static NTSTATUS SendSetFeature(UCHAR reportId, PVOID inBuf, size_t inLen)
+{
+	MOCK_REQUEST req;
+	UCHAR dummyOut[16];
+	memset(&req, 0, sizeof(req));
+	req.inMem.buf = inBuf;
+	req.inMem.len = inLen;
+	/* UMDF HID SET_FEATURE stores reportId in OutputBufferLength */
+	req.outMem.buf = dummyOut;
+	req.outMem.len = reportId;
+	return AmtPtpSetFeatures((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req);
+}
+
+static void Test21_Mt2PressurePadAndSimpleHapticsController(void)
+{
+	ResetMockDeviceForProduct(USB_DEVICE_ID_APPLE_MAGICTRACKPAD2);
+	g_mock.mockTickMs = 1000ULL;
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry((WDFDEVICE)&g_mock.ctx, WdfPowerDeviceD3Final)));
+
+	/* 1. DEVICE_CAPS returns PRESSURE_PAD for MT2 */
+	{
+		PTP_DEVICE_CAPS_FEATURE_REPORT caps;
+		memset(&caps, 0, sizeof(caps));
+		assert(NT_SUCCESS(SendGetFeature(REPORTID_DEVICE_CAPS, &caps, sizeof(caps))));
+		assert(caps.ButtonType == PTP_BUTTON_TYPE_PRESSURE_PAD);
+	}
+
+	/* 2. Waveform List & Duration List GET */
+	{
+		PTP_HAPTICS_WAVEFORM_LIST_REPORT wf;
+		memset(&wf, 0, sizeof(wf));
+		assert(NT_SUCCESS(SendGetFeature(REPORTID_HAPTICS_WAVEFORM_LIST, &wf, sizeof(wf))));
+		assert(wf.Waveforms[0] == HAPTICS_WAVEFORM_CLICK);
+		assert(wf.Waveforms[7] == HAPTICS_WAVEFORM_STEP);
+
+		PTP_HAPTICS_DURATION_LIST_REPORT dur;
+		memset(&dur, 0, sizeof(dur));
+		assert(NT_SUCCESS(SendGetFeature(REPORTID_HAPTICS_DURATION_LIST, &dur, sizeof(dur))));
+		assert(dur.Durations[0] > 0);
+	}
+
+	/* 3. Intensity SET updates Settings, persists registry, and applies 0x0322/0x0323 */
+	{
+		PTP_HAPTICS_INTENSITY_REPORT rep;
+		rep.ReportID = REPORTID_HAPTICS_INTENSITY;
+		rep.Intensity = 60;
+		int prevHapticWrites = g_mock.usbHapticWriteCalls;
+		g_mock.regWriteCalls = 0;
+
+		assert(NT_SUCCESS(SendSetFeature(REPORTID_HAPTICS_INTENSITY, &rep, sizeof(rep))));
+		assert(g_mock.usbHapticWriteCalls == prevHapticWrites + 2);
+		assert(g_mock.regWriteCalls == 2);
+		assert(g_mock.regFeedbackClick == g_mock.ctx.Settings.FeedbackClick);
+		assert(g_mock.regFeedbackRelease == g_mock.ctx.Settings.FeedbackRelease);
+	}
+
+	/* 4. Manual Trigger Output Report via both IOCTL_UMDF_HID_SET_OUTPUT_REPORT and IOCTL_HID_WRITE_REPORT + 20ms throttle */
+	{
+		PTP_HAPTICS_MANUAL_TRIGGER_REPORT trig;
+		trig.ReportID = REPORTID_HAPTICS_MANUAL_TRIGGER;
+		trig.Waveform = HAPTICS_WAVEFORM_CLICK;
+		trig.Intensity = 100;
+		UCHAR dummyOut[16];
+		MOCK_REQUEST req;
+		memset(&req, 0, sizeof(req));
+		req.inMem.buf = &trig;
+		req.inMem.len = sizeof(trig);
+		req.outMem.buf = dummyOut;
+		req.outMem.len = REPORTID_HAPTICS_MANUAL_TRIGGER;
+
+		g_mock.usbActuateCalls = 0;
+		assert(NT_SUCCESS(AmtPtpSetOutputReport((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req, IOCTL_UMDF_HID_SET_OUTPUT_REPORT)));
+		assert(g_mock.usbActuateCalls == 1);
+		assert(g_mock.lastActuateBuf[0] == 0x53);
+		assert(g_mock.lastActuateBuf[5] <= MT2_ACTUATE_BYTE5_MAX);
+		assert(g_mock.lastActuateBuf[10] <= MT2_ACTUATE_BYTE10_MAX);
+
+		/* Within 20ms -> throttled */
+		g_mock.mockTickMs = 1010ULL;
+		assert(NT_SUCCESS(AmtPtpSetOutputReport((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req, IOCTL_UMDF_HID_SET_OUTPUT_REPORT)));
+		assert(g_mock.usbActuateCalls == 1);
+
+		/* After 25ms via IOCTL_HID_WRITE_REPORT (raw report buffer) -> actuates */
+		g_mock.mockTickMs = 1025ULL;
+		memset(&req, 0, sizeof(req));
+		req.inMem.buf = &trig;
+		req.inMem.len = sizeof(trig);
+		assert(NT_SUCCESS(AmtPtpSetOutputReport((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req, IOCTL_HID_WRITE_REPORT)));
+		assert(g_mock.usbActuateCalls == 2);
+
+		/* Invalid waveform rejected */
+		trig.Waveform = 0x1999;
+		assert(AmtPtpSetOutputReport((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req, IOCTL_HID_WRITE_REPORT) == STATUS_NOT_SUPPORTED);
+	}
+
+	printf("PASS: Test21_Mt2PressurePadAndSimpleHapticsController\n");
+}
+
+static void Test22_LegacyWellspringClickPadAndHapticsUnsupported(void)
+{
+	ResetMockDeviceForProduct(USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI);
+
+	/* DEVICE_CAPS returns CLICK_PAD for legacy Wellspring */
+	{
+		PTP_DEVICE_CAPS_FEATURE_REPORT caps;
+		memset(&caps, 0, sizeof(caps));
+		assert(NT_SUCCESS(SendGetFeature(REPORTID_DEVICE_CAPS, &caps, sizeof(caps))));
+		assert(caps.ButtonType == PTP_BUTTON_TYPE_CLICK_PAD);
+	}
+
+	/* All Haptics Feature GET/SET and Output Reports return STATUS_NOT_SUPPORTED */
+	{
+		PTP_HAPTICS_INTENSITY_REPORT rep = { REPORTID_HAPTICS_INTENSITY, 50 };
+		assert(SendGetFeature(REPORTID_HAPTICS_INTENSITY, &rep, sizeof(rep)) == STATUS_NOT_SUPPORTED);
+		assert(SendSetFeature(REPORTID_HAPTICS_INTENSITY, &rep, sizeof(rep)) == STATUS_NOT_SUPPORTED);
+
+		PTP_HAPTICS_MANUAL_TRIGGER_REPORT trig;
+		memset(&trig, 0, sizeof(trig));
+		trig.ReportID = REPORTID_HAPTICS_MANUAL_TRIGGER;
+		trig.Waveform = HAPTICS_WAVEFORM_CLICK;
+		trig.Intensity = 100;
+		UCHAR dummyOut[16];
+		MOCK_REQUEST req;
+		memset(&req, 0, sizeof(req));
+		req.inMem.buf = &trig;
+		req.inMem.len = sizeof(trig);
+		req.outMem.buf = dummyOut;
+		req.outMem.len = REPORTID_HAPTICS_MANUAL_TRIGGER;
+		assert(AmtPtpSetOutputReport((WDFDEVICE)&g_mock.ctx, (WDFREQUEST)&req, IOCTL_UMDF_HID_SET_OUTPUT_REPORT) == STATUS_NOT_SUPPORTED);
+	}
+
+	printf("PASS: Test22_LegacyWellspringClickPadAndHapticsUnsupported\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1918,7 +2133,9 @@ int main(void)
 	Test18_FailedHostModeWritePreservesPendingD0Retry();
 	Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending();
 	Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch();
+	Test21_Mt2PressurePadAndSimpleHapticsController();
+	Test22_LegacyWellspringClickPadAndHapticsUnsupported();
 	CleanupMockDevice();
-	printf("PASSED: All 20 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
+	printf("PASSED: All 22 USB D0Entry recovery, requested-collection, concurrency, D3Final teardown, and MT2 haptics tests.\n");
 	return 0;
 }

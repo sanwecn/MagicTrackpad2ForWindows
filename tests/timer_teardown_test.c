@@ -837,6 +837,7 @@ VOID PtpFilterReadSettings(PDRIVER_CONTEXT d)
     d->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
 }
 ULONG PtpFilterReadSettingValue(PWCHAR n, ULONG def) { UNREFERENCED_PARAMETER(n); return def; }
+NTSTATUS PtpFilterWriteSettingValue(PWCHAR n, ULONG v) { UNREFERENCED_PARAMETER(n); UNREFERENCED_PARAMETER(v); return STATUS_SUCCESS; }
 
 /* Test device setup/teardown */
 static WDFDEVICE CreateTestDevice(VOID)

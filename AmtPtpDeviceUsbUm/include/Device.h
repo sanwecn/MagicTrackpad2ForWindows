@@ -1,5 +1,6 @@
 // Device.h: Device definitions
 
+#include <HapticsCommon.h>
 #include "../../common/ThreeFingerDrag.h"
 
 EXTERN_C_START
@@ -58,6 +59,12 @@ typedef struct _DEVICE_CONTEXT
 	BOOLEAN                     SettingsInitialized;
 	// Serializes USB haptic reads/writes (0x0322 + 0x0323). Lock order: HapticFeedbackLock -> SettingsLock.
 	WDFWAITLOCK                 HapticFeedbackLock;
+	// Windows 11 Simple Haptics Controller & Pressure-pad state (MT2 only).
+	USHORT                      HapticsAutoTrigger;
+	UCHAR                       HapticsIntensity;
+	UCHAR                       ButtonPressThreshold;
+	ULONG                       HapticsLastSyncedFeedbackClick;
+	ULONGLONG                   LastManualTriggerTimeMs;
 
 	// Three-finger drag state machine
 	TFD_STATE                   ThreeFingerDragState;
@@ -177,6 +184,14 @@ _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
 AmtPtpApplyHapticFeedback(
 	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpUpdateHapticSettings(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ ULONG FeedbackClick,
+	_In_ ULONG FeedbackRelease
 );
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -302,6 +317,14 @@ NTSTATUS
 AmtPtpSetFeatures(
 	_In_ WDFDEVICE Device,
 	_In_ WDFREQUEST Request
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpSetOutputReport(
+	_In_ WDFDEVICE Device,
+	_In_ WDFREQUEST Request,
+	_In_ ULONG IoControlCode
 );
 
 //

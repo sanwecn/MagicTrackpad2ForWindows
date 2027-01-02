@@ -66,8 +66,12 @@ static struct _MOCK_OBJECT g_HapticLockObj;
 static struct _MOCK_OBJECT g_SettingsLockObj;
 static struct _MOCK_OBJECT g_DummyTimer;
 static struct _MOCK_OBJECT g_DummyWorkItem;
+static struct _MOCK_OBJECT g_ManualTriggerWorkItem;
 static struct _MOCK_OBJECT g_DummyLookaside;
 static struct _MOCK_OBJECT g_DummyQueue;
+static struct _MOCK_OBJECT g_TempRequest;
+static struct _MOCK_OBJECT g_TempMemory;
+static UCHAR g_TempMemBuf[128];
 
 static pthread_mutex_t g_MockStateMutex = PTHREAD_MUTEX_INITIALIZER;
 static WDFREQUEST g_NextHidReadRequest = NULL;
@@ -75,6 +79,10 @@ static int g_CompletedCount = 0;
 static int g_RequeuedCount = 0;
 static ULONGLONG g_MockNowMs = 100ULL;
 static int g_TimerStopCount = 0;
+static int g_ManualTriggerEnqueueCount = 0;
+static int g_ActuateIoctlCount = 0;
+static UCHAR g_LastActuatePayload[14];
+static int g_WriteSettingCalls = 0;
 
 // Deterministic pause hook triggered right after InputStateLock is released
 // (after PtpFilterInputParseMT2Report samples IsSurfaceReportOn and decodes
@@ -232,13 +240,23 @@ BOOLEAN WdfTimerStop(WDFTIMER timer, BOOLEAN wait)
 
 NTSTATUS WdfWorkItemCreate(WDF_WORKITEM_CONFIG *cfg, PWDF_OBJECT_ATTRIBUTES attrs, WDFWORKITEM *wi)
 {
-	UNREFERENCED_PARAMETER(cfg);
 	UNREFERENCED_PARAMETER(attrs);
-	*wi = &g_DummyWorkItem;
+	if (cfg != NULL && cfg->EvtWorkItemFunc == PtpFilterHapticsManualTriggerWorkItemCallback) {
+		*wi = &g_ManualTriggerWorkItem;
+	} else {
+		*wi = &g_DummyWorkItem;
+	}
 	return STATUS_SUCCESS;
 }
 
-VOID WdfWorkItemEnqueue(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
+VOID WdfWorkItemEnqueue(WDFWORKITEM wi)
+{
+	if (wi == &g_ManualTriggerWorkItem) {
+		pthread_mutex_lock(&g_MockStateMutex);
+		g_ManualTriggerEnqueueCount++;
+		pthread_mutex_unlock(&g_MockStateMutex);
+	}
+}
 VOID WdfWorkItemFlush(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
 
 VOID ExInitializeRundownProtection(PEX_RUNDOWN_REF r) { if (r) memset(r, 0, sizeof(*r)); }
@@ -281,8 +299,10 @@ NTSTATUS WdfRequestCreate(PWDF_OBJECT_ATTRIBUTES attrs, WDFIOTARGET target, WDFR
 {
 	UNREFERENCED_PARAMETER(attrs);
 	UNREFERENCED_PARAMETER(target);
-	UNREFERENCED_PARAMETER(req);
-	return STATUS_NOT_SUPPORTED;
+	memset(&g_TempRequest, 0, sizeof(g_TempRequest));
+	g_TempRequest.status = STATUS_SUCCESS;
+	*req = &g_TempRequest;
+	return STATUS_SUCCESS;
 }
 
 NTSTATUS WdfRequestReuse(WDFREQUEST req, PWDF_REQUEST_REUSE_PARAMS params)
@@ -297,10 +317,16 @@ NTSTATUS WdfMemoryCreate(PWDF_OBJECT_ATTRIBUTES attrs, ULONG poolType, ULONG poo
 	UNREFERENCED_PARAMETER(attrs);
 	UNREFERENCED_PARAMETER(poolType);
 	UNREFERENCED_PARAMETER(poolTag);
-	UNREFERENCED_PARAMETER(size);
-	UNREFERENCED_PARAMETER(mem);
-	UNREFERENCED_PARAMETER(buf);
-	return STATUS_NOT_SUPPORTED;
+	if (size > sizeof(g_TempMemBuf)) {
+		return STATUS_INSUFFICIENT_RESOURCES;
+	}
+	memset(&g_TempMemory, 0, sizeof(g_TempMemory));
+	memset(g_TempMemBuf, 0, size);
+	g_TempMemory.buffer = g_TempMemBuf;
+	g_TempMemory.bufferSize = size;
+	*mem = &g_TempMemory;
+	if (buf) *buf = g_TempMemBuf;
+	return STATUS_SUCCESS;
 }
 
 NTSTATUS WdfMemoryCreatePreallocated(PWDF_OBJECT_ATTRIBUTES attrs, PVOID buf, SIZE_T size, WDFMEMORY *mem)
@@ -322,12 +348,13 @@ NTSTATUS WdfMemoryCreateFromLookaside(WDFLOOKASIDE l, WDFMEMORY *mem)
 NTSTATUS WdfIoTargetFormatRequestForInternalIoctl(WDFIOTARGET t, WDFREQUEST r, ULONG ioctl, WDFMEMORY inBuf, PVOID inOff, WDFMEMORY outBuf, PVOID outOff)
 {
 	UNREFERENCED_PARAMETER(t);
-	UNREFERENCED_PARAMETER(r);
-	UNREFERENCED_PARAMETER(ioctl);
 	UNREFERENCED_PARAMETER(inBuf);
 	UNREFERENCED_PARAMETER(inOff);
 	UNREFERENCED_PARAMETER(outBuf);
 	UNREFERENCED_PARAMETER(outOff);
+	if (r) {
+		r->params.Parameters.DeviceIoControl.IoControlCode = ioctl;
+	}
 	return STATUS_SUCCESS;
 }
 
@@ -340,9 +367,21 @@ VOID WdfRequestSetCompletionRoutine(WDFREQUEST r, PFN_WDF_REQUEST_COMPLETION_ROU
 
 BOOLEAN WdfRequestSend(WDFREQUEST r, WDFIOTARGET t, PWDF_REQUEST_SEND_OPTIONS opts)
 {
-	UNREFERENCED_PARAMETER(r);
 	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(opts);
+	if (r != NULL &&
+		r->params.Parameters.DeviceIoControl.IoControlCode == IOCTL_HID_WRITE_REPORT &&
+		r->irp.UserBuffer != NULL) {
+		PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)r->irp.UserBuffer;
+		if (pkt->reportId == 0xF2 && pkt->reportBuffer != NULL && pkt->reportBufferLen >= sizeof(g_LastActuatePayload) + 1) {
+			pthread_mutex_lock(&g_MockStateMutex);
+			g_ActuateIoctlCount++;
+			memcpy(g_LastActuatePayload, pkt->reportBuffer + 1, sizeof(g_LastActuatePayload));
+			pthread_mutex_unlock(&g_MockStateMutex);
+		}
+		r->status = STATUS_SUCCESS;
+		return TRUE;
+	}
 	return FALSE;
 }
 
@@ -441,10 +480,17 @@ NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(WDFIOTARGET t, WDFREQUEST r, 
 {
 	UNREFERENCED_PARAMETER(t);
 	UNREFERENCED_PARAMETER(r);
-	UNREFERENCED_PARAMETER(ioctl);
-	UNREFERENCED_PARAMETER(inDesc);
 	UNREFERENCED_PARAMETER(outDesc);
 	UNREFERENCED_PARAMETER(opts);
+	if (ioctl == IOCTL_HID_WRITE_REPORT && inDesc != NULL && inDesc->Buffer != NULL) {
+		PHID_XFER_PACKET pkt = (PHID_XFER_PACKET)inDesc->Buffer;
+		if (pkt->reportId == 0xF2 && pkt->reportBuffer != NULL && pkt->reportBufferLen >= sizeof(g_LastActuatePayload) + 1) {
+			pthread_mutex_lock(&g_MockStateMutex);
+			g_ActuateIoctlCount++;
+			memcpy(g_LastActuatePayload, pkt->reportBuffer + 1, sizeof(g_LastActuatePayload));
+			pthread_mutex_unlock(&g_MockStateMutex);
+		}
+	}
 	if (bytes) *bytes = 0;
 	return STATUS_SUCCESS;
 }
@@ -578,6 +624,13 @@ NTSTATUS PtpBatterySuspend(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); r
 VOID PtpBatteryCleanup(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 NTSTATUS PtpFilterDetourWindowsHIDStack(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
 VOID PtpFilterReadSettings(_Inout_ PDRIVER_CONTEXT DriverContext) { UNREFERENCED_PARAMETER(DriverContext); }
+NTSTATUS PtpFilterWriteSettingValue(_In_ PWCHAR SettingName, _In_ ULONG Value)
+{
+	UNREFERENCED_PARAMETER(SettingName);
+	UNREFERENCED_PARAMETER(Value);
+	g_WriteSettingCalls++;
+	return STATUS_SUCCESS;
+}
 
 // ============================================================================
 // Test helpers
@@ -1463,6 +1516,73 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 	}
 }
 
+static VOID TestBtHapticsAndPressurePad(VOID)
+{
+	SetupBluetoothDevice();
+	PtpFilterPublishHapticSettings(&g_DriverCtx, PTP_DEFAULT_FEEDBACK_CLICK, PTP_DEFAULT_FEEDBACK_RELEASE);
+	g_DeviceCtx.VendorID = HID_VID_APPLE_BT;
+	g_DeviceCtx.PowerEpoch = 1;
+	g_DeviceCtx.HapticIoTarget = (WDFIOTARGET)&g_DummyQueue;
+	g_DeviceCtx.DeviceConfigured = TRUE;
+
+	/* 1. DEVICE_CAPS reports Pressure-pad */
+	{
+		PTP_DEVICE_CAPS_FEATURE_REPORT caps;
+		memset(&caps, 0, sizeof(caps));
+		HID_XFER_PACKET pkt = { (PUCHAR)&caps, sizeof(caps), REPORTID_DEVICE_CAPS };
+		struct _MOCK_OBJECT req;
+		memset(&req, 0, sizeof(req));
+		req.params.Parameters.DeviceIoControl.OutputBufferLength = sizeof(HID_XFER_PACKET);
+		req.irp.UserBuffer = &pkt;
+		CHECK(NT_SUCCESS(PtpFilterGetHidFeatures(&g_DeviceObj, &req)), "BT DEVICE_CAPS GET succeeded");
+		CHECK_EQ_U32(caps.ButtonType, PTP_BUTTON_TYPE_PRESSURE_PAD, "BT DEVICE_CAPS ButtonType == PRESSURE_PAD");
+	}
+
+	/* 2. Manual Trigger WriteReport -> 20ms burst throttle -> workitem -> PtpFilterActuate */
+	{
+		PTP_HAPTICS_MANUAL_TRIGGER_REPORT trig;
+		trig.ReportID = REPORTID_HAPTICS_MANUAL_TRIGGER;
+		trig.Waveform = HAPTICS_WAVEFORM_PRESS;
+		trig.Intensity = 100;
+		HID_XFER_PACKET pkt = { (PUCHAR)&trig, sizeof(trig), REPORTID_HAPTICS_MANUAL_TRIGGER };
+		struct _MOCK_OBJECT req;
+
+		g_ManualTriggerEnqueueCount = 0;
+		g_ActuateIoctlCount = 0;
+		memset(g_LastActuatePayload, 0, sizeof(g_LastActuatePayload));
+		g_MockNowMs = 500ULL;
+
+		memset(&req, 0, sizeof(req));
+		req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+		req.irp.UserBuffer = &pkt;
+		CHECK(NT_SUCCESS(PtpFilterWriteReport(&g_DeviceObj, &req)), "BT Manual Trigger #1 succeeded");
+		CHECK_EQ_U32(g_ManualTriggerEnqueueCount, 1, "Manual trigger workitem enqueued");
+
+		/* Second trigger 5ms later must be throttled (< 20ms) */
+		g_MockNowMs = 505ULL;
+		memset(&req, 0, sizeof(req));
+		req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+		req.irp.UserBuffer = &pkt;
+		CHECK(NT_SUCCESS(PtpFilterWriteReport(&g_DeviceObj, &req)), "BT Manual Trigger #2 (throttled) returns success");
+		CHECK_EQ_U32(g_ManualTriggerEnqueueCount, 1, "Manual trigger throttled within 20ms");
+
+		/* Execute workitem -> sends clamped 0x53 output report */
+		PtpFilterHapticsManualTriggerWorkItemCallback(&g_ManualTriggerWorkItem);
+		CHECK_EQ_U32(g_ActuateIoctlCount, 1, "Manual trigger workitem sent 0x53 actuation");
+		CHECK_EQ_U32(g_LastActuatePayload[0], 0x53, "Actuate payload report ID is 0x53");
+		CHECK(g_LastActuatePayload[5] <= MT2_ACTUATE_BYTE5_MAX, "Actuate byte 5 clamped");
+		CHECK(g_LastActuatePayload[10] <= MT2_ACTUATE_BYTE10_MAX, "Actuate byte 10 clamped");
+
+		/* Trigger after 25ms succeeds */
+		g_MockNowMs = 525ULL;
+		memset(&req, 0, sizeof(req));
+		req.params.Parameters.DeviceIoControl.InputBufferLength = sizeof(HID_XFER_PACKET);
+		req.irp.UserBuffer = &pkt;
+		CHECK(NT_SUCCESS(PtpFilterWriteReport(&g_DeviceObj, &req)), "BT Manual Trigger #3 after 25ms succeeded");
+		CHECK_EQ_U32(g_ManualTriggerEnqueueCount, 2, "Manual trigger allowed after 20ms window");
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
@@ -1470,6 +1590,7 @@ int main(void)
 	TestHidFeaturePacketValidation();
 	TestSurfaceOffResetsActiveThreeFingerDrag();
 	TestPausedFrameSurfaceOffRace();
+	TestBtHapticsAndPressurePad();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

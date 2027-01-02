@@ -158,6 +158,11 @@ AmtPtpCreateDevice(
 	}
 
 	// Initialize decoder state lock, haptic feedback lock, three-finger drag state machine, lock, and release timer
+	deviceContext->HapticsAutoTrigger = (USHORT)HAPTICS_WAVEFORM_CLICK;
+	deviceContext->HapticsIntensity = (UCHAR)HAPTICS_DEFAULT_INTENSITY;
+	deviceContext->ButtonPressThreshold = (UCHAR)HAPTICS_DEFAULT_THRESHOLD;
+	deviceContext->HapticsLastSyncedFeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
+	deviceContext->LastManualTriggerTimeMs = 0;
 	TfdInit(&deviceContext->ThreeFingerDragState);
 	{
 		WDF_OBJECT_ATTRIBUTES tfdAttributes;
@@ -594,6 +599,49 @@ cleanup:
 	);
 
 	return value;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+WriteSettingValue(
+	_In_ PCWSTR SettingName,
+	_In_ ULONG Value
+)
+{
+	WDFKEY         key = NULL;
+	NTSTATUS       status;
+	UNICODE_STRING valueName;
+
+	status = WdfDriverOpenParametersRegistryKey(
+		WdfGetDriver(),
+		KEY_WRITE,
+		WDF_NO_OBJECT_ATTRIBUTES,
+		&key);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS!",
+			status
+		);
+		return status;
+	}
+
+	RtlInitUnicodeString(&valueName, SettingName);
+	status = WdfRegistryAssignULong(key, &valueName, Value);
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfRegistryAssignULong (%ws) failed with %!STATUS!",
+			SettingName,
+			status
+		);
+	}
+
+	WdfRegistryClose(key);
+	return status;
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -1052,6 +1100,31 @@ AmtPtpApplyHapticFeedback(
 	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
 	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
 	return status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpUpdateHapticSettings(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ ULONG FeedbackClick,
+	_In_ ULONG FeedbackRelease
+)
+{
+	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
+		return STATUS_NOT_SUPPORTED;
+	}
+
+	AcquireSRWLockExclusive(&DeviceContext->SettingsLock);
+	DeviceContext->Settings.FeedbackClick = FeedbackClick;
+	DeviceContext->Settings.FeedbackRelease = FeedbackRelease;
+	DeviceContext->Settings.Generation++;
+	ReleaseSRWLockExclusive(&DeviceContext->SettingsLock);
+
+	// Best-effort persist to driver Parameters key so D0Entry / Control Panel see the new value.
+	(void)WriteSettingValue(L"FeedbackClick", FeedbackClick);
+	(void)WriteSettingValue(L"FeedbackRelease", FeedbackRelease);
+
+	return AmtPtpApplyHapticFeedback(DeviceContext);
 }
 
 NTSTATUS

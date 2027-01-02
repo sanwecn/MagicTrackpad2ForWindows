@@ -45,3 +45,9 @@ PtpFilterSetHidFeatures(
 	_In_ WDFDEVICE Device,
 	_In_ WDFREQUEST Request
 );
+
+NTSTATUS
+PtpFilterWriteReport(
+	_In_ WDFDEVICE Device,
+	_In_ WDFREQUEST Request
+);

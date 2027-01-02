@@ -304,6 +304,17 @@ PtpFilterCreateDevice(
         goto exit;
     }
 
+    // Initialize deferred manual-trigger actuation workitem
+    WDF_WORKITEM_CONFIG_INIT(&workitemConfig, PtpFilterHapticsManualTriggerWorkItemCallback);
+    workitemConfig.AutomaticSerialization = FALSE;
+    WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
+    deviceAttributes.ParentObject = device;
+    status = WdfWorkItemCreate(&workitemConfig, &deviceAttributes, &deviceContext->HapticsManualTriggerWorkItem);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "WdfWorkItemCreate (haptic manual trigger) failed: %!STATUS!", status);
+        goto exit;
+    }
+
     // Initialize haptic feedback state lock
     WDF_OBJECT_ATTRIBUTES_INIT(&deviceAttributes);
     deviceAttributes.ParentObject = device;
@@ -325,6 +336,14 @@ PtpFilterCreateDevice(
     deviceContext->AppliedFeedbackClickGeneration = 0;
     deviceContext->AppliedFeedbackReleaseGeneration = 0;
     deviceContext->HapticFeedbackEnabled = FALSE;
+    deviceContext->HapticsAutoTrigger = (LONG)HAPTICS_WAVEFORM_CLICK;
+    deviceContext->HapticsIntensity = (LONG)HAPTICS_DEFAULT_INTENSITY;
+    deviceContext->ButtonPressThreshold = (LONG)HAPTICS_DEFAULT_THRESHOLD;
+    deviceContext->HapticsLastSyncedFeedbackClick = (LONG)PTP_DEFAULT_FEEDBACK_CLICK;
+    deviceContext->HapticsPersistPending = 0;
+    deviceContext->PendingManualTriggerFeedback = 0;
+    deviceContext->ManualTriggerInProgress = 0;
+    deviceContext->LastManualTriggerTime = 0;
     deviceContext->ThreeFingerDragTimerStopping = FALSE;
 
     // Initialize IO queue
@@ -689,6 +708,10 @@ PtpFilterSelfManagedIoCleanup(
 
     if (deviceContext->HapticFeedbackWorkItem != NULL) {
         WdfWorkItemFlush(deviceContext->HapticFeedbackWorkItem);
+    }
+
+    if (deviceContext->HapticsManualTriggerWorkItem != NULL) {
+        WdfWorkItemFlush(deviceContext->HapticsManualTriggerWorkItem);
     }
 }
 
@@ -1231,12 +1254,136 @@ exit:
 }
 
 VOID
+PtpFilterScheduleHapticFeedbackApply(
+    _In_ WDFDEVICE Device,
+    _In_ BOOLEAN PersistToRegistry
+)
+{
+    PDEVICE_CONTEXT deviceContext;
+
+    if (Device == NULL) {
+        return;
+    }
+
+    deviceContext = PtpFilterGetContext(Device);
+    if (PersistToRegistry) {
+        InterlockedExchange(&deviceContext->HapticsPersistPending, 1);
+    }
+
+    if (deviceContext->HapticFeedbackWorkItem == NULL ||
+        deviceContext->RecoveryLock == NULL) {
+        return;
+    }
+
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    if ((PersistToRegistry ||
+         ((deviceContext->PowerEpoch & 1) != 0 && deviceContext->DeviceConfigured != FALSE)) &&
+        InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
+        WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
+    }
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
+}
+
+NTSTATUS
+PtpFilterScheduleManualTrigger(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG Feedback
+)
+{
+    PDEVICE_CONTEXT deviceContext;
+    ULONGLONG now;
+    ULONG clamped;
+
+    if (Device == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    deviceContext = PtpFilterGetContext(Device);
+    if (deviceContext->HapticsManualTriggerWorkItem == NULL ||
+        deviceContext->RecoveryLock == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    clamped = AmtPtpHapticsClampFeedback(Feedback);
+    if (clamped == 0) {
+        return STATUS_SUCCESS;
+    }
+
+    now = KeQueryInterruptTime();
+
+    WdfSpinLockAcquire(deviceContext->RecoveryLock);
+    if ((deviceContext->PowerEpoch & 1) == 0 ||
+        deviceContext->DeviceConfigured == FALSE) {
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
+        return STATUS_SUCCESS;
+    }
+
+    // Throttle bursts to at least HAPTICS_MIN_ACTUATE_INTERVAL_MS (20 ms = 200,000 * 100 ns)
+    // without blocking the HID queue.
+    if (deviceContext->LastManualTriggerTime != 0 &&
+        now >= deviceContext->LastManualTriggerTime &&
+        (now - deviceContext->LastManualTriggerTime) < (HAPTICS_MIN_ACTUATE_INTERVAL_MS * 10000ULL)) {
+        WdfSpinLockRelease(deviceContext->RecoveryLock);
+        return STATUS_SUCCESS;
+    }
+
+    deviceContext->LastManualTriggerTime = now;
+    InterlockedExchange(
+        &deviceContext->PendingManualTriggerFeedback,
+        (LONG)(0x01000000UL | (clamped & 0x00FFFFFFUL))
+    );
+
+    if (InterlockedCompareExchange(&deviceContext->ManualTriggerInProgress, 1, 0) == 0) {
+        WdfWorkItemEnqueue(deviceContext->HapticsManualTriggerWorkItem);
+    }
+    WdfSpinLockRelease(deviceContext->RecoveryLock);
+
+    return STATUS_SUCCESS;
+}
+
+VOID
+PtpFilterHapticsManualTriggerWorkItemCallback(
+    _In_ WDFWORKITEM WorkItem
+)
+{
+    WDFDEVICE device;
+    PDEVICE_CONTEXT deviceContext;
+    LONG packed;
+
+    PAGED_CODE();
+
+    device = WdfWorkItemGetParentObject(WorkItem);
+    deviceContext = PtpFilterGetContext(device);
+
+    // Clear before reading pending feedback so a concurrent newer trigger can re-enqueue.
+    InterlockedExchange(&deviceContext->ManualTriggerInProgress, 0);
+
+    packed = InterlockedExchange(&deviceContext->PendingManualTriggerFeedback, 0);
+    if (packed == 0) {
+        return;
+    }
+
+    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0 ||
+        InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE ||
+        deviceContext->VendorID != HID_VID_APPLE_BT) {
+        return;
+    }
+
+    if (deviceContext->HapticIoTarget != NULL &&
+        ExAcquireRundownProtection(&deviceContext->HapticRundown)) {
+        (void)PtpFilterActuate(device, (ULONG)(packed & 0x00FFFFFFUL));
+        ExReleaseRundownProtection(&deviceContext->HapticRundown);
+    }
+}
+
+VOID
 PtpFilterHapticWorkItemCallback(
     _In_ WDFWORKITEM WorkItem
 )
 {
     WDFDEVICE device;
     PDEVICE_CONTEXT deviceContext;
+    PDRIVER_CONTEXT driverContext;
     WDFIOTARGET target = NULL;
 
     PAGED_CODE();
@@ -1244,9 +1391,21 @@ PtpFilterHapticWorkItemCallback(
     device = WdfWorkItemGetParentObject(WorkItem);
     deviceContext = PtpFilterGetContext(device);
 
-    // Clear before applying so a new recovery completing while this callback runs can
-    // re-enqueue the work item for the new generation.
+    // Clear before applying so a new recovery or SET_FEATURE completing while this
+    // callback runs can re-enqueue the work item for the new generation/setting.
     InterlockedExchange(&deviceContext->HapticFeedbackInProgress, 0);
+
+    // Persist Windows 11 SET_FEATURE haptic changes to the driver registry before
+    // checking PowerEpoch so sleep/wake and reconnect replay the latest system value.
+    if (InterlockedExchange(&deviceContext->HapticsPersistPending, 0) != 0) {
+        ULONG feedbackClick = 0;
+        ULONG feedbackRelease = 0;
+
+        driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(device));
+        PtpFilterReadHapticSettings(driverContext, &feedbackClick, &feedbackRelease);
+        (void)PtpFilterWriteSettingValue(L"FeedbackClick", feedbackClick);
+        (void)PtpFilterWriteSettingValue(L"FeedbackRelease", feedbackRelease);
+    }
 
     if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) == 0 ||
         InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE ||

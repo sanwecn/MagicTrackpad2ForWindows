@@ -34,6 +34,55 @@ typedef struct _PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT {
 	UCHAR Padding : 6;
 } PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT, *PPTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT;
 
+// Number of supported waveforms exposed by Simple Haptics Controller
+#define PTP_HAPTICS_WAVEFORM_COUNT 8
+
+// Digitizer Button Press Threshold Feature Report (Page 0x0D, Usage 0xB0)
+typedef struct _PTP_BUTTON_PRESS_THRESHOLD_REPORT {
+	UCHAR ReportID;
+	UCHAR Threshold; // 0..100
+} PTP_BUTTON_PRESS_THRESHOLD_REPORT, *PPTP_BUTTON_PRESS_THRESHOLD_REPORT;
+
+// Simple Haptics Controller Waveform List Feature Report (Page 0x0E, Usage 0x10)
+typedef struct _PTP_HAPTICS_WAVEFORM_LIST_REPORT {
+	UCHAR  ReportID;
+	USHORT Waveforms[PTP_HAPTICS_WAVEFORM_COUNT];
+} PTP_HAPTICS_WAVEFORM_LIST_REPORT, *PPTP_HAPTICS_WAVEFORM_LIST_REPORT;
+
+// Simple Haptics Controller Duration List Feature Report (Page 0x0E, Usage 0x11)
+typedef struct _PTP_HAPTICS_DURATION_LIST_REPORT {
+	UCHAR  ReportID;
+	USHORT Durations[PTP_HAPTICS_WAVEFORM_COUNT]; // milliseconds
+} PTP_HAPTICS_DURATION_LIST_REPORT, *PPTP_HAPTICS_DURATION_LIST_REPORT;
+
+// Simple Haptics Controller Auto Trigger Feature Report (Page 0x0E, Usage 0x20)
+typedef struct _PTP_HAPTICS_AUTO_TRIGGER_REPORT {
+	UCHAR  ReportID;
+	USHORT Waveform;
+} PTP_HAPTICS_AUTO_TRIGGER_REPORT, *PPTP_HAPTICS_AUTO_TRIGGER_REPORT;
+
+// Simple Haptics Controller Intensity Feature Report (Page 0x0E, Usage 0x23)
+typedef struct _PTP_HAPTICS_INTENSITY_REPORT {
+	UCHAR ReportID;
+	UCHAR Intensity; // 0..100
+} PTP_HAPTICS_INTENSITY_REPORT, *PPTP_HAPTICS_INTENSITY_REPORT;
+
+// Simple Haptics Controller Manual Trigger Output Report (Page 0x0E, Usage 0x21)
+typedef struct _PTP_HAPTICS_MANUAL_TRIGGER_REPORT {
+	UCHAR  ReportID;
+	USHORT Waveform;
+	UCHAR  Intensity;       // 0..100
+	UCHAR  RepeatCount;     // 0..255
+	USHORT RetriggerPeriod; // milliseconds
+} PTP_HAPTICS_MANUAL_TRIGGER_REPORT, *PPTP_HAPTICS_MANUAL_TRIGGER_REPORT;
+
+C_ASSERT(sizeof(PTP_BUTTON_PRESS_THRESHOLD_REPORT) == 2);
+C_ASSERT(sizeof(PTP_HAPTICS_WAVEFORM_LIST_REPORT) == 1 + PTP_HAPTICS_WAVEFORM_COUNT * 2);
+C_ASSERT(sizeof(PTP_HAPTICS_DURATION_LIST_REPORT) == 1 + PTP_HAPTICS_WAVEFORM_COUNT * 2);
+C_ASSERT(sizeof(PTP_HAPTICS_AUTO_TRIGGER_REPORT) == 3);
+C_ASSERT(sizeof(PTP_HAPTICS_INTENSITY_REPORT) == 2);
+C_ASSERT(sizeof(PTP_HAPTICS_MANUAL_TRIGGER_REPORT) == 7);
+
 // Magic Trackpad 2 (TYPE5): extended contact with the optional Precision Touchpad
 // usages Width (0x48) / Height (0x49) in X/Y units and Pressure (0x30), followed by
 // vendor-defined extras (page 0xFF00: 0x02 Size, 0x03/0x04 raw TouchMajor/Minor,
