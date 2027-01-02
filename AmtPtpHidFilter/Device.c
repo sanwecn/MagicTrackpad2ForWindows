@@ -38,11 +38,13 @@ PtpFilterStartTransportRecovery(
     }
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
-    DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
+    DeviceContext->RecoveryDragResetGeneration =
+        InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0);
+    DeviceContext->RecoveryRetryCount = 0;
+    DeviceContext->RecoveryTimerArmed = FALSE;
+    DeviceContext->RecoveryTimerDeadline100ns = 0;
     InterlockedExchange(&DeviceContext->DeviceConfigured, TRUE);
-    if (DeviceContext->HidTransportRecoveryTimer != NULL) {
-        WdfTimerStart(DeviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
-    }
+    (void)PtpFilterArmRecoveryTimerLocked(DeviceContext, WDF_REL_TIMEOUT_IN_MS(0), PtpRecoveryArmForce);
     WdfSpinLockRelease(DeviceContext->RecoveryLock);
 }
 
@@ -64,7 +66,11 @@ PtpFilterStopTransportRecovery(
     }
     InterlockedExchange(&DeviceContext->DeviceConfigured, FALSE);
     InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
-    DeviceContext->RecoveryDragResetGeneration = DeviceContext->TransportFailureGeneration;
+    DeviceContext->RecoveryDragResetGeneration =
+        InterlockedCompareExchange(&DeviceContext->TransportFailureGeneration, 0, 0);
+    DeviceContext->RecoveryTimerArmed = FALSE;
+    DeviceContext->RecoveryTimerDeadline100ns = 0;
+    DeviceContext->RecoveryRetryCount = 0;
     PtpFilterAdvanceHapticGeneration(DeviceContext);
     if (DeviceContext->HidTransportRecoveryTimer != NULL) {
         WdfTimerStop(DeviceContext->HidTransportRecoveryTimer, FALSE);
@@ -321,6 +327,9 @@ PtpFilterCreateDevice(
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
     InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
     deviceContext->ActiveEpochTransportReads = 0;
+    deviceContext->RecoveryTimerArmed = FALSE;
+    deviceContext->RecoveryTimerDeadline100ns = 0;
+    deviceContext->RecoveryRetryCount = 0;
     deviceContext->HapticGeneration = 1;
     deviceContext->AppliedFeedbackClickGeneration = 0;
     deviceContext->AppliedFeedbackReleaseGeneration = 0;
@@ -380,13 +389,17 @@ PtpFilterPrepareHardware(
     deviceContext->ProductID = 0;
     deviceContext->VersionNumber = 0;
     WdfSpinLockAcquire(deviceContext->RecoveryLock);
-    if ((deviceContext->PowerEpoch & 1) != 0) {
+    if ((InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) & 1) != 0) {
         InterlockedIncrement(&deviceContext->PowerEpoch);
         deviceContext->ActiveEpochTransportReads = 0;
     }
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
     InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
-    deviceContext->RecoveryDragResetGeneration = deviceContext->TransportFailureGeneration;
+    deviceContext->RecoveryDragResetGeneration =
+        InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
+    deviceContext->RecoveryTimerArmed = FALSE;
+    deviceContext->RecoveryTimerDeadline100ns = 0;
+    deviceContext->RecoveryRetryCount = 0;
     PtpFilterAdvanceHapticGeneration(deviceContext);
     WdfSpinLockRelease(deviceContext->RecoveryLock);
 
@@ -609,9 +622,9 @@ PtpFilterSelfManagedIoInit(
     // and after a fresh pairing the pad may never acknowledge the first SET_FEATURE, which
     // held the start (and the touch pad above it) until the Bluetooth link dropped. Allow
     // reads now: the pad may still be in multitouch mode from its previous host.
-    // Activate power epoch, advance haptic generation, allow reads, and arm the initial
-    // 1-second timer atomically under RecoveryLock so stale completions cannot race with
-    // timer/state ownership.
+    // Activate power epoch, advance haptic generation, allow reads, and arm the immediate
+    // passive-level recovery timer atomically under RecoveryLock so stale completions cannot
+    // race with timer/state ownership.
     PtpFilterStartTransportRecovery(deviceContext);
 
     // Allow per-device haptic configuration writes before publishing the trackpad to
@@ -713,7 +726,7 @@ PtpFilterSelfManagedIoRestart(
 
     // As in self-managed IO init, do not block the power-up path on the pad:
     // atomically activate the new power epoch, advance haptic generation, allow reads,
-    // and arm the 1-second recovery timer under RecoveryLock.
+    // and arm the immediate passive-level recovery timer under RecoveryLock.
     PtpFilterStartTransportRecovery(deviceContext);
     // Only publish the trackpad for haptics after the dedicated target restarts;
     // a haptic target restart failure must not fail resume or break ordinary input.
@@ -1286,13 +1299,17 @@ PtpFilterRecoveryTimerCallback(
     // while this callback waits on the pad starts a second callback. Check active epoch and
     // claim ConfigurationInProgress atomically under RecoveryLock.
     WdfSpinLockAcquire(deviceContext->RecoveryLock);
-    epoch = deviceContext->PowerEpoch;
+    epoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
     if ((epoch & 1) == 0) {
+        deviceContext->RecoveryTimerArmed = FALSE;
+        deviceContext->RecoveryTimerDeadline100ns = 0;
         WdfSpinLockRelease(deviceContext->RecoveryLock);
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device not in active power epoch (%ld), skipping recovery", epoch);
         return;
     }
-    if (deviceContext->ConfigurationInProgress != 0) {
+    deviceContext->RecoveryTimerArmed = FALSE;
+    deviceContext->RecoveryTimerDeadline100ns = 0;
+    if (InterlockedCompareExchange(&deviceContext->ConfigurationInProgress, 0, 0) != 0) {
         WdfSpinLockRelease(deviceContext->RecoveryLock);
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DEVICE, "%!FUNC! Configuration already in progress");
         return;
@@ -1307,13 +1324,13 @@ PtpFilterRecoveryTimerCallback(
     // Only publish DeviceConfigured or schedule a retry if we are still in the same
     // active power epoch. A suspend/D0 exit or removal invalidates this callback.
     WdfSpinLockAcquire(deviceContext->RecoveryLock);
-    currentEpoch = deviceContext->PowerEpoch;
+    currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
     if (currentEpoch != epoch) {
         InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
         // If the device already resumed into a newer active epoch while we held
-        // ConfigurationInProgress, ensure the new epoch still gets configured.
+        // ConfigurationInProgress, ensure the new epoch still gets configured immediately.
         if ((currentEpoch & 1) != 0) {
-            WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
+            (void)PtpFilterArmRecoveryTimerLocked(deviceContext, WDF_REL_TIMEOUT_IN_MS(0), PtpRecoveryArmIfEarlier);
         }
         WdfSpinLockRelease(deviceContext->RecoveryLock);
         TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during configuration (%ld -> %ld), discarding result",
@@ -1322,9 +1339,10 @@ PtpFilterRecoveryTimerCallback(
     }
 
     if (NT_SUCCESS(status)) {
-        if (deviceContext->DeviceConfigured == FALSE &&
-            deviceContext->TransportFailureGeneration != deviceContext->RecoveryDragResetGeneration) {
-            LONG failedGeneration = deviceContext->TransportFailureGeneration;
+        LONG currentFailureGen = InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0);
+        if (InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) == FALSE &&
+            currentFailureGen != deviceContext->RecoveryDragResetGeneration) {
+            LONG failedGeneration = currentFailureGen;
 
             // Keep ConfigurationInProgress set and DeviceConfigured FALSE while
             // resetting three-finger drag outside RecoveryLock so stale drag state
@@ -1334,11 +1352,11 @@ PtpFilterRecoveryTimerCallback(
             PtpFilterResetThreeFingerDrag(device);
 
             WdfSpinLockAcquire(deviceContext->RecoveryLock);
-            currentEpoch = deviceContext->PowerEpoch;
+            currentEpoch = InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0);
             if (currentEpoch != epoch) {
                 InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
                 if ((currentEpoch & 1) != 0) {
-                    WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(1));
+                    (void)PtpFilterArmRecoveryTimerLocked(deviceContext, WDF_REL_TIMEOUT_IN_MS(0), PtpRecoveryArmIfEarlier);
                 }
                 WdfSpinLockRelease(deviceContext->RecoveryLock);
                 TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Power epoch changed during drag reset (%ld -> %ld), discarding result",
@@ -1346,8 +1364,9 @@ PtpFilterRecoveryTimerCallback(
                 return;
             }
 
-            if (deviceContext->TransportFailureGeneration == failedGeneration) {
+            if (InterlockedCompareExchange(&deviceContext->TransportFailureGeneration, 0, 0) == failedGeneration) {
                 deviceContext->RecoveryDragResetGeneration = failedGeneration;
+                deviceContext->RecoveryRetryCount = 0;
                 InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
                 PtpFilterAdvanceHapticGeneration(deviceContext);
                 InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
@@ -1357,10 +1376,12 @@ PtpFilterRecoveryTimerCallback(
             else {
                 // Another transport failure occurred while resetting; leave
                 // DeviceConfigured FALSE and let the newly armed timer retry.
+                deviceContext->RecoveryRetryCount = 0;
                 InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
             }
         }
         else {
+            deviceContext->RecoveryRetryCount = 0;
             InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
             PtpFilterAdvanceHapticGeneration(deviceContext);
             InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
@@ -1369,9 +1390,21 @@ PtpFilterRecoveryTimerCallback(
         }
     }
     else {
+        ULONG retryShift = (deviceContext->RecoveryRetryCount < PTP_RECOVERY_RETRY_MAX_SHIFT)
+            ? deviceContext->RecoveryRetryCount
+            : PTP_RECOVERY_RETRY_MAX_SHIFT;
+        ULONG retryDelayMs = PTP_RECOVERY_RETRY_INITIAL_MS << retryShift;
+        if (deviceContext->RecoveryRetryCount < ~(ULONG)0) {
+            deviceContext->RecoveryRetryCount++;
+        }
         InterlockedExchange(&deviceContext->ConfigurationInProgress, 0);
-        // Retry after 2 seconds while still in the same active power epoch.
-        WdfTimerStart(deviceContext->HidTransportRecoveryTimer, WDF_REL_TIMEOUT_IN_SEC(2));
+        // Retry with bounded exponential backoff (250 ms, 500 ms, 1000 ms, 2000 ms cap)
+        // while still in the same active power epoch.
+        (void)PtpFilterArmRecoveryTimerLocked(
+            deviceContext,
+            WDF_REL_TIMEOUT_IN_MS(retryDelayMs),
+            PtpRecoveryArmIfIdle
+        );
     }
     WdfSpinLockRelease(deviceContext->RecoveryLock);
 
@@ -1388,8 +1421,8 @@ PtpFilterRecoveryTimerCallback(
         if (deviceContext->VendorID == HID_VID_APPLE_BT &&
             deviceContext->HapticFeedbackWorkItem != NULL) {
             WdfSpinLockAcquire(deviceContext->RecoveryLock);
-            if (deviceContext->PowerEpoch == epoch &&
-                deviceContext->DeviceConfigured != FALSE &&
+            if (InterlockedCompareExchange(&deviceContext->PowerEpoch, 0, 0) == epoch &&
+                InterlockedCompareExchange(&deviceContext->DeviceConfigured, 0, 0) != FALSE &&
                 InterlockedCompareExchange(&deviceContext->HapticFeedbackInProgress, 1, 0) == 0) {
                 WdfWorkItemEnqueue(deviceContext->HapticFeedbackWorkItem);
             }
