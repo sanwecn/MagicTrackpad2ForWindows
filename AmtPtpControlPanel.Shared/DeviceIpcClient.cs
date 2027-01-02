@@ -1631,9 +1631,7 @@ namespace AmtPtpControlPanel.Shared
             IoctlResult btResult = btTask.Result;
 
             bool btNotPresent = !btResult.Success &&
-                btResult.OpenFailed &&
-                (btResult.Win32Error == IoctlResult.ErrorFileNotFound ||
-                 btResult.Win32Error == IoctlResult.ErrorPathNotFound);
+                btResult.FailureKind == DeviceIpcFailureKind.Disconnected;
 
             return new DeviceReloadResult(
                 usbResult.Success,

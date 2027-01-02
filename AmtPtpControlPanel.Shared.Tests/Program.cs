@@ -40,6 +40,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("USB: trusted real NamedPipeServerStream wire protocol, stall timeout, and absent pipe disconnect", TestUsbRealNamedPipeAsync),
                 ("USB: rejects untrusted pipe server owner before sending commands", TestUsbUntrustedPipeOwnerRejectedAsync),
                 ("Combined ReloadSettings: stalled Bluetooth times out while USB succeeds", TestCombinedReloadWithStalledBluetoothAsync),
+                ("Combined ReloadSettings: treats Bluetooth Disconnected as not-present while preserving real failures", TestCombinedReloadBluetoothDisconnectedVsFailureAsync),
                 ("Combined GetBattery: stalled Bluetooth falls back to USB within deadline", TestCombinedBatteryFallbackOnBluetoothTimeoutAsync),
                 ("Combined GetBattery: distinguishes Bluetooth timeout from disconnect", TestCombinedBatteryTimeoutVsDisconnectAsync),
                 ("Combined GetBattery: distinguishes USB timeout from disconnect", TestCombinedBatteryUsbTimeoutVsDisconnectAsync),
@@ -1275,6 +1276,129 @@ namespace AmtPtpControlPanel.Shared.Tests
             Assert(result.UsbFailureKind == DeviceIpcFailureKind.None, $"Expected UsbFailureKind=None, got {result.UsbFailureKind}");
             Assert(result.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut, $"Expected BluetoothFailureKind=TimedOut, got {result.BluetoothFailureKind}");
             Assert(result.AnyTimedOut, "Expected AnyTimedOut == true");
+        }
+
+        private sealed class StubUsbTransport : IUsbDeviceTransport
+        {
+            private readonly UsbPipeResult _reloadResult;
+
+            public StubUsbTransport(UsbPipeResult reloadResult)
+            {
+                _reloadResult = reloadResult;
+            }
+
+            public Task<UsbPipeResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(_reloadResult);
+            }
+
+            public Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
+            }
+
+            public Task<UsbPipeResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(new UsbPipeResult(false, 0u, string.Empty, DeviceIpcFailureKind.Disconnected));
+            }
+        }
+
+        private sealed class StubBluetoothTransport : IBluetoothDeviceTransport
+        {
+            private readonly IoctlResult _reloadResult;
+
+            public StubBluetoothTransport(IoctlResult reloadResult)
+            {
+                _reloadResult = reloadResult;
+            }
+
+            public Task<IoctlResult> ReloadSettingsAsync(CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(_reloadResult);
+            }
+
+            public Task<IoctlResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(IoctlResult.CreateDisconnected());
+            }
+
+            public Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
+            {
+                return Task.FromResult(IoctlResult.CreateDisconnected());
+            }
+        }
+
+        private static async Task TestCombinedReloadBluetoothDisconnectedVsFailureAsync()
+        {
+            var usbOk = new StubUsbTransport(new UsbPipeResult(true, 0u, string.Empty, DeviceIpcFailureKind.None));
+            var usbDisconnected = new StubUsbTransport(new UsbPipeResult(false, 0u, "Pipe not found.", DeviceIpcFailureKind.Disconnected));
+
+            // 1. Control device opened (openFailed: false) but no active Bluetooth trackpad (ERROR_DEVICE_NOT_CONNECTED).
+            DeviceReloadResult usbOnlyBtDisconnected = await new DeviceIpcClient(
+                usbOk,
+                new StubBluetoothTransport(IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false)))
+                .ReloadSettingsAsync();
+
+            Assert(usbOnlyBtDisconnected.UsbSucceeded, "Expected UsbSucceeded == true");
+            Assert(!usbOnlyBtDisconnected.BluetoothSucceeded, "Expected BluetoothSucceeded == false");
+            Assert(usbOnlyBtDisconnected.BluetoothFailureKind == DeviceIpcFailureKind.Disconnected,
+                $"Expected BluetoothFailureKind == Disconnected, got {usbOnlyBtDisconnected.BluetoothFailureKind}");
+            Assert(usbOnlyBtDisconnected.BluetoothDeviceNotPresent,
+                "Expected BluetoothDeviceNotPresent == true when Bluetooth IOCTL returns Disconnected (openFailed: false)");
+            Assert(!usbOnlyBtDisconnected.BluetoothFailed,
+                "Expected BluetoothFailed == false when Bluetooth IOCTL returns Disconnected");
+            Assert(!usbOnlyBtDisconnected.AnyFailed,
+                "Expected AnyFailed == false when USB succeeds and Bluetooth is Disconnected");
+            Assert(usbOnlyBtDisconnected.AnySucceeded, "Expected AnySucceeded == true");
+
+            // 2. Other Disconnected classifications (openFailed true/false, FileNotFound, PathNotFound, DevNotExist, DeviceNotConnected).
+            IoctlResult[] disconnectedVariants = new IoctlResult[]
+            {
+                new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, openFailed: true),
+                new IoctlResult(false, 0u, IoctlResult.ErrorPathNotFound, openFailed: true),
+                new IoctlResult(false, 0u, 55 /* ERROR_DEV_NOT_EXIST */, openFailed: true),
+                new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, openFailed: true),
+                new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, openFailed: false),
+                new IoctlResult(false, 0u, IoctlResult.ErrorPathNotFound, openFailed: false),
+                new IoctlResult(false, 0u, IoctlResult.ErrorDeviceNotConnected, openFailed: false)
+            };
+
+            foreach (IoctlResult btVariant in disconnectedVariants)
+            {
+                DeviceReloadResult res = await new DeviceIpcClient(usbOk, new StubBluetoothTransport(btVariant))
+                    .ReloadSettingsAsync();
+                Assert(res.BluetoothDeviceNotPresent && !res.BluetoothFailed && !res.AnyFailed,
+                    $"Expected Disconnected variant (Win32={btVariant.Win32Error}, openFailed={btVariant.OpenFailed}) to set BluetoothDeviceNotPresent=true, BluetoothFailed=false, AnyFailed=false");
+            }
+
+            // 3. Both USB and Bluetooth disconnected: neither succeeded, neither failed.
+            DeviceReloadResult bothDisconnected = await new DeviceIpcClient(
+                usbDisconnected,
+                new StubBluetoothTransport(IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false)))
+                .ReloadSettingsAsync();
+
+            Assert(!bothDisconnected.AnySucceeded, "Expected AnySucceeded == false when both transports are Disconnected");
+            Assert(bothDisconnected.BluetoothDeviceNotPresent, "Expected BluetoothDeviceNotPresent == true when both are Disconnected");
+            Assert(!bothDisconnected.UsbFailed && !bothDisconnected.BluetoothFailed && !bothDisconnected.AnyFailed,
+                "Expected no transport failure flags when both transports are simply Disconnected");
+
+            // 4. Real Bluetooth failures (AccessDenied, TimedOut, Protocol/DeviceError) must remain BluetoothFailed == true.
+            IoctlResult[] realFailures = new IoctlResult[]
+            {
+                new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true),
+                new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: false),
+                IoctlResult.CreateTimeout(),
+                new IoctlResult(false, 0u, IoctlResult.ErrorInvalidData, openFailed: false),
+                new IoctlResult(false, 0u, IoctlResult.ErrorGenFailure, openFailed: false)
+            };
+
+            foreach (IoctlResult btFailure in realFailures)
+            {
+                DeviceReloadResult res = await new DeviceIpcClient(usbOk, new StubBluetoothTransport(btFailure))
+                    .ReloadSettingsAsync();
+                Assert(!res.BluetoothDeviceNotPresent && res.BluetoothFailed && res.AnyFailed,
+                    $"Expected real Bluetooth failure (Win32={btFailure.Win32Error}, Kind={btFailure.FailureKind}, openFailed={btFailure.OpenFailed}) to keep BluetoothFailed=true and AnyFailed=true");
+            }
         }
 
         private static async Task TestCombinedBatteryFallbackOnBluetoothTimeoutAsync()
