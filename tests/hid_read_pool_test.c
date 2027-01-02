@@ -149,6 +149,7 @@ static struct {
     volatile LONG TfdTimerArmed;
     LONG WorkItemEnqueueCalls;
     WDFTIMER LastTimerStarted;
+    LONGLONG LastTimerDueTime;
     WDFWORKITEM LastWorkItemEnqueued;
     LONG DeviceSetFailedCalls;
     LONG TargetPurgeCalls;
@@ -162,6 +163,8 @@ static struct {
     BOOLEAN FailRequestReuse;
     BOOLEAN FailFormatIoctl;
     BOOLEAN FailRequestSend;
+    NTSTATUS FailRequestSendStatus;
+    VOID (*OnRequestSendFail)(WDFDEVICE dev);
     BOOLEAN SyncCompleteInSend;
     BOOLEAN ReenterOnUpstreamComplete;
     volatile LONG QueuedUpstreamReads;
@@ -242,6 +245,7 @@ static VOID ResetMockCounters(VOID)
     __atomic_store_n(&gMock.TfdTimerArmed, 0, __ATOMIC_SEQ_CST);
     gMock.WorkItemEnqueueCalls = 0;
     gMock.LastTimerStarted = NULL;
+    gMock.LastTimerDueTime = 0;
     gMock.LastWorkItemEnqueued = NULL;
     gMock.DeviceSetFailedCalls = 0;
     gMock.TargetPurgeCalls = 0;
@@ -252,6 +256,8 @@ static VOID ResetMockCounters(VOID)
     gMock.FailRequestReuse = FALSE;
     gMock.FailFormatIoctl = FALSE;
     gMock.FailRequestSend = FALSE;
+    gMock.FailRequestSendStatus = STATUS_DEVICE_NOT_CONNECTED;
+    gMock.OnRequestSendFail = NULL;
     gMock.SyncCompleteInSend = FALSE;
     gMock.ReenterOnUpstreamComplete = FALSE;
     gMock.FailTargetStartTarget = NULL;
@@ -586,7 +592,10 @@ BOOLEAN WdfRequestSend(WDFREQUEST req, WDFIOTARGET target, PWDF_REQUEST_SEND_OPT
     }
 
     if (gMock.FailRequestSend) {
-        req->Status = STATUS_DEVICE_NOT_CONNECTED;
+        if (gMock.OnRequestSendFail != NULL) {
+            gMock.OnRequestSendFail(gMock.ActiveDevice);
+        }
+        req->Status = gMock.FailRequestSendStatus;
         InterlockedExchange(&req->InWdfRequestSend, 0);
         return FALSE;
     }
@@ -771,7 +780,7 @@ VOID WdfDeviceSetFailed(WDFDEVICE dev, WDF_DEVICE_FAILED_ACTION action)
 
 BOOLEAN WdfTimerStart(WDFTIMER timer, LONGLONG dueTime)
 {
-    UNREFERENCED_PARAMETER(dueTime);
+    __atomic_store_n(&gMock.LastTimerDueTime, dueTime, __ATOMIC_SEQ_CST);
     __atomic_store_n(&gMock.LastTimerStarted, timer, __ATOMIC_SEQ_CST);
     InterlockedIncrement(&gMock.TimerStartCalls);
     if (timer != NULL && timer->Parent != NULL && timer->Parent->Type == OBJ_DEVICE) {
@@ -1967,11 +1976,12 @@ static LONG GetInFlightCount(VOID)
 
 static void *StressConsumer(void *arg)
 {
+    UCHAR report[4] = { 0x31, 0x00, 0x00, 0x00 };
     UNREFERENCED_PARAMETER(arg);
     while (!__atomic_load_n(&gStressStop, __ATOMIC_SEQ_CST) || GetInFlightCount() > 0) {
         WDFREQUEST req = DequeueInFlight();
         if (req != NULL) {
-            CompleteTransportRequest(req, STATUS_CANCELLED, NULL, 0);
+            CompleteTransportRequest(req, STATUS_SUCCESS, report, sizeof(report));
         }
     }
     return NULL;
@@ -4308,6 +4318,215 @@ static VOID TestThreeFingerDragTimerLockSerialization(VOID)
     printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
 }
 
+static VOID SimulateD0ExitDuringSendFail(WDFDEVICE dev)
+{
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+}
+
+static VOID SimulateUnconfiguredDuringSendFail(WDFDEVICE dev)
+{
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    InterlockedExchange(&ctx->DeviceConfigured, FALSE);
+}
+
+/* Test 20: Active odd PowerEpoch STATUS_CANCELLED schedules transport recovery
+ * on both completion callback and WdfRequestSend failure paths, while inactive
+ * even PowerEpoch, unconfigured state, and stale epoch/generation remain silent. */
+static VOID TestActiveEpochCancelledTransportRecovery(VOID)
+{
+    UCHAR report[4] = { 0x31, 0x00, 0x00, 0x00 };
+
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    LONG epoch1 = ctx->PowerEpoch;
+    LONG gen0 = ctx->TransportFailureGeneration;
+    CHECK((epoch1 & 1) == 1);
+    CHECK(ctx->DeviceConfigured != FALSE);
+
+    /* Subcase 1: All in-flight reads (depth 2) complete with STATUS_CANCELLED
+     * in an active odd PowerEpoch with matching generation -> schedules
+     * recovery exactly once, deduplicates the second cancel, and restores
+     * read depth after the 3-second recovery timer fires. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+
+    WDFREQUEST req1 = DequeueInFlight();
+    WDFREQUEST req2 = DequeueInFlight();
+    CHECK(req1 != NULL && req2 != NULL);
+
+    CompleteTransportRequest(req1, STATUS_CANCELLED, NULL, 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == gen0 + 1);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 1);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(gMock.LastTimerStarted == ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.LastTimerDueTime == WDF_REL_TIMEOUT_IN_SEC(3));
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+
+    /* Second cancelled read from the same pre-outage generation is deduplicated. */
+    CompleteTransportRequest(req2, STATUS_CANCELLED, NULL, 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == gen0 + 1);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+    CheckPoolIdle(ctx);
+
+    /* Recovery timer reconfigures the device and rebuilds read depth to 2. */
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->PowerEpoch == epoch1);
+    CHECK(ctx->TransportFailureGeneration == gen0 + 1);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    CHECK(ctx->OutstandingTransportReads == 2);
+    CHECK(gMock.InFlightCount == 2);
+
+    for (int i = 0; i < 2; i++) {
+        WDFREQUEST recovered = DequeueInFlight();
+        CHECK(recovered != NULL);
+        CHECK(WorkerRequestGetContext(recovered)->PowerEpoch == epoch1);
+        CHECK(WorkerRequestGetContext(recovered)->TransportFailureGeneration == gen0 + 1);
+        CompleteTransportRequest(recovered, STATUS_SUCCESS, report, sizeof(report));
+    }
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase 2a: Stale prior-generation read completing with STATUS_CANCELLED
+     * in the same active odd epoch must not schedule recovery. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    WDFREQUEST failReq = DequeueInFlight();
+    WDFREQUEST staleGenReq = DequeueInFlight();
+    CHECK(failReq != NULL && staleGenReq != NULL);
+
+    CompleteTransportRequest(failReq, STATUS_CANCELLED, NULL, 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == gen0 + 2);
+    CHECK(gMock.TimerStartCalls == 1);
+
+    /* Recover so DeviceConfigured is TRUE again in gen0 + 2 while staleGenReq is still gen0 + 1. */
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterRecoveryTimerCallback(ctx->HidTransportRecoveryTimer);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+    WDFREQUEST freshGen1 = DequeueInFlight();
+    WDFREQUEST freshGen2 = DequeueInFlight();
+    CHECK(freshGen1 != NULL && freshGen2 != NULL);
+
+    gMock.TimerStartCalls = 0;
+    CompleteTransportRequest(staleGenReq, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->TransportFailureGeneration == gen0 + 2);
+    CHECK(ctx->ActiveEpochTransportReads == 2);
+
+    CompleteTransportRequest(freshGen1, STATUS_SUCCESS, report, sizeof(report));
+    CompleteTransportRequest(freshGen2, STATUS_SUCCESS, report, sizeof(report));
+    CHECK(gMock.QueuedUpstreamReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase 2b: Even inactive PowerEpoch (D0 exit / suspend) and stale prior-epoch
+     * read completing with STATUS_CANCELLED must never start recovery timer. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 2;
+    PtpFilterInputReplenishTransportRequests(dev);
+    WDFREQUEST evenCancelReq = DequeueInFlight();
+    WDFREQUEST staleEpochReq = DequeueInFlight();
+    CHECK(evenCancelReq != NULL && staleEpochReq != NULL);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+
+    ResetMockCounters();
+    CompleteTransportRequest(evenCancelReq, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(gMock.WorkItemEnqueueCalls == 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 1);
+
+    /* Wake into a new active odd epoch; completing the prior-epoch stale request
+     * with STATUS_CANCELLED must not schedule recovery. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    LONG epoch3 = ctx->PowerEpoch;
+    LONG genBeforeStaleEpoch = ctx->TransportFailureGeneration;
+    CHECK((epoch3 & 1) == 1 && epoch3 != epoch1);
+    CHECK(ctx->DeviceConfigured != FALSE);
+
+    ResetMockCounters();
+    CompleteTransportRequest(staleEpochReq, STATUS_CANCELLED, NULL, 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(ctx->DeviceConfigured != FALSE);
+    CHECK(ctx->TransportFailureGeneration == genBeforeStaleEpoch);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase 3a: WdfRequestSend failing with STATUS_CANCELLED in active odd
+     * PowerEpoch schedules transport recovery once. */
+    ResetMockCounters();
+    gMock.FailRequestSend = TRUE;
+    gMock.FailRequestSendStatus = STATUS_CANCELLED;
+    LONG genBeforeSendCancel = ctx->TransportFailureGeneration;
+    CHECK(!PtpFilterInputIssueTransportRequest(dev));
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == genBeforeSendCancel + 1);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CHECK(gMock.TimerStartCalls == 1);
+    CHECK(gMock.LastTimerStarted == ctx->HidTransportRecoveryTimer);
+    CHECK(gMock.LastTimerDueTime == WDF_REL_TIMEOUT_IN_SEC(3));
+    CheckPoolIdle(ctx);
+
+    /* Subcase 3b: WdfRequestSend failing with STATUS_CANCELLED when DeviceConfigured
+     * concurrently becomes FALSE skips recovery silently. */
+    ResetMockCounters();
+    InterlockedExchange(&ctx->DeviceConfigured, TRUE);
+    LONG genBeforeUnconfigSend = ctx->TransportFailureGeneration;
+    gMock.FailRequestSend = TRUE;
+    gMock.FailRequestSendStatus = STATUS_CANCELLED;
+    gMock.OnRequestSendFail = SimulateUnconfiguredDuringSendFail;
+    CHECK(!PtpFilterInputIssueTransportRequest(dev));
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == genBeforeUnconfigSend);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CheckPoolIdle(ctx);
+
+    /* Subcase 3c: WdfRequestSend failing with STATUS_CANCELLED when D0 exit
+     * concurrently transitions PowerEpoch to even skips recovery silently. */
+    ResetMockCounters();
+    InterlockedExchange(&ctx->DeviceConfigured, TRUE);
+    LONG genBeforeD0ExitSend = ctx->TransportFailureGeneration;
+    gMock.FailRequestSend = TRUE;
+    gMock.FailRequestSendStatus = STATUS_CANCELLED;
+    gMock.OnRequestSendFail = SimulateD0ExitDuringSendFail;
+    CHECK(!PtpFilterInputIssueTransportRequest(dev));
+    CHECK((ctx->PowerEpoch & 1) == 0);
+    CHECK(ctx->DeviceConfigured == FALSE);
+    CHECK(ctx->TransportFailureGeneration == genBeforeD0ExitSend);
+    CHECK(ctx->ActiveEpochTransportReads == 0);
+    CHECK(ctx->OutstandingTransportReads == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CheckPoolIdle(ctx);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestActiveEpochCancelledTransportRecovery\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -4329,6 +4548,7 @@ int main(void)
     TestConsecutiveSpuriousBackoffResetsThreeFingerDrag();
     TestThreeFingerDragSurvivesStartupConfigTimer();
     TestThreeFingerDragTimerLockSerialization();
+    TestActiveEpochCancelledTransportRecovery();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
