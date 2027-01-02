@@ -661,11 +661,11 @@ PtpFilterInputParseMT2Report(
 
 	if (DeviceContext->InputSettingsGeneration != settingsSnapshot.SettingsGeneration)
 	{
-		DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
-		DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
-		DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
-		DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
-		DeviceContext->PrevIsButtonClicked = 0;
+		AmtPtpMt2ResetPointerLockState(
+			&DeviceContext->PrevPtpReportAux1,
+			&DeviceContext->PrevPtpReportAux2,
+			&DeviceContext->PrevIsButtonClicked
+		);
 		DeviceContext->InputSettingsGeneration = settingsSnapshot.SettingsGeneration;
 	}
 
@@ -676,6 +676,15 @@ PtpFilterInputParseMT2Report(
 	// TRUE flag.
 	surfaceReportGeneration = InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0);
 	isSurfaceReportOn = (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE);
+	if (DeviceContext->InputSurfaceReportGeneration != surfaceReportGeneration || !isSurfaceReportOn)
+	{
+		AmtPtpMt2ResetPointerLockState(
+			&DeviceContext->PrevPtpReportAux1,
+			&DeviceContext->PrevPtpReportAux2,
+			&DeviceContext->PrevIsButtonClicked
+		);
+		DeviceContext->InputSurfaceReportGeneration = surfaceReportGeneration;
+	}
 	if (isSurfaceReportOn) {
 		SIZE_T raw_n;
 
@@ -704,10 +713,11 @@ PtpFilterInputParseMT2Report(
 			&ptpOutputReport,
 			&releasedSlots
 		);
+
+		// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
+		DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 	}
 
-	// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
-	DeviceContext->PrevIsButtonClicked = ptpOutputReport.IsButtonClicked;
 	WdfSpinLockRelease(DeviceContext->InputStateLock);
 
 	if (isSurfaceReportOn) {

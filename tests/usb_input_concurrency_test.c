@@ -258,13 +258,15 @@ typedef struct _DEVICE_CONTEXT {
 	WDFQUEUE                     InputQueue;
 	const struct BCM5974_CONFIG* DeviceInfo;
 	BOOL                         IsWellspringModeOn;
-	BOOL                         IsSurfaceReportOn;
+	volatile LONG                IsSurfaceReportOn;
 	BOOL                         IsButtonReportOn;
+	volatile LONG                SurfaceReportGeneration;
 	LARGE_INTEGER                PerfCounter;
 
 	WDFWAITLOCK                  InputStateLock;
 	PTP_REPORT_AUX               PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                    InputSettingsGeneration;
+	LONG                         InputSurfaceReportGeneration;
 	UCHAR                        PrevIsButtonClicked;
 
 	pthread_rwlock_t             SettingsLock;

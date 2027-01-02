@@ -1463,6 +1463,75 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 	}
 }
 
+// ============================================================================
+// Test 6: SurfaceReport off->on resets pointer lock (independent of TFD)
+// ============================================================================
+
+static VOID TestSurfaceOffResetsPointerLock(VOID)
+{
+	// Branch 0: Surface=0 with Frame 3 (0-contact lift frame)
+	// Branch 1: Surface=0 with NO intervening frames before Surface=1
+	// Branch 2: Button=1, Surface=0 with physical button click frame before Surface=1
+	for (int branch = 0; branch < 3; branch++) {
+		SetupBluetoothDevice();
+		g_DriverCtx.ThreeFingerDrag = FALSE;
+		g_DriverCtx.StopPressure = 30;
+
+		PTP_REPORT rep;
+
+		// Frame 1 (Surface=1): Id=1, State=4, Pressure=80, logical (1000, 1000)
+		// raw AbsoluteX = -2678, AbsoluteY = 1479
+		TRACKPAD_FINGER_TYPE5 f1 = MakeFinger(-2678, 1479, 1, 4, 80);
+		CHECK(FeedBtMt2Frame(0x100, 0, &f1, 1, &rep), "SurfaceOff lock frame1 delivered");
+		CHECK_EQ_U32(rep.ContactCount, 1, "SurfaceOff lock frame1 ContactCount");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1000, "SurfaceOff lock frame1 X == 1000");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "SurfaceOff lock frame1 Y == 1000");
+		CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, 1u, "SurfaceOff lock frame1 PrevAux1 established");
+
+		// Frame 2 (Surface=1): Id=1, State=4, Pressure=10, logical (1050, 1050) -> locks pointer
+		TRACKPAD_FINGER_TYPE5 f2 = MakeFinger(-2628, 1429, 1, 4, 10);
+		CHECK(FeedBtMt2Frame(0x110, 0, &f2, 1, &rep), "SurfaceOff lock frame2 delivered");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1000, "SurfaceOff lock frame2 locked X == 1000");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "SurfaceOff lock frame2 locked Y == 1000");
+		CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, 1u | 0x80000000u, "SurfaceOff lock frame2 PrevAux1 MSB set");
+
+		// REPORTID_FUNCSWITCH(ButtonReport=1, SurfaceReport=0)
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 0, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))),
+			"SurfaceOff lock SendFuncSwitch(1, 0)");
+
+		if (branch == 0) {
+			// Branch A: 0-contact lift frame arrives while SurfaceReport = 0
+			CHECK(FeedBtMt2Frame(0x120, 0, NULL, 0, &rep), "SurfaceOff branch A frame3 delivered");
+			CHECK_EQ_U32(rep.ContactCount, 0, "SurfaceOff branch A frame3 ContactCount == 0");
+			CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, (UINT32)-1, "SurfaceOff branch A frame3 PrevAux1 cleared");
+			CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux2.Id, (UINT32)-1, "SurfaceOff branch A frame3 PrevAux2 cleared");
+			CHECK_EQ_U32(g_DeviceCtx.PrevIsButtonClicked, 0, "SurfaceOff branch A frame3 PrevIsButtonClicked cleared");
+		} else if (branch == 2) {
+			// Branch C: physical button click while ButtonReport=1, SurfaceReport=0
+			TRACKPAD_FINGER_TYPE5 f3 = MakeFinger(-2628, 1429, 1, 4, 80);
+			CHECK(FeedBtMt2Frame(0x120, 1, &f3, 1, &rep), "SurfaceOff branch C frame3 delivered");
+			CHECK_EQ_U32(rep.ContactCount, 0, "SurfaceOff branch C frame3 ContactCount == 0");
+			CHECK_EQ_U32(rep.IsButtonClicked, 1, "SurfaceOff branch C frame3 IsButtonClicked == 1");
+			CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, (UINT32)-1, "SurfaceOff branch C frame3 PrevAux1 cleared");
+			CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux2.Id, (UINT32)-1, "SurfaceOff branch C frame3 PrevAux2 cleared");
+			CHECK_EQ_U32(g_DeviceCtx.PrevIsButtonClicked, 0, "SurfaceOff branch C frame3 PrevIsButtonClicked not stale");
+		}
+
+		// REPORTID_FUNCSWITCH(ButtonReport=1, SurfaceReport=1)
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))),
+			"SurfaceOff lock SendFuncSwitch(1, 1)");
+
+		// Frame 4 (Surface=1): Id=1, State=4, Pressure=90, logical (5000, 3000)
+		// raw AbsoluteX = 1322, AbsoluteY = -521
+		TRACKPAD_FINGER_TYPE5 f4 = MakeFinger(1322, -521, 1, 4, 90);
+		CHECK(FeedBtMt2Frame(0x130, 0, &f4, 1, &rep), "SurfaceOff lock frame4 delivered");
+		CHECK_EQ_U32(rep.ContactCount, 1, "SurfaceOff lock frame4 ContactCount == 1");
+		CHECK_EQ_U32(rep.Contacts[0].X, 5000, "SurfaceOff lock frame4 X == 5000");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 3000, "SurfaceOff lock frame4 Y == 3000");
+		CHECK_EQ_U32(g_DeviceCtx.PrevPtpReportAux1.Id, 1u, "SurfaceOff lock frame4 PrevAux1 unlocked");
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
@@ -1470,6 +1539,7 @@ int main(void)
 	TestHidFeaturePacketValidation();
 	TestSurfaceOffResetsActiveThreeFingerDrag();
 	TestPausedFrameSurfaceOffRace();
+	TestSurfaceOffResetsPointerLock();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

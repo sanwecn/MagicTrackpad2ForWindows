@@ -85,6 +85,20 @@ AmtPtpMt2IsSlotLocked(
 	return (Slot->Id != (UINT32)-1 && (Slot->Id & 0x80000000u) != 0) ? TRUE : FALSE;
 }
 
+static __inline VOID
+AmtPtpMt2ResetPointerLockState(
+	_Inout_ PPTP_REPORT_AUX PrevAux1,
+	_Inout_ PPTP_REPORT_AUX PrevAux2,
+	_Out_ UCHAR* PrevIsButtonClicked
+)
+{
+	PrevAux1->Id = (UINT32)-1;
+	PrevAux1->TipSwitch = 0;
+	PrevAux2->Id = (UINT32)-1;
+	PrevAux2->TipSwitch = 0;
+	*PrevIsButtonClicked = 0;
+}
+
 // Decodes MT2 TYPE5 contacts into PtpReport, updating the two-slot pointer-lock state.
 // Caller must have initialized PtpReport (zeroed, with ReportID, ScanTime, and IsButtonClicked set).
 // ReleasedSlots (optional) receives any pointer-lock slot IDs released because they were absent

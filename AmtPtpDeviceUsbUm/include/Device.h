@@ -38,8 +38,9 @@ typedef struct _DEVICE_CONTEXT
 	UCHAR						MuContactSizeQualLevel;
 
 	BOOL                        IsWellspringModeOn;
-	BOOL                        IsSurfaceReportOn;
+	volatile LONG               IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
+	volatile LONG               SurfaceReportGeneration;
 	volatile LONG               RequestedCollection;
 	// Serializes Wellspring mode queries/writes and RequestedCollection transitions
 	// across HID feature requests, D0Entry/D0Exit, and emergency-reset recovery.
@@ -52,6 +53,7 @@ typedef struct _DEVICE_CONTEXT
 	WDFWAITLOCK                 InputStateLock;
 	PTP_REPORT_AUX              PrevPtpReportAux1, PrevPtpReportAux2;
 	ULONGLONG                   InputSettingsGeneration;
+	LONG                        InputSurfaceReportGeneration;
 	UCHAR                       PrevIsButtonClicked;
 	SRWLOCK                     SettingsLock;
 	PTP_SETTINGS                Settings;
