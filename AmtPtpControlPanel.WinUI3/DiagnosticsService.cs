@@ -16,6 +16,26 @@ using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
 {
+    public sealed class DiagnosticsCollectionWarning
+    {
+        public string Component { get; init; } = "";
+        public string ErrorCode { get; init; } = "";
+        public string Message { get; init; } = "";
+    }
+
+    public sealed class DiagnosticsCollectionDependencies
+    {
+        public static DiagnosticsCollectionDependencies Default { get; } = new DiagnosticsCollectionDependencies();
+
+        public Func<CancellationToken, Task<BatteryProbeResult>>? ProbeConnectionAsync { get; init; }
+        public Func<CancellationToken, Task<IReadOnlyList<PnpDeviceInfo>>>? EnumerateDevicesAsync { get; init; }
+        public Func<DriverSettingsSnapshot>? LoadSettingsSnapshot { get; init; }
+        public Func<CancellationToken, string>? CollectSystemEvents { get; init; }
+        public Func<string>? ExtractSetupApiLog { get; init; }
+        public Func<string>? GetOsVersion { get; init; }
+        public Func<DateTime>? UtcNow { get; init; }
+    }
+
     public sealed class DiagnosticsBundle
     {
         public DateTime CollectedAtUtc { get; init; } = DateTime.UtcNow;
@@ -28,6 +48,7 @@ namespace AmtPtpControlPanel.WinUI3
         public string SystemEventsExcerpt { get; init; } = "";
         public string SetupApiExcerpt { get; init; } = "";
         public string RecoveryLog { get; init; } = "";
+        public IReadOnlyList<DiagnosticsCollectionWarning> Warnings { get; init; } = Array.Empty<DiagnosticsCollectionWarning>();
     }
 
     /// <summary>
@@ -103,14 +124,28 @@ namespace AmtPtpControlPanel.WinUI3
 
         private static string? SafeGetUserName()
         {
-            try { return Environment.UserName; }
-            catch { return null; }
+            try
+            {
+                return Environment.UserName;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"[DiagnosticRedactor] Failed to read Environment.UserName ({ex.GetType().Name}).");
+                return null;
+            }
         }
 
         private static string? SafeGetMachineName()
         {
-            try { return Environment.MachineName; }
-            catch { return null; }
+            try
+            {
+                return Environment.MachineName;
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"[DiagnosticRedactor] Failed to read Environment.MachineName ({ex.GetType().Name}).");
+                return null;
+            }
         }
     }
 
@@ -125,6 +160,13 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static string ExtractFromFile(string path = DefaultSetupApiLogPath)
         {
+            return ExtractFromFile(path, onWarning: null);
+        }
+
+        public static string ExtractFromFile(
+            string path,
+            Action<DiagnosticsCollectionWarning>? onWarning)
+        {
             try
             {
                 if (!File.Exists(path))
@@ -136,7 +178,14 @@ namespace AmtPtpControlPanel.WinUI3
             }
             catch (Exception ex)
             {
-                return DiagnosticRedactor.Redact($"Unable to read setupapi.dev.log: {ex.Message}");
+                string redacted = DiagnosticRedactor.Redact($"Unable to read setupapi.dev.log: {ex.Message}");
+                onWarning?.Invoke(new DiagnosticsCollectionWarning
+                {
+                    Component = "SetupApiLog",
+                    ErrorCode = ex.GetType().Name,
+                    Message = redacted
+                });
+                return redacted;
             }
         }
 
@@ -681,18 +730,130 @@ namespace AmtPtpControlPanel.WinUI3
             string? recoveryLog,
             CancellationToken cancellationToken = default)
         {
+            return CollectAsync(
+                lastProbe,
+                devices,
+                recoveryLog,
+                DiagnosticsCollectionDependencies.Default,
+                cancellationToken);
+        }
+
+        public static Task<DiagnosticsBundle> CollectAsync(
+            BatteryProbeResult? lastProbe,
+            IReadOnlyList<PnpDeviceInfo>? devices,
+            string? recoveryLog,
+            DiagnosticsCollectionDependencies? dependencies,
+            CancellationToken cancellationToken = default)
+        {
+            DiagnosticsCollectionDependencies deps = dependencies ?? DiagnosticsCollectionDependencies.Default;
+
             return Task.Run(async () =>
             {
-                BatteryProbeResult probe = lastProbe ?? await TrackpadDeviceProbe.ProbeConnectionAsync(cancellationToken);
-                IReadOnlyList<PnpDeviceInfo> pnpDevices = devices ?? await PnpDeviceService.EnumerateTrackpadDevicesAsync(cancellationToken);
-                DriverSettingsSnapshot settings = SettingsService.LoadDiagnosticSnapshot();
-                string systemEvents = CollectRelevantSystemEvents(cancellationToken);
-                string setupApi = SetupApiLogExtractor.ExtractFromFile();
+                cancellationToken.ThrowIfCancellationRequested();
+
+                List<DiagnosticsCollectionWarning> warnings = new List<DiagnosticsCollectionWarning>();
+
+                BatteryProbeResult? probe = lastProbe;
+                if (probe == null)
+                {
+                    try
+                    {
+                        probe = deps.ProbeConnectionAsync != null
+                            ? await deps.ProbeConnectionAsync(cancellationToken)
+                            : await TrackpadDeviceProbe.ProbeConnectionAsync(cancellationToken);
+                    }
+                    catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                    {
+                        warnings.Add(CreateWarning("ConnectionProbe", ex));
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                IReadOnlyList<PnpDeviceInfo> pnpDevices = devices ?? Array.Empty<PnpDeviceInfo>();
+                if (devices == null)
+                {
+                    try
+                    {
+                        pnpDevices = deps.EnumerateDevicesAsync != null
+                            ? await deps.EnumerateDevicesAsync(cancellationToken)
+                            : await PnpDeviceService.EnumerateTrackpadDevicesAsync(cancellationToken);
+                    }
+                    catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                    {
+                        warnings.Add(CreateWarning("PnpDevices", ex));
+                        pnpDevices = Array.Empty<PnpDeviceInfo>();
+                    }
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                DriverSettingsSnapshot settings;
+                try
+                {
+                    settings = deps.LoadSettingsSnapshot != null
+                        ? deps.LoadSettingsSnapshot()
+                        : SettingsService.LoadDiagnosticSnapshot();
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    warnings.Add(CreateWarning("SettingsSnapshot", ex));
+                    settings = new DriverSettingsSnapshot();
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string systemEvents;
+                try
+                {
+                    systemEvents = deps.CollectSystemEvents != null
+                        ? deps.CollectSystemEvents(cancellationToken)
+                        : CollectRelevantSystemEvents(warnings, cancellationToken);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    DiagnosticsCollectionWarning warning = CreateWarning("SystemEvents", ex);
+                    warnings.Add(warning);
+                    systemEvents = $"Unable to query Windows System event log: {warning.Message}";
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string setupApi;
+                try
+                {
+                    setupApi = deps.ExtractSetupApiLog != null
+                        ? deps.ExtractSetupApiLog()
+                        : SetupApiLogExtractor.ExtractFromFile(SetupApiLogExtractor.DefaultSetupApiLogPath, warnings.Add);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    DiagnosticsCollectionWarning warning = CreateWarning("SetupApiLog", ex);
+                    warnings.Add(warning);
+                    setupApi = $"Unable to read setupapi.dev.log: {warning.Message}";
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                string osVersion;
+                try
+                {
+                    osVersion = deps.GetOsVersion != null
+                        ? deps.GetOsVersion()
+                        : GetSanitizedOsVersion(warnings);
+                }
+                catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
+                {
+                    warnings.Add(CreateWarning("OsVersion", ex));
+                    osVersion = RuntimeInformation.OSDescription;
+                }
+
+                DateTime collectedAtUtc = deps.UtcNow != null ? deps.UtcNow() : DateTime.UtcNow;
 
                 return new DiagnosticsBundle
                 {
-                    CollectedAtUtc = DateTime.UtcNow,
-                    OsVersion = GetSanitizedOsVersion(),
+                    CollectedAtUtc = collectedAtUtc,
+                    OsVersion = osVersion,
                     Architecture = $"OS={RuntimeInformation.OSArchitecture}, Process={RuntimeInformation.ProcessArchitecture}",
                     ControlPanelVersion = GetControlPanelVersion(),
                     ConnectionProbe = probe,
@@ -700,9 +861,23 @@ namespace AmtPtpControlPanel.WinUI3
                     Settings = settings,
                     SystemEventsExcerpt = systemEvents,
                     SetupApiExcerpt = setupApi,
-                    RecoveryLog = DiagnosticRedactor.Redact(recoveryLog)
+                    RecoveryLog = DiagnosticRedactor.Redact(recoveryLog),
+                    Warnings = warnings
                 };
             }, cancellationToken);
+        }
+
+        private static bool IsCallerCancellation(Exception ex, CancellationToken cancellationToken) =>
+            ex is OperationCanceledException && cancellationToken.IsCancellationRequested;
+
+        private static DiagnosticsCollectionWarning CreateWarning(string component, Exception ex)
+        {
+            return new DiagnosticsCollectionWarning
+            {
+                Component = component,
+                ErrorCode = ex.GetType().Name,
+                Message = DiagnosticRedactor.Redact(ex.Message)
+            };
         }
 
         public static string FormatPlainTextSummary(DiagnosticsBundle bundle)
@@ -775,6 +950,16 @@ namespace AmtPtpControlPanel.WinUI3
                 sb.AppendLine();
                 sb.AppendLine("--- Recent Recovery Log ---");
                 sb.AppendLine(bundle.RecoveryLog.TrimEnd());
+            }
+
+            if (bundle.Warnings.Count > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine($"--- Collection Warnings ({bundle.Warnings.Count}) ---");
+                foreach (DiagnosticsCollectionWarning warning in bundle.Warnings)
+                {
+                    sb.AppendLine($"* [{warning.Component}] ({warning.ErrorCode}): {DiagnosticRedactor.Redact(warning.Message)}");
+                }
             }
 
             return DiagnosticRedactor.Redact(sb.ToString());
@@ -868,6 +1053,12 @@ namespace AmtPtpControlPanel.WinUI3
                     d.StatusSummary,
                     d.ProblemDescription,
                     HardwareIds = d.HardwareIds.Select(id => DiagnosticRedactor.Redact(id)).ToArray()
+                }),
+                Warnings = bundle.Warnings.Select(w => new
+                {
+                    w.Component,
+                    w.ErrorCode,
+                    Message = DiagnosticRedactor.Redact(w.Message)
                 })
             }, JsonOptions);
         }
@@ -889,7 +1080,7 @@ namespace AmtPtpControlPanel.WinUI3
             return asm.GetName().Version?.ToString() ?? "unknown";
         }
 
-        private static string GetSanitizedOsVersion()
+        private static string GetSanitizedOsVersion(ICollection<DiagnosticsCollectionWarning>? warnings)
         {
             if (OperatingSystem.IsWindows())
             {
@@ -906,16 +1097,18 @@ namespace AmtPtpControlPanel.WinUI3
                         return $"{product} {display} (Build {build}{ubr})".Replace("  ", " ").Trim();
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Fall back to RuntimeInformation below.
+                    warnings?.Add(CreateWarning("OsVersion", ex));
                 }
             }
 
             return RuntimeInformation.OSDescription;
         }
 
-        private static string CollectRelevantSystemEvents(CancellationToken cancellationToken)
+        private static string CollectRelevantSystemEvents(
+            ICollection<DiagnosticsCollectionWarning>? warnings,
+            CancellationToken cancellationToken)
         {
             if (!OperatingSystem.IsWindows())
                 return "Windows System event log is only available on Windows.";
@@ -938,15 +1131,44 @@ namespace AmtPtpControlPanel.WinUI3
 
                 using Process? process = Process.Start(psi);
                 if (process == null)
-                    return "Failed to start wevtutil.exe.";
+                {
+                    const string startError = "Failed to start wevtutil.exe.";
+                    warnings?.Add(new DiagnosticsCollectionWarning
+                    {
+                        Component = "SystemEvents",
+                        ErrorCode = "ProcessStartFailed",
+                        Message = startError
+                    });
+                    return startError;
+                }
 
                 Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
                 Task<string> stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
 
                 if (!process.WaitForExit(5000))
                 {
-                    try { process.Kill(entireProcessTree: true); } catch { }
-                    return "Timed out reading Windows System event log.";
+                    try
+                    {
+                        process.Kill(entireProcessTree: true);
+                    }
+                    catch (Exception killEx)
+                    {
+                        warnings?.Add(new DiagnosticsCollectionWarning
+                        {
+                            Component = "SystemEvents",
+                            ErrorCode = killEx.GetType().Name,
+                            Message = DiagnosticRedactor.Redact($"Failed to terminate timed-out wevtutil.exe: {killEx.Message}")
+                        });
+                    }
+
+                    const string timeoutMessage = "Timed out reading Windows System event log.";
+                    warnings?.Add(new DiagnosticsCollectionWarning
+                    {
+                        Component = "SystemEvents",
+                        ErrorCode = "Timeout",
+                        Message = timeoutMessage
+                    });
+                    return timeoutMessage;
                 }
 
                 string stdout = stdoutTask.GetAwaiter().GetResult();
@@ -961,88 +1183,16 @@ namespace AmtPtpControlPanel.WinUI3
 
                 return SystemEventLogSanitizer.Sanitize(stdout);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!IsCallerCancellation(ex, cancellationToken))
             {
-                return DiagnosticRedactor.Redact($"Unable to query Windows System event log: {ex.Message}");
-            }
-        }
-    }
-
-    /// <summary>
-    /// Win32 Save File dialog wrapper that works reliably in elevated (requireAdministrator)
-    /// unpackaged WinUI 3 desktop applications without WinRT COM broker restrictions.
-    /// </summary>
-    internal static class NativeFileSaveDialog
-    {
-        private const int OFN_OVERWRITEPROMPT = 0x00000002;
-        private const int OFN_NOCHANGEDIR = 0x00000008;
-        private const int OFN_PATHMUSTEXIST = 0x00000800;
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct OPENFILENAME
-        {
-            public int lStructSize;
-            public IntPtr hwndOwner;
-            public IntPtr hInstance;
-            public string? lpstrFilter;
-            public IntPtr lpstrCustomFilter;
-            public int nMaxCustFilter;
-            public int nFilterIndex;
-            public IntPtr lpstrFile;
-            public int nMaxFile;
-            public IntPtr lpstrFileTitle;
-            public int nMaxFileTitle;
-            public string? lpstrInitialDir;
-            public string? lpstrTitle;
-            public int Flags;
-            public short nFileOffset;
-            public short nFileExtension;
-            public string? lpstrDefExt;
-            public IntPtr lCustData;
-            public IntPtr lpfnHook;
-            public string? lpTemplateName;
-            public IntPtr pvReserved;
-            public int dwReserved;
-            public int FlagsEx;
-        }
-
-        [DllImport("comdlg32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool GetSaveFileNameW(ref OPENFILENAME ofn);
-
-        public static string? ShowZipSaveDialog(IntPtr ownerHwnd, string defaultFileName, string dialogTitle)
-        {
-            const int maxChars = 4096;
-            IntPtr fileBuffer = Marshal.AllocHGlobal(maxChars * sizeof(char));
-            try
-            {
-                byte[] zero = new byte[maxChars * sizeof(char)];
-                Marshal.Copy(zero, 0, fileBuffer, zero.Length);
-
-                char[] initialChars = defaultFileName.ToCharArray();
-                int copyLen = Math.Min(initialChars.Length, maxChars - 1);
-                Marshal.Copy(initialChars, 0, fileBuffer, copyLen);
-
-                OPENFILENAME ofn = new OPENFILENAME
+                string redacted = DiagnosticRedactor.Redact($"Unable to query Windows System event log: {ex.Message}");
+                warnings?.Add(new DiagnosticsCollectionWarning
                 {
-                    lStructSize = Marshal.SizeOf<OPENFILENAME>(),
-                    hwndOwner = ownerHwnd,
-                    lpstrFilter = "ZIP Archive (*.zip)\0*.zip\0All Files (*.*)\0*.*\0\0",
-                    nFilterIndex = 1,
-                    lpstrFile = fileBuffer,
-                    nMaxFile = maxChars,
-                    lpstrTitle = dialogTitle,
-                    lpstrDefExt = "zip",
-                    Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
-                };
-
-                if (!GetSaveFileNameW(ref ofn))
-                    return null;
-
-                return Marshal.PtrToStringUni(fileBuffer);
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(fileBuffer);
+                    Component = "SystemEvents",
+                    ErrorCode = ex.GetType().Name,
+                    Message = redacted
+                });
+                return redacted;
             }
         }
     }

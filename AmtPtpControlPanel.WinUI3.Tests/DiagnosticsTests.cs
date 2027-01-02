@@ -1851,6 +1851,10 @@ public sealed class DiagnosticsTests
                 cancellationToken.WaitHandle.WaitOne(milliseconds);
             }
         }
+
+        public IReadOnlyList<string> GetDeviceIds(string? filter, uint flags) => Array.Empty<string>();
+
+        public string GetDeviceStringProperty(uint devInst, PnpDeviceProperty property) => "";
     }
 
     [Fact]
@@ -1935,6 +1939,249 @@ public sealed class DiagnosticsTests
         XElement? levelElement = doc.Descendants().FirstOrDefault(e => e.Name.LocalName == "requestedExecutionLevel");
         AssertTrue(levelElement != null, "Expected requestedExecutionLevel element in app.manifest.");
         AssertEqual("asInvoker", levelElement!.Attribute("level")?.Value, "WinUI3 app.manifest must remain asInvoker.");
+    }
+
+    [Fact]
+    public async Task TestCollectAsyncFullSuccessWithInjectedDependencies()
+    {
+        DateTime fixedUtc = new DateTime(2026, 7, 15, 12, 30, 45, DateTimeKind.Utc);
+        var expectedProbe = new BatteryProbeResult
+        {
+            State = ConnectionState.Connected,
+            Transport = "USB",
+            BatteryLevel = 87
+        };
+        var expectedDevice = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0265&MI_01\6&12345678&0&0001",
+            FriendlyName = "Apple Magic Trackpad 2",
+            Transport = "USB",
+            Service = "AmtPtpDeviceUsbUm",
+            DriverVersion = "2.4.0.0",
+            DriverProvider = "AmtPtp",
+            IsPresent = true,
+            StatusSummary = "Present, Started",
+            ProblemDescription = "None"
+        };
+        var expectedSettings = new DriverSettingsSnapshot
+        {
+            UsbParametersKeyPresent = true,
+            BluetoothParametersKeyPresent = false,
+            Effective = new TrackpadSettings { PalmRejection = 1, ThreeFingerDrag = 1, ThreeFingerDragReleaseDelayMs = 400 }
+        };
+
+        int probeCalls = 0;
+        int enumCalls = 0;
+        var deps = new DiagnosticsCollectionDependencies
+        {
+            ProbeConnectionAsync = _ =>
+            {
+                probeCalls++;
+                return Task.FromResult(expectedProbe);
+            },
+            EnumerateDevicesAsync = _ =>
+            {
+                enumCalls++;
+                return Task.FromResult<IReadOnlyList<PnpDeviceInfo>>(new[] { expectedDevice });
+            },
+            LoadSettingsSnapshot = () => expectedSettings,
+            CollectSystemEvents = _ => "No relevant Magic Trackpad 2 System event log entries found.",
+            ExtractSetupApiLog = () => ">>>  [Device Install (UpdateDriverForPlugAndPlayDevices) - USB\\VID_05AC&PID_0265&MI_01]",
+            GetOsVersion = () => "Windows 11 Pro 24H2 (Build 26100.1)",
+            UtcNow = () => fixedUtc
+        };
+
+        DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
+            lastProbe: null,
+            devices: null,
+            recoveryLog: @"Restarted device for C:\Users\Alice\trackpad.log",
+            dependencies: deps);
+
+        AssertEqual(1, probeCalls, "Expected ProbeConnectionAsync to be invoked once when lastProbe is null.");
+        AssertEqual(1, enumCalls, "Expected EnumerateDevicesAsync to be invoked once when devices is null.");
+        AssertEqual(fixedUtc, bundle.CollectedAtUtc, "Expected injected UTC timestamp.");
+        AssertEqual("Windows 11 Pro 24H2 (Build 26100.1)", bundle.OsVersion, "Expected injected OS version.");
+        AssertTrue(ReferenceEquals(expectedProbe, bundle.ConnectionProbe), "Expected injected probe result.");
+        AssertEqual(1, bundle.Devices.Count, "Expected injected PnP device.");
+        AssertTrue(ReferenceEquals(expectedSettings, bundle.Settings), "Expected injected settings snapshot.");
+        AssertEqual("No relevant Magic Trackpad 2 System event log entries found.", bundle.SystemEventsExcerpt, "Expected injected system events.");
+        AssertTrue(bundle.SetupApiExcerpt.Contains("VID_05AC", StringComparison.Ordinal), "Expected injected setupapi excerpt.");
+        AssertEqual(@"Restarted device for C:\Users\<REDACTED>\trackpad.log", bundle.RecoveryLog, "Expected recovery log to be redacted.");
+        AssertEqual(0, bundle.Warnings.Count, "Expected zero warnings on full success.");
+
+        // Also verify pre-supplied lastProbe and devices bypass the injected probe/enumeration delegates.
+        DiagnosticsBundle cachedBundle = await DiagnosticsService.CollectAsync(
+            lastProbe: expectedProbe,
+            devices: new[] { expectedDevice },
+            recoveryLog: null,
+            dependencies: deps);
+
+        AssertEqual(1, probeCalls, "Expected pre-supplied lastProbe not to re-invoke ProbeConnectionAsync.");
+        AssertEqual(1, enumCalls, "Expected pre-supplied devices not to re-invoke EnumerateDevicesAsync.");
+        AssertEqual(0, cachedBundle.Warnings.Count, "Expected zero warnings when using cached probe/devices.");
+    }
+
+    [Fact]
+    public async Task TestCollectAsyncPropagatesCancellation()
+    {
+        using CancellationTokenSource preCanceled = new CancellationTokenSource();
+        preCanceled.Cancel();
+
+        int probeCalls = 0;
+        var deps = new DiagnosticsCollectionDependencies
+        {
+            ProbeConnectionAsync = ct =>
+            {
+                probeCalls++;
+                ct.ThrowIfCancellationRequested();
+                return Task.FromResult(new BatteryProbeResult());
+            }
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DiagnosticsService.CollectAsync(null, null, null, deps, preCanceled.Token));
+        AssertEqual(0, probeCalls, "Pre-cancelled token should prevent executing collection steps.");
+
+        using CancellationTokenSource midCanceled = new CancellationTokenSource();
+        var midDeps = new DiagnosticsCollectionDependencies
+        {
+            ProbeConnectionAsync = async ct =>
+            {
+                midCanceled.Cancel();
+                await Task.Yield();
+                ct.ThrowIfCancellationRequested();
+                return new BatteryProbeResult();
+            }
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DiagnosticsService.CollectAsync(null, null, null, midDeps, midCanceled.Token));
+    }
+
+    [Fact]
+    public async Task TestCollectAsyncPartialFailuresDegradeAndRedactStructuredWarnings()
+    {
+        var deps = new DiagnosticsCollectionDependencies
+        {
+            ProbeConnectionAsync = _ => Task.FromException<BatteryProbeResult>(
+                new InvalidOperationException(@"Pipe failed for C:\Users\JaneDoe\pipe.sock SID S-1-5-21-1000-2000-3000-1001")),
+            EnumerateDevicesAsync = _ => Task.FromException<IReadOnlyList<PnpDeviceInfo>>(
+                new UnauthorizedAccessException(@"CfgMgr denied DEV_AABBCCDDEEFF")),
+            LoadSettingsSnapshot = () => throw new IOException(@"Registry hive locked under C:\Users\JaneDoe\NTUSER.DAT"),
+            CollectSystemEvents = _ => throw new TimeoutException(@"wevtutil timed out for C:\Users\JaneDoe\events.evtx"),
+            ExtractSetupApiLog = () => throw new UnauthorizedAccessException(@"Access denied to C:\Users\JaneDoe\setupapi.dev.log"),
+            GetOsVersion = () => throw new InvalidOperationException(@"Registry read failed for C:\Users\JaneDoe\os.reg"),
+            UtcNow = () => new DateTime(2026, 7, 15, 13, 0, 0, DateTimeKind.Utc)
+        };
+
+        DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(null, null, null, deps);
+
+        AssertTrue(bundle.ConnectionProbe == null, "Probe failure should degrade ConnectionProbe to null.");
+        AssertEqual(0, bundle.Devices.Count, "PnP failure should degrade Devices to empty.");
+        AssertFalse(bundle.Settings.UsbParametersKeyPresent, "Settings failure should degrade to default snapshot.");
+        AssertFalse(string.IsNullOrWhiteSpace(bundle.OsVersion), "OS version failure should fall back to RuntimeInformation.OSDescription.");
+        AssertEqual(6, bundle.Warnings.Count, "Expected 6 structured warnings for all 6 failed steps.");
+
+        string[] expectedComponents = { "ConnectionProbe", "PnpDevices", "SettingsSnapshot", "SystemEvents", "SetupApiLog", "OsVersion" };
+        foreach (string component in expectedComponents)
+        {
+            AssertTrue(bundle.Warnings.Any(w => w.Component == component), $"Expected structured warning for component '{component}'.");
+        }
+
+        DiagnosticsCollectionWarning timeoutWarning = bundle.Warnings.Single(w => w.Component == "SystemEvents");
+        AssertEqual(nameof(TimeoutException), timeoutWarning.ErrorCode, "Expected TimeoutException error code on SystemEvents warning.");
+
+        foreach (DiagnosticsCollectionWarning warning in bundle.Warnings)
+        {
+            AssertFalse(warning.Message.Contains("JaneDoe", StringComparison.OrdinalIgnoreCase), $"Warning '{warning.Component}' must redact username path.");
+            AssertFalse(warning.Message.Contains("S-1-5-21-1000-2000-3000-1001", StringComparison.OrdinalIgnoreCase), $"Warning '{warning.Component}' must redact Windows SID.");
+            AssertFalse(warning.Message.Contains("AABBCCDDEEFF", StringComparison.OrdinalIgnoreCase), $"Warning '{warning.Component}' must redact Bluetooth MAC.");
+        }
+
+        string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
+        AssertTrue(summary.Contains("--- Collection Warnings (6) ---", StringComparison.Ordinal), "Plain text summary should include Collection Warnings section.");
+        AssertFalse(summary.Contains("JaneDoe", StringComparison.OrdinalIgnoreCase), "Plain text summary must not leak username from warnings.");
+
+        string json = DiagnosticsService.FormatDevicesJson(bundle);
+        AssertFalse(json.Contains("JaneDoe", StringComparison.OrdinalIgnoreCase), "JSON export must not leak username from warnings.");
+        using (JsonDocument doc = JsonDocument.Parse(json))
+        {
+            JsonElement warningsElem = doc.RootElement.GetProperty("Warnings");
+            AssertEqual(6, warningsElem.GetArrayLength(), "JSON export should serialize all 6 structured warnings.");
+            AssertEqual("ConnectionProbe", warningsElem[0].GetProperty("Component").GetString(), "First warning component mismatch.");
+        }
+
+        string zipPath = Path.Combine(Path.GetTempPath(), $"mt2-diag-warn-{Guid.NewGuid():N}.zip");
+        try
+        {
+            await DiagnosticsService.ExportZipAsync(bundle, zipPath);
+            using ZipArchive archive = ZipFile.OpenRead(zipPath);
+            using StreamReader summaryReader = new StreamReader(archive.GetEntry("summary.txt")!.Open());
+            string zipSummary = summaryReader.ReadToEnd();
+            AssertTrue(zipSummary.Contains("--- Collection Warnings (6) ---", StringComparison.Ordinal), "ZIP summary.txt should include collection warnings.");
+            AssertFalse(zipSummary.Contains("JaneDoe", StringComparison.OrdinalIgnoreCase), "ZIP summary.txt must redact warning paths.");
+        }
+        finally
+        {
+            if (File.Exists(zipPath))
+                File.Delete(zipPath);
+        }
+    }
+
+    [Fact]
+    public void TestSetupApiLogExtractorReportsWarningOnReadFailure()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"mt2-setupapi-dir-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string tempFile = Path.Combine(tempDir, "setupapi.dev.log");
+        File.WriteAllText(tempFile, ">>>  [AmtPtp]\n");
+        try
+        {
+            var warnings = new List<DiagnosticsCollectionWarning>();
+            string errResult;
+            if (OperatingSystem.IsWindows())
+            {
+                using FileStream exclusiveLock = new FileStream(tempFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                errResult = SetupApiLogExtractor.ExtractFromFile(tempFile, warnings.Add);
+            }
+            else
+            {
+                File.SetUnixFileMode(tempFile, UnixFileMode.None);
+                errResult = SetupApiLogExtractor.ExtractFromFile(tempFile, warnings.Add);
+            }
+
+            AssertTrue(errResult.StartsWith("Unable to read setupapi.dev.log:", StringComparison.Ordinal), "Expected degraded error message on unreadable file.");
+            AssertEqual(1, warnings.Count, "Expected structured warning when ExtractFromFile throws.");
+            AssertEqual("SetupApiLog", warnings[0].Component, "Expected SetupApiLog warning component.");
+            AssertFalse(string.IsNullOrWhiteSpace(warnings[0].ErrorCode), "Expected non-empty ErrorCode on SetupApiLog warning.");
+        }
+        finally
+        {
+            if (!OperatingSystem.IsWindows() && File.Exists(tempFile))
+                File.SetUnixFileMode(tempFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (Directory.Exists(tempDir))
+                Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void TestNativeFileSaveDialogIsSeparatedFromDiagnosticsServiceAndTestProject()
+    {
+        string repoRoot = FindRepoRoot();
+        string nativeDialogPath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3", "NativeFileSaveDialog.cs");
+        string diagnosticsServicePath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3", "DiagnosticsService.cs");
+        string testsCsprojPath = Path.Combine(repoRoot, "AmtPtpControlPanel.WinUI3.Tests", "AmtPtpControlPanel.WinUI3.Tests.csproj");
+
+        AssertTrue(File.Exists(nativeDialogPath), "Expected NativeFileSaveDialog.cs to exist as a standalone file.");
+        string nativeDialogSource = File.ReadAllText(nativeDialogPath);
+        AssertTrue(nativeDialogSource.Contains("comdlg32.dll", StringComparison.OrdinalIgnoreCase), "Expected comdlg32.dll P/Invoke in NativeFileSaveDialog.cs.");
+
+        string diagnosticsSource = File.ReadAllText(diagnosticsServicePath);
+        AssertFalse(diagnosticsSource.Contains("comdlg32.dll", StringComparison.OrdinalIgnoreCase), "DiagnosticsService.cs must not contain comdlg32.dll P/Invoke.");
+        AssertFalse(diagnosticsSource.Contains("class NativeFileSaveDialog", StringComparison.Ordinal), "DiagnosticsService.cs must not declare NativeFileSaveDialog.");
+
+        string testsCsproj = File.ReadAllText(testsCsprojPath);
+        AssertFalse(testsCsproj.Contains("NativeFileSaveDialog.cs", StringComparison.OrdinalIgnoreCase), "WinUI3.Tests.csproj must not compile NativeFileSaveDialog.cs.");
     }
 
     private static string FindRepoRoot()
