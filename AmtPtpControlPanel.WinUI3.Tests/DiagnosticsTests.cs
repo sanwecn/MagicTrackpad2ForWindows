@@ -335,6 +335,45 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public void TestSetupApiExtractorKeepsNewestSectionsWhenExceedingBudget()
+    {
+        const int maxTotalChars = 256 * 1024;
+        string paddingLine = "     " + new string('a', 95);
+        string[] sectionBlocks = new string[6];
+
+        for (int i = 1; i <= 6; i++)
+        {
+            var lines = new List<string>(502)
+            {
+                $">>>  [Device Install - AmtPtp Section {i}]"
+            };
+            for (int lineIdx = 0; lineIdx < 500; lineIdx++)
+            {
+                lines.Add(paddingLine);
+            }
+            lines.Add($"<<<  [Exit status: SUCCESS - Section {i}]");
+            sectionBlocks[i - 1] = string.Join("\n", lines);
+        }
+
+        string sampleLog = string.Join("\n", sectionBlocks);
+        using StringReader reader = new StringReader(sampleLog);
+        string excerpt = SetupApiLogExtractor.ExtractFromReader(reader);
+
+        AssertTrue(excerpt.Length <= maxTotalChars, $"SetupAPI excerpt length ({excerpt.Length}) must not exceed MaxTotalChars ({maxTotalChars}).");
+        AssertFalse(excerpt.Contains("AmtPtp Section 1", StringComparison.Ordinal), "Oldest section (Section 1) should be dropped when total length exceeds budget.");
+        AssertTrue(excerpt.Contains("AmtPtp Section 6", StringComparison.Ordinal), "Newest section (Section 6) must be retained when total length exceeds budget.");
+        AssertTrue(excerpt.Contains("Exit status: SUCCESS - Section 6", StringComparison.Ordinal), "Newest section (Section 6) must be retained in full.");
+
+        int prevIndex = -1;
+        for (int i = 2; i <= 6; i++)
+        {
+            int idx = excerpt.IndexOf($"AmtPtp Section {i}", StringComparison.Ordinal);
+            AssertTrue(idx > prevIndex, $"Expected Section {i} to appear in chronological order after previous sections.");
+            prevIndex = idx;
+        }
+    }
+
+    [Fact]
     public void TestShippingInfAlignment()
     {
         string repoRoot = FindRepoRoot();

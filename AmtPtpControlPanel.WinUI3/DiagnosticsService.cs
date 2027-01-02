@@ -182,13 +182,34 @@ namespace AmtPtpControlPanel.WinUI3
             if (recentSections.Count == 0)
                 return "No Magic Trackpad 2 / AmtPtp sections found in setupapi.dev.log.";
 
-            StringBuilder output = new StringBuilder();
-            foreach (string section in recentSections)
+            string[] sections = recentSections.ToArray();
+            string[] trimmedSections = new string[sections.Length];
+            int separatorLength = Environment.NewLine.Length * 2;
+            int startIndex = sections.Length;
+            int totalChars = 0;
+
+            for (int i = sections.Length - 1; i >= 0; i--)
             {
-                if (output.Length + section.Length > MaxTotalChars)
+                string trimmed = sections[i].TrimEnd();
+                int addition = trimmed.Length + (startIndex < sections.Length ? separatorLength : 0);
+                if (totalChars + addition > MaxTotalChars)
                     break;
-                output.AppendLine(section.TrimEnd());
-                output.AppendLine();
+
+                trimmedSections[i] = trimmed;
+                totalChars += addition;
+                startIndex = i;
+            }
+
+            StringBuilder output = new StringBuilder(totalChars);
+            for (int i = startIndex; i < sections.Length; i++)
+            {
+                if (i > startIndex)
+                {
+                    output.AppendLine();
+                    output.AppendLine();
+                }
+
+                output.Append(trimmedSections[i]);
             }
 
             return DiagnosticRedactor.Redact(output.ToString().TrimEnd());
