@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <MSBuildAllProjects Condition="'$(MSBuildVersion)' == '' Or '$(MSBuildVersion)' &lt; '16.0'">$(MSBuildAllProjects);$(MSBuildThisFileFullPath)</MSBuildAllProjects>
+    <HasSharedItems>true</HasSharedItems>
+  </PropertyGroup>
+  <PropertyGroup Label="Configuration">
+    <Import_RootNamespace>AmtPtpControlPanel.Shared</Import_RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(MSBuildThisFileDirectory)DeviceIpcContracts.cs">
+      <Link>Shared\DeviceIpcContracts.cs</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)BoundedTaskHelper.cs">
+      <Link>Shared\BoundedTaskHelper.cs</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)UsbPipeClient.cs">
+      <Link>Shared\UsbPipeClient.cs</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)BluetoothOverlappedIoctlExecutor.cs">
+      <Link>Shared\BluetoothOverlappedIoctlExecutor.cs</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)BluetoothDeviceClient.cs">
+      <Link>Shared\BluetoothDeviceClient.cs</Link>
+    </Compile>
+    <Compile Include="$(MSBuildThisFileDirectory)DeviceIpcClient.cs">
+      <Link>Shared\DeviceIpcClient.cs</Link>
+    </Compile>
+  </ItemGroup>
+</Project>

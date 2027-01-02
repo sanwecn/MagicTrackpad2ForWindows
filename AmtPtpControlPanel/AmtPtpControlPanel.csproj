@@ -82,9 +82,6 @@
     </Compile>
     <Compile Include="Program.cs" />
     <Compile Include="LocalizationManager.cs" />
-    <Compile Include="..\AmtPtpControlPanel.Shared\DeviceIpcClient.cs">
-      <Link>Shared\DeviceIpcClient.cs</Link>
-    </Compile>
     <Compile Include="Properties\AssemblyInfo.cs" />
     <EmbeddedResource Include="Main.resx">
       <DependentUpon>Main.cs</DependentUpon>
@@ -119,5 +116,6 @@
   <ItemGroup>
     <None Include="Resources\Icon1.ico" />
   </ItemGroup>
+  <Import Project="..\AmtPtpControlPanel.Shared\AmtPtpControlPanel.Shared.projitems" Label="Shared" />
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

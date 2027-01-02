@@ -2,10 +2,10 @@
 """Verify cross-module protocol contract parity between C drivers and C# Control Panel.
 
 Checks four contract groups using only the Python standard library:
-1. Bluetooth IPC: IOCTLs (ControlDevice.h <-> DeviceIpcClient.cs) and device symbolic links
-   (ControlDevice.c <-> DeviceIpcClient.cs).
+1. Bluetooth IPC: IOCTLs (ControlDevice.h <-> BluetoothDeviceClient.cs) and device symbolic links
+   (ControlDevice.c <-> DeviceIpcContracts.cs).
 2. USB Named-Pipe IPC: pipe names, command opcodes, and response status bytes
-   (ControlPanel.c <-> DeviceIpcClient.cs).
+   (ControlPanel.c <-> DeviceIpcContracts.cs, UsbPipeClient.cs).
 3. Registry Settings: value names and default fallback values across USB driver
    (AmtPtpDeviceUsbUm/Device.c, ControlPanel.c), Bluetooth driver (AmtPtpHidFilter/include/Driver.h,
    Driver.c, ControlDevice.c), shared header (common/ThreeFingerDrag.h), and C# Control Panel
@@ -314,11 +314,13 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
 
     header_rel = "AmtPtpHidFilter/include/ControlDevice.h"
     c_dev_rel = "AmtPtpHidFilter/ControlDevice.c"
-    cs_rel = "AmtPtpControlPanel.Shared/DeviceIpcClient.cs"
+    cs_bt_rel = "AmtPtpControlPanel.Shared/BluetoothDeviceClient.cs"
+    cs_contracts_rel = "AmtPtpControlPanel.Shared/DeviceIpcContracts.cs"
 
     header_src = join_c_line_continuations(strip_c_comments(read_text(repo_root, header_rel)))
     c_dev_src = strip_c_comments(read_text(repo_root, c_dev_rel))
-    cs_src = strip_cs_comments(read_text(repo_root, cs_rel))
+    cs_bt_src = strip_cs_comments(read_text(repo_root, cs_bt_rel))
+    cs_contracts_src = strip_cs_comments(read_text(repo_root, cs_contracts_rel))
 
     # Parse C function-like helper macros (e.g., PTPFILTER_CTL_CODE(x)).
     helper_macros: dict[str, tuple[str, str]] = {}
@@ -339,12 +341,12 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
         "FILE_WRITE_ACCESS": WIN32_ACCESS["FILE_WRITE_ACCESS"],
     }
     for const_name, expected_val in cs_win32_consts.items():
-        actual_val = parse_cs_int_const(cs_src, "uint", const_name, cs_rel)
+        actual_val = parse_cs_int_const(cs_bt_src, "uint", const_name, cs_bt_rel)
         result.checks += 1
         if actual_val != expected_val:
             result.errors.append(
                 f"Bluetooth CTL_CODE constant {const_name}: Win32=0x{expected_val:X} != "
-                f"C# ({cs_rel})=0x{actual_val:X}"
+                f"C# ({cs_bt_rel})=0x{actual_val:X}"
             )
 
     ioctl_pairs = [
@@ -359,27 +361,27 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
         cs_match = re.findall(
             rf"\bstatic\s+readonly\s+uint\s+{re.escape(cs_name)}\s*=\s*"
             r"CTL_CODE\s*\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^,]+?)\s*\)\s*;",
-            cs_src,
+            cs_bt_src,
             re.DOTALL,
         )
         if len(cs_match) != 1:
             raise ContractParseError(
-                f"Expected exactly 1 CTL_CODE definition for {cs_name} in {cs_rel}, found {len(cs_match)}"
+                f"Expected exactly 1 CTL_CODE definition for {cs_name} in {cs_bt_rel}, found {len(cs_match)}"
             )
         dev_type, fn_expr, method, access = (part.strip() for part in cs_match[0])
         cs_spec = compute_ctl_code(
             dev_type,
-            parse_cs_int(fn_expr, f"{cs_rel}:{cs_name}"),
+            parse_cs_int(fn_expr, f"{cs_bt_rel}:{cs_name}"),
             method,
             access,
-            f"{cs_rel}:{cs_name}",
+            f"{cs_bt_rel}:{cs_name}",
         )
 
         result.checks += 1
         if c_spec != cs_spec:
             result.errors.append(
                 f"Bluetooth IOCTL mismatch for {c_name} <-> {cs_name}: "
-                f"C ({header_rel})={c_spec.format()} != C# ({cs_rel})={cs_spec.format()}"
+                f"C ({header_rel})={c_spec.format()} != C# ({cs_bt_rel})={cs_spec.format()}"
             )
 
     # Parse Bluetooth device symbolic links.
@@ -407,10 +409,10 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
             )
         c_link_name = c_raw_path[len(dos_prefix):]
 
-        cs_raw_path = parse_cs_string_const(cs_src, cs_const, cs_rel)
+        cs_raw_path = parse_cs_string_const(cs_contracts_src, cs_const, cs_contracts_rel)
         if not cs_raw_path.startswith(win32_prefix):
             raise ContractParseError(
-                f"Expected {cs_const} in {cs_rel} to start with {win32_prefix!r}, got {cs_raw_path!r}"
+                f"Expected {cs_const} in {cs_contracts_rel} to start with {win32_prefix!r}, got {cs_raw_path!r}"
             )
         cs_link_name = cs_raw_path[len(win32_prefix):]
 
@@ -419,7 +421,7 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
             result.errors.append(
                 f"Bluetooth symlink mismatch for {c_var} <-> {cs_const}: "
                 f"C ({c_dev_rel})={c_raw_path!r} ({c_link_name!r}) != "
-                f"C# ({cs_rel})={cs_raw_path!r} ({cs_link_name!r})"
+                f"C# ({cs_contracts_rel})={cs_raw_path!r} ({cs_link_name!r})"
             )
 
     return result
@@ -433,10 +435,12 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
     result = GroupResult("USB Named-Pipe IPC (Pipes, Opcodes & Status Bytes)")
 
     c_rel = "AmtPtpDeviceUsbUm/ControlPanel.c"
-    cs_rel = "AmtPtpControlPanel.Shared/DeviceIpcClient.cs"
+    cs_contracts_rel = "AmtPtpControlPanel.Shared/DeviceIpcContracts.cs"
+    cs_usb_rel = "AmtPtpControlPanel.Shared/UsbPipeClient.cs"
 
     c_defines = parse_c_defines(read_text(repo_root, c_rel), c_rel)
-    cs_src = strip_cs_comments(read_text(repo_root, cs_rel))
+    cs_contracts_src = strip_cs_comments(read_text(repo_root, cs_contracts_rel))
+    cs_usb_src = strip_cs_comments(read_text(repo_root, cs_usb_rel))
 
     pipe_prefix = "\\\\.\\pipe\\"
     pipe_pairs = [
@@ -450,13 +454,13 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
                 f"Expected {c_macro} in {c_rel} to start with {pipe_prefix!r}, got {c_full_name!r}"
             )
         c_pipe_name = c_full_name[len(pipe_prefix):]
-        cs_pipe_name = parse_cs_string_const(cs_src, cs_const, cs_rel)
+        cs_pipe_name = parse_cs_string_const(cs_contracts_src, cs_const, cs_contracts_rel)
 
         result.checks += 1
         if c_pipe_name != cs_pipe_name:
             result.errors.append(
                 f"USB pipe name mismatch for {c_macro} <-> {cs_const}: "
-                f"C ({c_rel})={c_pipe_name!r} != C# ({cs_rel})={cs_pipe_name!r}"
+                f"C ({c_rel})={c_pipe_name!r} != C# ({cs_contracts_rel})={cs_pipe_name!r}"
             )
 
     byte_pairs = [
@@ -469,13 +473,13 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
     ]
     for c_macro, cs_const in byte_pairs:
         c_val = resolve_c_int_expr(require_c_define(c_defines, c_macro, c_rel), c_defines, f"{c_rel}:{c_macro}")
-        cs_val = parse_cs_int_const(cs_src, "byte", cs_const, cs_rel)
+        cs_val = parse_cs_int_const(cs_usb_src, "byte", cs_const, cs_usb_rel)
 
         result.checks += 1
         if c_val != cs_val:
             result.errors.append(
                 f"USB pipe byte mismatch for {c_macro} <-> {cs_const}: "
-                f"C ({c_rel})=0x{c_val:02X} != C# ({cs_rel})=0x{cs_val:02X}"
+                f"C ({c_rel})=0x{c_val:02X} != C# ({cs_usb_rel})=0x{cs_val:02X}"
             )
 
     return result
