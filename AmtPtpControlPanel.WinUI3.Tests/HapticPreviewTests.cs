@@ -659,6 +659,260 @@ public sealed class HapticPreviewTests
     }
 
     [Fact]
+    public async Task VerifyOverlappedIoctlHandlesDisposedCtsBeforePendingConstruction()
+    {
+        CancellationTokenSource cts = new();
+        LifecycleOverlappedApi api = new((_, _, _) => cts.Dispose());
+        IBluetoothIoctlExecutor executor = BluetoothDeviceClient.CreateOverlappedExecutor(
+            api,
+            (_, _) => throw new ObjectDisposedException(nameof(CancellationTokenSource)));
+
+        bool caughtCancellation = false;
+        try
+        {
+            await executor.ExecuteAsync(
+                DeviceIpcOptions.DefaultBluetoothHapticDevicePath,
+                BluetoothDeviceClient.IOCTL_PTPFILTER_ACTUATE,
+                0x040415u,
+                hasInput: true,
+                expectData: false,
+                cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            caughtCancellation = true;
+        }
+
+        Assert(caughtCancellation, "Expected OperationCanceledException when cancellation registration throws ObjectDisposedException");
+        AssertEqual(api.CancelCalls, 1, "CancelIoEx must be called once when registration observes ObjectDisposedException");
+        Assert(api.Handle is not null && !api.Handle.IsClosed, "Device handle must remain alive until late IRP completion");
+        Assert(api.WaitEvent is not null && !api.WaitEvent.SafeWaitHandle.IsClosed, "Wait event must remain alive until late IRP completion");
+
+        api.CompletePending(success: false, bytesReturned: 0u, win32Error: IoctlResult.ErrorOperationAborted);
+        await WaitUntilClosedAsync(api.Handle!, api.WaitEvent!, TimeSpan.FromSeconds(2));
+
+        AssertEqual(api.NonBlockingGetOverlappedCalls, 1, "Late completion must call non-blocking GetOverlappedResult once");
+        AssertEqual(api.BlockingGetOverlappedCalls, 0, "Blocking GetOverlappedResult must never be called");
+    }
+
+    [Fact]
+    public async Task VerifyOverlappedIoctlImmediateSignalDisposesCancelRegistration()
+    {
+        for (int iteration = 0; iteration < 20; iteration++)
+        {
+            using CancellationTokenSource cts = new();
+            int callbackInvocations = 0;
+            LifecycleOverlappedApi? api = null;
+            api = new LifecycleOverlappedApi((ev, _, _) =>
+            {
+                api!.MarkCompleted(success: true, bytesReturned: sizeof(uint), win32Error: 0, payloadValue: 77u);
+                ev.Set();
+            });
+
+            IBluetoothIoctlExecutor executor = BluetoothDeviceClient.CreateOverlappedExecutor(
+                api,
+                (ct, cb) => ct.Register(() =>
+                {
+                    Interlocked.Increment(ref callbackInvocations);
+                    cb();
+                }));
+
+            IoctlResult result = await executor.ExecuteAsync(
+                DeviceIpcOptions.DefaultBluetoothBatteryDevicePath,
+                BluetoothDeviceClient.IOCTL_GET_BATTERY,
+                expectData: true,
+                cts.Token);
+
+            Assert(result.Success, $"Iteration {iteration}: immediate-signal overlapped IOCTL should succeed");
+            AssertEqual(result.Value, 77u, $"Iteration {iteration}: unexpected payload value");
+
+            await WaitUntilClosedAsync(api.Handle!, api.WaitEvent!, TimeSpan.FromSeconds(2));
+
+            AssertEqual(api.NonBlockingGetOverlappedCalls, 1, $"Iteration {iteration}: GetOverlappedResult should run once");
+            AssertEqual(api.BlockingGetOverlappedCalls, 0, $"Iteration {iteration}: blocking GetOverlappedResult must never run");
+            AssertEqual(api.CancelCalls, 0, $"Iteration {iteration}: CancelIoEx should not be called on normal completion");
+
+            cts.Cancel();
+            AssertEqual(Volatile.Read(ref callbackInvocations), 0, $"Iteration {iteration}: _cancelRegistration must be disposed before completion returns");
+        }
+    }
+
+    [Fact]
+    public async Task VerifySendIoctlTimeoutDefersDeadlineCtsDisposalAndCleansUpOnce()
+    {
+        TaskCompletionSource<bool> deviceIoControlEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> registrationObserved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim allowDeviceIoControlReturn = new(false);
+        bool tokenWasCancelledAtRegister = false;
+
+        LifecycleOverlappedApi api = new((_, _, _) =>
+        {
+            deviceIoControlEntered.TrySetResult(true);
+            allowDeviceIoControlReturn.Wait(TimeSpan.FromSeconds(5));
+        });
+
+        IBluetoothIoctlExecutor executor = BluetoothDeviceClient.CreateOverlappedExecutor(
+            api,
+            (ct, cb) =>
+            {
+                tokenWasCancelledAtRegister = ct.IsCancellationRequested;
+                CancellationTokenRegistration reg = ct.Register(cb);
+                registrationObserved.TrySetResult(true);
+                return reg;
+            });
+
+        DeviceIpcOptions options = new() { BluetoothTimeout = TimeSpan.FromMilliseconds(60) };
+        BluetoothDeviceClient btClient = new(options, executor);
+
+        Task<IoctlResult> sendTask = btClient.GetBatteryAsync();
+        await deviceIoControlEntered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        IoctlResult result = await sendTask.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert(!result.Success && result.TimedOut, "SendIoctlAsync must return TimedOut when deadline expires");
+
+        allowDeviceIoControlReturn.Set();
+        await registrationObserved.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Stopwatch sw = Stopwatch.StartNew();
+        while (api.CancelCalls < 1 && sw.Elapsed < TimeSpan.FromSeconds(2))
+            await Task.Delay(5);
+
+        Assert(tokenWasCancelledAtRegister, "deadlineCts token should be cancelled (and still undisposed) during delayed PendingOverlappedIoctl registration");
+        AssertEqual(api.CancelCalls, 1, "CancelIoEx must be invoked once for the timed-out pending IRP");
+        Assert(api.Handle is not null && !api.Handle.IsClosed, "Device handle must remain open before late IRP completion");
+        Assert(api.WaitEvent is not null && !api.WaitEvent.SafeWaitHandle.IsClosed, "Wait event must remain open before late IRP completion");
+
+        api.CompletePending(success: false, bytesReturned: 0u, win32Error: IoctlResult.ErrorOperationAborted);
+        await WaitUntilClosedAsync(api.Handle!, api.WaitEvent!, TimeSpan.FromSeconds(2));
+
+        AssertEqual(api.CancelCalls, 1, "CancelIoEx must still have been called only once");
+        AssertEqual(api.NonBlockingGetOverlappedCalls, 1, "Late completion must call non-blocking GetOverlappedResult once");
+        AssertEqual(api.BlockingGetOverlappedCalls, 0, "Blocking GetOverlappedResult must never be called");
+    }
+
+    private sealed class LifecycleOverlappedApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
+    {
+        private const int ErrorIoPending = 997;
+        private const int ErrorIoIncomplete = 996;
+
+        private readonly object _gate = new();
+        private readonly Action<ManualResetEvent, IntPtr, uint>? _onDeviceIoControl;
+        private bool _completed;
+        private bool _succeeded;
+        private uint _bytesReturned;
+        private int _win32Error = ErrorIoIncomplete;
+        private int _cancelCalls;
+        private int _nonBlockingGetOverlappedCalls;
+        private int _blockingGetOverlappedCalls;
+
+        public SafeFileHandle? Handle { get; private set; }
+        public ManualResetEvent? WaitEvent { get; private set; }
+        public IntPtr OutBuffer { get; private set; }
+
+        public int CancelCalls => Volatile.Read(ref _cancelCalls);
+        public int NonBlockingGetOverlappedCalls => Volatile.Read(ref _nonBlockingGetOverlappedCalls);
+        public int BlockingGetOverlappedCalls => Volatile.Read(ref _blockingGetOverlappedCalls);
+
+        public LifecycleOverlappedApi(Action<ManualResetEvent, IntPtr, uint>? onDeviceIoControl = null)
+        {
+            _onDeviceIoControl = onDeviceIoControl;
+        }
+
+        public SafeFileHandle CreateFile(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile,
+            out int win32Error)
+        {
+            win32Error = 0;
+            SafeFileHandle handle = new(new IntPtr(1), ownsHandle: false);
+            Handle = handle;
+            return handle;
+        }
+
+        public ManualResetEvent CreateWaitEvent()
+        {
+            ManualResetEvent ev = new(false);
+            WaitEvent = ev;
+            return ev;
+        }
+
+        public bool DeviceIoControl(
+            SafeFileHandle hDevice,
+            uint dwIoControlCode,
+            IntPtr lpInBuffer,
+            uint nInBufferSize,
+            IntPtr lpOutBuffer,
+            uint nOutBufferSize,
+            out uint lpBytesReturned,
+            IntPtr lpOverlapped,
+            out int win32Error)
+        {
+            OutBuffer = lpOutBuffer;
+            _onDeviceIoControl?.Invoke(WaitEvent!, lpOutBuffer, nOutBufferSize);
+            lpBytesReturned = 0;
+            win32Error = ErrorIoPending;
+            return false;
+        }
+
+        public bool GetOverlappedResult(
+            SafeFileHandle hFile,
+            IntPtr lpOverlapped,
+            out uint lpNumberOfBytesTransferred,
+            bool bWait,
+            out int win32Error)
+        {
+            if (bWait)
+                Interlocked.Increment(ref _blockingGetOverlappedCalls);
+            else
+                Interlocked.Increment(ref _nonBlockingGetOverlappedCalls);
+
+            lock (_gate)
+            {
+                if (_completed)
+                {
+                    lpNumberOfBytesTransferred = _bytesReturned;
+                    win32Error = _win32Error;
+                    return _succeeded;
+                }
+            }
+
+            lpNumberOfBytesTransferred = 0;
+            win32Error = ErrorIoIncomplete;
+            return false;
+        }
+
+        public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
+        {
+            Interlocked.Increment(ref _cancelCalls);
+            return true;
+        }
+
+        public void MarkCompleted(bool success, uint bytesReturned, int win32Error, uint? payloadValue = null)
+        {
+            lock (_gate)
+            {
+                if (payloadValue.HasValue && OutBuffer != IntPtr.Zero)
+                    Marshal.WriteInt32(OutBuffer, unchecked((int)payloadValue.Value));
+                _completed = true;
+                _succeeded = success;
+                _bytesReturned = bytesReturned;
+                _win32Error = win32Error;
+            }
+        }
+
+        public void CompletePending(bool success, uint bytesReturned, int win32Error, uint? payloadValue = null)
+        {
+            MarkCompleted(success, bytesReturned, win32Error, payloadValue);
+            WaitEvent!.Set();
+        }
+    }
+
+    [Fact]
     public async Task VerifyBtIoctlRejectsShortOutputOnSyncPath()
     {
         foreach (uint shortLen in new uint[] { 0u, 1u, 2u, 3u })

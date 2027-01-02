@@ -1049,10 +1049,24 @@ namespace AmtPtpControlPanel.Shared
 
         internal static IBluetoothIoctlExecutor CreateOverlappedExecutor(INativeOverlappedIoctlApi nativeApi)
         {
+            return CreateOverlappedExecutor(nativeApi, DefaultRegisterCancellation);
+        }
+
+        internal static IBluetoothIoctlExecutor CreateOverlappedExecutor(
+            INativeOverlappedIoctlApi nativeApi,
+            Func<CancellationToken, Action, CancellationTokenRegistration> registerCancellation)
+        {
             if (nativeApi == null)
                 throw new ArgumentNullException(nameof(nativeApi));
+            if (registerCancellation == null)
+                throw new ArgumentNullException(nameof(registerCancellation));
 
-            return new Win32BluetoothIoctlExecutor(nativeApi);
+            return new Win32BluetoothIoctlExecutor(nativeApi, registerCancellation);
+        }
+
+        private static CancellationTokenRegistration DefaultRegisterCancellation(CancellationToken cancellationToken, Action callback)
+        {
+            return cancellationToken.Register(callback);
         }
 
         private sealed class PendingOverlappedIoctl
@@ -1061,14 +1075,16 @@ namespace AmtPtpControlPanel.Shared
             private readonly INativeOverlappedIoctlApi _nativeApi;
             private readonly SafeFileHandle _hDevice;
             private readonly ManualResetEvent _waitEvent;
-            private readonly IntPtr _pOverlapped;
-            private readonly IntPtr _pInBuffer;
-            private readonly IntPtr _pOutBuffer;
+            private IntPtr _pOverlapped;
+            private IntPtr _pInBuffer;
+            private IntPtr _pOutBuffer;
             private readonly bool _expectData;
             private readonly CancellationToken _cancellationToken;
             private readonly TaskCompletionSource<IoctlResult> _tcs;
             private readonly RegisteredWaitHandle _waitHandle;
-            private readonly CancellationTokenRegistration _cancelRegistration;
+            private CancellationTokenRegistration _cancelRegistration;
+            private bool _hasCancelRegistration;
+            private bool _cancelRequested;
             private bool _cleanedUp;
 
             public PendingOverlappedIoctl(
@@ -1079,7 +1095,8 @@ namespace AmtPtpControlPanel.Shared
                 IntPtr pInBuffer,
                 IntPtr pOutBuffer,
                 bool expectData,
-                CancellationToken cancellationToken)
+                CancellationToken cancellationToken,
+                Func<CancellationToken, Action, CancellationTokenRegistration> registerCancellation)
             {
                 _nativeApi = nativeApi;
                 _hDevice = hDevice;
@@ -1091,8 +1108,47 @@ namespace AmtPtpControlPanel.Shared
                 _cancellationToken = cancellationToken;
                 _tcs = new TaskCompletionSource<IoctlResult>(TaskCreationOptions.RunContinuationsAsynchronously);
 
+                CancellationTokenRegistration registration = default(CancellationTokenRegistration);
+                bool hasRegistration = false;
+                bool cancelImmediately = false;
+
+                // Register cancellation BEFORE registering the thread-pool wait handle so:
+                // 1) A disposed CancellationTokenSource (which throws ObjectDisposedException on
+                //    .NET Framework 4.7.2) is handled safely without aborting ownership transfer.
+                // 2) OnWaitCompleted cannot race ahead of storing _cancelRegistration.
+                try
+                {
+                    registration = registerCancellation(_cancellationToken, OnCancelled);
+                    hasRegistration = true;
+                }
+                catch (ObjectDisposedException)
+                {
+                    cancelImmediately = true;
+                }
+
+                if (_cancellationToken.IsCancellationRequested)
+                    cancelImmediately = true;
+
+                bool disposeRegistrationImmediately = false;
+
                 lock (_sync)
                 {
+                    if (_cleanedUp)
+                    {
+                        disposeRegistrationImmediately = hasRegistration;
+                    }
+                    else
+                    {
+                        if (hasRegistration)
+                        {
+                            _cancelRegistration = registration;
+                            _hasCancelRegistration = true;
+                        }
+
+                        if (cancelImmediately)
+                            TryCancelIoLocked();
+                    }
+
                     _waitHandle = ThreadPool.RegisterWaitForSingleObject(
                         _waitEvent,
                         (state, timedOut) => OnWaitCompleted(),
@@ -1101,25 +1157,35 @@ namespace AmtPtpControlPanel.Shared
                         true);
                 }
 
-                _cancelRegistration = _cancellationToken.Register(OnCancelled);
+                if (disposeRegistrationImmediately)
+                    DisposeRegistrationSafely(registration);
+
+                if (cancelImmediately)
+                    _tcs.TrySetCanceled(_cancellationToken);
             }
 
             public Task<IoctlResult> Task { get { return _tcs.Task; } }
+
+            private void TryCancelIoLocked()
+            {
+                if (_cleanedUp || _cancelRequested || _hDevice.IsClosed || _hDevice.IsInvalid)
+                    return;
+
+                _cancelRequested = true;
+                try
+                {
+                    _nativeApi.CancelIoEx(_hDevice, _pOverlapped);
+                }
+                catch
+                {
+                }
+            }
 
             private void OnCancelled()
             {
                 lock (_sync)
                 {
-                    if (!_cleanedUp && !_hDevice.IsClosed && !_hDevice.IsInvalid)
-                    {
-                        try
-                        {
-                            _nativeApi.CancelIoEx(_hDevice, _pOverlapped);
-                        }
-                        catch
-                        {
-                        }
-                    }
+                    TryCancelIoLocked();
                 }
 
                 _tcs.TrySetCanceled(_cancellationToken);
@@ -1129,6 +1195,8 @@ namespace AmtPtpControlPanel.Shared
             {
                 IoctlResult? result = null;
                 bool shouldSetCanceled = false;
+                CancellationTokenRegistration cancelRegistration = default(CancellationTokenRegistration);
+                bool hasCancelRegistration = false;
 
                 lock (_sync)
                 {
@@ -1136,6 +1204,14 @@ namespace AmtPtpControlPanel.Shared
                         return;
 
                     _cleanedUp = true;
+
+                    if (_hasCancelRegistration)
+                    {
+                        cancelRegistration = _cancelRegistration;
+                        _cancelRegistration = default(CancellationTokenRegistration);
+                        _hasCancelRegistration = false;
+                        hasCancelRegistration = true;
+                    }
 
                     try
                     {
@@ -1164,13 +1240,8 @@ namespace AmtPtpControlPanel.Shared
                 }
 
                 // Dispose registration outside _sync to avoid lock-order deadlocks with OnCancelled.
-                try
-                {
-                    _cancelRegistration.Dispose();
-                }
-                catch
-                {
-                }
+                if (hasCancelRegistration)
+                    DisposeRegistrationSafely(cancelRegistration);
 
                 if (shouldSetCanceled)
                     _tcs.TrySetCanceled(_cancellationToken);
@@ -1189,29 +1260,53 @@ namespace AmtPtpControlPanel.Shared
                 }
 
                 if (_pOutBuffer != IntPtr.Zero)
+                {
                     Marshal.FreeHGlobal(_pOutBuffer);
+                    _pOutBuffer = IntPtr.Zero;
+                }
 
                 if (_pInBuffer != IntPtr.Zero)
+                {
                     Marshal.FreeHGlobal(_pInBuffer);
+                    _pInBuffer = IntPtr.Zero;
+                }
 
                 if (_pOverlapped != IntPtr.Zero)
+                {
                     Marshal.FreeHGlobal(_pOverlapped);
+                    _pOverlapped = IntPtr.Zero;
+                }
 
                 _waitEvent.Dispose();
                 _hDevice.Dispose();
+            }
+
+            private static void DisposeRegistrationSafely(CancellationTokenRegistration registration)
+            {
+                try
+                {
+                    registration.Dispose();
+                }
+                catch
+                {
+                }
             }
         }
 
         private sealed class Win32BluetoothIoctlExecutor : IBluetoothIoctlExecutor
         {
             public static readonly Win32BluetoothIoctlExecutor Instance =
-                new Win32BluetoothIoctlExecutor(Win32NativeOverlappedIoctlApi.Instance);
+                new Win32BluetoothIoctlExecutor(Win32NativeOverlappedIoctlApi.Instance, DefaultRegisterCancellation);
 
             private readonly INativeOverlappedIoctlApi _nativeApi;
+            private readonly Func<CancellationToken, Action, CancellationTokenRegistration> _registerCancellation;
 
-            public Win32BluetoothIoctlExecutor(INativeOverlappedIoctlApi nativeApi)
+            public Win32BluetoothIoctlExecutor(
+                INativeOverlappedIoctlApi nativeApi,
+                Func<CancellationToken, Action, CancellationTokenRegistration> registerCancellation)
             {
                 _nativeApi = nativeApi;
+                _registerCancellation = registerCancellation;
             }
 
             public Task<IoctlResult> ExecuteAsync(string devicePath, uint controlCode, bool expectData, CancellationToken cancellationToken)
@@ -1313,6 +1408,10 @@ namespace AmtPtpControlPanel.Shared
 
                     if (win32Error == ERROR_IO_PENDING)
                     {
+                        // Once DeviceIoControl returns ERROR_IO_PENDING, the kernel owns the
+                        // OVERLAPPED structure, I/O buffers, event, and device handle until the
+                        // IRP completes. Transfer ownership unconditionally before construction.
+                        ownershipTransferred = true;
                         PendingOverlappedIoctl pending = new PendingOverlappedIoctl(
                             _nativeApi,
                             hDevice,
@@ -1321,8 +1420,8 @@ namespace AmtPtpControlPanel.Shared
                             pInBuffer,
                             pOutBuffer,
                             expectData,
-                            cancellationToken);
-                        ownershipTransferred = true;
+                            cancellationToken,
+                            _registerCancellation);
                         return pending.Task;
                     }
 
@@ -1539,15 +1638,19 @@ namespace AmtPtpControlPanel.Shared
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            using (CancellationTokenSource deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+            CancellationTokenSource deadlineCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            bool disposeDeadlineCts = true;
+
+            try
             {
                 deadlineCts.CancelAfter(_timeout);
 
+                Task<IoctlResult> ioctlTask = hasInput
+                    ? _executor.ExecuteAsync(devicePath, code, input, true, expectData, deadlineCts.Token)
+                    : _executor.ExecuteAsync(devicePath, code, expectData, deadlineCts.Token);
+
                 try
                 {
-                    Task<IoctlResult> ioctlTask = hasInput
-                        ? _executor.ExecuteAsync(devicePath, code, input, true, expectData, deadlineCts.Token)
-                        : _executor.ExecuteAsync(devicePath, code, expectData, deadlineCts.Token);
                     IoctlResult result = await BoundedTaskHelper.AwaitBoundedAsync(ioctlTask, deadlineCts.Token).ConfigureAwait(false);
 
                     if (!result.Success &&
@@ -1562,25 +1665,53 @@ namespace AmtPtpControlPanel.Shared
 
                     return result;
                 }
-                catch (OperationCanceledException)
+                finally
                 {
-                    if (cancellationToken.IsCancellationRequested)
-                        throw;
-
-                    return IoctlResult.CreateTimeout();
-                }
-                catch (TimeoutException)
-                {
-                    return IoctlResult.CreateTimeout();
-                }
-                catch (Exception)
-                {
-                    if (cancellationToken.IsCancellationRequested)
-                        throw new OperationCanceledException(cancellationToken);
-
-                    return new IoctlResult(false, 0u, 0, true, DeviceIpcFailureKind.Disconnected);
+                    if (!ioctlTask.IsCompleted)
+                    {
+                        disposeDeadlineCts = false;
+                        DisposeWhenComplete(deadlineCts, ioctlTask);
+                    }
                 }
             }
+            catch (OperationCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+
+                return IoctlResult.CreateTimeout();
+            }
+            catch (TimeoutException)
+            {
+                return IoctlResult.CreateTimeout();
+            }
+            catch (Exception)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw new OperationCanceledException(cancellationToken);
+
+                return new IoctlResult(false, 0u, 0, true, DeviceIpcFailureKind.Disconnected);
+            }
+            finally
+            {
+                if (disposeDeadlineCts)
+                    deadlineCts.Dispose();
+            }
+        }
+
+        private static void DisposeWhenComplete(CancellationTokenSource cts, Task pendingTask)
+        {
+            pendingTask.ContinueWith(
+                t =>
+                {
+                    if (t.Exception != null)
+                        GC.KeepAlive(t.Exception);
+
+                    cts.Dispose();
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
         }
     }
 
