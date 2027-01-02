@@ -1451,7 +1451,7 @@ namespace AmtPtpControlPanel.Shared
         {
             // Prefer the read-only interactive-user battery device so standard users can
             // query Bluetooth battery without elevation; fall back to the admin control
-            // device for compatibility with older driver versions.
+            // device only when the battery symlink is absent (older driver versions).
             IoctlResult primary = await SendIoctlAsync(_batteryDevicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
             if (primary.Success ||
                 primary.TimedOut ||
@@ -1460,17 +1460,13 @@ namespace AmtPtpControlPanel.Shared
                 return primary;
             }
 
-            IoctlResult fallback = await SendIoctlAsync(_devicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
-            if (fallback.Success)
-                return fallback;
-
-            if (primary.OpenFailed &&
-                (primary.Win32Error == IoctlResult.ErrorFileNotFound || primary.Win32Error == IoctlResult.ErrorPathNotFound))
+            if (!primary.OpenFailed ||
+                (primary.Win32Error != IoctlResult.ErrorFileNotFound && primary.Win32Error != IoctlResult.ErrorPathNotFound))
             {
-                return fallback;
+                return primary;
             }
 
-            return primary;
+            return await SendIoctlAsync(_devicePath, IOCTL_GET_BATTERY, true, cancellationToken).ConfigureAwait(false);
         }
 
         public async Task<IoctlResult> ActuateAsync(uint feedbackClick, CancellationToken cancellationToken = default(CancellationToken))
