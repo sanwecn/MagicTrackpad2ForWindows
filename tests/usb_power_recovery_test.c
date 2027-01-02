@@ -75,6 +75,7 @@ typedef PVOID HANDLE;
 #define STATUS_DEVICE_REMOVED         ((NTSTATUS)0xC00002B6L)
 #define STATUS_UNKNOWN_REVISION       ((NTSTATUS)0xC0000058L)
 #define STATUS_INVALID_PARAMETER      ((NTSTATUS)0xC000000DL)
+#define STATUS_INVALID_DEVICE_REQUEST ((NTSTATUS)0xC0000010L)
 #define STATUS_INVALID_BUFFER_SIZE    ((NTSTATUS)0xC0000206L)
 #define NT_SUCCESS(Status)            (((NTSTATUS)(Status)) >= 0)
 
@@ -354,7 +355,6 @@ typedef struct _HID_DEVICE_ATTRIBUTES {
 static NTSTATUS AmtPtpControlPanelPipeStart(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
 static VOID AmtPtpControlPanelPipeStop(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); }
 static NTSTATUS AmtPtpDeviceQueueInitialize(WDFDEVICE dev) { UNREFERENCED_PARAMETER(dev); return STATUS_SUCCESS; }
-NTSTATUS AmtPtpConfigContReaderForInterruptEndPoint(PDEVICE_CONTEXT ctx) { UNREFERENCED_PARAMETER(ctx); return STATUS_SUCCESS; }
 VOID AmtPtpThreeFingerDragTimerCallback(WDFTIMER t) { UNREFERENCED_PARAMETER(t); }
 
 /* ---- Test harness mock state ---- */
@@ -401,6 +401,10 @@ typedef struct _MOCK_STATE {
 	BOOLEAN hardwareWellspringOn;
 	BOOLEAN ioTargetStarted;
 	NTSTATUS ioTargetStartStatus;
+	UCHAR numConfiguredPipes;
+	WDFUSBPIPE mockInterruptPipe;
+	WDFUSBPIPE configuredContReaderPipe;
+	int contReaderConfigCalls;
 	BOOLEAN timerActive;
 	int timerStartCount;
 	int timerStopCount;
@@ -698,16 +702,26 @@ static WDFUSBINTERFACE WdfUsbTargetDeviceGetInterface(WDFUSBDEVICE u, UCHAR idx)
 static UCHAR WdfUsbInterfaceGetNumConfiguredPipes(WDFUSBINTERFACE i)
 {
 	UNREFERENCED_PARAMETER(i);
-	return 1;
+	return g_mock.numConfiguredPipes;
 }
 static WDFUSBPIPE WdfUsbInterfaceGetConfiguredPipe(WDFUSBINTERFACE i, UCHAR idx, WDF_USB_PIPE_INFORMATION *info)
 {
 	UNREFERENCED_PARAMETER(i);
 	UNREFERENCED_PARAMETER(idx);
 	info->PipeType = WdfUsbPipeTypeInterrupt;
-	return (WDFUSBPIPE)0x5001;
+	return g_mock.mockInterruptPipe;
 }
 static void WdfUsbTargetPipeSetNoMaximumPacketSizeCheck(WDFUSBPIPE p) { UNREFERENCED_PARAMETER(p); }
+
+NTSTATUS AmtPtpConfigContReaderForInterruptEndPoint(PDEVICE_CONTEXT ctx)
+{
+	if (ctx->InterruptPipe == NULL || g_mock.configuredContReaderPipe == ctx->InterruptPipe) {
+		return STATUS_INVALID_DEVICE_REQUEST;
+	}
+	g_mock.configuredContReaderPipe = ctx->InterruptPipe;
+	g_mock.contReaderConfigCalls++;
+	return STATUS_SUCCESS;
+}
 
 static NTSTATUS MockWdfMemoryCreate(PWDF_OBJECT_ATTRIBUTES a, int pool, ULONG tag, size_t size, WDFMEMORY *mem, PVOID *buf)
 {
@@ -927,6 +941,8 @@ static void ResetMockDevice(void)
 	g_mock.usbControlStatus = STATUS_SUCCESS;
 	g_mock.failWellspringStatus = STATUS_IO_TIMEOUT;
 	g_mock.ioTargetStartStatus = STATUS_SUCCESS;
+	g_mock.numConfiguredPipes = 1;
+	g_mock.mockInterruptPipe = (WDFUSBPIPE)0x5001;
 	g_mock.runWorkItemOnFlush = TRUE;
 
 	WDFDEVICE dev = (WDFDEVICE)&g_mock.ctx;
@@ -1896,6 +1912,79 @@ static void Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch(void
 	printf("PASS: Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch\n");
 }
 
+static void Test21_PnpRebalanceReusesPipeAndPreservesWindowsMode(void)
+{
+	ResetMockDevice();
+	WDFDEVICE dev = (WDFDEVICE)&g_mock.ctx;
+
+	assert(g_mock.contReaderConfigCalls == 1);
+	assert(g_mock.ctx.InterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.ctx.ConfiguredInterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.ctx.IsButtonReportOn == TRUE);
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_MOUSE);
+
+	assert(NT_SUCCESS(AmtPtpEvtDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+
+	/* PnP resource rebalance: D0Exit -> PrepareHardware (re-entry) -> D0Entry */
+	assert(AmtPtpEvtDeviceD0Exit(dev, WdfPowerDeviceD3) == STATUS_SUCCESS);
+	assert(g_mock.ctx.IsWellspringModeOn == FALSE);
+	assert(g_mock.hardwareWellspringOn == FALSE);
+	assert(g_mock.ioTargetStarted == FALSE);
+
+	NTSTATUS st = AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL);
+	assert(st == STATUS_SUCCESS);
+	assert(g_mock.contReaderConfigCalls == 1);
+	assert(g_mock.ctx.InterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.ctx.ConfiguredInterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+
+	st = AmtPtpEvtDeviceD0Entry(dev, WdfPowerDeviceD3);
+	assert(st == STATUS_SUCCESS);
+	assert(g_mock.ctx.IsWellspringModeOn == TRUE);
+	assert(g_mock.hardwareWellspringOn == TRUE);
+	assert(g_mock.ioTargetStarted == TRUE);
+	assert(g_mock.ctx.IsDeviceActive == 1);
+	assert(g_mock.ctx.RequestedCollection == PTP_COLLECTION_WINDOWS);
+	assert(g_mock.ctx.IsButtonReportOn == FALSE);
+	assert(g_mock.ctx.IsSurfaceReportOn == TRUE);
+	printf("PASS: Test21_PnpRebalanceReusesPipeAndPreservesWindowsMode\n");
+}
+
+static void Test22_PnpRebalanceZeroPipesReturnsInvalidDeviceState(void)
+{
+	ResetMockDevice();
+	WDFDEVICE dev = (WDFDEVICE)&g_mock.ctx;
+
+	assert(g_mock.ctx.InterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.contReaderConfigCalls == 1);
+
+	/* Simulate rebalance where interface exposes 0 configured pipes:
+	 * SelectInterruptInterface must clear stale InterruptPipe and return STATUS_INVALID_DEVICE_STATE. */
+	g_mock.numConfiguredPipes = 0;
+	NTSTATUS st = AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL);
+	assert(st == STATUS_INVALID_DEVICE_STATE);
+	assert(g_mock.ctx.InterruptPipe == NULL);
+	assert(g_mock.contReaderConfigCalls == 1);
+
+	/* Once the interface exposes the same pipe again, PrepareHardware recovers cleanly. */
+	g_mock.numConfiguredPipes = 1;
+	st = AmtPtpEvtDevicePrepareHardware(dev, NULL, NULL);
+	assert(st == STATUS_SUCCESS);
+	assert(g_mock.ctx.InterruptPipe == (WDFUSBPIPE)0x5001);
+	assert(g_mock.contReaderConfigCalls == 1);
+	printf("PASS: Test22_PnpRebalanceZeroPipesReturnsInvalidDeviceState\n");
+}
+
 int main(void)
 {
 	Test1_WindowsSurfaceOnlyResumeRestoresWellspring();
@@ -1918,7 +2007,9 @@ int main(void)
 	Test18_FailedHostModeWritePreservesPendingD0Retry();
 	Test19_TimedOutWorkerPausedBeforeRetryUpdateCannotRepublishPending();
 	Test20_TimedOutWorkerRetryUpdateSerializedWithHostWindowsSwitch();
+	Test21_PnpRebalanceReusesPipeAndPreservesWindowsMode();
+	Test22_PnpRebalanceZeroPipesReturnsInvalidDeviceState();
 	CleanupMockDevice();
-	printf("PASSED: All 20 USB D0Entry recovery, requested-collection, concurrency, and D3Final teardown tests.\n");
+	printf("PASSED: All 22 USB D0Entry recovery, requested-collection, PnP rebalance, concurrency, and D3Final teardown tests.\n");
 	return 0;
 }

@@ -255,6 +255,7 @@ typedef struct _PTP_SETTINGS {
 
 typedef struct _DEVICE_CONTEXT {
 	WDFUSBPIPE                   InterruptPipe;
+	WDFUSBPIPE                   ConfiguredInterruptPipe;
 	WDFQUEUE                     InputQueue;
 	const struct BCM5974_CONFIG* DeviceInfo;
 	BOOL                         IsWellspringModeOn;

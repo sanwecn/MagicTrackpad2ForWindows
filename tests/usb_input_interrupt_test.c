@@ -86,6 +86,9 @@ static int          g_setPendingReleaseOnAcquire = 0;
 static int          g_setReleaseInProgressOnAcquire = 0;
 static LONGLONG     g_perfCounter = 10000;
 static DEVICE_CONTEXT* g_activeContext = NULL;
+static int          g_contReaderConfigCalls = 0;
+static WDFUSBPIPE   g_lastConfiguredPipe = NULL;
+static NTSTATUS     g_contReaderConfigStatus = STATUS_SUCCESS;
 
 static void ResetMockState(void)
 {
@@ -103,6 +106,9 @@ static void ResetMockState(void)
 	g_setPendingReleaseOnAcquire = 0;
 	g_setReleaseInProgressOnAcquire = 0;
 	g_perfCounter = 10000;
+	g_contReaderConfigCalls = 0;
+	g_lastConfiguredPipe = NULL;
+	g_contReaderConfigStatus = STATUS_SUCCESS;
 }
 
 static void InitMockRequest(MOCK_REQUEST* req, int id)
@@ -135,8 +141,15 @@ PDEVICE_CONTEXT DeviceGetContext(WDFDEVICE Device)
 
 NTSTATUS WdfUsbTargetPipeConfigContinuousReader(WDFUSBPIPE Pipe, PWDF_USB_CONTINUOUS_READER_CONFIG Config)
 {
-	UNREFERENCED_PARAMETER(Pipe);
 	UNREFERENCED_PARAMETER(Config);
+	g_contReaderConfigCalls++;
+	if (!NT_SUCCESS(g_contReaderConfigStatus)) {
+		return g_contReaderConfigStatus;
+	}
+	if (Pipe == NULL || (g_lastConfiguredPipe != NULL && g_lastConfiguredPipe == Pipe)) {
+		return STATUS_INVALID_DEVICE_REQUEST;
+	}
+	g_lastConfiguredPipe = Pipe;
 	return STATUS_SUCCESS;
 }
 
@@ -789,6 +802,57 @@ static void TestType5ButtonReportGating(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: AmtPtpConfigContReaderForInterruptEndPoint per-pipe idempotency
+// ---------------------------------------------------------------------------
+
+static void TestConfigContReaderIdempotentPerPipe(void)
+{
+	DEVICE_CONTEXT ctx;
+	NTSTATUS st;
+	int pipe1Token = 1;
+	int pipe2Token = 2;
+	WDFUSBPIPE pipe1 = (WDFUSBPIPE)&pipe1Token;
+	WDFUSBPIPE pipe2 = (WDFUSBPIPE)&pipe2Token;
+
+	ResetMockState();
+	InitDeviceContext(&ctx, &g_type5Config);
+	ctx.InterruptPipe = pipe1;
+	CHECK(ctx.ConfiguredInterruptPipe == NULL, "cont reader: initial ConfiguredInterruptPipe is NULL");
+
+	// Failure on first attempt must leave ConfiguredInterruptPipe NULL so retry runs.
+	g_contReaderConfigStatus = STATUS_UNSUCCESSFUL;
+	st = AmtPtpConfigContReaderForInterruptEndPoint(&ctx);
+	CHECK_EQ_INT(st, STATUS_UNSUCCESSFUL, "cont reader: failure propagates");
+	CHECK_EQ_INT(g_contReaderConfigCalls, 1, "cont reader: failed call attempted once");
+	CHECK(ctx.ConfiguredInterruptPipe == NULL, "cont reader: failure leaves ConfiguredInterruptPipe NULL");
+
+	// First successful call configures pipe1.
+	g_contReaderConfigStatus = STATUS_SUCCESS;
+	st = AmtPtpConfigContReaderForInterruptEndPoint(&ctx);
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "cont reader: first success on pipe1");
+	CHECK_EQ_INT(g_contReaderConfigCalls, 2, "cont reader: WDF called once on success");
+	CHECK(ctx.ConfiguredInterruptPipe == pipe1, "cont reader: ConfiguredInterruptPipe records pipe1");
+
+	// Second call with the same pipe handle must be skipped idempotently without calling WDF.
+	st = AmtPtpConfigContReaderForInterruptEndPoint(&ctx);
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "cont reader: second call on same pipe returns STATUS_SUCCESS");
+	CHECK_EQ_INT(g_contReaderConfigCalls, 2, "cont reader: WDF not called again for same pipe");
+	CHECK(ctx.ConfiguredInterruptPipe == pipe1, "cont reader: ConfiguredInterruptPipe remains pipe1");
+
+	// Switching to a new pipe handle must configure the continuous reader for the new pipe.
+	ctx.InterruptPipe = pipe2;
+	st = AmtPtpConfigContReaderForInterruptEndPoint(&ctx);
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "cont reader: new pipe handle succeeds");
+	CHECK_EQ_INT(g_contReaderConfigCalls, 3, "cont reader: WDF called for new pipe2");
+	CHECK(ctx.ConfiguredInterruptPipe == pipe2, "cont reader: ConfiguredInterruptPipe updated to pipe2");
+
+	// Calling again on pipe2 is also idempotent.
+	st = AmtPtpConfigContReaderForInterruptEndPoint(&ctx);
+	CHECK_EQ_INT(st, STATUS_SUCCESS, "cont reader: second call on pipe2 returns STATUS_SUCCESS");
+	CHECK_EQ_INT(g_contReaderConfigCalls, 3, "cont reader: WDF not called again for pipe2");
+}
+
 int main(void)
 {
 	TestLegacyRequestCompletionPaths();
@@ -796,12 +860,13 @@ int main(void)
 	TestType5PreDequeueValidation();
 	TestType5RawNBoundsAndAsan();
 	TestType5ButtonReportGating();
+	TestConfigContReaderIdempotentPerPipe();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d of %d checks failed.\n", g_failures, g_checks);
 		return 1;
 	}
 
-	printf("PASSED: %d checks across USB interrupt request completion, ReportId 0x31, IsButtonReportOn, and Type 5 bounds.\n", g_checks);
+	printf("PASSED: %d checks across USB interrupt request completion, ReportId 0x31, IsButtonReportOn, Type 5 bounds, and continuous reader idempotency.\n", g_checks);
 	return 0;
 }

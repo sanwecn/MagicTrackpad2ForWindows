@@ -24,6 +24,7 @@ typedef struct _DEVICE_CONTEXT
 {
 	WDFUSBDEVICE                UsbDevice;
 	WDFUSBPIPE                  InterruptPipe;
+	WDFUSBPIPE                  ConfiguredInterruptPipe;
 	WDFUSBINTERFACE             UsbInterface;
 	WDFQUEUE                    InputQueue;
 
