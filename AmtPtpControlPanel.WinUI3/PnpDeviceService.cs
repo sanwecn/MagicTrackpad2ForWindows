@@ -72,6 +72,26 @@ namespace AmtPtpControlPanel.WinUI3
             !AnyDisabledStateUnknown;
     }
 
+    public enum PnpDeviceProperty
+    {
+        Service,
+        DriverVersion,
+        DriverInfSection,
+        DriverInfPath,
+        DriverProvider,
+        FriendlyName,
+        DeviceDesc
+    }
+
+    public sealed class PnpDriverVersionQueryResult
+    {
+        public string? DriverVersion { get; init; }
+        public bool MatchedPresentDevice { get; init; }
+        public string? ErrorCode { get; init; }
+        public string? ErrorMessage { get; init; }
+        public bool HasError => !string.IsNullOrEmpty(ErrorCode) || !string.IsNullOrEmpty(ErrorMessage);
+    }
+
     public interface IPnpBackend
     {
         uint LocateDevNode(string instanceId, uint flags, out uint devInst);
@@ -79,6 +99,8 @@ namespace AmtPtpControlPanel.WinUI3
         uint EnableDevNode(uint devInst, uint flags);
         uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode);
         void Sleep(int milliseconds, CancellationToken cancellationToken);
+        IReadOnlyList<string> GetDeviceIds(string? filter, uint flags);
+        string GetDeviceStringProperty(uint devInst, PnpDeviceProperty property);
     }
 
     public sealed class PnpRestartOptions
@@ -610,10 +632,12 @@ namespace AmtPtpControlPanel.WinUI3
 
         private const uint CM_GETIDLIST_FILTER_NONE = 0x00000000;
         private const uint CM_GETIDLIST_FILTER_ENUMERATOR = 0x00000001;
-        private const uint CM_GETIDLIST_FILTER_PRESENT = 0x00000100;
+        public const uint CM_GETIDLIST_FILTER_PRESENT = 0x00000100;
+        public const uint CM_GETIDLIST_FILTER_CLASS = 0x00000200;
+        public const string HidClassGuidString = "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}";
         private const uint DEVPROP_TYPE_BYTE = 0x00000003;
         public const uint CM_LOCATE_DEVNODE_NORMAL = 0x00000000;
-        private const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
+        public const uint CM_LOCATE_DEVNODE_PHANTOM = 0x00000001;
         public const uint CM_DISABLE_POLITE = 0x00000000;
         public const uint CM_DISABLE_UI_NOT_OK = 0x00000004;
 
@@ -648,6 +672,16 @@ namespace AmtPtpControlPanel.WinUI3
 
                 cancellationToken.WaitHandle.WaitOne(milliseconds);
             }
+
+            public IReadOnlyList<string> GetDeviceIds(string? filter, uint flags)
+            {
+                return PnpDeviceService.GetDeviceIds(filter, flags);
+            }
+
+            public string GetDeviceStringProperty(uint devInst, PnpDeviceProperty property)
+            {
+                return GetStringProperty(devInst, MapPropertyKey(property));
+            }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -674,7 +708,20 @@ namespace AmtPtpControlPanel.WinUI3
         private static readonly DEVPROPKEY DEVPKEY_Device_FriendlyName = new DEVPROPKEY(DevicePropertyGuid, 14);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverVersion = new DEVPROPKEY(DriverPropertyGuid, 3);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverInfPath = new DEVPROPKEY(DriverPropertyGuid, 5);
+        private static readonly DEVPROPKEY DEVPKEY_Device_DriverInfSection = new DEVPROPKEY(DriverPropertyGuid, 6);
         private static readonly DEVPROPKEY DEVPKEY_Device_DriverProvider = new DEVPROPKEY(DriverPropertyGuid, 9);
+
+        private static DEVPROPKEY MapPropertyKey(PnpDeviceProperty property) => property switch
+        {
+            PnpDeviceProperty.Service => DEVPKEY_Device_Service,
+            PnpDeviceProperty.DriverVersion => DEVPKEY_Device_DriverVersion,
+            PnpDeviceProperty.DriverInfSection => DEVPKEY_Device_DriverInfSection,
+            PnpDeviceProperty.DriverInfPath => DEVPKEY_Device_DriverInfPath,
+            PnpDeviceProperty.DriverProvider => DEVPKEY_Device_DriverProvider,
+            PnpDeviceProperty.FriendlyName => DEVPKEY_Device_FriendlyName,
+            PnpDeviceProperty.DeviceDesc => DEVPKEY_Device_DeviceDesc,
+            _ => throw new ArgumentOutOfRangeException(nameof(property), property, "Unsupported PnP device property.")
+        };
 
         [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
         private static extern uint CM_Get_Device_ID_List_SizeW(
@@ -736,6 +783,93 @@ namespace AmtPtpControlPanel.WinUI3
 
                 return EnumerateTrackpadDevices(cancellationToken);
             }, cancellationToken);
+        }
+
+        /// <summary>
+        /// Queries PnP (via <see cref="IPnpBackend"/>) for an installed AmtPtp HIDClass driver node,
+        /// preferring currently present devices and falling back to non-present (disconnected) nodes.
+        /// </summary>
+        public static PnpDriverVersionQueryResult QueryInstalledDriverVersion(
+            IPnpBackend? pnpBackend = null,
+            Action<string, Exception>? onError = null)
+        {
+            if (pnpBackend == null && !OperatingSystem.IsWindows())
+            {
+                return new PnpDriverVersionQueryResult();
+            }
+
+            IPnpBackend backend = pnpBackend ?? NativePnpBackend.Instance;
+            try
+            {
+                string? presentVersion = QueryDriverVersionFromBackend(
+                    backend,
+                    CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT,
+                    CM_LOCATE_DEVNODE_NORMAL);
+                if (!string.IsNullOrWhiteSpace(presentVersion))
+                {
+                    return new PnpDriverVersionQueryResult
+                    {
+                        DriverVersion = presentVersion,
+                        MatchedPresentDevice = true
+                    };
+                }
+
+                string? installedVersion = QueryDriverVersionFromBackend(
+                    backend,
+                    CM_GETIDLIST_FILTER_CLASS,
+                    CM_LOCATE_DEVNODE_PHANTOM);
+                if (!string.IsNullOrWhiteSpace(installedVersion))
+                {
+                    return new PnpDriverVersionQueryResult
+                    {
+                        DriverVersion = installedVersion,
+                        MatchedPresentDevice = false
+                    };
+                }
+
+                return new PnpDriverVersionQueryResult();
+            }
+            catch (Exception ex)
+            {
+                onError?.Invoke("QueryInstalledDriverVersion", ex);
+                return new PnpDriverVersionQueryResult
+                {
+                    ErrorCode = ex.GetType().Name,
+                    ErrorMessage = DiagnosticRedactor.Redact(ex.Message)
+                };
+            }
+        }
+
+        private static string? QueryDriverVersionFromBackend(
+            IPnpBackend backend,
+            uint idListFlags,
+            uint locateFlags)
+        {
+            IReadOnlyList<string> deviceIds = backend.GetDeviceIds(HidClassGuidString, idListFlags);
+            foreach (string instanceId in deviceIds)
+            {
+                if (string.IsNullOrWhiteSpace(instanceId))
+                    continue;
+
+                if (backend.LocateDevNode(instanceId, locateFlags, out uint devInst) != CR_SUCCESS)
+                    continue;
+
+                string infSection = backend.GetDeviceStringProperty(devInst, PnpDeviceProperty.DriverInfSection);
+                string service = backend.GetDeviceStringProperty(devInst, PnpDeviceProperty.Service);
+
+                bool isAmtPtp =
+                    (!string.IsNullOrEmpty(infSection) && infSection.StartsWith("AmtPtp", StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(service) && service.StartsWith("AmtPtp", StringComparison.OrdinalIgnoreCase));
+
+                if (!isAmtPtp)
+                    continue;
+
+                string driverVersion = backend.GetDeviceStringProperty(devInst, PnpDeviceProperty.DriverVersion);
+                if (!string.IsNullOrWhiteSpace(driverVersion))
+                    return driverVersion.Trim();
+            }
+
+            return null;
         }
 
         public static async Task<PnpRestartResult> RestartTrackpadDriversAsync(

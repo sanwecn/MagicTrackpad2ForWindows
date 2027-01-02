@@ -1,10 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -203,15 +202,86 @@ namespace AmtPtpControlPanel.WinUI3
         string? DismissedUpdateTag { get; set; }
     }
 
+    public sealed class UpdateDiagnosticError
+    {
+        public string Operation { get; init; } = "";
+        public string Target { get; init; } = "";
+        public string ErrorCode { get; init; } = "";
+        public string Message { get; init; } = "";
+    }
+
+    public interface IUpdatePreferencesStore
+    {
+        int? ReadInt(string registryPath, string name);
+        void WriteInt(string registryPath, string name, int value);
+        string? ReadString(string registryPath, string name);
+        void WriteString(string registryPath, string name, string value);
+    }
+
+    internal sealed class WindowsRegistryUpdatePreferencesStore : IUpdatePreferencesStore
+    {
+        public static readonly WindowsRegistryUpdatePreferencesStore Instance =
+            new WindowsRegistryUpdatePreferencesStore();
+
+        public int? ReadInt(string registryPath, string name)
+        {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(registryPath);
+            return key?.GetValue(name) is int value ? value : null;
+        }
+
+        public void WriteInt(string registryPath, string name, int value)
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            using RegistryKey key = Registry.CurrentUser.CreateSubKey(registryPath, true);
+            key.SetValue(name, value, RegistryValueKind.DWord);
+        }
+
+        public string? ReadString(string registryPath, string name)
+        {
+            if (!OperatingSystem.IsWindows())
+                return null;
+
+            using RegistryKey? key = Registry.CurrentUser.OpenSubKey(registryPath);
+            return key?.GetValue(name) as string;
+        }
+
+        public void WriteString(string registryPath, string name, string value)
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            using RegistryKey key = Registry.CurrentUser.CreateSubKey(registryPath, true);
+            key.SetValue(name, value, RegistryValueKind.String);
+        }
+    }
+
     /// <summary>
     /// Stores update checker preferences under HKCU\Software\AmtPtpControlPanel,
     /// next to the UI language and Live view settings.
     /// </summary>
     public sealed class RegistryUpdatePreferences : IUpdatePreferences
     {
-        private const string RegistryPath = @"Software\AmtPtpControlPanel";
+        public const string RegistryPath = @"Software\AmtPtpControlPanel";
         private const string CheckOnStartupValueName = "CheckUpdatesOnStartup";
         private const string DismissedTagValueName = "DismissedUpdateTag";
+
+        private readonly IUpdatePreferencesStore _store;
+        private readonly Action<UpdateDiagnosticError>? _onError;
+
+        public UpdateDiagnosticError? LastError { get; private set; }
+
+        public RegistryUpdatePreferences(
+            Action<UpdateDiagnosticError>? onError = null,
+            IUpdatePreferencesStore? store = null)
+        {
+            _onError = onError;
+            _store = store ?? WindowsRegistryUpdatePreferencesStore.Instance;
+        }
 
         public bool CheckUpdatesOnStartup
         {
@@ -225,79 +295,70 @@ namespace AmtPtpControlPanel.WinUI3
             set => WriteString(DismissedTagValueName, value ?? string.Empty);
         }
 
-        private static int ReadInt(string name, int fallback)
+        private int ReadInt(string name, int fallback)
         {
-            if (!OperatingSystem.IsWindows())
+            try
+            {
+                return _store.ReadInt(RegistryPath, name) ?? fallback;
+            }
+            catch (Exception ex)
+            {
+                ReportError("ReadInt", name, ex);
                 return fallback;
-
-            try
-            {
-                using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(RegistryPath))
-                {
-                    if (key?.GetValue(name) is int value)
-                        return value;
-                }
-            }
-            catch
-            {
-            }
-
-            return fallback;
-        }
-
-        private static void WriteInt(string name, int value)
-        {
-            if (!OperatingSystem.IsWindows())
-                return;
-
-            try
-            {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryPath, true))
-                {
-                    key.SetValue(name, value, RegistryValueKind.DWord);
-                }
-            }
-            catch
-            {
-                // Best-effort preference persistence.
             }
         }
 
-        private static string? ReadString(string name)
+        private void WriteInt(string name, int value)
         {
-            if (!OperatingSystem.IsWindows())
-                return null;
-
             try
             {
-                using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(RegistryPath))
-                {
-                    string? value = key?.GetValue(name) as string;
-                    return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-                }
+                _store.WriteInt(RegistryPath, name, value);
             }
-            catch
+            catch (Exception ex)
             {
+                ReportError("WriteInt", name, ex);
+            }
+        }
+
+        private string? ReadString(string name)
+        {
+            try
+            {
+                string? value = _store.ReadString(RegistryPath, name);
+                return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            }
+            catch (Exception ex)
+            {
+                ReportError("ReadString", name, ex);
                 return null;
             }
         }
 
-        private static void WriteString(string name, string value)
+        private void WriteString(string name, string value)
         {
-            if (!OperatingSystem.IsWindows())
-                return;
-
             try
             {
-                using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryPath, true))
-                {
-                    key.SetValue(name, value, RegistryValueKind.String);
-                }
+                _store.WriteString(RegistryPath, name, value);
             }
-            catch
+            catch (Exception ex)
             {
-                // Best-effort preference persistence.
+                ReportError("WriteString", name, ex);
             }
+        }
+
+        private void ReportError(string operation, string valueName, Exception ex)
+        {
+            UpdateDiagnosticError error = new UpdateDiagnosticError
+            {
+                Operation = $"RegistryUpdatePreferences.{operation}",
+                Target = $"{RegistryPath}\\{valueName}",
+                ErrorCode = ex.GetType().Name,
+                Message = DiagnosticRedactor.Redact(ex.Message)
+            };
+
+            LastError = error;
+            Trace.WriteLine($"[UpdateService] {error.Operation} ({error.Target}) failed with {error.ErrorCode}: {error.Message}");
+            _onError?.Invoke(error);
         }
     }
 
@@ -796,170 +857,38 @@ namespace AmtPtpControlPanel.WinUI3
         }
 
         /// <summary>
-        /// Queries Windows PnP SetupAPI (DEVPKEY_Device_DriverVersion) for an installed
-        /// AmtPtpDevice HID driver node. Returns null if no driver node is found.
+        /// Queries Windows PnP (via <see cref="PnpDeviceService"/> and <see cref="IPnpBackend"/>)
+        /// for an installed AmtPtpDevice HID driver node. Returns null if no driver node is found.
         /// </summary>
         public static string? GetInstalledDriverVersion()
         {
-            if (!OperatingSystem.IsWindows())
-                return null;
-
-            try
-            {
-                // Prefer currently present trackpad devices, then fall back to any installed
-                // (non-present/disconnected) AmtPtpDevice node.
-                return QueryDriverVersion(DIGCF_PRESENT) ?? QueryDriverVersion(0);
-            }
-            catch
-            {
-                return null;
-            }
+            return QueryInstalledDriverVersion().DriverVersion;
         }
 
-        private static readonly Guid GUID_DEVCLASS_HIDCLASS =
-            new Guid("745a17a0-74d3-11d0-b6fe-00a0c90f57da");
-
-        private static readonly DEVPROPKEY DEVPKEY_Device_DriverVersion = new DEVPROPKEY
+        /// <summary>
+        /// Queries Windows PnP for an installed AmtPtpDevice HID driver node, returning structured
+        /// match and error metadata and optionally reporting failures via <paramref name="onError"/>.
+        /// </summary>
+        public static PnpDriverVersionQueryResult QueryInstalledDriverVersion(
+            IPnpBackend? pnpBackend = null,
+            Action<UpdateDiagnosticError>? onError = null)
         {
-            fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"),
-            pid = 3
-        };
-
-        private static readonly DEVPROPKEY DEVPKEY_Device_DriverInfSection = new DEVPROPKEY
-        {
-            fmtid = new Guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6"),
-            pid = 6
-        };
-
-        private static readonly DEVPROPKEY DEVPKEY_Device_Service = new DEVPROPKEY
-        {
-            fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
-            pid = 6
-        };
-
-        private const uint DIGCF_PRESENT = 0x00000002;
-        private const uint DEVPROP_TYPE_STRING = 0x00000012;
-        private const int ERROR_INSUFFICIENT_BUFFER = 122;
-        private static readonly IntPtr INVALID_HANDLE_VALUE = new IntPtr(-1);
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct SP_DEVINFO_DATA
-        {
-            public uint cbSize;
-            public Guid ClassGuid;
-            public uint DevInst;
-            public IntPtr Reserved;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct DEVPROPKEY
-        {
-            public Guid fmtid;
-            public uint pid;
-        }
-
-        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr SetupDiGetClassDevsW(
-            ref Guid ClassGuid,
-            string? Enumerator,
-            IntPtr hwndParent,
-            uint Flags);
-
-        [DllImport("setupapi.dll", SetLastError = true)]
-        private static extern bool SetupDiEnumDeviceInfo(
-            IntPtr DeviceInfoSet,
-            uint MemberIndex,
-            ref SP_DEVINFO_DATA DeviceInfoData);
-
-        [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern bool SetupDiGetDevicePropertyW(
-            IntPtr DeviceInfoSet,
-            ref SP_DEVINFO_DATA DeviceInfoData,
-            ref DEVPROPKEY PropertyKey,
-            out uint PropertyType,
-            byte[]? PropertyBuffer,
-            uint PropertyBufferSize,
-            out uint RequiredSize,
-            uint Flags);
-
-        [DllImport("setupapi.dll", SetLastError = true)]
-        private static extern bool SetupDiDestroyDeviceInfoList(IntPtr DeviceInfoSet);
-
-        private static string? QueryDriverVersion(uint flags)
-        {
-            Guid hidClass = GUID_DEVCLASS_HIDCLASS;
-            IntPtr devInfoSet = SetupDiGetClassDevsW(ref hidClass, null, IntPtr.Zero, flags);
-            if (devInfoSet == IntPtr.Zero || devInfoSet == INVALID_HANDLE_VALUE)
-                return null;
-
-            try
-            {
-                SP_DEVINFO_DATA devInfoData = new SP_DEVINFO_DATA
+            PnpDriverVersionQueryResult result = PnpDeviceService.QueryInstalledDriverVersion(
+                pnpBackend,
+                (operation, ex) =>
                 {
-                    cbSize = (uint)Marshal.SizeOf<SP_DEVINFO_DATA>()
-                };
+                    UpdateDiagnosticError error = new UpdateDiagnosticError
+                    {
+                        Operation = $"UpdateService.{operation}",
+                        Target = PnpDeviceService.HidClassGuidString,
+                        ErrorCode = ex.GetType().Name,
+                        Message = DiagnosticRedactor.Redact(ex.Message)
+                    };
+                    Trace.WriteLine($"[UpdateService] {error.Operation} failed with {error.ErrorCode}: {error.Message}");
+                    onError?.Invoke(error);
+                });
 
-                for (uint index = 0; SetupDiEnumDeviceInfo(devInfoSet, index, ref devInfoData); index++)
-                {
-                    string? infSection = GetDeviceStringProperty(devInfoSet, ref devInfoData, DEVPKEY_Device_DriverInfSection);
-                    string? service = GetDeviceStringProperty(devInfoSet, ref devInfoData, DEVPKEY_Device_Service);
-
-                    bool isAmtPtp =
-                        (!string.IsNullOrEmpty(infSection) && infSection.StartsWith("AmtPtp", StringComparison.OrdinalIgnoreCase)) ||
-                        (!string.IsNullOrEmpty(service) && service.StartsWith("AmtPtp", StringComparison.OrdinalIgnoreCase));
-
-                    if (!isAmtPtp)
-                        continue;
-
-                    string? driverVersion = GetDeviceStringProperty(devInfoSet, ref devInfoData, DEVPKEY_Device_DriverVersion);
-                    if (!string.IsNullOrWhiteSpace(driverVersion))
-                        return driverVersion.Trim();
-                }
-
-                return null;
-            }
-            finally
-            {
-                SetupDiDestroyDeviceInfoList(devInfoSet);
-            }
-        }
-
-        private static string? GetDeviceStringProperty(
-            IntPtr devInfoSet,
-            ref SP_DEVINFO_DATA devInfoData,
-            DEVPROPKEY propertyKey)
-        {
-            SetupDiGetDevicePropertyW(
-                devInfoSet,
-                ref devInfoData,
-                ref propertyKey,
-                out _,
-                null,
-                0,
-                out uint requiredSize,
-                0);
-
-            if (Marshal.GetLastWin32Error() != ERROR_INSUFFICIENT_BUFFER || requiredSize == 0)
-                return null;
-
-            byte[] buffer = new byte[requiredSize];
-            if (!SetupDiGetDevicePropertyW(
-                devInfoSet,
-                ref devInfoData,
-                ref propertyKey,
-                out uint propertyType,
-                buffer,
-                requiredSize,
-                out _,
-                0))
-            {
-                return null;
-            }
-
-            if (propertyType != DEVPROP_TYPE_STRING)
-                return null;
-
-            return Encoding.Unicode.GetString(buffer).TrimEnd('\0');
+            return result;
         }
     }
 }

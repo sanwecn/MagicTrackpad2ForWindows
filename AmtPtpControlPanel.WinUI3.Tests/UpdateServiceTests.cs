@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -541,6 +542,279 @@ namespace AmtPtpControlPanel.WinUI3.Tests
                 Assert.Contains("{0}", bannerMessage);
                 Assert.Contains("{1}", bannerMessage);
                 Assert.Contains("{0}", strings["About.NoPublishedRelease"]);
+            }
+        }
+
+        private sealed class FakeDriverVersionPnpBackend : IPnpBackend
+        {
+            private readonly Dictionary<uint, IReadOnlyList<string>> _deviceIdsByFlags;
+            private readonly Dictionary<(string InstanceId, uint Flags), uint> _locateMap;
+            private readonly Dictionary<(uint DevInst, PnpDeviceProperty Property), string> _properties;
+            private readonly Exception? _exceptionToThrow;
+
+            public List<(string? Filter, uint Flags)> GetDeviceIdsCalls { get; } = new List<(string?, uint)>();
+
+            public FakeDriverVersionPnpBackend(
+                Dictionary<uint, IReadOnlyList<string>>? deviceIdsByFlags = null,
+                Dictionary<(string InstanceId, uint Flags), uint>? locateMap = null,
+                Dictionary<(uint DevInst, PnpDeviceProperty Property), string>? properties = null,
+                Exception? exceptionToThrow = null)
+            {
+                _deviceIdsByFlags = deviceIdsByFlags ?? new Dictionary<uint, IReadOnlyList<string>>();
+                _locateMap = locateMap ?? new Dictionary<(string, uint), uint>();
+                _properties = properties ?? new Dictionary<(uint, PnpDeviceProperty), string>();
+                _exceptionToThrow = exceptionToThrow;
+            }
+
+            public IReadOnlyList<string> GetDeviceIds(string? filter, uint flags)
+            {
+                GetDeviceIdsCalls.Add((filter, flags));
+                if (_exceptionToThrow != null)
+                    throw _exceptionToThrow;
+
+                return _deviceIdsByFlags.TryGetValue(flags, out IReadOnlyList<string>? ids)
+                    ? ids
+                    : Array.Empty<string>();
+            }
+
+            public uint LocateDevNode(string instanceId, uint flags, out uint devInst)
+            {
+                if (_locateMap.TryGetValue((instanceId, flags), out devInst))
+                    return PnpDeviceService.CR_SUCCESS;
+
+                devInst = 0;
+                return PnpDeviceService.CR_NO_SUCH_DEVNODE;
+            }
+
+            public string GetDeviceStringProperty(uint devInst, PnpDeviceProperty property)
+            {
+                return _properties.TryGetValue((devInst, property), out string? value) ? value : "";
+            }
+
+            public uint DisableDevNode(uint devInst, uint flags) => PnpDeviceService.CR_SUCCESS;
+            public uint EnableDevNode(uint devInst, uint flags) => PnpDeviceService.CR_SUCCESS;
+            public uint GetDevNodeStatus(uint devInst, out uint statusFlags, out uint problemCode)
+            {
+                statusFlags = 0;
+                problemCode = 0;
+                return PnpDeviceService.CR_SUCCESS;
+            }
+            public void Sleep(int milliseconds, CancellationToken cancellationToken) { }
+        }
+
+        private sealed class FakePreferencesStore : IUpdatePreferencesStore
+        {
+            private readonly Dictionary<string, int> _ints = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            private readonly Dictionary<string, string> _strings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            public Exception? OnReadInt { get; set; }
+            public Exception? OnWriteInt { get; set; }
+            public Exception? OnReadString { get; set; }
+            public Exception? OnWriteString { get; set; }
+
+            public int? ReadInt(string registryPath, string name)
+            {
+                if (OnReadInt != null) throw OnReadInt;
+                return _ints.TryGetValue(name, out int v) ? v : null;
+            }
+
+            public void WriteInt(string registryPath, string name, int value)
+            {
+                if (OnWriteInt != null) throw OnWriteInt;
+                _ints[name] = value;
+            }
+
+            public string? ReadString(string registryPath, string name)
+            {
+                if (OnReadString != null) throw OnReadString;
+                return _strings.TryGetValue(name, out string? v) ? v : null;
+            }
+
+            public void WriteString(string registryPath, string name, string value)
+            {
+                if (OnWriteString != null) throw OnWriteString;
+                _strings[name] = value;
+            }
+        }
+
+        [Fact]
+        public void QueryInstalledDriverVersion_PrefersPresentAmtPtpDevice()
+        {
+            const uint presentFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS | PnpDeviceService.CM_GETIDLIST_FILTER_PRESENT;
+            const uint allFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS;
+
+            var backend = new FakeDriverVersionPnpBackend(
+                deviceIdsByFlags: new Dictionary<uint, IReadOnlyList<string>>
+                {
+                    [presentFlags] = new[] { @"HID\OTHER\1", @"HID\AMTP_PRESENT\1" },
+                    [allFlags] = new[] { @"HID\AMTP_OFFLINE\1" }
+                },
+                locateMap: new Dictionary<(string, uint), uint>
+                {
+                    [(@"HID\OTHER\1", PnpDeviceService.CM_LOCATE_DEVNODE_NORMAL)] = 10u,
+                    [(@"HID\AMTP_PRESENT\1", PnpDeviceService.CM_LOCATE_DEVNODE_NORMAL)] = 20u,
+                    [(@"HID\AMTP_OFFLINE\1", PnpDeviceService.CM_LOCATE_DEVNODE_PHANTOM)] = 30u
+                },
+                properties: new Dictionary<(uint, PnpDeviceProperty), string>
+                {
+                    [(10u, PnpDeviceProperty.Service)] = "HidUsb",
+                    [(10u, PnpDeviceProperty.DriverVersion)] = "10.0.0.1",
+                    [(20u, PnpDeviceProperty.DriverInfSection)] = "AmtPtpDevice.NT",
+                    [(20u, PnpDeviceProperty.DriverVersion)] = " 2.4.1.0 ",
+                    [(30u, PnpDeviceProperty.Service)] = "AmtPtpHidFilter",
+                    [(30u, PnpDeviceProperty.DriverVersion)] = "2.3.0.0"
+                });
+
+            PnpDriverVersionQueryResult result = UpdateService.QueryInstalledDriverVersion(backend);
+
+            Assert.False(result.HasError);
+            Assert.True(result.MatchedPresentDevice);
+            Assert.Equal("2.4.1.0", result.DriverVersion);
+            Assert.Single(backend.GetDeviceIdsCalls);
+            Assert.Equal(PnpDeviceService.HidClassGuidString, backend.GetDeviceIdsCalls[0].Filter);
+            Assert.Equal(presentFlags, backend.GetDeviceIdsCalls[0].Flags);
+        }
+
+        [Fact]
+        public void QueryInstalledDriverVersion_FallsBackToOfflineInstalledAmtPtpDevice()
+        {
+            const uint presentFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS | PnpDeviceService.CM_GETIDLIST_FILTER_PRESENT;
+            const uint allFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS;
+
+            var backend = new FakeDriverVersionPnpBackend(
+                deviceIdsByFlags: new Dictionary<uint, IReadOnlyList<string>>
+                {
+                    [presentFlags] = new[] { @"HID\OTHER_MOUSE\1" },
+                    [allFlags] = new[] { @"HID\OTHER_MOUSE\1", @"HID\AMTP_OFFLINE\1" }
+                },
+                locateMap: new Dictionary<(string, uint), uint>
+                {
+                    [(@"HID\OTHER_MOUSE\1", PnpDeviceService.CM_LOCATE_DEVNODE_NORMAL)] = 10u,
+                    [(@"HID\OTHER_MOUSE\1", PnpDeviceService.CM_LOCATE_DEVNODE_PHANTOM)] = 10u,
+                    [(@"HID\AMTP_OFFLINE\1", PnpDeviceService.CM_LOCATE_DEVNODE_PHANTOM)] = 30u
+                },
+                properties: new Dictionary<(uint, PnpDeviceProperty), string>
+                {
+                    [(10u, PnpDeviceProperty.Service)] = "mouhid",
+                    [(10u, PnpDeviceProperty.DriverVersion)] = "10.0.19041.1",
+                    [(30u, PnpDeviceProperty.Service)] = "AmtPtpHidFilter",
+                    [(30u, PnpDeviceProperty.DriverVersion)] = "2.3.5.0"
+                });
+
+            PnpDriverVersionQueryResult result = UpdateService.QueryInstalledDriverVersion(backend);
+
+            Assert.False(result.HasError);
+            Assert.False(result.MatchedPresentDevice);
+            Assert.Equal("2.3.5.0", result.DriverVersion);
+            Assert.Equal(2, backend.GetDeviceIdsCalls.Count);
+            Assert.Equal(presentFlags, backend.GetDeviceIdsCalls[0].Flags);
+            Assert.Equal(allFlags, backend.GetDeviceIdsCalls[1].Flags);
+        }
+
+        [Fact]
+        public void QueryInstalledDriverVersion_ReturnsNullWhenNoAmtPtpDeviceMatches()
+        {
+            const uint presentFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS | PnpDeviceService.CM_GETIDLIST_FILTER_PRESENT;
+            const uint allFlags = PnpDeviceService.CM_GETIDLIST_FILTER_CLASS;
+
+            var backend = new FakeDriverVersionPnpBackend(
+                deviceIdsByFlags: new Dictionary<uint, IReadOnlyList<string>>
+                {
+                    [presentFlags] = new[] { @"HID\OTHER_MOUSE\1" },
+                    [allFlags] = new[] { @"HID\OTHER_MOUSE\1" }
+                },
+                locateMap: new Dictionary<(string, uint), uint>
+                {
+                    [(@"HID\OTHER_MOUSE\1", PnpDeviceService.CM_LOCATE_DEVNODE_NORMAL)] = 10u,
+                    [(@"HID\OTHER_MOUSE\1", PnpDeviceService.CM_LOCATE_DEVNODE_PHANTOM)] = 10u
+                },
+                properties: new Dictionary<(uint, PnpDeviceProperty), string>
+                {
+                    [(10u, PnpDeviceProperty.Service)] = "mouhid",
+                    [(10u, PnpDeviceProperty.DriverInfSection)] = "HID_Mouse_Inst.NT",
+                    [(10u, PnpDeviceProperty.DriverVersion)] = "10.0.19041.1"
+                });
+
+            PnpDriverVersionQueryResult result = UpdateService.QueryInstalledDriverVersion(backend);
+
+            Assert.False(result.HasError);
+            Assert.Null(result.DriverVersion);
+            Assert.False(result.MatchedPresentDevice);
+        }
+
+        [Fact]
+        public void QueryInstalledDriverVersion_CapturesAndRedactsBackendFailure()
+        {
+            var backend = new FakeDriverVersionPnpBackend(
+                exceptionToThrow: new UnauthorizedAccessException(@"CfgMgr denied for C:\Users\BobSmith\pnp.dat"));
+
+            var reportedErrors = new List<UpdateDiagnosticError>();
+            PnpDriverVersionQueryResult result = UpdateService.QueryInstalledDriverVersion(backend, reportedErrors.Add);
+
+            Assert.True(result.HasError);
+            Assert.Null(result.DriverVersion);
+            Assert.Equal(nameof(UnauthorizedAccessException), result.ErrorCode);
+            Assert.DoesNotContain("BobSmith", result.ErrorMessage ?? "", StringComparison.OrdinalIgnoreCase);
+
+            Assert.Single(reportedErrors);
+            Assert.Equal("UpdateService.QueryInstalledDriverVersion", reportedErrors[0].Operation);
+            Assert.Equal(nameof(UnauthorizedAccessException), reportedErrors[0].ErrorCode);
+            Assert.DoesNotContain("BobSmith", reportedErrors[0].Message, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void UpdateService_DoesNotDeclareDuplicateSetupApiPInvoke()
+        {
+            string updateServicePath = Path.GetFullPath(
+                Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "AmtPtpControlPanel.WinUI3", "UpdateService.cs"));
+
+            Assert.True(File.Exists(updateServicePath), $"Expected UpdateService.cs at {updateServicePath}");
+            string source = File.ReadAllText(updateServicePath);
+            Assert.DoesNotContain("setupapi.dll", source, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("SetupDiGetClassDevsW", source, StringComparison.Ordinal);
+        }
+
+        [Fact]
+        public void RegistryUpdatePreferences_RoundTripsAndReportsRedactedErrors()
+        {
+            var store = new FakePreferencesStore();
+            var errors = new List<UpdateDiagnosticError>();
+            var prefs = new RegistryUpdatePreferences(errors.Add, store);
+
+            Assert.False(prefs.CheckUpdatesOnStartup);
+            Assert.Null(prefs.DismissedUpdateTag);
+
+            prefs.CheckUpdatesOnStartup = true;
+            prefs.DismissedUpdateTag = "  v2.4.0  ";
+            Assert.True(prefs.CheckUpdatesOnStartup);
+            Assert.Equal("v2.4.0", prefs.DismissedUpdateTag);
+            Assert.Empty(errors);
+            Assert.Null(prefs.LastError);
+
+            store.OnReadInt = new UnauthorizedAccessException(@"Denied reading C:\Users\AliceUser\HKCU");
+            Assert.False(prefs.CheckUpdatesOnStartup);
+
+            store.OnWriteInt = new IOException(@"Denied writing C:\Users\AliceUser\HKCU");
+            prefs.CheckUpdatesOnStartup = true;
+
+            store.OnReadString = new UnauthorizedAccessException(@"Denied string read S-1-5-21-1-2-3-1000");
+            Assert.Null(prefs.DismissedUpdateTag);
+
+            store.OnWriteString = new IOException(@"Denied string write DEV_112233445566");
+            prefs.DismissedUpdateTag = "v2.5.0";
+
+            Assert.Equal(4, errors.Count);
+            Assert.Equal("RegistryUpdatePreferences.ReadInt", errors[0].Operation);
+            Assert.Equal("RegistryUpdatePreferences.WriteInt", errors[1].Operation);
+            Assert.Equal("RegistryUpdatePreferences.ReadString", errors[2].Operation);
+            Assert.Equal("RegistryUpdatePreferences.WriteString", errors[3].Operation);
+            Assert.Same(errors[3], prefs.LastError);
+
+            foreach (UpdateDiagnosticError err in errors)
+            {
+                Assert.DoesNotContain("AliceUser", err.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("S-1-5-21-1-2-3-1000", err.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("112233445566", err.Message, StringComparison.OrdinalIgnoreCase);
             }
         }
     }
