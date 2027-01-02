@@ -2,8 +2,7 @@
 param(
     [string]$TemplatePath = '',
     [string]$OutputDir = '',
-    [switch]$ValidateOnly,
-    [switch]$Flat
+    [switch]$ValidateOnly
 )
 
 Set-StrictMode -Version Latest
@@ -83,7 +82,7 @@ try {
     }
 
     if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-        $OutputDir = if ($Flat) { $scriptRoot } else { Join-Path $scriptRoot 'result' }
+        $OutputDir = Join-Path $scriptRoot 'result'
     }
 
     $resolvedTemplate = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TemplatePath)
@@ -102,22 +101,16 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
     $targets = @(
-        @{ Folder = 'AMD64'; FlatName = 'AmtPtpDevice_AMD64.inf'; Arch = 'NTamd64'; OtherArch = 'NTARM64' },
-        @{ Folder = 'ARM64'; FlatName = 'AmtPtpDevice_ARM64.inf'; Arch = 'NTARM64'; OtherArch = 'NTamd64' }
+        @{ Folder = 'AMD64'; Arch = 'NTamd64'; OtherArch = 'NTARM64' },
+        @{ Folder = 'ARM64'; Arch = 'NTARM64'; OtherArch = 'NTamd64' }
     )
 
     $generatedPaths = @()
     $validatedDriverVers = @{}
 
     foreach ($target in $targets) {
-        if ($Flat) {
-            $outDir = $resolvedOutputDir
-            $outPath = Join-Path $resolvedOutputDir $target.FlatName
-        }
-        else {
-            $outDir = Join-Path $resolvedOutputDir $target.Folder
-            $outPath = Join-Path $outDir 'AmtPtpDevice.inf'
-        }
+        $outDir = Join-Path $resolvedOutputDir $target.Folder
+        $outPath = Join-Path $outDir 'AmtPtpDevice.inf'
 
         $expected = $templateContent.Replace('@ARCH@', $target.Arch)
 

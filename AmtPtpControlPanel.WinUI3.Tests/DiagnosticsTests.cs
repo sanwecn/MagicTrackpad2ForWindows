@@ -338,52 +338,45 @@ public sealed class DiagnosticsTests
     public void TestShippingInfAlignment()
     {
         string repoRoot = FindRepoRoot();
-        string[] infPaths =
+        string infPath = Path.Combine(repoRoot, "build", "AmtPtpDevice.inf.in");
+
+        AssertTrue(File.Exists(infPath), $"Expected INF template file at {infPath}");
+        string[] lines = File.ReadAllLines(infPath);
+
+        int matchedActiveCount = 0;
+        int rejectedNullCount = 0;
+
+        foreach (string rawLine in lines)
         {
-            Path.Combine(repoRoot, "build", "AmtPtpDevice_AMD64.inf"),
-            Path.Combine(repoRoot, "build", "AmtPtpDevice_ARM64.inf")
-        };
+            string line = rawLine.Trim();
+            if (line.StartsWith(";") || !line.Contains("=", StringComparison.Ordinal))
+                continue;
 
-        foreach (string infPath in infPaths)
-        {
-            AssertTrue(File.Exists(infPath), $"Expected shipping INF file at {infPath}");
-            string[] lines = File.ReadAllLines(infPath);
-
-            int matchedActiveCount = 0;
-            int rejectedNullCount = 0;
-
-            foreach (string rawLine in lines)
+            if (!line.Contains("0265", StringComparison.OrdinalIgnoreCase) &&
+                !line.Contains("0324", StringComparison.OrdinalIgnoreCase))
             {
-                string line = rawLine.Trim();
-                if (line.StartsWith(";") || !line.Contains("=", StringComparison.Ordinal))
-                    continue;
-
-                if (!line.Contains("0265", StringComparison.OrdinalIgnoreCase) &&
-                    !line.Contains("0324", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                int commaIdx = line.IndexOf(',');
-                if (commaIdx < 0)
-                    continue;
-
-                string hwid = line.Substring(commaIdx + 1).Trim();
-                if (line.Contains("AmtPtpHidFilter_NullDevice", StringComparison.OrdinalIgnoreCase))
-                {
-                    AssertFalse(PnpHardwareIdMatcher.MatchesSingleId(hwid), $"NullDevice in {Path.GetFileName(infPath)} must not be matched: {hwid}");
-                    rejectedNullCount++;
-                }
-                else
-                {
-                    AssertTrue(PnpHardwareIdMatcher.MatchesSingleId(hwid), $"Active driver HWID in {Path.GetFileName(infPath)} must be matched: {hwid}");
-                    matchedActiveCount++;
-                }
+                continue;
             }
 
-            AssertEqual(4, matchedActiveCount, $"Expected 4 active MT2 HWIDs (0265/0324 USB+BT) in {Path.GetFileName(infPath)}.");
-            AssertEqual(2, rejectedNullCount, $"Expected 2 NullDevice HWIDs (0265/0324 Col02) in {Path.GetFileName(infPath)}.");
+            int commaIdx = line.IndexOf(',');
+            if (commaIdx < 0)
+                continue;
+
+            string hwid = line.Substring(commaIdx + 1).Trim();
+            if (line.Contains("AmtPtpHidFilter_NullDevice", StringComparison.OrdinalIgnoreCase))
+            {
+                AssertFalse(PnpHardwareIdMatcher.MatchesSingleId(hwid), $"NullDevice in {Path.GetFileName(infPath)} must not be matched: {hwid}");
+                rejectedNullCount++;
+            }
+            else
+            {
+                AssertTrue(PnpHardwareIdMatcher.MatchesSingleId(hwid), $"Active driver HWID in {Path.GetFileName(infPath)} must be matched: {hwid}");
+                matchedActiveCount++;
+            }
         }
+
+        AssertEqual(4, matchedActiveCount, $"Expected 4 active MT2 HWIDs (0265/0324 USB+BT) in {Path.GetFileName(infPath)}.");
+        AssertEqual(2, rejectedNullCount, $"Expected 2 NullDevice HWIDs (0265/0324 Col02) in {Path.GetFileName(infPath)}.");
     }
 
     [Fact]

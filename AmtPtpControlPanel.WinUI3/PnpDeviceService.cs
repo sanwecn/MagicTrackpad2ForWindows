@@ -394,7 +394,7 @@ namespace AmtPtpControlPanel.WinUI3
 
     /// <summary>
     /// Strictly validates hardware IDs and instance IDs against the exact supported Apple Magic Trackpad 2
-    /// interface and HID collection IDs from AmtPtpDevice_AMD64.inf / AmtPtpDevice_ARM64.inf
+    /// interface and HID collection IDs from build/AmtPtpDevice.inf.in
     /// (Lightning PID 0265 and USB-C PID 0324) so composite siblings and unrelated devices are never touched.
     /// </summary>
     public static class PnpHardwareIdMatcher

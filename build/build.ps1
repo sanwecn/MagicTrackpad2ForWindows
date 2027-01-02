@@ -736,8 +736,7 @@ try {
     $generatedInfDir = $null
     try {
         if ($buildDrivers) {
-            Write-Step 'Validating checked-in flat INF files and generating per-architecture INF files'
-            Invoke-PowerShellScript -ScriptPath $generateInfScript -NamedArguments @{ Flat = $true; ValidateOnly = $true } -Description 'generate_inf.ps1 -Flat -ValidateOnly'
+            Write-Step 'Generating and validating per-architecture INF files'
             $generatedInfDir = New-OwnedStagingDirectory -Prefix 'mt2fw-inf-'
             Invoke-PowerShellScript -ScriptPath $generateInfScript -NamedArguments @{ OutputDir = $generatedInfDir } -Description 'generate_inf.ps1'
 
