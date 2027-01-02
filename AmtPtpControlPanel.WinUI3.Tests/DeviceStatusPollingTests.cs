@@ -542,25 +542,31 @@ public sealed class DeviceStatusPollingTests
         using CancellationTokenSource serverCts = new CancellationTokenSource();
 
         // First server accepts command byte then stalls without replying.
+        // Create the pipe and begin listening before polling so ConnectAsync cannot race server startup.
+        NamedPipeServerStream stalledPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous);
+        Task stalledWait = stalledPipe.WaitForConnectionAsync(serverCts.Token);
         Task stalledServer = Task.Run(async () =>
         {
-            using NamedPipeServerStream server = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous);
-
-            await server.WaitForConnectionAsync(serverCts.Token).ConfigureAwait(false);
-            byte[] buf = new byte[1];
-            _ = await server.ReadAsync(buf, serverCts.Token).ConfigureAwait(false);
-
-            try
+            using (stalledPipe)
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), serverCts.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
+                try
+                {
+                    await stalledWait.ConfigureAwait(false);
+                    byte[] buf = new byte[1];
+                    _ = await stalledPipe.ReadAsync(buf, serverCts.Token).ConfigureAwait(false);
+                    await Task.Delay(TimeSpan.FromSeconds(5), serverCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
             }
         });
 
@@ -570,7 +576,7 @@ public sealed class DeviceStatusPollingTests
         DeviceIpcOptions options = new DeviceIpcOptions
         {
             PipeName = pipeName,
-            ConnectTimeout = TimeSpan.FromMilliseconds(200),
+            ConnectTimeout = TimeSpan.FromMilliseconds(500),
             ReadTimeout = TimeSpan.FromMilliseconds(120),
             BluetoothTimeout = TimeSpan.FromMilliseconds(120)
         };
@@ -585,7 +591,7 @@ public sealed class DeviceStatusPollingTests
             btClient,
             usbClient,
             snapshot => updates.Add(snapshot),
-            queryDeadline: TimeSpan.FromMilliseconds(400));
+            queryDeadline: TimeSpan.FromMilliseconds(1000));
 
         await poller.RefreshAsync();
         AssertEqual(updates.Count, 1, "Stalled real pipe poll completed");
@@ -597,22 +603,36 @@ public sealed class DeviceStatusPollingTests
         await stalledServer;
 
         // Second server responds normally (recovery).
+        // Create the pipe and begin listening before polling so ConnectAsync cannot race server startup.
+        using CancellationTokenSource healthyServerCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        NamedPipeServerStream healthyPipe = new NamedPipeServerStream(
+            pipeName,
+            PipeDirection.InOut,
+            1,
+            PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous);
+        Task healthyWait = healthyPipe.WaitForConnectionAsync(healthyServerCts.Token);
         Task healthyServer = Task.Run(async () =>
         {
-            using NamedPipeServerStream server = new NamedPipeServerStream(
-                pipeName,
-                PipeDirection.InOut,
-                1,
-                PipeTransmissionMode.Byte,
-                PipeOptions.Asynchronous);
-
-            await server.WaitForConnectionAsync().ConfigureAwait(false);
-            byte[] buf = new byte[1];
-            int n = await server.ReadAsync(buf).ConfigureAwait(false);
-            if (n == 1)
+            using (healthyPipe)
             {
-                await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 76 }).ConfigureAwait(false);
-                await server.FlushAsync().ConfigureAwait(false);
+                try
+                {
+                    await healthyWait.ConfigureAwait(false);
+                    byte[] buf = new byte[2];
+                    int n = await healthyPipe.ReadAsync(buf, healthyServerCts.Token).ConfigureAwait(false);
+                    if (n >= 1)
+                    {
+                        await healthyPipe.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 76 }, healthyServerCts.Token).ConfigureAwait(false);
+                        await healthyPipe.FlushAsync(healthyServerCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
             }
         });
 

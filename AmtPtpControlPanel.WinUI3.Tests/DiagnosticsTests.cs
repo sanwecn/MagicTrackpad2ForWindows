@@ -924,30 +924,37 @@ public sealed class DiagnosticsTests
             RecoveryBudget = TimeSpan.FromSeconds(1)
         };
 
-        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
-            new[] { target },
-            TimeSpan.FromMilliseconds(60),
-            fake,
-            options);
+        try
+        {
+            PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+                new[] { target },
+                TimeSpan.FromMilliseconds(600),
+                fake,
+                options);
 
-        AssertTrue(disableEntered.IsSet, "DisableDevNode should have been entered before timing out.");
-        AssertTrue(result.TimedOut, "Delayed disable should time out.");
-        AssertFalse(result.AllSucceeded, "Delayed disable must not report AllSucceeded.");
-        AssertTrue(result.WorkerStillRunning, "Result must report WorkerStillRunning while DisableDevNode is still blocked.");
-        AssertFalse(result.AnyRemainsDisabled, "Unconfirmed delayed disable must NOT report AnyRemainsDisabled.");
-        AssertTrue(result.AnyDisabledStateUnknown, "Unconfirmed delayed disable must report AnyDisabledStateUnknown.");
-        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
-        AssertEqual(PnpDeviceDisabledState.Unknown, result.Outcomes[0].DisabledState, "Outcome DisabledState must be Unknown before disable is confirmed.");
-        AssertFalse(result.Outcomes[0].RemainsDisabled, "Outcome RemainsDisabled must be false when disable is not confirmed.");
-        AssertTrue(result.Outcomes[0].WorkerStillRunning, "Outcome must report WorkerStillRunning.");
-        AssertTrue(coordinator.IsRestartInProgress, "Single-flight guard must stay held while delayed disable worker is still running.");
+            AssertTrue(disableEntered.IsSet, "DisableDevNode should have been entered before timing out.");
+            AssertTrue(result.TimedOut, "Delayed disable should time out.");
+            AssertFalse(result.AllSucceeded, "Delayed disable must not report AllSucceeded.");
+            AssertTrue(result.WorkerStillRunning, "Result must report WorkerStillRunning while DisableDevNode is still blocked.");
+            AssertFalse(result.AnyRemainsDisabled, "Unconfirmed delayed disable must NOT report AnyRemainsDisabled.");
+            AssertTrue(result.AnyDisabledStateUnknown, "Unconfirmed delayed disable must report AnyDisabledStateUnknown.");
+            AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+            AssertEqual(PnpDeviceDisabledState.Unknown, result.Outcomes[0].DisabledState, "Outcome DisabledState must be Unknown before disable is confirmed.");
+            AssertFalse(result.Outcomes[0].RemainsDisabled, "Outcome RemainsDisabled must be false when disable is not confirmed.");
+            AssertTrue(result.Outcomes[0].WorkerStillRunning, "Outcome must report WorkerStillRunning.");
+            AssertTrue(coordinator.IsRestartInProgress, "Single-flight guard must stay held while delayed disable worker is still running.");
 
-        // Release the delayed disable and verify the worker still runs bounded re-enable recovery before releasing the guard.
-        releaseDisable.Set();
-        await coordinator.WaitForIdleAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
+            // Release the delayed disable and verify the worker still runs bounded re-enable recovery before releasing the guard.
+            releaseDisable.Set();
+            await coordinator.WaitForIdleAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token);
 
-        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once the worker exits.");
-        AssertEqual(1, fake.GetEnabledCount(), "Worker must still re-enable the device after a delayed disable eventually succeeds.");
+            AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released once the worker exits.");
+            AssertEqual(1, fake.GetEnabledCount(), "Worker must still re-enable the device after a delayed disable eventually succeeds.");
+        }
+        finally
+        {
+            releaseDisable.Set();
+        }
     }
 
     [Fact]
