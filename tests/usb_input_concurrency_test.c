@@ -90,59 +90,17 @@ typedef struct _LARGE_INTEGER {
 
 /* Minimal AppleDefinition.h types used by InputInterrupt.c */
 enum TRACKPAD_TYPE {
-	TYPE2,
-	TYPE3,
-	TYPE4,
 	TYPE5
 };
 
-#define HEADER_TYPE2 (15 * sizeof(USHORT))
-#define HEADER_TYPE3 (19 * sizeof(USHORT))
-#define HEADER_TYPE4 (23 * sizeof(USHORT))
 #define HEADER_TYPE5 ( 6 * sizeof(USHORT))
 
-#define FSIZE_TYPE2  (14 * sizeof(USHORT))
-#define FSIZE_TYPE3  (14 * sizeof(USHORT))
-#define FSIZE_TYPE4  (15 * sizeof(USHORT))
 #define FSIZE_TYPE5  (9)
 
 #define MAX_FINGERS  16
 #define AMT_PTP_EMERG_RESET_MAX_RETRIES 3
 
-struct TRACKPAD_FINGER {
-	USHORT origin;
-	USHORT abs_x;
-	USHORT abs_y;
-	USHORT rel_x;
-	USHORT rel_y;
-	USHORT tool_major;
-	USHORT tool_minor;
-	USHORT orientation;
-	USHORT touch_major;
-	USHORT touch_minor;
-	USHORT unused[2];
-	USHORT pressure;
-	USHORT multi;
-};
-
 #pragma pack(push, 1)
-typedef struct _PTP_CONTACT {
-	UCHAR  Confidence : 1;
-	UCHAR  TipSwitch : 1;
-	UCHAR  ContactID : 3;
-	UCHAR  Padding : 3;
-	USHORT X;
-	USHORT Y;
-} PTP_CONTACT, *PPTP_CONTACT;
-
-typedef struct _PTP_REPORT {
-	UCHAR       ReportID;
-	PTP_CONTACT Contacts[PTP_MAX_CONTACT_POINTS];
-	USHORT      ScanTime;
-	UCHAR       ContactCount;
-	UCHAR       IsButtonClicked;
-} PTP_REPORT, *PPTP_REPORT;
-
 struct TRACKPAD_COMBINED_REPORT_TYPE5 {
 	struct MOUSE_REPORT Mouse;
 	struct TRACKPAD_REPORT_TYPE5 MTReport;
@@ -150,34 +108,23 @@ struct TRACKPAD_COMBINED_REPORT_TYPE5 {
 #pragma pack(pop)
 
 struct BCM5974_PARAM {
-	int snratio;
 	int min;
 	int max;
 };
 
 struct BCM5974_CONFIG {
 	int ansi, iso, jis;
-	int caps;
-	int bt_ep;
-	int bt_datalen;
-	int tp_ep;
 	enum TRACKPAD_TYPE tp_type;
 	int tp_header;
-	int tp_datalen;
-	int tp_button;
 	int tp_fsize;
-	int tp_delta;
 	int um_size;
 	int um_req_val;
 	int um_req_idx;
 	int um_switch_idx;
 	int um_switch_on;
 	int um_switch_off;
-	struct BCM5974_PARAM p;
-	struct BCM5974_PARAM w;
 	struct BCM5974_PARAM x;
 	struct BCM5974_PARAM y;
-	struct BCM5974_PARAM o;
 };
 
 /* -------------------------------------------------------------------------
@@ -257,7 +204,6 @@ typedef struct _DEVICE_CONTEXT {
 	BOOL                         IsWellspringModeOn;
 	BOOL                         IsSurfaceReportOn;
 	BOOL                         IsButtonReportOn;
-	LARGE_INTEGER                PerfCounter;
 
 	WDFWAITLOCK                  InputStateLock;
 	PTP_REPORT_AUX               PrevPtpReportAux1, PrevPtpReportAux2;
@@ -284,9 +230,7 @@ typedef struct _DEVICE_CONTEXT {
 /* Forward declarations of functions from InputInterrupt.c */
 VOID AmtPtpEvtUsbInterruptPipeReadComplete(WDFUSBPIPE Pipe, WDFMEMORY Buffer, size_t NumBytesTransferred, WDFCONTEXT Context);
 BOOLEAN AmtPtpEvtUsbInterruptReadersFailed(WDFUSBPIPE Pipe, NTSTATUS Status, USBD_STATUS UsbdStatus);
-NTSTATUS AmtPtpServiceTouchInputInterrupt(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
 NTSTATUS AmtPtpServiceTouchInputInterruptType5(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
-static inline INT AmtRawToInteger(_In_ USHORT x);
 
 /* -------------------------------------------------------------------------
  * Test harness state & deterministic pause hook for WdfWaitLockAcquire
@@ -514,8 +458,8 @@ static const struct BCM5974_CONFIG gMt2Config = {
 	.tp_type   = TYPE5,
 	.tp_header = HEADER_TYPE5,
 	.tp_fsize  = FSIZE_TYPE5,
-	.x         = { 250, -3678, 3934 },
-	.y         = { 250, -2478, 2587 },
+	.x         = { -3678, 3934 },
+	.y         = { -2478, 2587 },
 };
 
 static VOID InitMockDevice(

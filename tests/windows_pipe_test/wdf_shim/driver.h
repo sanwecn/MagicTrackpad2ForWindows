@@ -146,8 +146,6 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG ControlPanelPipeRunning;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
-BOOL AmtPtpIsMagicTrackpad2(_In_ PDEVICE_CONTEXT DeviceContext);
-
 NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     _In_      WDFUSBDEVICE UsbDevice,
     _In_opt_  PVOID Request,

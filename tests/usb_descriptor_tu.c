@@ -36,7 +36,6 @@ USHORT TestGetUsbDeviceVersion(void)
 
 size_t TestGetUsbSizePtpContactMt2(void) { return sizeof(PTP_CONTACT_MT2); }
 size_t TestGetUsbSizePtpReportMt2(void) { return sizeof(PTP_REPORT_MT2); }
-size_t TestGetUsbSizePtpContactLegacy(void) { return sizeof(PTP_CONTACT); }
 size_t TestGetUsbSizeTrackpadFingerType5(void) { return sizeof(struct TRACKPAD_FINGER_TYPE5); }
 size_t TestGetUsbSizeTrackpadReportType5(void) { return sizeof(struct TRACKPAD_REPORT_TYPE5); }
 size_t TestGetUsbSizeTrackpadCombinedType5(void) { return sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5); }

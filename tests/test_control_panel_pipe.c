@@ -184,7 +184,6 @@ typedef struct _PTP_SETTINGS {
 
 typedef struct _DEVICE_CONTEXT {
     WDFUSBDEVICE   UsbDevice;
-    BOOL           IsMt2;
     PTP_SETTINGS   Settings;
     HANDLE         ControlPanelPipeThread;
     HANDLE         ControlPanelPipeHandle;
@@ -193,8 +192,6 @@ typedef struct _DEVICE_CONTEXT {
     HANDLE         ControlPanelStopEvent;
     volatile LONG  ControlPanelPipeRunning;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
-
-#define AmtPtpIsMagicTrackpad2(ctx) ((ctx)->IsMt2)
 
 typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(LPVOID);
 
@@ -1134,7 +1131,6 @@ static void test_elevated_reload(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x060617;
@@ -1201,7 +1197,6 @@ static void test_ordinary_haptic_access(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.FeedbackClick = 0x040415;
     g_mock.allowNonAdminAccess = 1;
     g_mock.feedbackClickSetting = 0x040415;
@@ -1250,7 +1245,6 @@ static void test_denied_reload(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
@@ -1304,7 +1298,6 @@ static void test_revert_to_self_failure_fails_closed(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.Generation = 1;
     g_mock.allowNonAdminAccess = 1;
 
@@ -1371,7 +1364,6 @@ static void test_stalled_clients(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     g_mock.allowNonAdminAccess = 1;
 
     /* Session 0: Stalled client connects and never writes request (ReadFile times out) */
@@ -1433,7 +1425,6 @@ static void test_orderly_stop(void)
     /* Subcase A: Orderly stop while worker is waiting in ConnectNamedPipe */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     g_mock.blockConnectUntilStop = TRUE;
     waitEv = mock_event_create(TRUE, FALSE);
     g_mock.workerEnteredWaitEvent = waitEv;
@@ -1466,7 +1457,6 @@ static void test_orderly_stop(void)
     /* Subcase B: Orderly stop while worker is waiting on in-flight ReadFile */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
     g_mock.sessionCount = 1;
     g_mock.blockReadUntilStop = TRUE;
@@ -1511,46 +1501,10 @@ static void test_reload_haptic_and_load_outcomes(void)
 {
     DEVICE_CONTEXT ctx;
 
-    /* Subcase A: Non-MT2 USB touchpad (STATUS_NOT_SUPPORTED from haptics) returns OK
-     * and still advances Settings.Generation for non-haptic settings. */
-    mock_reset();
-    memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = FALSE;
-    ctx.Settings.Generation = 1;
-    g_mock.feedbackClickSetting = 0x050516;
-    g_mock.feedbackReleaseSetting = 0x010112;
-    g_mock.setHapticFeedbackStatus = STATUS_NOT_SUPPORTED;
-    g_mock.sessions[0].identity = MOCK_ID_ADMIN;
-    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
-    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
-    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_RELOAD_SETTINGS;
-    g_mock.sessions[0].requestLen = 1;
-    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
-    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
-    g_mock.sessionCount = 1;
-
-    run_sessions_and_stop(&ctx);
-
-    assert(g_mock.sessions[0].gotResponse);
-    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
-    assert(g_mock.loadSettingsCount == 1);
-    assert(g_mock.setHapticFeedbackCount == 1);
-    assert(ctx.Settings.Generation == 2);
-    assert(ctx.ControlPanelPipeThread == NULL);
-    assert(ctx.ControlPanelPipeHandle == NULL);
-    assert(ctx.BatteryPipeThread == NULL);
-    assert(ctx.BatteryPipeHandle == NULL);
-    assert(g_mock.activeControlPipeHandles == 0);
-    assert(g_mock.activeBatteryPipeHandles == 0);
-    assert(g_mock.activePipeHandles == 0);
-    assert(g_mock.activeEvents == 0);
-    assert(g_mock.activeSdAllocs == 0);
-
-    /* Subcase B: MT2 USB touchpad haptic transfer failure returns FAIL,
+    /* Subcase A: MT2 USB touchpad haptic transfer failure returns FAIL,
      * while still advancing Settings.Generation so non-haptic settings reload. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.Generation = 1;
     g_mock.feedbackClickSetting = 0x070719;
     g_mock.feedbackReleaseSetting = 0x020214;
@@ -1585,7 +1539,6 @@ static void test_reload_haptic_and_load_outcomes(void)
      * settings and generation, and skips AmtPtpSetHapticFeedback. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.FeedbackClick = 0x030311;
     ctx.Settings.FeedbackRelease = 0x010109;
     ctx.Settings.Generation = 4;
@@ -1626,7 +1579,6 @@ static void test_battery_pipe_unprivileged_access(void)
     DEVICE_CONTEXT ctx;
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     g_mock.allowNonAdminAccess = 0; /* Battery pipe must allow IU even when AllowNonAdminAccess == 0 */
     g_mock.testBatteryPipe = TRUE;
     g_mock.batteryLevel = 64;
@@ -1743,7 +1695,6 @@ static void test_concurrent_wellspring_reset_and_reload(void)
      * under HapticFeedbackLock and cannot overwrite them with stale values. */
     mock_reset();
     memset(&ctx, 0, sizeof(ctx));
-    ctx.IsMt2 = TRUE;
     ctx.Settings.FeedbackClick = oldClick;
     ctx.Settings.FeedbackRelease = oldRelease;
     ctx.Settings.Generation = 1;
@@ -1814,7 +1765,6 @@ static void test_concurrent_wellspring_reset_and_reload(void)
 
         mock_reset();
         memset(&ctx, 0, sizeof(ctx));
-        ctx.IsMt2 = TRUE;
         ctx.Settings.FeedbackClick = oldClick;
         ctx.Settings.FeedbackRelease = oldRelease;
         ctx.Settings.Generation = 1;

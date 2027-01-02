@@ -23,7 +23,6 @@ extern USHORT TestGetUsbDeviceVid(void);
 extern USHORT TestGetUsbDeviceVersion(void);
 extern size_t TestGetUsbSizePtpContactMt2(void);
 extern size_t TestGetUsbSizePtpReportMt2(void);
-extern size_t TestGetUsbSizePtpContactLegacy(void);
 extern size_t TestGetUsbSizeTrackpadFingerType5(void);
 extern size_t TestGetUsbSizeTrackpadReportType5(void);
 extern size_t TestGetUsbSizeTrackpadCombinedType5(void);
@@ -484,7 +483,6 @@ static VOID TestDescriptorsAndPacking(void)
 	// Packing across both driver include graphs
 	CHECK_EQ_U32(TestGetUsbSizePtpContactMt2(), 21, "USB sizeof(PTP_CONTACT_MT2)");
 	CHECK_EQ_U32(TestGetUsbSizePtpReportMt2(), 112, "USB sizeof(PTP_REPORT_MT2)");
-	CHECK_EQ_U32(TestGetUsbSizePtpContactLegacy(), 9, "USB sizeof(legacy PTP_CONTACT)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadFingerType5(), 9, "USB sizeof(TRACKPAD_FINGER_TYPE5)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadReportType5(), 4, "USB sizeof(TRACKPAD_REPORT_TYPE5)");
 	CHECK_EQ_U32(TestGetUsbSizeTrackpadCombinedType5(), 12, "USB sizeof(TRACKPAD_COMBINED_REPORT_TYPE5)");

@@ -15,12 +15,6 @@ static volatile LONG   g_lastActuateFeedback = 0;
 static volatile LONG   g_lastBatteryTransferFlags = 0;
 static volatile LONG64 g_lastBatteryTransferTimeout = 0;
 
-BOOL AmtPtpIsMagicTrackpad2(_In_ PDEVICE_CONTEXT DeviceContext)
-{
-    (void)DeviceContext;
-    return TRUE;
-}
-
 NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     _In_      WDFUSBDEVICE UsbDevice,
     _In_opt_  PVOID Request,

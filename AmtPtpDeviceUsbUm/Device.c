@@ -402,12 +402,6 @@ AmtPtpGetWellspringMode(
 		"%!FUNC! Entry"
 	);
 
-	// Type 3 does not need a mode switch.
-	if (DeviceContext->DeviceInfo->tp_type == TYPE3) {
-		*IsWellspringModeOn = TRUE;
-		return STATUS_SUCCESS;
-	}
-
 	status = WdfMemoryCreate(
 		WDF_NO_OBJECT_ATTRIBUTES,
 		PagedPool,
@@ -704,17 +698,9 @@ AmtPtpSetWellspringMode(
 	);
 
 	// Push the cached haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
-	// Other families have no haptics, so skip the transfers.
-	if (IsWellspringModeOn && AmtPtpIsMagicTrackpad2(DeviceContext))
+	if (IsWellspringModeOn)
 	{
 		AmtPtpApplyHapticFeedback(DeviceContext);
-	}
-
-	// Type 3 does not need a mode switch.
-	// However, turn mode on or off as requested.
-	if (DeviceContext->DeviceInfo->tp_type == TYPE3) {
-		DeviceContext->IsWellspringModeOn = IsWellspringModeOn;
-		return STATUS_SUCCESS;
 	}
 
 	status = WdfMemoryCreate(
@@ -1003,15 +989,6 @@ AmtPtpApplyHapticFeedback(
 	PTP_SETTINGS settings;
 	NTSTATUS status;
 
-	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DRIVER,
-			"%!FUNC! Device family has no haptic feedback, skipping"
-		);
-		return STATUS_NOT_SUPPORTED;
-	}
-
 	// Read the latest coherent settings pair under HapticFeedbackLock so a concurrent
 	// Wellspring mode switch or emergency reset paused before acquiring the lock
 	// cannot overwrite newer Control Panel settings. Lock order: HapticFeedbackLock -> SettingsLock.
@@ -1104,11 +1081,6 @@ AmtPtpEvtDeviceD0Entry(
 		);
 		// Non-fatal: continue bringing the device up.
 	}
-
-	// Get current time counter
-	QueryPerformanceCounter(
-		&pDeviceContext->PerfCounter
-	);
 
 	//
 	// Mark the device active and clear any stale emergency-reset recovery state
@@ -1684,11 +1656,6 @@ AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (hapt
 	BYTE							mt2Actuate[] = { 0x53, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x00, 0x01, 0x00, 0x18, 0x48, 0x12 };
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry: Feedback=0x%06lX", Feedback);
-
-	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
-		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Device family has no haptic feedback, skipping");
-		return STATUS_NOT_SUPPORTED;
-	}
 
 	// Feedback uses the encoding of the FeedbackClick setting (e.g. 0x060617 = medium click).
 	// The second and third bytes are capped as in the Bluetooth filter: above 0x20 and 0x40

@@ -4,42 +4,6 @@
 
 #define USB_VENDOR_ID_APPLE		0x05ac
 
-/* Macbook5,1 (unibody), aka wellspring3 */
-#define USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI	0x0236
-#define USB_DEVICE_ID_APPLE_WELLSPRING3_ISO	0x0237
-#define USB_DEVICE_ID_APPLE_WELLSPRING3_JIS	0x0238
-/* Macbook8 (unibody, March 2011) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI	0x0245
-#define USB_DEVICE_ID_APPLE_WELLSPRING5_ISO	0x0246
-#define USB_DEVICE_ID_APPLE_WELLSPRING5_JIS	0x0247
-/* MacbookAir4,1 (unibody, July 2011) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING6A_ANSI	0x0249
-#define USB_DEVICE_ID_APPLE_WELLSPRING6A_ISO	0x024a
-#define USB_DEVICE_ID_APPLE_WELLSPRING6A_JIS	0x024b
-/* MacbookAir4,2 (unibody, July 2011) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING6_ANSI	0x024c
-#define USB_DEVICE_ID_APPLE_WELLSPRING6_ISO	0x024d
-#define USB_DEVICE_ID_APPLE_WELLSPRING6_JIS	0x024e
-/* Macbook8,2 (unibody) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING5A_ANSI	0x0252
-#define USB_DEVICE_ID_APPLE_WELLSPRING5A_ISO	0x0253
-#define USB_DEVICE_ID_APPLE_WELLSPRING5A_JIS	0x0254
-/* MacbookPro10,1 (unibody, June 2012) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING7_ANSI	0x0262
-#define USB_DEVICE_ID_APPLE_WELLSPRING7_ISO	0x0263
-#define USB_DEVICE_ID_APPLE_WELLSPRING7_JIS	0x0264
-/* MacbookPro10,2 (unibody, October 2012) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING7A_ANSI	0x0259
-#define USB_DEVICE_ID_APPLE_WELLSPRING7A_ISO	0x025a
-#define USB_DEVICE_ID_APPLE_WELLSPRING7A_JIS	0x025b
-/* MacbookAir6,2 (unibody, June 2013) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI	0x0290
-#define USB_DEVICE_ID_APPLE_WELLSPRING8_ISO	0x0291
-#define USB_DEVICE_ID_APPLE_WELLSPRING8_JIS	0x0292
-/* MacbookPro12,1 (2015) */
-#define USB_DEVICE_ID_APPLE_WELLSPRING9_ANSI	0x0272
-#define USB_DEVICE_ID_APPLE_WELLSPRING9_ISO	0x0273
-#define USB_DEVICE_ID_APPLE_WELLSPRING9_JIS	0x0274
 /* Magic Trackpad 2 (2015) */
 #define USB_DEVICE_ID_APPLE_MAGICTRACKPAD2	0x0265
 /* Magic Trackpad 2 USB C (2024) */
@@ -47,40 +11,16 @@
 
 /* trackpad header types */
 enum TRACKPAD_TYPE {
-	TYPE2,			/* button integrated in trackpad */
-	TYPE3,			/* additional header fields since June 2013 */
-	TYPE4,			/* additional header field for pressure data */
 	TYPE5			/* format for magic trackpad 2 */
 };
 
 /* Trackpad finger data offsets, le16-aligned */
-#define HEADER_TYPE2		(15 * sizeof(USHORT))
-#define HEADER_TYPE3		(19 * sizeof(USHORT))
-#define HEADER_TYPE4		(23 * sizeof(USHORT))
 #define HEADER_TYPE5		( 6 * sizeof(USHORT))
 
-/* Trackpad button data offsets */
-#define BUTTON_TYPE2		15
-#define BUTTON_TYPE3		23
-#define BUTTON_TYPE4		31
-#define BUTTON_TYPE5		1
-
 /* Trackpad finger data block size */
-#define FSIZE_TYPE2		(14 * sizeof(USHORT))
-#define FSIZE_TYPE3		(14 * sizeof(USHORT))
-#define FSIZE_TYPE4		(15 * sizeof(USHORT))
 #define FSIZE_TYPE5		(9)
 
-/* Offset from header to finger struct */
-#define DELTA_TYPE2		(0 * sizeof(USHORT))
-#define DELTA_TYPE3		(0 * sizeof(USHORT))
-#define DELTA_TYPE4		(1 * sizeof(USHORT))
-#define DELTA_TYPE5		(0 * sizeof(USHORT))
-
 /* USB control message mode switch data */
-#define USBMSG_TYPE2	8, 0x300, 0, 0, 0x1, 0x8
-#define USBMSG_TYPE3	8, 0x300, 0, 0, 0x1, 0x8
-#define USBMSG_TYPE4	2, 0x302, 2, 1, 0x1, 0x0
 #define USBMSG_TYPE5	2, 0x302, 1, 1, 0x1, 0x0
 
 /* Wellspring initialization constants */
@@ -89,23 +29,6 @@ enum TRACKPAD_TYPE {
 
 /* Trackpad finger data size, empirically at least ten fingers */
 #define MAX_FINGERS		16
-
-/* trackpad finger structure, le16-aligned */
-__declspec(align(2)) struct TRACKPAD_FINGER {
-	USHORT origin;		/* zero when switching track finger */
-	USHORT abs_x;		/* absolute x coodinate */
-	USHORT abs_y;		/* absolute y coodinate */
-	USHORT rel_x;		/* relative x coodinate */
-	USHORT rel_y;		/* relative y coodinate */
-	USHORT tool_major;	/* tool area, major axis */
-	USHORT tool_minor;	/* tool area, minor axis */
-	USHORT orientation;	/* 16384 when point, else 15 bit angle */
-	USHORT touch_major;	/* touch area, major axis */
-	USHORT touch_minor;	/* touch area, minor axis */
-	USHORT unused[2];	/* zeros */
-	USHORT pressure;	/* pressure on forcetouch touchpad */
-	USHORT multi;		/* one finger: varies, more fingers: constant */
-};
 
 #pragma pack( push, 1 )
 #pragma warning( push )
@@ -132,9 +55,7 @@ struct BCM5974_CONFIG {
 	int ansi, iso, jis;				/* the product id of this device */
 	enum TRACKPAD_TYPE tp_type;		/* type of trackpad interface */
 	int tp_header;					/* bytes in header block */
-	int tp_button;					/* offset to button data */
 	int tp_fsize;					/* bytes in single finger block */
-	int tp_delta;					/* offset from header to finger struct */
 	int um_size;					/* usb control message length */
 	int um_req_val;					/* usb control message value */
 	int um_req_idx;					/* usb control message index */
@@ -148,85 +69,11 @@ struct BCM5974_CONFIG {
 #define DATAFORMAT(type)				\
 	type,						\
 	HEADER_##type,					\
-	BUTTON_##type,					\
 	FSIZE_##type,					\
-	DELTA_##type,					\
 	USBMSG_##type
 
 /* device constants */
 static const struct BCM5974_CONFIG Bcm5974ConfigTable[] = {
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING3_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING3_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4460, 5166 },
-		{ -75, 6700 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING5_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING5_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4415, 5050 },
-		{ -55, 6680 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING6_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING6_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING6_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4620, 5140 },
-		{ -150, 6600 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING5A_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING5A_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING5A_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4750, 5280 },
-		{ -150, 6730 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING6A_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING6A_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING6A_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4620, 5140 },
-		{ -150, 6600 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING7_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING7_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING7_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4750, 5280 },
-		{ -150, 6730 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING7A_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING7A_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING7A_JIS,
-		DATAFORMAT(TYPE2),
-		{ -4750, 5280 },
-		{ -150, 6730 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING8_ISO,
-		0,
-		DATAFORMAT(TYPE3),
-		{ -4620, 5140 },
-		{ -150, 6600 }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING9_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING9_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING9_JIS,
-		DATAFORMAT(TYPE4),
-		{ -4828, 5345 },
-		{ -203, 6803 }
-	},
 	{
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
