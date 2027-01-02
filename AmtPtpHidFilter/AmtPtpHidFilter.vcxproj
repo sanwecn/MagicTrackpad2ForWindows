@@ -276,6 +276,8 @@
     <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h" />
     <ClInclude Include="..\common\include\PtpProtocol.h" />
     <ClInclude Include="..\common\include\Mt2Decoder.h" />
+    <ClInclude Include="..\common\include\PtpSettings.h" />
+    <ClInclude Include="..\common\include\PtpControlContract.h" />
     <ClInclude Include="..\common\ThreeFingerDrag.h" />
   </ItemGroup>
   <ItemGroup>

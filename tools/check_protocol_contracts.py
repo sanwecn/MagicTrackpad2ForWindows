@@ -5,10 +5,11 @@ Checks four contract groups using only the Python standard library:
 1. Bluetooth IPC: IOCTLs (ControlDevice.h <-> DeviceIpcClient.cs) and device symbolic links
    (ControlDevice.c <-> DeviceIpcClient.cs).
 2. USB Named-Pipe IPC: pipe names, command opcodes, and response status bytes
-   (ControlPanel.c <-> DeviceIpcClient.cs).
-3. Registry Settings: value names and default fallback values across USB driver
+   (common/include/PtpControlContract.h + ControlPanel.c <-> DeviceIpcClient.cs).
+3. Registry Settings: value names and default fallback values across shared header
+   (common/include/PtpSettings.h, common/ThreeFingerDrag.h), USB driver
    (AmtPtpDeviceUsbUm/Device.c, ControlPanel.c), Bluetooth driver (AmtPtpHidFilter/include/Driver.h,
-   Driver.c, ControlDevice.c), shared header (common/ThreeFingerDrag.h), and C# Control Panel
+   Driver.c, ControlDevice.c), and C# Control Panel
    (AmtPtpControlPanel.WinUI3/SettingsService.cs).
 4. HID Vendor Usages: vendor usage page and per-finger vendor usages
    (common/include/MagicTrackpad2Descriptor.h, common/include/PtpProtocol.h <->
@@ -257,6 +258,27 @@ def resolve_c_int_expr(
     return parse_c_int(token, source_desc)
 
 
+def resolve_c_string_expr(
+    expr: str,
+    macros: dict[str, str | object],
+    source_desc: str,
+    _seen: frozenset[str] = frozenset(),
+) -> str:
+    token = expr.strip()
+    while token.startswith("(") and token.endswith(")"):
+        token = token[1:-1].strip()
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token):
+        if token in _seen:
+            raise ContractParseError(f"Cyclic macro reference {token} in {source_desc}")
+        if token not in macros:
+            raise ContractParseError(f"Undefined macro {token} referenced in {source_desc}")
+        macro_val = macros[token]
+        if macro_val is _AMBIGUOUS_DEFINE or not isinstance(macro_val, str):
+            raise ContractParseError(f"Conflicting duplicate #define {token} referenced in {source_desc}")
+        return resolve_c_string_expr(macro_val, macros, source_desc, _seen | {token})
+    return unescape_c_string(token)
+
+
 def parse_cs_string_const(source: str, name: str, source_desc: str) -> str:
     pattern = re.compile(
         rf"\bconst\s+string\s+{re.escape(name)}\s*=\s*(@\"(?:[^\"]|\"\")*\"|\"(?:\\.|[^\"\\])*\")\s*;"
@@ -432,10 +454,16 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
 def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
     result = GroupResult("USB Named-Pipe IPC (Pipes, Opcodes & Status Bytes)")
 
+    contract_rel = "common/include/PtpControlContract.h"
     c_rel = "AmtPtpDeviceUsbUm/ControlPanel.c"
     cs_rel = "AmtPtpControlPanel.Shared/DeviceIpcClient.cs"
 
-    c_defines = parse_c_defines(read_text(repo_root, c_rel), c_rel)
+    contract_src = read_text(repo_root, contract_rel)
+    c_src = strip_c_comments(read_text(repo_root, c_rel))
+    if not re.search(r'^\s*#\s*include\s*[<"]PtpControlContract\.h[>"]', c_src, re.MULTILINE):
+        raise ContractParseError(f"Expected {c_rel} to include PtpControlContract.h")
+
+    c_defines = parse_c_defines(contract_src, contract_rel)
     cs_src = strip_cs_comments(read_text(repo_root, cs_rel))
 
     pipe_prefix = "\\\\.\\pipe\\"
@@ -444,10 +472,10 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
         ("CONTROLPANEL_BATTERY_PIPE_NAME", "DefaultBatteryPipeName"),
     ]
     for c_macro, cs_const in pipe_pairs:
-        c_full_name = unescape_c_string(require_c_define(c_defines, c_macro, c_rel))
+        c_full_name = unescape_c_string(require_c_define(c_defines, c_macro, contract_rel))
         if not c_full_name.startswith(pipe_prefix):
             raise ContractParseError(
-                f"Expected {c_macro} in {c_rel} to start with {pipe_prefix!r}, got {c_full_name!r}"
+                f"Expected {c_macro} in {contract_rel} to start with {pipe_prefix!r}, got {c_full_name!r}"
             )
         c_pipe_name = c_full_name[len(pipe_prefix):]
         cs_pipe_name = parse_cs_string_const(cs_src, cs_const, cs_rel)
@@ -456,7 +484,7 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
         if c_pipe_name != cs_pipe_name:
             result.errors.append(
                 f"USB pipe name mismatch for {c_macro} <-> {cs_const}: "
-                f"C ({c_rel})={c_pipe_name!r} != C# ({cs_rel})={cs_pipe_name!r}"
+                f"C ({contract_rel})={c_pipe_name!r} != C# ({cs_rel})={cs_pipe_name!r}"
             )
 
     byte_pairs = [
@@ -468,14 +496,18 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
         ("CONTROLPANEL_STATUS_UNKNOWN", "StatusUnknown"),
     ]
     for c_macro, cs_const in byte_pairs:
-        c_val = resolve_c_int_expr(require_c_define(c_defines, c_macro, c_rel), c_defines, f"{c_rel}:{c_macro}")
+        c_val = resolve_c_int_expr(
+            require_c_define(c_defines, c_macro, contract_rel),
+            c_defines,
+            f"{contract_rel}:{c_macro}",
+        )
         cs_val = parse_cs_int_const(cs_src, "byte", cs_const, cs_rel)
 
         result.checks += 1
         if c_val != cs_val:
             result.errors.append(
                 f"USB pipe byte mismatch for {c_macro} <-> {cs_const}: "
-                f"C ({c_rel})=0x{c_val:02X} != C# ({cs_rel})=0x{cs_val:02X}"
+                f"C ({contract_rel})=0x{c_val:02X} != C# ({cs_rel})=0x{cs_val:02X}"
             )
 
     return result
@@ -493,7 +525,7 @@ def _parse_c_setting_reads(
 ) -> dict[str, int]:
     values: dict[str, int] = {}
     for match in call_pattern.finditer(source):
-        name = unescape_c_string(match.group(1))
+        name = resolve_c_string_expr(match.group(1), macros, source_desc)
         raw_default = match.group(2).strip()
         resolved = normalize_dword(
             resolve_c_int_expr(raw_default, macros, f"{source_desc}:{name}"),
@@ -547,39 +579,60 @@ def check_registry_settings(repo_root: Path) -> GroupResult:
     bt_hdr_rel = "AmtPtpHidFilter/include/Driver.h"
     bt_drv_rel = "AmtPtpHidFilter/Driver.c"
     bt_ctl_rel = "AmtPtpHidFilter/ControlDevice.c"
+    settings_hdr_rel = "common/include/PtpSettings.h"
     tfd_rel = "common/ThreeFingerDrag.h"
     cs_rel = "AmtPtpControlPanel.WinUI3/SettingsService.cs"
 
     tfd_macros = parse_c_defines(read_text(repo_root, tfd_rel), tfd_rel)
     require_c_define(tfd_macros, "TFD_DEFAULT_RELEASE_DELAY_MS", tfd_rel)
 
+    settings_hdr_macros = parse_c_defines(read_text(repo_root, settings_hdr_rel), settings_hdr_rel)
+    for req_macro in ("PTP_DEFAULT_FEEDBACK_CLICK", "PTP_DEFAULT_FEEDBACK_RELEASE"):
+        require_c_define(settings_hdr_macros, req_macro, settings_hdr_rel)
+    shared_settings_macros = {**tfd_macros, **settings_hdr_macros}
+
+    c_str_or_ident = r'(L"(?:\\.|[^"\\])*"|PTP_SETTING_[A-Za-z0-9_]+)'
+
     usb_dev_src = read_text(repo_root, usb_dev_rel)
-    usb_macros = {**tfd_macros, **parse_c_defines(usb_dev_src, usb_dev_rel)}
+    usb_macros = {**shared_settings_macros, **parse_c_defines(usb_dev_src, usb_dev_rel)}
     usb_defaults = _parse_c_setting_reads(
         strip_c_comments(usb_dev_src),
-        re.compile(r"\bReadSettingValueFromKey\s*\(\s*[^,]+,\s*(L\"(?:\\.|[^\"\\])*\")\s*,\s*([^)]+)\)"),
+        re.compile(rf"\bReadSettingValueFromKey\s*\(\s*[^,]+,\s*{c_str_or_ident}\s*,\s*([^)]+)\)"),
         usb_macros,
         usb_dev_rel,
     )
     usb_cp_defaults = _parse_c_setting_reads(
         strip_c_comments(read_text(repo_root, usb_cp_rel)),
-        re.compile(r"\bReadSettingValue\s*\(\s*(L\"(?:\\.|[^\"\\])*\")\s*,\s*([^)]+)\)"),
+        re.compile(rf"\bReadSettingValue\s*\(\s*{c_str_or_ident}\s*,\s*([^)]+)\)"),
         usb_macros,
         usb_cp_rel,
     )
     usb_defaults.update(usb_cp_defaults)
 
-    bt_hdr_macros = parse_c_defines(read_text(repo_root, bt_hdr_rel), bt_hdr_rel)
-    for req_macro in ("PTP_DEFAULT_FEEDBACK_CLICK", "PTP_DEFAULT_FEEDBACK_RELEASE"):
-        require_c_define(bt_hdr_macros, req_macro, bt_hdr_rel)
-    bt_macros = {**tfd_macros, **bt_hdr_macros}
+    bt_hdr_src = read_text(repo_root, bt_hdr_rel)
+    if not re.search(r'^\s*#\s*include\s*[<"]PtpSettings\.h[>"]', strip_c_comments(bt_hdr_src), re.MULTILINE):
+        raise ContractParseError(f"Expected {bt_hdr_rel} to include PtpSettings.h")
+    bt_hdr_macros = parse_c_defines(bt_hdr_src, bt_hdr_rel)
+    bt_macros = {**shared_settings_macros, **bt_hdr_macros}
 
-    bt_read_re = re.compile(r"\bPtpFilterReadSettingValue\s*\(\s*(L\"(?:\\.|[^\"\\])*\")\s*,\s*([^)]+)\)")
+    bt_drv_src = strip_c_comments(read_text(repo_root, bt_drv_rel))
+    bt_read_re = re.compile(rf"\bPtpFilterReadSettingValue\s*\(\s*{c_str_or_ident}\s*,\s*([^)]+)\)")
+    bt_read_from_key_re = re.compile(
+        rf"\bPtpFilterReadSettingValueFromKey\s*\(\s*[^,]+,\s*{c_str_or_ident}\s*,\s*([^)]+)\)"
+    )
     bt_defaults = _parse_c_setting_reads(
-        strip_c_comments(read_text(repo_root, bt_drv_rel)),
-        bt_read_re,
+        bt_drv_src,
+        bt_read_from_key_re,
         bt_macros,
         bt_drv_rel,
+    )
+    bt_defaults.update(
+        _parse_c_setting_reads(
+            bt_drv_src,
+            bt_read_re,
+            bt_macros,
+            bt_drv_rel,
+        )
     )
     bt_ctl_defaults = _parse_c_setting_reads(
         strip_c_comments(read_text(repo_root, bt_ctl_rel)),

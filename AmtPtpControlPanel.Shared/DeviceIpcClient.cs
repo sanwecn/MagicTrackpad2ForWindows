@@ -496,6 +496,8 @@ namespace AmtPtpControlPanel.Shared
 
     /// <summary>
     /// Talks to the USB UMDF driver asynchronously through a named pipe with bounded connect and read timeouts.
+    /// Pipe names, command bytes, and response status bytes must stay aligned with
+    /// <c>common/include/PtpControlContract.h</c> (verified by <c>tools/check_protocol_contracts.py</c>).
     /// </summary>
     public sealed class UsbPipeClient : IUsbDeviceTransport
     {

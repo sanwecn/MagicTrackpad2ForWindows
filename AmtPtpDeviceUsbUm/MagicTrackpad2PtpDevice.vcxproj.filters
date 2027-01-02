@@ -46,6 +46,12 @@
     <ClInclude Include="..\common\include\Mt2Decoder.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\common\include\PtpSettings.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\PtpControlContract.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="include\ModernTrace.h">
       <Filter>Header Files</Filter>
     </ClInclude>
