@@ -22,6 +22,8 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public bool BluetoothAccessDenied { get; init; }
         public bool UsesWindowsBattery { get; init; }
+        public BatteryChargingState ChargingState { get; init; }
+        public byte? RawChargingFlags { get; init; }
 
         public static DeviceStatusSnapshot Checking =>
             new DeviceStatusSnapshot(DeviceConnectionState.Checking, DeviceBatterySource.None, null, null);
@@ -31,6 +33,53 @@ namespace AmtPtpControlPanel.WinUI3
 
         public static DeviceStatusSnapshot Unavailable =>
             new DeviceStatusSnapshot(DeviceConnectionState.Unavailable, DeviceBatterySource.None, null, null);
+    }
+
+    /// <summary>
+    /// Pure presentation helpers for mapping battery level, transport, and hardware charging
+    /// state to UI glyphs and localization keys.
+    /// </summary>
+    public static class BatteryDisplayHelper
+    {
+        public static bool ShouldShowChargingGlyph(DeviceBatterySource transport, BatteryChargingState chargingState)
+        {
+            return chargingState switch
+            {
+                BatteryChargingState.Charging => true,
+                BatteryChargingState.Charged => true,
+                BatteryChargingState.Discharging => false,
+                _ => transport == DeviceBatterySource.Usb
+            };
+        }
+
+        public static string GetBatteryGlyph(uint level, DeviceBatterySource transport, BatteryChargingState chargingState)
+        {
+            int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
+            int glyphCode = ShouldShowChargingGlyph(transport, chargingState)
+                ? 0xF5FD + bucket
+                : 0xF5F2 + bucket;
+            return ((char)glyphCode).ToString();
+        }
+
+        public static string? GetChargingStatusLocalizationKey(BatteryChargingState chargingState)
+        {
+            return chargingState switch
+            {
+                BatteryChargingState.Charging => "Battery.Charging",
+                BatteryChargingState.Charged => "Battery.Charged",
+                _ => null
+            };
+        }
+
+        public static string GetChargingStatusFallbackText(BatteryChargingState chargingState)
+        {
+            return chargingState switch
+            {
+                BatteryChargingState.Charging => "Charging",
+                BatteryChargingState.Charged => "Fully charged",
+                _ => string.Empty
+            };
+        }
     }
 
     /// <summary>
@@ -66,7 +115,11 @@ namespace AmtPtpControlPanel.WinUI3
                     DeviceConnectionState.Connected,
                     DeviceBatterySource.Bluetooth,
                     btResult.Value,
-                    now);
+                    now)
+                {
+                    ChargingState = btResult.ChargingState,
+                    RawChargingFlags = btResult.RawChargingFlags
+                };
             }
 
             if (usbResult.Success && usbResult.Payload <= 100)
@@ -75,7 +128,11 @@ namespace AmtPtpControlPanel.WinUI3
                     DeviceConnectionState.Connected,
                     DeviceBatterySource.Usb,
                     usbResult.Payload,
-                    now);
+                    now)
+                {
+                    ChargingState = usbResult.ChargingState,
+                    RawChargingFlags = usbResult.RawChargingFlags
+                };
             }
 
             if (IsBluetoothWarmingUp(btResult))
@@ -108,7 +165,11 @@ namespace AmtPtpControlPanel.WinUI3
                     DeviceConnectionState.Connected,
                     result.Source,
                     result.Level,
-                    now);
+                    now)
+                {
+                    ChargingState = result.ChargingState,
+                    RawChargingFlags = result.RawChargingFlags
+                };
             }
 
             if (IsUnavailableFailure(result.FailureKind) ||
@@ -253,7 +314,9 @@ namespace AmtPtpControlPanel.WinUI3
             return level is <= 100
                 ? new DeviceStatusSnapshot(DeviceConnectionState.Connected, DeviceBatterySource.Bluetooth, level, clock())
                 {
-                    UsesWindowsBattery = true
+                    UsesWindowsBattery = true,
+                    ChargingState = BatteryChargingState.Unknown,
+                    RawChargingFlags = null
                 }
                 : status;
         }

@@ -3401,12 +3401,12 @@ static VOID TestConsecutiveEmptyAndUnhandledFrameBackoff(VOID)
     CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
     CHECK(gMock.TimerStartCalls == 0);
 
-    /* Part C: Unhandled report IDs (e.g. 0x90, 0xF7) reset on valid 0x02 mouse packet
+    /* Part C: Unhandled report IDs (e.g. 0xF7, 0xFC, 0xFE) reset on valid 0x02 mouse packet
      * and back off onto HidTransportRecoveryTimer when repeated without valid frames. */
     ResetMockCounters();
     gMock.QueuedUpstreamReads = 1;
     PtpFilterInputReplenishTransportRequests(dev);
-    UCHAR unhandledIds[3] = { 0x90, 0xF7, 0xFC };
+    UCHAR unhandledIds[3] = { 0xF7, 0xFC, 0xFE };
     for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
         UCHAR pkt[4] = { unhandledIds[i % 3], 0x01, 0x02, 0x03 };
         req = DequeueInFlight();
@@ -3424,13 +3424,13 @@ static VOID TestConsecutiveEmptyAndUnhandledFrameBackoff(VOID)
     CHECK(gMock.TimerStartCalls == 1);
     CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
 
-    /* Now send 20 consecutive unhandled 0x90 packets -> must back off at threshold. */
+    /* Now send 20 consecutive unhandled 0xF7 packets -> must back off at threshold. */
     ResetMockCounters();
     gMock.QueuedUpstreamReads = 1;
     PtpFilterInputReplenishTransportRequests(dev);
     LONG completedUnhandled = 0;
     for (int i = 0; i < 20; i++) {
-        UCHAR pkt[4] = { 0x90, 0x00, 0x00, 0x00 };
+        UCHAR pkt[4] = { 0xF7, 0x00, 0x00, 0x00 };
         req = DequeueInFlight();
         if (req == NULL) {
             break;
@@ -3661,7 +3661,7 @@ static VOID TestConsecutiveSpuriousBackoffResetsThreeFingerDrag(VOID)
     CHECK(gMock.CapturedPtpReports[3].IsButtonClicked == 0);
     CheckPoolIdle(ctx);
 
-    /* Sub-case B: Same behavior for unknown report IDs (e.g. 0x90) during active drag. */
+    /* Sub-case B: Same behavior for unknown report IDs (e.g. 0xF7) during active drag. */
     gMock.TimerStartCalls = 0;
     gMock.WorkItemEnqueueCalls = 0;
     gMock.CapturedPtpReportCount = 0;
@@ -3678,7 +3678,7 @@ static VOID TestConsecutiveSpuriousBackoffResetsThreeFingerDrag(VOID)
     CHECK(gMock.CapturedPtpReports[1].IsButtonClicked == 1);
     CHECK(gMock.QueuedUpstreamReads == 1);
 
-    UCHAR unknownPkt[4] = { 0x90, 0x01, 0x02, 0x03 };
+    UCHAR unknownPkt[4] = { 0xF7, 0x01, 0x02, 0x03 };
     for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
         req = DequeueInFlight();
         CHECK(req != NULL);
@@ -4308,6 +4308,142 @@ static VOID TestThreeFingerDragTimerLockSerialization(VOID)
     printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
 }
 
+static VOID TestBatteryChargingStateIoctlAndUnsolicitedReports(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    WDFDEVICE controlDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE controlQueue = AllocObj(OBJ_QUEUE, controlDev, 0);
+    WDFDEVICE batteryDev = AllocObj(OBJ_DEVICE, gMock.ActiveDriver, 0);
+    WDFQUEUE batteryQueue = AllocObj(OBJ_QUEUE, batteryDev, 0);
+    AMT_BATTERY_INFO_V1 info;
+    ULONG legacyLevel = 0;
+    SIZE_T bytesReturned = 0;
+    WDFREQUEST req;
+
+    CHECK(sizeof(AMT_BATTERY_INFO_V1) == 8);
+
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK((ctx->Battery.Epoch & 1) == 1);
+
+    /* 1. Unsolicited 0x90 report resets ConsecutiveEmptyReads, updates atomic cache immediately,
+     *    queues PnP BatteryPublish, and does NOT trigger spurious transport read backoff. */
+    ResetMockCounters();
+    gMock.QueuedUpstreamReads = 1;
+    PtpFilterInputReplenishTransportRequests(dev);
+
+    /* Drive ConsecutiveEmptyReads to threshold - 1 using unhandled 0xF7 packets first. */
+    for (LONG i = 0; i < PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1; i++) {
+        UCHAR f7[4] = { 0xF7, 0x01, 0x02, 0x03 };
+        req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, f7, sizeof(f7));
+        PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+    }
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == PTP_CONSECUTIVE_EMPTY_READ_THRESHOLD - 1);
+
+    /* Now deliver a valid unsolicited 0x90 charging report: [0x90, 0x01 (charging), 74%]. */
+    UCHAR btCharging[3] = { 0x90, AMT_BATTERY_FLAG_CHARGING, 74 };
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, btCharging, sizeof(btCharging));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+    CHECK(gMock.TimerStartCalls == 0);
+    CHECK(__atomic_load_n(&ctx->DeviceConfigured, __ATOMIC_SEQ_CST) == TRUE);
+    DrainIoWorkItems();
+
+    /* Legacy 4-byte IOCTL returns 4 bytes (level only) on both control and read-only battery queues. */
+    legacyLevel = 0;
+    bytesReturned = 0;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &legacyLevel, sizeof(legacyLevel), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && legacyLevel == 74);
+
+    legacyLevel = 0;
+    bytesReturned = 0;
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &legacyLevel, sizeof(legacyLevel), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(ULONG) && legacyLevel == 74);
+
+    /* Extended 8-byte IOCTL returns AMT_BATTERY_INFO_V1 on both queues. */
+    memset(&info, 0xAA, sizeof(info));
+    bytesReturned = 0;
+    CHECK(SendControlIoctl(controlQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &info, sizeof(info), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(AMT_BATTERY_INFO_V1));
+    CHECK(info.Level == 74);
+    CHECK(info.ChargingState == AMT_BATTERY_CHARGING_CHARGING);
+    CHECK(info.RawFlags == AMT_BATTERY_FLAG_CHARGING);
+    CHECK(info.Version == AMT_BATTERY_IOCTL_VERSION_1);
+    CHECK(info.Reserved == 0);
+
+    memset(&info, 0xAA, sizeof(info));
+    bytesReturned = 0;
+    CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+            &info, sizeof(info), &bytesReturned) == STATUS_SUCCESS);
+    CHECK(bytesReturned == sizeof(AMT_BATTERY_INFO_V1));
+    CHECK(info.Level == 74 && info.ChargingState == AMT_BATTERY_CHARGING_CHARGING && info.RawFlags == 0x01);
+
+    /* 2. Test all charging flag transitions via unsolicited 0x90 reports without triggering backoff. */
+    const struct {
+        UCHAR flags;
+        UCHAR level;
+        UCHAR expectedState;
+    } cases[] = {
+        { 0x00, 74, AMT_BATTERY_CHARGING_DISCHARGING },
+        { AMT_BATTERY_FLAG_CHARGED, 100, AMT_BATTERY_CHARGING_CHARGED },
+        { AMT_BATTERY_FLAG_CHARGING | AMT_BATTERY_FLAG_CHARGED, 95, AMT_BATTERY_CHARGING_CHARGING },
+        { AMT_BATTERY_FLAG_CHARGING | AMT_BATTERY_FLAG_CHARGED, 100, AMT_BATTERY_CHARGING_CHARGED },
+        { 0x80, 50, AMT_BATTERY_CHARGING_UNKNOWN }
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        UCHAR rep[3] = { 0x90, cases[i].flags, cases[i].level };
+        PtpFilterInputReplenishTransportRequests(dev);
+        req = DequeueInFlight();
+        CHECK(req != NULL);
+        CompleteTransportRequest(req, STATUS_SUCCESS, rep, sizeof(rep));
+        DrainIoWorkItems();
+        CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 0);
+        CHECK(gMock.TimerStartCalls == 0);
+
+        memset(&info, 0, sizeof(info));
+        bytesReturned = 0;
+        CHECK(SendBatteryDeviceIoctl(batteryQueue, IOCTL_PTPFILTER_GET_BATTERY, NULL, 0,
+                &info, sizeof(info), &bytesReturned) == STATUS_SUCCESS);
+        CHECK(bytesReturned == sizeof(AMT_BATTERY_INFO_V1));
+        CHECK(info.Level == cases[i].level);
+        CHECK(info.ChargingState == cases[i].expectedState);
+        CHECK(info.RawFlags == cases[i].flags);
+        CHECK(info.Version == AMT_BATTERY_IOCTL_VERSION_1);
+    }
+
+    /* 3. Malformed 0x90 reports (short length or level > 100) still count as spurious reads. */
+    UCHAR badShort[2] = { 0x90, 0x01 };
+    PtpFilterInputReplenishTransportRequests(dev);
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, badShort, sizeof(badShort));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 1);
+    PtpFilterWorkItemCallback(ctx->HidTransportRecoveryWorkItem);
+
+    UCHAR badLevel[3] = { 0x90, 0x01, 101 };
+    req = DequeueInFlight();
+    CHECK(req != NULL);
+    CompleteTransportRequest(req, STATUS_SUCCESS, badLevel, sizeof(badLevel));
+    CHECK(__atomic_load_n(&ctx->ConsecutiveEmptyReads, __ATOMIC_SEQ_CST) == 2);
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DrainIoWorkItems();
+    free(batteryQueue);
+    free(batteryDev);
+    free(controlQueue);
+    free(controlDev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestBatteryChargingStateIoctlAndUnsolicitedReports\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -4329,6 +4465,7 @@ int main(void)
     TestConsecutiveSpuriousBackoffResetsThreeFingerDrag();
     TestThreeFingerDragSurvivesStartupConfigTimer();
     TestThreeFingerDragTimerLockSerialization();
+    TestBatteryChargingStateIoctlAndUnsolicitedReports();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;

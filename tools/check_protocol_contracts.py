@@ -279,6 +279,28 @@ def parse_cs_int_const(source: str, cs_type: str, name: str, source_desc: str) -
     return parse_cs_int(matches[0], f"{source_desc}:{name}")
 
 
+def parse_cs_enum_values(source: str, enum_name: str, source_desc: str) -> dict[str, int]:
+    match = re.search(rf"\benum\s+{re.escape(enum_name)}\b[^{{]*\{{([\s\S]*?)\}}", source)
+    if not match:
+        raise ContractParseError(f"Missing C# enum {enum_name} in {source_desc}")
+    values: dict[str, int] = {}
+    for entry in match.group(1).split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        item_match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)", cleaned)
+        if not item_match:
+            raise ContractParseError(
+                f"Expected explicit value for enum member {cleaned!r} in {enum_name} ({source_desc})"
+            )
+        values[item_match.group(1)] = parse_cs_int(
+            item_match.group(2), f"{source_desc}:{enum_name}.{item_match.group(1)}"
+        )
+    if not values:
+        raise ContractParseError(f"Parsed zero members for enum {enum_name} in {source_desc}")
+    return values
+
+
 # ---------------------------------------------------------------------------
 # Group 1: Bluetooth IPC (IOCTLs & Device Symbolic Links)
 # ---------------------------------------------------------------------------
@@ -422,6 +444,47 @@ def check_bluetooth_ipc(repo_root: Path) -> GroupResult:
                 f"C# ({cs_rel})={cs_raw_path!r} ({cs_link_name!r})"
             )
 
+    # Verify shared battery IOCTL v1 version & BatteryChargingState enum values.
+    batt_hdr_rel = "common/include/BatteryProtocol.h"
+    batt_defines = parse_c_defines(read_text(repo_root, batt_hdr_rel), batt_hdr_rel)
+
+    c_ioctl_v1 = resolve_c_int_expr(
+        require_c_define(batt_defines, "AMT_BATTERY_IOCTL_VERSION_1", batt_hdr_rel),
+        batt_defines,
+        f"{batt_hdr_rel}:AMT_BATTERY_IOCTL_VERSION_1",
+    )
+    cs_ioctl_v1 = parse_cs_int_const(cs_src, "byte", "BatteryIoctlVersion1", cs_rel)
+    result.checks += 1
+    if c_ioctl_v1 != cs_ioctl_v1:
+        result.errors.append(
+            f"Bluetooth battery IOCTL version mismatch: "
+            f"C ({batt_hdr_rel}:AMT_BATTERY_IOCTL_VERSION_1)={c_ioctl_v1} != "
+            f"C# ({cs_rel}:BatteryIoctlVersion1)={cs_ioctl_v1}"
+        )
+
+    cs_charging_enum = parse_cs_enum_values(cs_src, "BatteryChargingState", cs_rel)
+    charging_state_pairs = [
+        ("AMT_BATTERY_CHARGING_UNKNOWN", "Unknown"),
+        ("AMT_BATTERY_CHARGING_DISCHARGING", "Discharging"),
+        ("AMT_BATTERY_CHARGING_CHARGING", "Charging"),
+        ("AMT_BATTERY_CHARGING_CHARGED", "Charged"),
+    ]
+    for c_macro, cs_member in charging_state_pairs:
+        c_val = resolve_c_int_expr(
+            require_c_define(batt_defines, c_macro, batt_hdr_rel),
+            batt_defines,
+            f"{batt_hdr_rel}:{c_macro}",
+        )
+        if cs_member not in cs_charging_enum:
+            raise ContractParseError(f"Missing BatteryChargingState.{cs_member} in {cs_rel}")
+        cs_val = cs_charging_enum[cs_member]
+        result.checks += 1
+        if c_val != cs_val:
+            result.errors.append(
+                f"BatteryChargingState mismatch for {c_macro} <-> BatteryChargingState.{cs_member}: "
+                f"C ({batt_hdr_rel})={c_val} != C# ({cs_rel})={cs_val}"
+            )
+
     return result
 
 
@@ -477,6 +540,22 @@ def check_usb_pipe_ipc(repo_root: Path) -> GroupResult:
                 f"USB pipe byte mismatch for {c_macro} <-> {cs_const}: "
                 f"C ({c_rel})=0x{c_val:02X} != C# ({cs_rel})=0x{cs_val:02X}"
             )
+
+    batt_hdr_rel = "common/include/BatteryProtocol.h"
+    batt_defines = parse_c_defines(read_text(repo_root, batt_hdr_rel), batt_hdr_rel)
+    c_pipe_v1 = resolve_c_int_expr(
+        require_c_define(batt_defines, "AMT_BATTERY_PIPE_VERSION_1", batt_hdr_rel),
+        batt_defines,
+        f"{batt_hdr_rel}:AMT_BATTERY_PIPE_VERSION_1",
+    )
+    cs_pipe_v1 = parse_cs_int_const(cs_src, "byte", "BatteryProtocolVersion1", cs_rel)
+    result.checks += 1
+    if c_pipe_v1 != cs_pipe_v1:
+        result.errors.append(
+            f"USB battery pipe protocol version mismatch: "
+            f"C ({batt_hdr_rel}:AMT_BATTERY_PIPE_VERSION_1)=0x{c_pipe_v1:02X} != "
+            f"C# ({cs_rel}:BatteryProtocolVersion1)=0x{cs_pipe_v1:02X}"
+        )
 
     return result
 

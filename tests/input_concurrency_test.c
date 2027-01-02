@@ -421,6 +421,17 @@ WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer)
     return timer->Parent;
 }
 
+VOID PtpBatteryUpdateFromInputReport(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_reads_bytes_(BufferLength) const UCHAR* Buffer,
+    _In_ SIZE_T BufferLength
+)
+{
+    UNREFERENCED_PARAMETER(DeviceContext);
+    UNREFERENCED_PARAMETER(Buffer);
+    UNREFERENCED_PARAMETER(BufferLength);
+}
+
 /* ---- Helpers for building valid MT2 0x31 packets ---- */
 
 static VOID BuildMt2Packet(

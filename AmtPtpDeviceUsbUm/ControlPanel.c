@@ -2,6 +2,7 @@
 
 #include <driver.h>
 #include <sddl.h>
+#include "../common/include/BatteryProtocol.h"
 #include "ControlPanel.tmh"
 
 //
@@ -42,13 +43,15 @@
 #define CONTROLPANEL_STATUS_UNKNOWN 0xFE
 
 //
-// Sends the command 0x90 to the device and returns the battery level.
+// Sends the command 0x90 to the device and returns the battery level, charging state, and raw flags.
 //
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-AmtPtpReadBatteryLevel(
+AmtPtpReadBatteryStatus(
 	_In_  PDEVICE_CONTEXT DeviceContext,
-	_Out_ UCHAR* BatteryLevel
+	_Out_ UCHAR* BatteryLevel,
+	_Out_ UCHAR* ChargingState,
+	_Out_ UCHAR* RawFlags
 )
 {
 	NTSTATUS                        status;
@@ -61,6 +64,8 @@ AmtPtpReadBatteryLevel(
 	PAGED_CODE();
 
 	*BatteryLevel = 0;
+	*ChargingState = AMT_BATTERY_CHARGING_UNKNOWN;
+	*RawFlags = 0;
 
 	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
 		TraceEvents(
@@ -120,28 +125,51 @@ AmtPtpReadBatteryLevel(
 		return status;
 	}
 
-	if (cbTransferred < 3) {
+	if (!AmtIsValidBatteryReport(buffer, (size_t)cbTransferred)) {
 		TraceEvents(
 			TRACE_LEVEL_WARNING,
 			TRACE_DEVICE,
-			"%!FUNC! battery control transfer returned less than 3 bytes"
+			"%!FUNC! invalid battery report (cbTransferred = %lu, id = 0x%02X, level = %u)",
+			cbTransferred,
+			(UINT)buffer[0],
+			(UINT)buffer[2]
 		);
 		return STATUS_DEVICE_DATA_ERROR;
 	}
 
 	//
-	// Return the battery level.
+	// Return the battery level, raw hardware flags, and normalized charging state.
 	//
 	*BatteryLevel = buffer[2];
+	*RawFlags = buffer[1];
+	*ChargingState = (UCHAR)AmtParseBatteryChargingState(buffer[1], buffer[2]);
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,
 		TRACE_DEVICE,
-		"%!FUNC! battery level = %u",
-		(UINT)*BatteryLevel
+		"%!FUNC! battery level = %u, flags = 0x%02X, chargingState = %u",
+		(UINT)*BatteryLevel,
+		(UINT)*RawFlags,
+		(UINT)*ChargingState
 	);
 
 	return STATUS_SUCCESS;
+}
+
+//
+// Sends the command 0x90 to the device and returns the battery level.
+//
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpReadBatteryLevel(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ UCHAR* BatteryLevel
+)
+{
+	UCHAR chargingState = AMT_BATTERY_CHARGING_UNKNOWN;
+	UCHAR rawFlags = 0;
+
+	return AmtPtpReadBatteryStatus(DeviceContext, BatteryLevel, &chargingState, &rawFlags);
 }
 
 // Milliseconds on a precise monotonic clock (GetTickCount64 steps by ~16 ms).
@@ -318,7 +346,8 @@ AmtPtpRunPipeServer(
     OVERLAPPED      ov;
     BOOL            connected;
     UCHAR           request[4] = { 0 };
-    UCHAR           response[2] = { 0 };
+    UCHAR           response[4] = { 0 };
+    DWORD           responseLen = 2;
     UCHAR           drainBuf[1] = { 0 };
     DWORD           bytesRead = 0;
     DWORD           bytesWritten = 0;
@@ -379,6 +408,7 @@ AmtPtpRunPipeServer(
 
         RtlZeroMemory(request, sizeof(request));
         RtlZeroMemory(response, sizeof(response));
+        responseLen = 2;
         bytesRead = 0;
         bytesWritten = 0;
 
@@ -524,6 +554,10 @@ AmtPtpRunPipeServer(
         }
         case CONTROLPANEL_CMD_GET_BATTERY_LEVEL:
         {
+            BOOLEAN extendedBattery = (bytesRead >= 2 && request[1] == AMT_BATTERY_PIPE_VERSION_1) ? TRUE : FALSE;
+            if (extendedBattery) {
+                responseLen = 4;
+            }
             if (!batteryOnly) {
                 AMTPTP_PIPE_AUTH_RESULT authResult = AmtPtpIsPipeClientPrivileged(hPipe);
                 if (authResult == AmtPtpPipeAuthRevertFailed) {
@@ -538,17 +572,30 @@ AmtPtpRunPipeServer(
                         "%!FUNC! rejected unprivileged GET_BATTERY_LEVEL request");
                     response[0] = CONTROLPANEL_STATUS_FAIL;
                     response[1] = 0;
+                    response[2] = 0;
+                    response[3] = 0;
                     break;
                 }
             }
             {
                 UCHAR    level = 0;
-                NTSTATUS st = AmtPtpReadBatteryLevel(devCtx, &level);
+                UCHAR    chargingState = AMT_BATTERY_CHARGING_UNKNOWN;
+                UCHAR    rawFlags = 0;
+                NTSTATUS st = AmtPtpReadBatteryStatus(devCtx, &level, &chargingState, &rawFlags);
 
-                response[0] = NT_SUCCESS(st)
-                    ? CONTROLPANEL_STATUS_OK
-                    : CONTROLPANEL_STATUS_FAIL;
-                response[1] = level;
+                if (NT_SUCCESS(st)) {
+                    response[0] = CONTROLPANEL_STATUS_OK;
+                    response[1] = level;
+                    if (extendedBattery) {
+                        response[2] = chargingState;
+                        response[3] = rawFlags;
+                    }
+                } else {
+                    response[0] = CONTROLPANEL_STATUS_FAIL;
+                    response[1] = 0;
+                    response[2] = 0;
+                    response[3] = 0;
+                }
             }
             break;
         }
@@ -587,13 +634,13 @@ AmtPtpRunPipeServer(
         }
 
         //
-        // Overlapped write of the two response bytes.
+        // Overlapped write of the response message (2 bytes legacy, 4 bytes v1 battery).
         //
         RtlZeroMemory(&ov, sizeof(ov));
         ov.hEvent = ioEvent;
         ResetEvent(ioEvent);
 
-        if (!WriteFile(hPipe, response, sizeof(response), &bytesWritten, &ov)) {
+        if (!WriteFile(hPipe, response, responseLen, &bytesWritten, &ov)) {
             DWORD err = GetLastError();
 
             if (err == ERROR_IO_PENDING) {

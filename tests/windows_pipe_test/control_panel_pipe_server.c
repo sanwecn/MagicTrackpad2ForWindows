@@ -48,6 +48,8 @@ NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
     InterlockedExchange(&g_lastBatteryTransferFlags, (LONG)RequestOptions->Flags);
     InterlockedExchange64(&g_lastBatteryTransferTimeout, RequestOptions->Timeout);
     InterlockedIncrement(&g_batteryCount);
+    ((UCHAR*)MemoryDescriptor->Buffer)[0] = 0x90;
+    ((UCHAR*)MemoryDescriptor->Buffer)[1] = 0x01;
     ((UCHAR*)MemoryDescriptor->Buffer)[2] = (UCHAR)InterlockedCompareExchange(&g_batteryLevel, 0, 0);
     if (BytesTransferred != NULL) {
         *BytesTransferred = 3;

@@ -574,6 +574,16 @@ VOID PtpFilterBatteryTrackpadStarted(_In_ WDFDEVICE Device) { UNREFERENCED_PARAM
 VOID PtpFilterBatteryTrackpadStopped(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 VOID PtpBatteryInitialize(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 VOID PtpBatteryStart(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
+VOID PtpBatteryUpdateFromInputReport(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_reads_bytes_(BufferLength) const UCHAR* Buffer,
+	_In_ SIZE_T BufferLength
+)
+{
+	UNREFERENCED_PARAMETER(DeviceContext);
+	UNREFERENCED_PARAMETER(Buffer);
+	UNREFERENCED_PARAMETER(BufferLength);
+}
 NTSTATUS PtpBatterySuspend(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }
 VOID PtpBatteryCleanup(WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); }
 NTSTATUS PtpFilterDetourWindowsHIDStack(_In_ WDFDEVICE Device) { UNREFERENCED_PARAMETER(Device); return STATUS_SUCCESS; }

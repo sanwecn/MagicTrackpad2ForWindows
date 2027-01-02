@@ -97,10 +97,17 @@ namespace WindowsPipeContractTests
                 UsbPipeResult batteryResult = client.GetBatteryAsync().GetAwaiter().GetResult();
                 Assert(batteryResult.Success, $"Shared UsbPipeClient.GetBatteryAsync() should succeed when elevated (error: {batteryResult.ErrorMessage})");
                 Assert(batteryResult.Payload == ExpectedBatteryLevel, $"Expected battery {ExpectedBatteryLevel}, got {batteryResult.Payload}");
+                Assert(batteryResult.ChargingState == BatteryChargingState.Charging, $"Expected ChargingState=Charging, got {batteryResult.ChargingState}");
+                Assert(batteryResult.RawChargingFlags == 0x01, $"Expected RawChargingFlags=0x01, got {batteryResult.RawChargingFlags}");
+
+                // Legacy 1-byte [0x01] request must still return the 2-byte [StatusOk, level] response.
+                byte[] legacyBatteryResp = SendRaw(TokenImpersonationLevel.Identification, new[] { CmdGetBatteryLevel });
+                Assert(legacyBatteryResp[0] == StatusOk && legacyBatteryResp[1] == ExpectedBatteryLevel,
+                    $"Expected legacy 2-byte GET_BATTERY response [0x00, {ExpectedBatteryLevel}], got [0x{legacyBatteryResp[0]:X2}, {legacyBatteryResp[1]}]");
 
                 PipeTest_GetStats(out uint reloadCount, out uint batteryCount, out _, out _);
                 Assert(reloadCount == 1, $"Expected reloadCount=1, got {reloadCount}");
-                Assert(batteryCount == 1, $"Expected batteryCount=1, got {batteryCount}");
+                Assert(batteryCount == 2, $"Expected batteryCount=2, got {batteryCount}");
 
                 PipeTest_GetLastBatteryTransferOptions(out uint batteryFlags, out long batteryTimeout);
                 Assert(

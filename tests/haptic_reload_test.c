@@ -1199,7 +1199,7 @@ VOID PtpBatteryStart(WDFDEVICE Device)
     BATTERY_CONTEXT *battery = &PtpFilterGetContext(Device)->Battery;
     if ((battery->Epoch & 1) == 0) {
         LONG nextEpoch = InterlockedIncrement(&battery->Epoch);
-        LONG64 sample = ((LONG64)(ULONG)nextEpoch << 8) | 85LL;
+        LONG64 sample = AmtPackBatteryCache(nextEpoch, 85, 0x00);
         __atomic_store_n(&battery->Cached, sample, __ATOMIC_SEQ_CST);
     }
 }

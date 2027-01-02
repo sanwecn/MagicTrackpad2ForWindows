@@ -231,7 +231,8 @@ typedef struct _MOCK_SESSION {
 
     /* Captured results for this session */
     BOOL                 gotResponse;
-    UCHAR                responseBytes[2];
+    UCHAR                responseBytes[4];
+    DWORD                responseLen;
     BOOL                 disconnected;
 } MOCK_SESSION;
 
@@ -264,7 +265,10 @@ static struct {
     ULONG allowNonAdminAccess;
     ULONG feedbackClickSetting;
     ULONG feedbackReleaseSetting;
+    UCHAR batteryReportId;
+    UCHAR batteryRawFlags;
     UCHAR batteryLevel;
+    ULONG batteryReportLen;
     BOOL  testBatteryPipe;
 
     /* Sessions queued for the pipe server */
@@ -358,6 +362,9 @@ static void mock_reset(void)
     pthread_mutex_init(&g_mock.hapticFeedbackLock, NULL);
     g_tlsImpersonating = FALSE;
     g_mock.feedbackClickSetting = 0x08081E;
+    g_mock.batteryReportId = 0x90;
+    g_mock.batteryRawFlags = 0x00;
+    g_mock.batteryReportLen = 3;
     g_mock.feedbackReleaseSetting = 0x020218;
     g_mock.batteryLevel = 87;
     g_mock.fakeClockMs = 1000;
@@ -581,10 +588,10 @@ static NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
         g_mock.lastBatteryTransferTimeout = 0;
     }
     buf = (UCHAR*)mem->Buffer;
-    buf[0] = 0;
-    buf[1] = 0;
+    buf[0] = g_mock.batteryReportId;
+    buf[1] = g_mock.batteryRawFlags;
     buf[2] = g_mock.batteryLevel;
-    *cbTransferred = 3;
+    *cbTransferred = g_mock.batteryReportLen;
     return STATUS_SUCCESS;
 }
 
@@ -887,16 +894,18 @@ static BOOL WriteFile(HANDLE hPipe, LPCVOID buf, DWORD len, DWORD* bytesWritten,
     g_mock.pendingOpCancelled = FALSE;
 
     if (s->writeMode == MOCK_IO_SYNC) {
-        if (len == 2) {
-            memcpy(s->responseBytes, buf, 2);
+        if (len == 2 || len == 4) {
+            memcpy(s->responseBytes, buf, len);
+            s->responseLen = len;
             s->gotResponse = TRUE;
         }
         *bytesWritten = len;
         return TRUE;
     }
     if (s->writeMode == MOCK_IO_ASYNC_OK) {
-        if (len == 2) {
-            memcpy(s->responseBytes, buf, 2);
+        if (len == 2 || len == 4) {
+            memcpy(s->responseBytes, buf, len);
+            s->responseLen = len;
             s->gotResponse = TRUE;
         }
         g_mock.pendingBytes = len;
@@ -1927,6 +1936,119 @@ static void test_concurrent_wellspring_reset_and_reload(void)
     printf("PASS: test_concurrent_wellspring_reset_and_reload\n");
 }
 
+static void test_battery_protocol_v1_and_validation(void)
+{
+    DEVICE_CONTEXT ctx;
+    UCHAR level = 0;
+    UCHAR state = 0;
+    UCHAR flags = 0;
+
+    /* 1. Direct AmtPtpReadBatteryStatus validation: valid flags, unknown flags, invalid report ID/len/level. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+
+    g_mock.batteryReportId = 0x90;
+    g_mock.batteryRawFlags = AMT_BATTERY_FLAG_CHARGING;
+    g_mock.batteryLevel = 62;
+    g_mock.batteryReportLen = 3;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_SUCCESS);
+    assert(level == 62 && state == AMT_BATTERY_CHARGING_CHARGING && flags == 0x01);
+
+    g_mock.batteryRawFlags = AMT_BATTERY_FLAG_CHARGED;
+    g_mock.batteryLevel = 100;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_SUCCESS);
+    assert(level == 100 && state == AMT_BATTERY_CHARGING_CHARGED && flags == 0x02);
+
+    g_mock.batteryRawFlags = 0x84; /* unrecognized upper bits -> safe Unknown, RawFlags preserved */
+    g_mock.batteryLevel = 55;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_SUCCESS);
+    assert(level == 55 && state == AMT_BATTERY_CHARGING_UNKNOWN && flags == 0x84);
+
+    /* Reject bad report ID, short transfer, and level > 100. */
+    g_mock.batteryReportId = 0x91;
+    g_mock.batteryRawFlags = 0x01;
+    g_mock.batteryLevel = 55;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_DEVICE_DATA_ERROR);
+
+    g_mock.batteryReportId = 0x90;
+    g_mock.batteryReportLen = 2;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_DEVICE_DATA_ERROR);
+
+    g_mock.batteryReportLen = 3;
+    g_mock.batteryLevel = 101;
+    assert(AmtPtpReadBatteryStatus(&ctx, &level, &state, &flags) == STATUS_DEVICE_DATA_ERROR);
+
+    /* 2. Pipe negotiation on battery pipe: 1-byte legacy [0x01] -> 2 bytes; 2-byte v1 [0x01, 0x01] -> 4 bytes. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = TRUE;
+    g_mock.testBatteryPipe = TRUE;
+    g_mock.batteryReportId = 0x90;
+    g_mock.batteryRawFlags = AMT_BATTERY_FLAG_CHARGED;
+    g_mock.batteryLevel = 100;
+    g_mock.batteryReportLen = 3;
+
+    g_mock.sessions[0].identity = MOCK_ID_UNPRIVILEGED;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_GET_BATTERY_LEVEL;
+    g_mock.sessions[0].requestLen = 1;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+
+    g_mock.sessions[1].identity = MOCK_ID_UNPRIVILEGED;
+    g_mock.sessions[1].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].requestBytes[0] = CONTROLPANEL_CMD_GET_BATTERY_LEVEL;
+    g_mock.sessions[1].requestBytes[1] = AMT_BATTERY_PIPE_VERSION_1;
+    g_mock.sessions[1].requestLen = 2;
+    g_mock.sessions[1].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[1].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 2;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseLen == 2);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+    assert(g_mock.sessions[0].responseBytes[1] == 100);
+
+    assert(g_mock.sessions[1].gotResponse);
+    assert(g_mock.sessions[1].responseLen == 4);
+    assert(g_mock.sessions[1].responseBytes[0] == CONTROLPANEL_STATUS_OK);
+    assert(g_mock.sessions[1].responseBytes[1] == 100);
+    assert(g_mock.sessions[1].responseBytes[2] == AMT_BATTERY_CHARGING_CHARGED);
+    assert(g_mock.sessions[1].responseBytes[3] == AMT_BATTERY_FLAG_CHARGED);
+
+    /* 3. Extended v1 failure returns 4 bytes [FAIL, 0, 0, 0]. */
+    mock_reset();
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.IsMt2 = FALSE;
+    g_mock.testBatteryPipe = TRUE;
+
+    g_mock.sessions[0].identity = MOCK_ID_UNPRIVILEGED;
+    g_mock.sessions[0].connectMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].readMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].requestBytes[0] = CONTROLPANEL_CMD_GET_BATTERY_LEVEL;
+    g_mock.sessions[0].requestBytes[1] = AMT_BATTERY_PIPE_VERSION_1;
+    g_mock.sessions[0].requestLen = 2;
+    g_mock.sessions[0].writeMode = MOCK_IO_SYNC;
+    g_mock.sessions[0].drainMode = MOCK_IO_SYNC;
+    g_mock.sessionCount = 1;
+
+    run_sessions_and_stop(&ctx);
+
+    assert(g_mock.sessions[0].gotResponse);
+    assert(g_mock.sessions[0].responseLen == 4);
+    assert(g_mock.sessions[0].responseBytes[0] == CONTROLPANEL_STATUS_FAIL);
+    assert(g_mock.sessions[0].responseBytes[1] == 0);
+    assert(g_mock.sessions[0].responseBytes[2] == 0);
+    assert(g_mock.sessions[0].responseBytes[3] == 0);
+
+    printf("PASS: test_battery_protocol_v1_and_validation\n");
+}
+
 int main(void)
 {
     test_elevated_reload();
@@ -1937,7 +2059,8 @@ int main(void)
     test_stalled_clients();
     test_orderly_stop();
     test_battery_pipe_unprivileged_access();
+    test_battery_protocol_v1_and_validation();
     test_concurrent_wellspring_reset_and_reload();
-    printf("ALL 9 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
+    printf("ALL 10 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
     return 0;
 }

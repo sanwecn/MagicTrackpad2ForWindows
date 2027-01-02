@@ -726,6 +726,14 @@ namespace AmtPtpControlPanel.WinUI3
                     sb.AppendLine($"Transport: {bundle.ConnectionProbe.Transport}");
                 if (bundle.ConnectionProbe.BatteryLevel is uint level)
                     sb.AppendLine($"Battery: {level}%");
+                if (bundle.ConnectionProbe.ChargingState != Shared.BatteryChargingState.Unknown ||
+                    bundle.ConnectionProbe.RawChargingFlags.HasValue)
+                {
+                    string rawFlagsText = bundle.ConnectionProbe.RawChargingFlags is byte rawFlags
+                        ? $" (rawFlags=0x{rawFlags:X2})"
+                        : "";
+                    sb.AppendLine($"ChargingState: {bundle.ConnectionProbe.ChargingState}{rawFlagsText}");
+                }
                 if (!string.IsNullOrEmpty(bundle.ConnectionProbe.ErrorDetail))
                     sb.AppendLine($"Error: {DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)}");
             }
@@ -851,6 +859,8 @@ namespace AmtPtpControlPanel.WinUI3
                     State = bundle.ConnectionProbe.State.ToString(),
                     bundle.ConnectionProbe.Transport,
                     bundle.ConnectionProbe.BatteryLevel,
+                    ChargingState = bundle.ConnectionProbe.ChargingState.ToString(),
+                    RawChargingFlags = bundle.ConnectionProbe.RawChargingFlags is byte rawFlags ? $"0x{rawFlags:X2}" : null,
                     ErrorDetail = DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)
                 },
                 Devices = bundle.Devices.Select(d => new
