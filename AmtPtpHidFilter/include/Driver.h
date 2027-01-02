@@ -10,6 +10,7 @@
 #include <hidport.h>
 
 #include "Trace.h"
+#include <PtpSettings.h>
 
 EXTERN_C_START
 
@@ -69,9 +70,6 @@ typedef struct _PTP_SETTINGS_SNAPSHOT {
 	ULONG ThreeFingerDragReleaseDelayMs;
 	LONG SettingsGeneration;
 } PTP_SETTINGS_SNAPSHOT, *PPTP_SETTINGS_SNAPSHOT;
-
-#define PTP_DEFAULT_FEEDBACK_CLICK   0x08081EUL
-#define PTP_DEFAULT_FEEDBACK_RELEASE 0x020218UL
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DRIVER_CONTEXT, PtpFilterDriverGetContext)
 

@@ -1,10 +1,11 @@
 // ControlDevice.c: control device routines
 
 #include <Driver.h>
+#include <PtpControlContract.h>
 #include "ControlDevice.tmh"
 
-// Minimum time between two actuations, in 100 ns units (20 ms, as LinuxMagicForce uses).
-#define ACTUATE_MIN_GAP (20 * 10000ULL)
+// Minimum time between two actuations, in 100 ns units (derived from ACTUATE_MIN_GAP_MS).
+#define ACTUATE_MIN_GAP ACTUATE_MIN_GAP_100NS
 
 static NTSTATUS
 PtpFilterControlActuate(

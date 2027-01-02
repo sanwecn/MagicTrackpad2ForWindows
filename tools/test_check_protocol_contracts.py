@@ -27,6 +27,8 @@ CONTRACT_FILES = (
     "common/ThreeFingerDrag.h",
     "common/include/MagicTrackpad2Descriptor.h",
     "common/include/PtpProtocol.h",
+    "common/include/PtpSettings.h",
+    "common/include/PtpControlContract.h",
     "AmtPtpControlPanel.Shared/DeviceIpcClient.cs",
     "AmtPtpControlPanel.WinUI3/SettingsService.cs",
     "AmtPtpControlPanel.WinUI3/TouchpadReader.cs",
@@ -128,7 +130,7 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_detects_usb_pipe_opcode_mutation(self) -> None:
         self._mutate(
-            "AmtPtpDeviceUsbUm/ControlPanel.c",
+            "common/include/PtpControlContract.h",
             "#define CONTROLPANEL_CMD_ACTUATE            0x02",
             "#define CONTROLPANEL_CMD_ACTUATE            0x7F",
         )
@@ -151,9 +153,9 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_detects_usb_status_byte_mutation(self) -> None:
         self._mutate(
-            "AmtPtpDeviceUsbUm/ControlPanel.c",
-            "#define CONTROLPANEL_STATUS_FAIL    0xFF",
-            "#define CONTROLPANEL_STATUS_FAIL    0xEE",
+            "common/include/PtpControlContract.h",
+            "#define CONTROLPANEL_STATUS_FAIL            0xFF",
+            "#define CONTROLPANEL_STATUS_FAIL            0xEE",
         )
         exit_code, _, stderr = self._run_cli()
         self.assertNotEqual(exit_code, 0)
@@ -173,9 +175,9 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_detects_bluetooth_header_registry_default_mutation(self) -> None:
         self._mutate(
-            "AmtPtpHidFilter/include/Driver.h",
-            "#define PTP_DEFAULT_FEEDBACK_RELEASE 0x020218UL",
-            "#define PTP_DEFAULT_FEEDBACK_RELEASE 0x030318UL",
+            "common/include/PtpSettings.h",
+            "#define PTP_DEFAULT_FEEDBACK_RELEASE                 0x020218UL",
+            "#define PTP_DEFAULT_FEEDBACK_RELEASE                 0x030318UL",
         )
         exit_code, _, stderr = self._run_cli()
         self.assertNotEqual(exit_code, 0)
@@ -264,7 +266,7 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_fails_closed_when_expression_is_unparseable(self) -> None:
         self._mutate(
-            "AmtPtpDeviceUsbUm/ControlPanel.c",
+            "common/include/PtpControlContract.h",
             "#define CONTROLPANEL_CMD_ACTUATE            0x02",
             "#define CONTROLPANEL_CMD_ACTUATE            UNDEFINED_OPCODE",
         )

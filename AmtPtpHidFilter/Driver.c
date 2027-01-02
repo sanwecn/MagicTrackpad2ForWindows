@@ -69,7 +69,7 @@ DriverEntry(
         PTP_DEFAULT_FEEDBACK_CLICK,
         PTP_DEFAULT_FEEDBACK_RELEASE
     );
-    PtpFilterDriverGetContext(driver)->ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+    PtpFilterDriverGetContext(driver)->ThreeFingerDragReleaseDelayMs = PTP_DEFAULT_THREE_FINGER_DRAG_DELAY;
 	
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Driver Initialized");
     return STATUS_SUCCESS;
@@ -111,6 +111,33 @@ PtpFilterEvtDriverContextCleanup(
     WPP_CLEANUP(WdfDriverWdmGetDriverObject((WDFDRIVER)DriverObject));
 }
 
+static
+ULONG
+PtpFilterReadSettingValueFromKey(
+    _In_ WDFKEY Key,
+    _In_ PCWSTR SettingName,
+    _In_ ULONG DefaultValue
+)
+{
+    NTSTATUS status;
+    ULONG value = DefaultValue;
+    UNICODE_STRING valueName;
+
+    PAGED_CODE();
+
+    RtlInitUnicodeString(&valueName, SettingName);
+
+    status = WdfRegistryQueryULong(Key, &valueName, &value);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "%!FUNC! WdfRegistryQueryULong (%ws) failed with %!STATUS! - Using default", SettingName, status);
+        value = DefaultValue;
+    } else {
+        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Read value of %ws is %u", SettingName, value);
+    }
+
+    return value;
+}
+
 ULONG
 PtpFilterReadSettingValue(
     _In_ PWCHAR SettingName,
@@ -120,7 +147,6 @@ PtpFilterReadSettingValue(
     WDFKEY key = NULL;
     NTSTATUS status;
     ULONG value = DefaultValue;
-    UNICODE_STRING valueName;
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry (%ws)", SettingName);
@@ -138,15 +164,7 @@ PtpFilterReadSettingValue(
         goto exit;
     }
 
-    RtlInitUnicodeString(&valueName, SettingName);
-
-    status = WdfRegistryQueryULong(key, &valueName, &value);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR, TRACE_DRIVER, "%!FUNC! WdfRegistryQueryULong failed with %!STATUS! - Using default", status);
-        value = DefaultValue;
-    } else {
-        TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Read value of %ws is %u", SettingName, value);
-    }
+    value = PtpFilterReadSettingValueFromKey(key, SettingName, DefaultValue);
 
 exit:
     if (key != NULL) {
@@ -162,24 +180,57 @@ PtpFilterReadSettings(
 	_Inout_ PDRIVER_CONTEXT DriverContext
 )
 {
+	WDFKEY key = NULL;
+	NTSTATUS status;
 	LONG readSequence;
 	PTP_SETTINGS_SNAPSHOT snapshot;
 
+	PAGED_CODE();
+
+	RtlZeroMemory(&snapshot, sizeof(snapshot));
 	readSequence = PtpFilterBeginSettingsRead(DriverContext);
 
-	snapshot.ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-	snapshot.StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
-	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
-	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
-	snapshot.FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
-	snapshot.FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
-	snapshot.ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
-	snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
-		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
+	status = WdfDriverOpenParametersRegistryKey(
+		WdfGetDriver(),
+		KEY_READ,
+		WDF_NO_OBJECT_ATTRIBUTES,
+		&key
 	);
+
+	if (!NT_SUCCESS(status)) {
+		TraceEvents(
+			TRACE_LEVEL_ERROR,
+			TRACE_DRIVER,
+			"%!FUNC! WdfDriverOpenParametersRegistryKey failed with %!STATUS! - Using defaults",
+			status
+		);
+		snapshot.ButtonDisabled = PTP_DEFAULT_BUTTON_DISABLED ? TRUE : FALSE;
+		snapshot.StopPressure = PTP_DEFAULT_STOP_PRESSURE;
+		snapshot.StopSize = PTP_DEFAULT_STOP_SIZE;
+		snapshot.IgnoreButtonFinger = PTP_DEFAULT_IGNORE_BUTTON_FINGER ? TRUE : FALSE;
+		snapshot.IgnoreNearFingers = PTP_DEFAULT_IGNORE_NEAR_FINGERS ? TRUE : FALSE;
+		snapshot.PalmRejection = PTP_DEFAULT_PALM_REJECTION ? TRUE : FALSE;
+		snapshot.InvertMovement = PTP_DEFAULT_INVERT_MOVEMENT ? TRUE : FALSE;
+		snapshot.FeedbackClick = PTP_DEFAULT_FEEDBACK_CLICK;
+		snapshot.FeedbackRelease = PTP_DEFAULT_FEEDBACK_RELEASE;
+		snapshot.ThreeFingerDrag = PTP_DEFAULT_THREE_FINGER_DRAG ? TRUE : FALSE;
+		snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(PTP_DEFAULT_THREE_FINGER_DRAG_DELAY);
+	} else {
+		snapshot.ButtonDisabled = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_BUTTON_DISABLED, PTP_DEFAULT_BUTTON_DISABLED) ? TRUE : FALSE;
+		snapshot.StopPressure = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_STOP_PRESSURE, PTP_DEFAULT_STOP_PRESSURE);
+		snapshot.StopSize = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_STOP_SIZE, PTP_DEFAULT_STOP_SIZE);
+		snapshot.IgnoreButtonFinger = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_IGNORE_BUTTON_FINGER, PTP_DEFAULT_IGNORE_BUTTON_FINGER) ? TRUE : FALSE;
+		snapshot.IgnoreNearFingers = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_IGNORE_NEAR_FINGERS, PTP_DEFAULT_IGNORE_NEAR_FINGERS) ? TRUE : FALSE;
+		snapshot.PalmRejection = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_PALM_REJECTION, PTP_DEFAULT_PALM_REJECTION) ? TRUE : FALSE;
+		snapshot.InvertMovement = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_INVERT_MOVEMENT, PTP_DEFAULT_INVERT_MOVEMENT) ? TRUE : FALSE;
+		snapshot.FeedbackClick = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_FEEDBACK_CLICK, PTP_DEFAULT_FEEDBACK_CLICK);
+		snapshot.FeedbackRelease = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_FEEDBACK_RELEASE, PTP_DEFAULT_FEEDBACK_RELEASE);
+		snapshot.ThreeFingerDrag = PtpFilterReadSettingValueFromKey(key, PTP_SETTING_THREE_FINGER_DRAG, PTP_DEFAULT_THREE_FINGER_DRAG) ? TRUE : FALSE;
+		snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
+			PtpFilterReadSettingValueFromKey(key, PTP_SETTING_THREE_FINGER_DRAG_RELEASE_DELAY_MS, PTP_DEFAULT_THREE_FINGER_DRAG_DELAY)
+		);
+		WdfRegistryClose(key);
+	}
 
 	(void)PtpFilterPublishSettingsSnapshot(DriverContext, readSequence, &snapshot);
 }
