@@ -37,17 +37,35 @@ Host-side C comparison tests validating `common/include/` against both driver tr
   - Multi-threaded stress across reloads, actuation, battery, suspend/resume, failed restart, and disconnect/reconnect (compatible with ASan/UBSan and TSan)
 - **HID feature report validation (`hid_feature_test`)**: Compiles `AmtPtpHidFilter/Hid.c` directly against `tests/wdf_shims/` and verifies `PtpFilterGetHidFeatures` and `PtpFilterSetHidFeatures` reject short IOCTL buffers (`STATUS_BUFFER_TOO_SMALL`), NULL `Irp->UserBuffer` (`STATUS_INVALID_DEVICE_REQUEST`), NULL `reportBuffer` (`STATUS_INVALID_PARAMETER`), and undersized `reportBufferLen` (0, 1, and `sizeof(report) - 1` bytes, returning `STATUS_INVALID_BUFFER_SIZE` with `Information == 0`) while handling valid `REPORTID_DEVICE_CAPS`, `REPORTID_PTPHQA`, `REPORTID_REPORTMODE`, and `REPORTID_FUNCSWITCH` packets and rejecting unsupported report IDs (`STATUS_NOT_SUPPORTED`) cleanly under ASan/UBSan.
 
+## Shared Host-Side Runtime Shims
+
+Both driver transports use a single shared host-side fake runtime rather than duplicating WDF/Win32/NT stubs or `#include`-ing driver `.c` files into tests:
+
+- **USB UMDF (`tests/usb_umdf_shims/`)**:
+  - Provides unified UMDF/Win32/WDF headers (`driver.h`, `sddl.h`, and WPP `.tmh` shims) plus `usb_fake_runtime.h` and `usb_fake_runtime.c`.
+  - `AmtPtpDeviceUsbUm/Device.c`, `Hid.c`, `InputInterrupt.c`, and `ControlPanel.c` are compiled as separate translation units against the real `AmtPtpDeviceUsbUm/include/Device.h` and linked with `usb_fake_runtime.o`.
+  - Every USB test (`usb_input_interrupt_test`, `usb_input_concurrency_test`, `usb_power_recovery_test`, `test_control_panel_pipe`) resets runtime state via `UsbFakeRuntimeReset()` and overrides only the callbacks it needs through `g_usb_fake.Hooks.<ApiName>` (leaving unset hooks to use the default fake runtime implementation).
+- **Bluetooth KMDF (`tests/wdf_shims/`)**:
+  - Provides KMDF/NT headers (`ntddk.h`, `wdf.h`, `hidport.h`, etc.) plus `wdf_fake_runtime.h` and `wdf_fake_runtime.c`.
+  - `AmtPtpHidFilter/Device.c`, `Input.c`, `Hid.c`, `ControlDevice.c`, and `Battery.c` are compiled as separate translation units against the real `AmtPtpHidFilter/include/*.h` headers and linked with `wdf_fake_runtime.o` (which provides single definitions of all WDF/NT stubs and weak defaults for cross-TU driver helpers).
+  - Every Bluetooth test (`hid_read_pool_test`, `haptic_reload_test`, `bt_parity_test`, `timer_teardown_test`, `hid_feature_test`, `input_concurrency_test`) resets runtime state via `WdfFakeRuntimeReset()` and installs test-specific overrides via `g_wdf_fake.Hooks.<ApiName>`.
+
+### Adding a New Host C Test
+1. Include `<usb_fake_runtime.h>` (USB) or `<wdf_fake_runtime.h>` (Bluetooth) and compile the target driver `.c` translation unit(s) separately in `tests/Makefile`.
+2. Link against `usb_fake_runtime.o` or `wdf_fake_runtime.o`; do not include driver `.c` source files directly or redefine `DEVICE_CONTEXT`, `PTP_SETTINGS`, or non-static WDF/Win32 stub symbols in test files.
+3. Call `UsbFakeRuntimeReset()` or `WdfFakeRuntimeReset()` at the start of each test case and attach only test-specific `static` hook callbacks to `g_usb_fake.Hooks` / `g_wdf_fake.Hooks`.
+
 ## Running
 
 ### Linux / macOS / MSYS2 (GCC or Clang)
-`make -C tests test` and `make -C tests test-asan` build and run all seven host C suites (`mt2_protocol_test`, `hid_read_pool_test`, `haptic_reload_test`, `hid_feature_test`, `usb_input_interrupt_test`, `test_three_finger_drag`, and `test_control_panel_pipe`):
+`make -C tests test`, `make -C tests test-asan`, and `make -C tests tsan` build and run all 12 host C suites (`mt2_protocol_test`, `hid_read_pool_test`, `haptic_reload_test`, `bt_parity_test`, `timer_teardown_test`, `hid_feature_test`, `usb_input_interrupt_test`, `usb_power_recovery_test`, `input_concurrency_test`, `usb_input_concurrency_test`, `test_three_finger_drag`, and `test_control_panel_pipe`):
 
 ```bash
 make -C tests test
 make -C tests test-asan
+make -C tests tsan
 make -C tests clean && make -C tests CC=clang test
 make -C tests CC=clang test-asan
-make -C tests clean && make -C tests CFLAGS="-std=c11 -Wall -Wextra -Werror -O1 -g -fsanitize=thread" test
 ```
 
 ### Windows (MSVC Developer Command Prompt)

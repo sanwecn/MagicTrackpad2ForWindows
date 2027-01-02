@@ -15,6 +15,10 @@
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <driver.h>
+#include <usb_fake_runtime.h>
+#include <Mt2Decoder.h>
+
 #include <pthread.h>
 #include <sched.h>
 #include <stddef.h>
@@ -23,273 +27,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-/* -------------------------------------------------------------------------
- * Minimal Win32 / WDF types and annotations for AmtPtpDeviceUsbUm/InputInterrupt.c
- * ------------------------------------------------------------------------- */
-
-#define _In_
-#define _Out_
-#define _Inout_
-#define _Out_opt_
-#define _In_reads_(x)
-#define _IRQL_requires_(x)
-#define UNREFERENCED_PARAMETER(x) ((void)(x))
-#define EXTERN_C_START
-#define EXTERN_C_END
-
-typedef void VOID;
-typedef void* PVOID;
-typedef int BOOL;
-typedef int INT;
-typedef short SHORT;
-typedef unsigned char BOOLEAN;
-typedef unsigned char UCHAR;
-typedef unsigned short USHORT;
-typedef unsigned int UINT;
-typedef uint8_t UINT8;
-typedef uint16_t UINT16;
-typedef uint32_t UINT32;
-#define C_ASSERT(e) _Static_assert(e, #e)
-typedef uint32_t ULONG;
-typedef int32_t LONG;
-typedef int32_t NTSTATUS;
-typedef uint64_t ULONGLONG;
-typedef int64_t LONGLONG;
-typedef uint32_t USBD_STATUS;
-typedef struct _LARGE_INTEGER {
-	LONGLONG QuadPart;
-} LARGE_INTEGER;
-
-#define TRUE  1
-#define FALSE 0
-
-#define STATUS_SUCCESS            ((NTSTATUS)0x00000000)
-#define STATUS_INVALID_PARAMETER  ((NTSTATUS)0xC000000D)
-#define STATUS_NO_MORE_ENTRIES    ((NTSTATUS)0x8000001A)
-#define STATUS_UNKNOWN_REVISION   ((NTSTATUS)0xC0000058)
-#define STATUS_INVALID_BUFFER_SIZE ((NTSTATUS)0xC0000206)
-#define NT_SUCCESS(st)            (((NTSTATUS)(st)) >= 0)
-
-#define WDF_REL_TIMEOUT_IN_MS(ms) (-(LONGLONG)(ms) * 10000LL)
-
-#define TRACE_LEVEL_ERROR       2
-#define TRACE_LEVEL_WARNING     3
-#define TRACE_LEVEL_INFORMATION 4
-#define TRACE_LEVEL_VERBOSE     5
-#define TRACE_DRIVER            1
-#define TRACE_INPUT             2
-#define TraceEvents(level, flags, ...) ((void)(level), (void)(flags))
-
-#define RtlZeroMemory(dst, len) memset((dst), 0, (len))
-
-/* Pull in shared protocol, decoder, and three-finger drag headers. */
-#include <PtpProtocol.h>
-#include <Mt2Decoder.h>
-#include "../common/ThreeFingerDrag.h"
-
-/* Minimal AppleDefinition.h types used by InputInterrupt.c */
-enum TRACKPAD_TYPE {
-	TYPE1,
-	TYPE2,
-	TYPE3,
-	TYPE4,
-	TYPE5
-};
-
-#define HEADER_TYPE1 (13 * sizeof(USHORT))
-#define HEADER_TYPE2 (15 * sizeof(USHORT))
-#define HEADER_TYPE3 (19 * sizeof(USHORT))
-#define HEADER_TYPE4 (23 * sizeof(USHORT))
-#define HEADER_TYPE5 ( 6 * sizeof(USHORT))
-
-#define FSIZE_TYPE1  (14 * sizeof(USHORT))
-#define FSIZE_TYPE2  (14 * sizeof(USHORT))
-#define FSIZE_TYPE3  (14 * sizeof(USHORT))
-#define FSIZE_TYPE4  (15 * sizeof(USHORT))
-#define FSIZE_TYPE5  (9)
-
-#define MAX_FINGERS  16
-#define AMT_PTP_EMERG_RESET_MAX_RETRIES 3
-
-struct TRACKPAD_FINGER {
-	USHORT origin;
-	USHORT abs_x;
-	USHORT abs_y;
-	USHORT rel_x;
-	USHORT rel_y;
-	USHORT tool_major;
-	USHORT tool_minor;
-	USHORT orientation;
-	USHORT touch_major;
-	USHORT touch_minor;
-	USHORT unused[2];
-	USHORT pressure;
-	USHORT multi;
-};
-
-#pragma pack(push, 1)
-typedef struct _PTP_CONTACT {
-	UCHAR  Confidence : 1;
-	UCHAR  TipSwitch : 1;
-	UCHAR  ContactID : 3;
-	UCHAR  Padding : 3;
-	USHORT X;
-	USHORT Y;
-} PTP_CONTACT, *PPTP_CONTACT;
-
-typedef struct _PTP_REPORT {
-	UCHAR       ReportID;
-	PTP_CONTACT Contacts[PTP_MAX_CONTACT_POINTS];
-	USHORT      ScanTime;
-	UCHAR       ContactCount;
-	UCHAR       IsButtonClicked;
-} PTP_REPORT, *PPTP_REPORT;
-
-struct TRACKPAD_COMBINED_REPORT_TYPE5 {
-	struct MOUSE_REPORT Mouse;
-	struct TRACKPAD_REPORT_TYPE5 MTReport;
-};
-#pragma pack(pop)
-
-struct BCM5974_PARAM {
-	int snratio;
-	int min;
-	int max;
-};
-
-struct BCM5974_CONFIG {
-	int ansi, iso, jis;
-	int caps;
-	int bt_ep;
-	int bt_datalen;
-	int tp_ep;
-	enum TRACKPAD_TYPE tp_type;
-	int tp_header;
-	int tp_datalen;
-	int tp_button;
-	int tp_fsize;
-	int tp_delta;
-	int um_size;
-	int um_req_val;
-	int um_req_idx;
-	int um_switch_idx;
-	int um_switch_on;
-	int um_switch_off;
-	struct BCM5974_PARAM p;
-	struct BCM5974_PARAM w;
-	struct BCM5974_PARAM x;
-	struct BCM5974_PARAM y;
-	struct BCM5974_PARAM o;
-};
-
-/* -------------------------------------------------------------------------
- * Mock WDF objects and synchronization primitives
- * ------------------------------------------------------------------------- */
-
-typedef struct _MOCK_WAITLOCK {
-	pthread_mutex_t Mutex;
-	int IsInputStateLock;
-} MOCK_WAITLOCK, *WDFWAITLOCK;
-
-typedef struct _MOCK_MEMORY {
-	UCHAR Buffer[256];
-	size_t Size;
-} MOCK_MEMORY, *WDFMEMORY;
-
-typedef struct _MOCK_REQUEST {
-	MOCK_MEMORY OutputMemory;
-	NTSTATUS Status;
-	size_t Information;
-	int Completed;
-	int HeapAllocated;
-} MOCK_REQUEST, *WDFREQUEST;
-
-typedef struct _MOCK_QUEUE {
-	pthread_mutex_t Mutex;
-	WDFREQUEST Items[256];
-	size_t Head;
-	size_t Tail;
-	size_t Count;
-} MOCK_QUEUE, *WDFQUEUE;
-
-typedef PVOID WDFDEVICE;
-typedef PVOID WDFUSBPIPE;
-typedef PVOID WDFCONTEXT;
-typedef PVOID WDFTIMER;
-typedef PVOID WDFWORKITEM;
-
-typedef VOID (*PFN_WDF_USB_READER_COMPLETION_ROUTINE)(
-	WDFUSBPIPE Pipe, WDFMEMORY Buffer, size_t NumBytesTransferred, WDFCONTEXT Context);
-typedef BOOLEAN (*PFN_WDF_USB_READERS_FAILED)(
-	WDFUSBPIPE Pipe, NTSTATUS Status, USBD_STATUS UsbdStatus);
-
-typedef struct _WDF_USB_CONTINUOUS_READER_CONFIG {
-	PFN_WDF_USB_READER_COMPLETION_ROUTINE EvtUsbTargetPipeReadComplete;
-	WDFCONTEXT EvtUsbTargetPipeReadCompleteContext;
-	size_t TransferLength;
-	PFN_WDF_USB_READERS_FAILED EvtUsbTargetPipeReadersFailed;
-} WDF_USB_CONTINUOUS_READER_CONFIG;
-
-#define WDF_USB_CONTINUOUS_READER_CONFIG_INIT(cfg, cb, ctx, len) do { \
-	memset((cfg), 0, sizeof(*(cfg))); \
-	(cfg)->EvtUsbTargetPipeReadComplete = (cb); \
-	(cfg)->EvtUsbTargetPipeReadCompleteContext = (ctx); \
-	(cfg)->TransferLength = (len); \
-} while (0)
-
-typedef struct _PTP_SETTINGS {
-	BOOL      ButtonDisabled;
-	ULONG     StopPressure;
-	ULONG     StopSize;
-	BOOL      IgnoreButtonFinger;
-	BOOL      IgnoreNearFingers;
-	BOOL      PalmRejection;
-	BOOL      InvertMovement;
-	ULONG     FeedbackClick;
-	ULONG     FeedbackRelease;
-	BOOL      ThreeFingerDrag;
-	ULONG     ThreeFingerDragReleaseDelayMs;
-	ULONGLONG Generation;
-} PTP_SETTINGS, *PPTP_SETTINGS;
-
-typedef struct _DEVICE_CONTEXT {
-	WDFUSBPIPE                   InterruptPipe;
-	WDFQUEUE                     InputQueue;
-	const struct BCM5974_CONFIG* DeviceInfo;
-	BOOL                         IsWellspringModeOn;
-	BOOL                         IsSurfaceReportOn;
-	BOOL                         IsButtonReportOn;
-	LARGE_INTEGER                PerfCounter;
-
-	WDFWAITLOCK                  InputStateLock;
-	PTP_REPORT_AUX               PrevPtpReportAux1, PrevPtpReportAux2;
-	ULONGLONG                    InputSettingsGeneration;
-	UCHAR                        PrevIsButtonClicked;
-
-	pthread_rwlock_t             SettingsLock;
-	PTP_SETTINGS                 Settings;
-
-	TFD_STATE                    ThreeFingerDragState;
-	WDFWAITLOCK                  ThreeFingerDragLock;
-	WDFTIMER                     ThreeFingerDragTimer;
-
-	WDFWORKITEM                  EmergResetWorkItem;
-	volatile LONG                EmergResetInProgress;
-	volatile LONG                IsDeviceActive;
-	volatile LONG                EmergResetRecoveryPending;
-	volatile LONG                EmergResetRetryCount;
-	volatile LONG                EmergResetGeneration;
-	volatile LONG                EmergResetQueuedGeneration;
-	volatile LONG                EmergResetQueuedFromRetry;
-} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
-
-/* Forward declarations of functions from InputInterrupt.c */
-VOID AmtPtpEvtUsbInterruptPipeReadComplete(WDFUSBPIPE Pipe, WDFMEMORY Buffer, size_t NumBytesTransferred, WDFCONTEXT Context);
-BOOLEAN AmtPtpEvtUsbInterruptReadersFailed(WDFUSBPIPE Pipe, NTSTATUS Status, USBD_STATUS UsbdStatus);
-NTSTATUS AmtPtpServiceTouchInputInterrupt(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
-NTSTATUS AmtPtpServiceTouchInputInterruptType5(PDEVICE_CONTEXT DeviceContext, UCHAR* Buffer, size_t NumBytesTransferred);
-static inline INT AmtRawToInteger(_In_ USHORT x);
 
 /* -------------------------------------------------------------------------
  * Test harness state & deterministic pause hook for WdfWaitLockAcquire
@@ -306,208 +43,41 @@ static LONG gChecks = 0;
 	} \
 } while (0)
 
-typedef struct _PAUSE_GATE {
-	pthread_mutex_t Mutex;
-	pthread_cond_t  Cond;
-	int             Armed;
-	pthread_t       TargetThread;
-	int             Reached;
-	int             Released;
-} PAUSE_GATE;
+typedef USB_FAKE_WAITLOCK MOCK_WAITLOCK;
+typedef USB_FAKE_QUEUE    MOCK_QUEUE;
 
-static PAUSE_GATE gBeforeInputLockGate;
+typedef struct _MOCK_REQUEST {
+	USB_FAKE_REQUEST Base;
+	UCHAR            Storage[256];
+} MOCK_REQUEST;
 
-static VOID PauseGateInit(PAUSE_GATE* g)
+static USB_FAKE_PAUSE_GATE gBeforeInputLockGate;
+
+static NTSTATUS HookWaitLockAcquire(WDFWAITLOCK lock, LONGLONG *timeout)
 {
-	memset(g, 0, sizeof(*g));
-	pthread_mutex_init(&g->Mutex, NULL);
-	pthread_cond_init(&g->Cond, NULL);
-}
-
-static VOID PauseGateDestroy(PAUSE_GATE* g)
-{
-	pthread_cond_destroy(&g->Cond);
-	pthread_mutex_destroy(&g->Mutex);
-}
-
-static VOID PauseGateDisarm(PAUSE_GATE* g)
-{
-	pthread_mutex_lock(&g->Mutex);
-	g->Armed = 0;
-	g->Released = 1;
-	pthread_cond_broadcast(&g->Cond);
-	pthread_mutex_unlock(&g->Mutex);
-}
-
-static VOID PauseGateWaitUntilReached(PAUSE_GATE* g)
-{
-	pthread_mutex_lock(&g->Mutex);
-	while (!g->Reached) {
-		pthread_cond_wait(&g->Cond, &g->Mutex);
-	}
-	pthread_mutex_unlock(&g->Mutex);
-}
-
-static VOID PauseGateRelease(PAUSE_GATE* g)
-{
-	pthread_mutex_lock(&g->Mutex);
-	g->Released = 1;
-	pthread_cond_broadcast(&g->Cond);
-	pthread_mutex_unlock(&g->Mutex);
-}
-
-static VOID PauseGateHitIfTarget(PAUSE_GATE* g)
-{
-	pthread_mutex_lock(&g->Mutex);
-	if (g->Armed && pthread_equal(pthread_self(), g->TargetThread) && !g->Reached) {
-		g->Reached = 1;
-		pthread_cond_broadcast(&g->Cond);
-		while (!g->Released) {
-			pthread_cond_wait(&g->Cond, &g->Mutex);
-		}
-	}
-	pthread_mutex_unlock(&g->Mutex);
-}
-
-/* Mock WDF and Win32 implementations */
-
-static LONG InterlockedCompareExchange(volatile LONG* dest, LONG exch, LONG comp)
-{
-	LONG expected = comp;
-	__atomic_compare_exchange_n(dest, &expected, exch, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-	return expected;
-}
-
-static LONG InterlockedExchange(volatile LONG* target, LONG value)
-{
-	return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
-}
-
-static WDFDEVICE WdfObjectContextGetObject(PVOID ctx) { return ctx; }
-static PDEVICE_CONTEXT DeviceGetContext(WDFDEVICE dev) { return (PDEVICE_CONTEXT)dev; }
-static WDFDEVICE WdfTimerGetParentObject(WDFTIMER timer) { return timer; }
-
-static NTSTATUS WdfUsbTargetPipeConfigContinuousReader(WDFUSBPIPE pipe, WDF_USB_CONTINUOUS_READER_CONFIG* cfg)
-{
-	UNREFERENCED_PARAMETER(pipe);
-	UNREFERENCED_PARAMETER(cfg);
-	return STATUS_SUCCESS;
-}
-
-static VOID WdfWorkItemEnqueue(WDFWORKITEM wi) { UNREFERENCED_PARAMETER(wi); }
-static BOOLEAN WdfTimerStart(WDFTIMER t, LONGLONG due) { UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(due); return TRUE; }
-static BOOLEAN WdfTimerStop(WDFTIMER t, BOOLEAN wait) { UNREFERENCED_PARAMETER(t); UNREFERENCED_PARAMETER(wait); return TRUE; }
-
-static VOID WdfWaitLockAcquire(WDFWAITLOCK lock, LARGE_INTEGER* timeout)
-{
+	USB_FAKE_WAITLOCK *wl = (USB_FAKE_WAITLOCK *)lock;
 	UNREFERENCED_PARAMETER(timeout);
-	if (lock->IsInputStateLock) {
+	if (wl->tag == 1) {
 		/* Pause hook right before acquiring InputStateLock. */
-		PauseGateHitIfTarget(&gBeforeInputLockGate);
+		UsbFakePauseGateHitIfArmed(&gBeforeInputLockGate);
 	}
-	pthread_mutex_lock(&lock->Mutex);
-}
-
-static VOID WdfWaitLockRelease(WDFWAITLOCK lock)
-{
-	pthread_mutex_unlock(&lock->Mutex);
-}
-
-static VOID AmtPtpGetSettings(PDEVICE_CONTEXT DeviceContext, PPTP_SETTINGS Settings)
-{
-	pthread_rwlock_rdlock(&DeviceContext->SettingsLock);
-	*Settings = DeviceContext->Settings;
-	pthread_rwlock_unlock(&DeviceContext->SettingsLock);
-}
-
-static VOID MockQueuePush(WDFQUEUE q, WDFREQUEST req)
-{
-	pthread_mutex_lock(&q->Mutex);
-	CHECK(q->Count < 256);
-	q->Items[q->Tail] = req;
-	q->Tail = (q->Tail + 1) % 256;
-	q->Count++;
-	pthread_mutex_unlock(&q->Mutex);
-}
-
-static NTSTATUS WdfIoQueueRetrieveNextRequest(WDFQUEUE q, WDFREQUEST* outReq)
-{
-	NTSTATUS st = STATUS_NO_MORE_ENTRIES;
-	pthread_mutex_lock(&q->Mutex);
-	if (q->Count > 0) {
-		*outReq = q->Items[q->Head];
-		q->Head = (q->Head + 1) % 256;
-		q->Count--;
-		st = STATUS_SUCCESS;
-	}
-	pthread_mutex_unlock(&q->Mutex);
-	return st;
-}
-
-static NTSTATUS WdfRequestRequeue(WDFREQUEST req)
-{
-	UNREFERENCED_PARAMETER(req);
+	pthread_mutex_lock(&wl->mutex);
 	return STATUS_SUCCESS;
 }
 
-static NTSTATUS WdfRequestRetrieveOutputMemory(WDFREQUEST req, WDFMEMORY* outMem)
+static NTSTATUS HookMemoryCopyFromBuffer(WDFMEMORY mem, size_t offset, PVOID src, size_t len)
 {
-	*outMem = &req->OutputMemory;
+	USB_FAKE_MEMORY *m = (USB_FAKE_MEMORY *)mem;
+	CHECK(offset + len <= m->len);
+	memcpy((UCHAR *)m->buf + offset, src, len);
 	return STATUS_SUCCESS;
 }
 
-static PVOID WdfMemoryGetBuffer(WDFMEMORY mem, size_t* size)
+static VOID MockQueuePush(MOCK_QUEUE *q, MOCK_REQUEST *req)
 {
-	if (size) {
-		*size = mem->Size;
-	}
-	return mem->Buffer;
+	CHECK(UsbFakeQueueCount(q) < USB_FAKE_QUEUE_CAPACITY);
+	UsbFakeQueuePush(q, (WDFREQUEST)&req->Base);
 }
-
-static NTSTATUS WdfMemoryCopyFromBuffer(WDFMEMORY mem, size_t offset, PVOID src, size_t len)
-{
-	CHECK(offset + len <= mem->Size);
-	memcpy(mem->Buffer + offset, src, len);
-	return STATUS_SUCCESS;
-}
-
-static VOID WdfRequestSetInformation(WDFREQUEST req, size_t info)
-{
-	req->Information = info;
-}
-
-static VOID WdfRequestComplete(WDFREQUEST req, NTSTATUS status)
-{
-	req->Status = status;
-	__atomic_store_n(&req->Completed, 1, __ATOMIC_RELEASE);
-	if (req->HeapAllocated) {
-		free(req);
-	}
-}
-
-static BOOL QueryPerformanceFrequency(LARGE_INTEGER* freq)
-{
-	freq->QuadPart = 10000000LL;
-	return TRUE;
-}
-
-static BOOL QueryPerformanceCounter(LARGE_INTEGER* counter)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	counter->QuadPart = (LONGLONG)ts.tv_sec * 10000000LL + (LONGLONG)(ts.tv_nsec / 100);
-	return TRUE;
-}
-
-static ULONGLONG GetTickCount64(VOID)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (ULONGLONG)ts.tv_sec * 1000ULL + (ULONGLONG)(ts.tv_nsec / 1000000);
-}
-
-/* Compile the real production AmtPtpDeviceUsbUm/InputInterrupt.c! */
-#include "../AmtPtpDeviceUsbUm/InputInterrupt.c"
 
 /* -------------------------------------------------------------------------
  * Helpers for building MT2 TYPE5 USB combined reports
@@ -527,21 +97,24 @@ static VOID InitMockDevice(
 	MOCK_WAITLOCK* inputLock,
 	MOCK_WAITLOCK* tfdLock)
 {
+	UsbFakeRuntimeReset();
+	g_usb_fake.hooks.WaitLockAcquire = HookWaitLockAcquire;
+	g_usb_fake.hooks.MemoryCopyFromBuffer = HookMemoryCopyFromBuffer;
+
 	memset(ctx, 0, sizeof(*ctx));
-	memset(queue, 0, sizeof(*queue));
+	UsbFakeQueueInit(queue);
 	memset(inputLock, 0, sizeof(*inputLock));
 	memset(tfdLock, 0, sizeof(*tfdLock));
 
-	pthread_mutex_init(&queue->Mutex, NULL);
-	pthread_mutex_init(&inputLock->Mutex, NULL);
-	inputLock->IsInputStateLock = 1;
-	pthread_mutex_init(&tfdLock->Mutex, NULL);
-	pthread_rwlock_init(&ctx->SettingsLock, NULL);
+	pthread_mutex_init(&inputLock->mutex, NULL);
+	inputLock->tag = 1; /* InputStateLock */
+	pthread_mutex_init(&tfdLock->mutex, NULL);
+	InitializeSRWLock(&ctx->SettingsLock);
 
 	ctx->DeviceInfo = &gMt2Config;
-	ctx->InputQueue = queue;
-	ctx->InputStateLock = inputLock;
-	ctx->ThreeFingerDragLock = tfdLock;
+	ctx->InputQueue = (WDFQUEUE)queue;
+	ctx->InputStateLock = (WDFWAITLOCK)inputLock;
+	ctx->ThreeFingerDragLock = (WDFWAITLOCK)tfdLock;
 	ctx->IsWellspringModeOn = TRUE;
 	ctx->IsSurfaceReportOn = TRUE;
 	ctx->IsButtonReportOn = TRUE;
@@ -563,16 +136,17 @@ static VOID DestroyMockDevice(
 	MOCK_WAITLOCK* inputLock,
 	MOCK_WAITLOCK* tfdLock)
 {
-	pthread_rwlock_destroy(&ctx->SettingsLock);
-	pthread_mutex_destroy(&tfdLock->Mutex);
-	pthread_mutex_destroy(&inputLock->Mutex);
-	pthread_mutex_destroy(&queue->Mutex);
+	UsbFakeDestroySrwLock(&ctx->SettingsLock);
+	pthread_mutex_destroy(&tfdLock->mutex);
+	pthread_mutex_destroy(&inputLock->mutex);
+	UsbFakeQueueDestroy(queue);
 }
 
 static VOID InitMockRequest(MOCK_REQUEST* req)
 {
 	memset(req, 0, sizeof(*req));
-	req->OutputMemory.Size = sizeof(PTP_REPORT_MT2);
+	req->Base.outMem.buf = req->Storage;
+	req->Base.outMem.len = sizeof(PTP_REPORT_MT2);
 }
 
 static size_t BuildSingleFingerCombinedReport(
@@ -645,7 +219,7 @@ static VOID TestDeterministicTwoCompletionReloadNoRollback(VOID)
 	USHORT expectedLockedX, expectedLockedY;
 
 	InitMockDevice(&ctx, &queue, &inputLock, &tfdLock);
-	PauseGateInit(&gBeforeInputLockGate);
+	UsbFakePauseGateInit(&gBeforeInputLockGate);
 
 	/* Start at generation N = 1 with StopPressure = 10. */
 	ctx.Settings.StopPressure = 10;
@@ -670,22 +244,22 @@ static VOID TestDeterministicTwoCompletionReloadNoRollback(VOID)
 		comp1Args.Packet, 0, 3, 900, 800, 15, 4);
 
 	/* Arm pause gate for Completion 1 right before WdfWaitLockAcquire(InputStateLock). */
-	pthread_mutex_lock(&gBeforeInputLockGate.Mutex);
-	gBeforeInputLockGate.Armed = 1;
-	gBeforeInputLockGate.Reached = 0;
-	gBeforeInputLockGate.Released = 0;
+	pthread_mutex_lock(&gBeforeInputLockGate.mutex);
+	gBeforeInputLockGate.armed = TRUE;
+	gBeforeInputLockGate.paused = FALSE;
+	gBeforeInputLockGate.resume = FALSE;
 	CHECK(pthread_create(&t1, NULL, RunSingleCompletion, &comp1Args) == 0);
-	gBeforeInputLockGate.TargetThread = t1;
-	pthread_mutex_unlock(&gBeforeInputLockGate.Mutex);
+	gBeforeInputLockGate.targetThread = t1;
+	pthread_mutex_unlock(&gBeforeInputLockGate.mutex);
 
 	/* Wait deterministically until Completion 1 is paused before InputStateLock. */
-	PauseGateWaitUntilReached(&gBeforeInputLockGate);
+	UsbFakePauseGateWaitUntilPaused(&gBeforeInputLockGate);
 
 	/* While Completion 1 is paused, reload settings to generation N+1 = 2 (StopPressure = 20). */
-	pthread_rwlock_wrlock(&ctx.SettingsLock);
+	AcquireSRWLockExclusive(&ctx.SettingsLock);
 	ctx.Settings.StopPressure = 20;
 	ctx.Settings.Generation = 2;
-	pthread_rwlock_unlock(&ctx.SettingsLock);
+	ReleaseSRWLockExclusive(&ctx.SettingsLock);
 
 	/*
 	 * Now run Completion 2 to completion under generation 2:
@@ -711,10 +285,10 @@ static VOID TestDeterministicTwoCompletionReloadNoRollback(VOID)
 	CHECK(ctx.PrevIsButtonClicked == 1);
 
 	/* Release Completion 1 and wait for it to finish. */
-	PauseGateRelease(&gBeforeInputLockGate);
+	UsbFakePauseGateResume(&gBeforeInputLockGate);
 	CHECK(pthread_join(t1, NULL) == 0);
 	CHECK(NT_SUCCESS(comp1Args.Result));
-	PauseGateDisarm(&gBeforeInputLockGate);
+	UsbFakePauseGateDisarm(&gBeforeInputLockGate);
 
 	/*
 	 * Verify NO rollback occurred:
@@ -728,10 +302,10 @@ static VOID TestDeterministicTwoCompletionReloadNoRollback(VOID)
 	CHECK(ctx.PrevPtpReportAux1.X == expectedLockedX);
 	CHECK(ctx.PrevPtpReportAux1.Y == expectedLockedY);
 
-	CHECK(__atomic_load_n(&req1.Completed, __ATOMIC_ACQUIRE) == 1);
-	CHECK(__atomic_load_n(&req2.Completed, __ATOMIC_ACQUIRE) == 1);
-	memcpy(&out1, req1.OutputMemory.Buffer, sizeof(out1));
-	memcpy(&out2, req2.OutputMemory.Buffer, sizeof(out2));
+	CHECK(__atomic_load_n(&req1.Base.completedCount, __ATOMIC_ACQUIRE) == 1);
+	CHECK(__atomic_load_n(&req2.Base.completedCount, __ATOMIC_ACQUIRE) == 1);
+	memcpy(&out1, req1.Storage, sizeof(out1));
+	memcpy(&out2, req2.Storage, sizeof(out2));
 	CHECK(out1.ContactCount == 1);
 	CHECK(out1.Contacts[0].X == expectedLockedX);
 	CHECK(out1.Contacts[0].Y == expectedLockedY);
@@ -739,7 +313,7 @@ static VOID TestDeterministicTwoCompletionReloadNoRollback(VOID)
 	CHECK(out2.Contacts[0].X == expectedLockedX);
 	CHECK(out2.Contacts[0].Y == expectedLockedY);
 
-	PauseGateDestroy(&gBeforeInputLockGate);
+	UsbFakePauseGateDestroy(&gBeforeInputLockGate);
 	DestroyMockDevice(&ctx, &queue, &inputLock, &tfdLock);
 	printf("PASS: TestDeterministicTwoCompletionReloadNoRollback\n");
 }
@@ -759,7 +333,7 @@ static VOID TestDeterministicGenerationWraparound(VOID)
 	PTP_REPORT_MT2 out1, out2;
 
 	InitMockDevice(&ctx, &queue, &inputLock, &tfdLock);
-	PauseGateInit(&gBeforeInputLockGate);
+	UsbFakePauseGateInit(&gBeforeInputLockGate);
 
 	/* Position generation at UINT64_MAX with prior decoder state. */
 	ctx.Settings.ButtonDisabled = FALSE;
@@ -781,21 +355,21 @@ static VOID TestDeterministicGenerationWraparound(VOID)
 	comp1Args.PacketLen = BuildSingleFingerCombinedReport(
 		comp1Args.Packet, 1, 7, 200, 100, 20, 4);
 
-	pthread_mutex_lock(&gBeforeInputLockGate.Mutex);
-	gBeforeInputLockGate.Armed = 1;
-	gBeforeInputLockGate.Reached = 0;
-	gBeforeInputLockGate.Released = 0;
+	pthread_mutex_lock(&gBeforeInputLockGate.mutex);
+	gBeforeInputLockGate.armed = TRUE;
+	gBeforeInputLockGate.paused = FALSE;
+	gBeforeInputLockGate.resume = FALSE;
 	CHECK(pthread_create(&t1, NULL, RunSingleCompletion, &comp1Args) == 0);
-	gBeforeInputLockGate.TargetThread = t1;
-	pthread_mutex_unlock(&gBeforeInputLockGate.Mutex);
+	gBeforeInputLockGate.targetThread = t1;
+	pthread_mutex_unlock(&gBeforeInputLockGate.mutex);
 
-	PauseGateWaitUntilReached(&gBeforeInputLockGate);
+	UsbFakePauseGateWaitUntilPaused(&gBeforeInputLockGate);
 
 	/* Reload wraps generation UINT64_MAX -> 0 and enables ButtonDisabled. */
-	pthread_rwlock_wrlock(&ctx.SettingsLock);
+	AcquireSRWLockExclusive(&ctx.SettingsLock);
 	ctx.Settings.ButtonDisabled = TRUE;
 	ctx.Settings.Generation = ctx.Settings.Generation + 1; /* wraps to 0 */
-	pthread_rwlock_unlock(&ctx.SettingsLock);
+	ReleaseSRWLockExclusive(&ctx.SettingsLock);
 	CHECK(ctx.Settings.Generation == 0ULL);
 
 	/* Completion 2 runs under wrapped generation 0. */
@@ -813,22 +387,22 @@ static VOID TestDeterministicGenerationWraparound(VOID)
 	CHECK(ctx.PrevIsButtonClicked == 0);
 
 	/* Release Completion 1. */
-	PauseGateRelease(&gBeforeInputLockGate);
+	UsbFakePauseGateResume(&gBeforeInputLockGate);
 	CHECK(pthread_join(t1, NULL) == 0);
 	CHECK(NT_SUCCESS(comp1Args.Result));
-	PauseGateDisarm(&gBeforeInputLockGate);
+	UsbFakePauseGateDisarm(&gBeforeInputLockGate);
 
 	/* Verify generation stays 0 (no rollback to UINT64_MAX) and ButtonDisabled=TRUE applied. */
 	CHECK(ctx.InputSettingsGeneration == 0ULL);
 	CHECK(ctx.PrevPtpReportAux1.Id == 7);
 	CHECK(ctx.PrevIsButtonClicked == 0);
 
-	memcpy(&out1, req1.OutputMemory.Buffer, sizeof(out1));
-	memcpy(&out2, req2.OutputMemory.Buffer, sizeof(out2));
+	memcpy(&out1, req1.Storage, sizeof(out1));
+	memcpy(&out2, req2.Storage, sizeof(out2));
 	CHECK(out1.IsButtonClicked == 0);
 	CHECK(out2.IsButtonClicked == 0);
 
-	PauseGateDestroy(&gBeforeInputLockGate);
+	UsbFakePauseGateDestroy(&gBeforeInputLockGate);
 	DestroyMockDevice(&ctx, &queue, &inputLock, &tfdLock);
 	printf("PASS: TestDeterministicGenerationWraparound\n");
 }
@@ -856,7 +430,7 @@ static void* StressReloaderThread(void* arg)
 	ULONG iter = 0;
 
 	while (__atomic_load_n(&st->StopFlag, __ATOMIC_ACQUIRE) == 0) {
-		pthread_rwlock_wrlock(&st->Ctx.SettingsLock);
+		AcquireSRWLockExclusive(&st->Ctx.SettingsLock);
 		st->Ctx.Settings.ButtonDisabled = (iter & 1) ? TRUE : FALSE;
 		st->Ctx.Settings.StopPressure = (iter & 1) ? 25 : 10;
 		st->Ctx.Settings.StopSize = (iter & 1) ? 18 : 8;
@@ -865,7 +439,7 @@ static void* StressReloaderThread(void* arg)
 		st->Ctx.Settings.PalmRejection = (iter & 1) ? TRUE : FALSE;
 		st->Ctx.Settings.InvertMovement = (iter & 1) ? TRUE : FALSE;
 		st->Ctx.Settings.Generation++;
-		pthread_rwlock_unlock(&st->Ctx.SettingsLock);
+		ReleaseSRWLockExclusive(&st->Ctx.SettingsLock);
 		iter++;
 		if ((iter & 63) == 0) {
 			sched_yield();
@@ -883,8 +457,9 @@ static void* StressInterruptWorker(void* arg)
 	for (ULONG i = 0; i < 1500; i++) {
 		MOCK_REQUEST* req = (MOCK_REQUEST*)calloc(1, sizeof(MOCK_REQUEST));
 		CHECK(req != NULL);
-		req->OutputMemory.Size = sizeof(PTP_REPORT_MT2);
-		req->HeapAllocated = 1;
+		req->Base.outMem.buf = req->Storage;
+		req->Base.outMem.len = sizeof(PTP_REPORT_MT2);
+		req->Base.heapAllocated = TRUE;
 		MockQueuePush(&st->Queue, req);
 
 		size_t pktLen = BuildSingleFingerCombinedReport(
@@ -913,7 +488,7 @@ static VOID TestConcurrentUsbInterruptType5Stress(VOID)
 
 	memset(&st, 0, sizeof(st));
 	InitMockDevice(&st.Ctx, &st.Queue, &st.InputLock, &st.TfdLock);
-	PauseGateInit(&gBeforeInputLockGate);
+	UsbFakePauseGateInit(&gBeforeInputLockGate);
 
 	/*
 	 * Each worker pushes its own request and retrieves one from the shared queue.
@@ -938,11 +513,11 @@ static VOID TestConcurrentUsbInterruptType5Stress(VOID)
 	}
 
 	/* Verify generation advanced monotonically and never exceeded published generation. */
-	pthread_rwlock_rdlock(&st.Ctx.SettingsLock);
+	AcquireSRWLockShared(&st.Ctx.SettingsLock);
 	CHECK((LONGLONG)(st.Ctx.Settings.Generation - st.Ctx.InputSettingsGeneration) >= 0);
-	pthread_rwlock_unlock(&st.Ctx.SettingsLock);
+	ReleaseSRWLockShared(&st.Ctx.SettingsLock);
 
-	PauseGateDestroy(&gBeforeInputLockGate);
+	UsbFakePauseGateDestroy(&gBeforeInputLockGate);
 	DestroyMockDevice(&st.Ctx, &st.Queue, &st.InputLock, &st.TfdLock);
 	printf("PASS: TestConcurrentUsbInterruptType5Stress\n");
 }
