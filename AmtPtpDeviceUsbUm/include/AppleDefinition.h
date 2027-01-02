@@ -47,7 +47,6 @@
 
 /* trackpad header types */
 enum TRACKPAD_TYPE {
-	TYPE1,			/* plain trackpad */
 	TYPE2,			/* button integrated in trackpad */
 	TYPE3,			/* additional header fields since June 2013 */
 	TYPE4,			/* additional header field for pressure data */
@@ -55,35 +54,30 @@ enum TRACKPAD_TYPE {
 };
 
 /* Trackpad finger data offsets, le16-aligned */
-#define HEADER_TYPE1		(13 * sizeof(USHORT))
 #define HEADER_TYPE2		(15 * sizeof(USHORT))
 #define HEADER_TYPE3		(19 * sizeof(USHORT))
 #define HEADER_TYPE4		(23 * sizeof(USHORT))
 #define HEADER_TYPE5		( 6 * sizeof(USHORT))
 
 /* Trackpad button data offsets */
-#define BUTTON_TYPE1		0
 #define BUTTON_TYPE2		15
 #define BUTTON_TYPE3		23
 #define BUTTON_TYPE4		31
 #define BUTTON_TYPE5		1
 
 /* Trackpad finger data block size */
-#define FSIZE_TYPE1		(14 * sizeof(USHORT))
 #define FSIZE_TYPE2		(14 * sizeof(USHORT))
 #define FSIZE_TYPE3		(14 * sizeof(USHORT))
 #define FSIZE_TYPE4		(15 * sizeof(USHORT))
 #define FSIZE_TYPE5		(9)
 
 /* Offset from header to finger struct */
-#define DELTA_TYPE1		(0 * sizeof(USHORT))
 #define DELTA_TYPE2		(0 * sizeof(USHORT))
 #define DELTA_TYPE3		(0 * sizeof(USHORT))
 #define DELTA_TYPE4		(1 * sizeof(USHORT))
 #define DELTA_TYPE5		(0 * sizeof(USHORT))
 
 /* USB control message mode switch data */
-#define USBMSG_TYPE1	8, 0x300, 0, 0, 0x1, 0x8
 #define USBMSG_TYPE2	8, 0x300, 0, 0, 0x1, 0x8
 #define USBMSG_TYPE3	8, 0x300, 0, 0, 0x1, 0x8
 #define USBMSG_TYPE4	2, 0x302, 2, 1, 0x1, 0x0

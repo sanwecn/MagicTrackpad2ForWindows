@@ -514,17 +514,6 @@ static NTSTATUS AmtPtpSetHapticFeedbackLocked(PDEVICE_CONTEXT ctx, ULONG click, 
     return status;
 }
 
-static NTSTATUS AmtPtpSetHapticFeedback(PDEVICE_CONTEXT ctx, ULONG click, ULONG release)
-{
-    NTSTATUS status;
-
-    assert(!g_tlsImpersonating);
-    pthread_mutex_lock(&g_mock.hapticFeedbackLock);
-    status = AmtPtpSetHapticFeedbackLocked(ctx, click, release);
-    pthread_mutex_unlock(&g_mock.hapticFeedbackLock);
-    return status;
-}
-
 static NTSTATUS AmtPtpApplyHapticFeedback(PDEVICE_CONTEXT ctx)
 {
     PTP_SETTINGS settings;
@@ -1905,8 +1894,8 @@ static void test_concurrent_wellspring_reset_and_reload(void)
         assert(g_mock.lastFeedbackClick == newClick);
         assert(g_mock.lastFeedbackRelease == newRelease);
 
-        /* Also verify direct AmtPtpSetHapticFeedback acquires HapticFeedbackLock cleanly */
-        assert(AmtPtpSetHapticFeedback(&ctx, newClick, newRelease) == STATUS_SUCCESS);
+        /* Also verify direct AmtPtpApplyHapticFeedback acquires HapticFeedbackLock cleanly */
+        assert(AmtPtpApplyHapticFeedback(&ctx) == STATUS_SUCCESS);
         assert(g_mock.appliedPairCount == 3);
         assert(g_mock.interleavedHapticTransfers == 0);
         assert(g_mock.tornHapticPairs == 0);

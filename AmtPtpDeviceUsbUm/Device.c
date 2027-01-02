@@ -353,13 +353,6 @@ AmtPtpEvtDevicePrepareHardware(
 			TRACE_DEVICE,
 			"%!FUNC! IsDeviceRemoteWakeable: %s",
 			waitWakeEnable ? "TRUE" : "FALSE");
-
-		//
-		// Save these for use later.
-		//
-		pDeviceContext->UsbDeviceTraits = deviceInfo.Traits;
-	} else {
-		pDeviceContext->UsbDeviceTraits = 0;
 	}
 
 	// Select interface to use
@@ -1003,31 +996,6 @@ cleanup:
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-AmtPtpSetHapticFeedback(
-	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ ULONG FeedbackClick,
-	_In_ ULONG FeedbackRelease
-)
-{
-	NTSTATUS status;
-
-	if (!AmtPtpIsMagicTrackpad2(DeviceContext)) {
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DRIVER,
-			"%!FUNC! Device family has no haptic feedback, skipping"
-		);
-		return STATUS_NOT_SUPPORTED;
-	}
-
-	WdfWaitLockAcquire(DeviceContext->HapticFeedbackLock, NULL);
-	status = AmtPtpSetHapticFeedbackLocked(DeviceContext, FeedbackClick, FeedbackRelease);
-	WdfWaitLockRelease(DeviceContext->HapticFeedbackLock);
-	return status;
-}
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
 AmtPtpApplyHapticFeedback(
 	_In_ PDEVICE_CONTEXT DeviceContext
 )
@@ -1516,15 +1484,6 @@ AmtPtpEmergResetDeviceForGeneration(
 
 	return status;
 
-}
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpEmergResetDevice(
-	_In_ PDEVICE_CONTEXT DeviceContext
-)
-{
-	return AmtPtpEmergResetDeviceForGeneration(DeviceContext, FALSE, 0);
 }
 
 VOID

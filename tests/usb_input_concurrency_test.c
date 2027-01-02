@@ -90,20 +90,17 @@ typedef struct _LARGE_INTEGER {
 
 /* Minimal AppleDefinition.h types used by InputInterrupt.c */
 enum TRACKPAD_TYPE {
-	TYPE1,
 	TYPE2,
 	TYPE3,
 	TYPE4,
 	TYPE5
 };
 
-#define HEADER_TYPE1 (13 * sizeof(USHORT))
 #define HEADER_TYPE2 (15 * sizeof(USHORT))
 #define HEADER_TYPE3 (19 * sizeof(USHORT))
 #define HEADER_TYPE4 (23 * sizeof(USHORT))
 #define HEADER_TYPE5 ( 6 * sizeof(USHORT))
 
-#define FSIZE_TYPE1  (14 * sizeof(USHORT))
 #define FSIZE_TYPE2  (14 * sizeof(USHORT))
 #define FSIZE_TYPE3  (14 * sizeof(USHORT))
 #define FSIZE_TYPE4  (15 * sizeof(USHORT))

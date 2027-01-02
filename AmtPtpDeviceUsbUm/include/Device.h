@@ -31,12 +31,6 @@ typedef struct _DEVICE_CONTEXT
 
 	const struct BCM5974_CONFIG *DeviceInfo;
 
-	ULONG                       UsbDeviceTraits;
-
-	UCHAR						PressureQualLevel;
-	UCHAR						SgContactSizeQualLevel;
-	UCHAR						MuContactSizeQualLevel;
-
 	BOOL                        IsWellspringModeOn;
 	BOOL                        IsSurfaceReportOn;
 	BOOL                        IsButtonReportOn;
@@ -167,14 +161,6 @@ AmtPtpSetWellspringMode(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
-AmtPtpSetHapticFeedback(
-	_In_ PDEVICE_CONTEXT DeviceContext,
-	_In_ ULONG FeedbackClick,
-	_In_ ULONG FeedbackRelease
-);
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
 AmtPtpApplyHapticFeedback(
 	_In_ PDEVICE_CONTEXT DeviceContext
 );
@@ -243,12 +229,6 @@ AmtPtpServiceTouchInputInterruptType5(
 	_In_ PDEVICE_CONTEXT DeviceContext,
 	_In_ UCHAR* Buffer,
 	_In_ size_t NumBytesTransferred
-);
-
-_IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpEmergResetDevice(
-	_In_ PDEVICE_CONTEXT DeviceContext
 );
 
 EVT_WDF_TIMER AmtPtpThreeFingerDragTimerCallback;

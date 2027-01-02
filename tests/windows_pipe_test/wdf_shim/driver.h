@@ -160,7 +160,6 @@ NTSTATUS WdfUsbTargetDeviceSendControlTransferSynchronously(
 ULONG ReadSettingValue(_In_ PCWSTR SettingName, _In_ ULONG DefaultValue);
 NTSTATUS AmtPtpLoadSettings(_Inout_ PDEVICE_CONTEXT DeviceContext, _In_ BOOLEAN UseDefaultsOnOpenFailure);
 VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS Settings);
-NTSTATUS AmtPtpSetHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG FeedbackClick, _In_ ULONG FeedbackRelease);
 NTSTATUS AmtPtpApplyHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext);
 NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback);
 VOID AmtPtpResetThreeFingerDrag(_In_ PDEVICE_CONTEXT DeviceContext);

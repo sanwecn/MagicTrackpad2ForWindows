@@ -23,9 +23,6 @@ AmtPtpConfigContReaderForInterruptEndPoint(
 
 	switch (DeviceContext->DeviceInfo->tp_type)
 	{
-		case TYPE1:
-			transferLength = HEADER_TYPE1 + FSIZE_TYPE1 * MAX_FINGERS;
-			break;
 		case TYPE2:
 			transferLength = HEADER_TYPE2 + FSIZE_TYPE2 * MAX_FINGERS;
 			break;
@@ -144,15 +141,6 @@ AmtPtpEvtUsbInterruptPipeReadComplete(
 
 	// Dispatch USB Interrupt routine by device family
 	switch (pDeviceContext->DeviceInfo->tp_type) {
-		case TYPE1:
-		{
-			TraceEvents(
-				TRACE_LEVEL_WARNING,
-				TRACE_DRIVER,
-				"%!FUNC! Mode not yet supported"
-			);
-			break;
-		}
 		// Universal routine handler
 		case TYPE2:
 		case TYPE3:
@@ -316,15 +304,6 @@ AmtPtpServiceTouchInputInterrupt(
 		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
 		PtpReport.ContactCount = (UCHAR) raw_n;
 
-#ifdef INPUT_CONTENT_TRACE
-		TraceEvents(
-			TRACE_LEVEL_INFORMATION,
-			TRACE_DRIVER,
-			"%!FUNC! with %llu points.",
-			raw_n
-		);
-#endif
-
 		// Fingers
 		for (i = 0; i < raw_n; i++) {
 
@@ -344,23 +323,6 @@ AmtPtpServiceTouchInputInterrupt(
 			PtpReport.Contacts[i].Y = y;
 			PtpReport.Contacts[i].TipSwitch = (AmtRawToInteger(f->touch_major) << 1) >= 200;
 			PtpReport.Contacts[i].Confidence = (AmtRawToInteger(f->touch_minor) << 1) > 0;
-
-#ifdef INPUT_CONTENT_TRACE
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_INPUT,
-				"%!FUNC!: Point %llu, X = %d, Y = %d, TipSwitch = %d, Confidence = %d, tMajor = %d, tMinor = %d, origin = %d, PTP Origin = %d",
-				i,
-				PtpReport.Contacts[i].X,
-				PtpReport.Contacts[i].Y,
-				PtpReport.Contacts[i].TipSwitch,
-				PtpReport.Contacts[i].Confidence,
-				AmtRawToInteger(f->touch_major) << 1,
-				AmtRawToInteger(f->touch_minor) << 1,
-				AmtRawToInteger(f->origin),
-				(UCHAR) i
-			);
-#endif
 		}
 	}
 
@@ -752,39 +714,6 @@ AmtPtpServiceTouchInputInterruptType5(
 				UINT32 releasedId = releasedSlots.ReleasedIds[k];
 				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
 			}
-
-#ifdef INPUT_CONTENT_TRACE
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! with %llu points.",
-				(size_t)PtpReport.ContactCount
-			);
-#endif
-
-#ifdef INPUT_CONTENT_TRACE
-			for (size_t i = 0; i < PtpReport.ContactCount; i++) {
-				const struct TRACKPAD_FINGER_TYPE5* f = &mt_report->Fingers[i];
-
-				TraceEvents(
-					TRACE_LEVEL_INFORMATION,
-					TRACE_INPUT,
-					"%!FUNC!: Point %llu, ContactID = %lu, X = %d, Y = %d, TipSwitch = %d, Confidence = %d, tMajor = %d, tMinor = %d, finger type = %d, rotate = %d, pressure = %d, size = %d",
-					i,
-					PtpReport.Contacts[i].ContactID,
-					PtpReport.Contacts[i].X,
-					PtpReport.Contacts[i].Y,
-					PtpReport.Contacts[i].TipSwitch,
-					PtpReport.Contacts[i].Confidence,
-					AmtRawToInteger(f->TouchMajor) << 1,
-					AmtRawToInteger(f->TouchMinor) << 1,
-					f->Finger,
-					f->Orientation,
-					f->Pressure,
-					f->Size
-				);
-			}
-#endif
 		}
 	}
 

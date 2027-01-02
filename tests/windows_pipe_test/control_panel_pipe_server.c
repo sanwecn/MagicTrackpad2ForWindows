@@ -77,25 +77,11 @@ VOID AmtPtpGetSettings(_In_ PDEVICE_CONTEXT DeviceContext, _Out_ PPTP_SETTINGS S
     *Settings = DeviceContext->Settings;
 }
 
-NTSTATUS AmtPtpSetHapticFeedback(
-    _In_ PDEVICE_CONTEXT DeviceContext,
-    _In_ ULONG FeedbackClick,
-    _In_ ULONG FeedbackRelease
-)
-{
-    (void)DeviceContext;
-    (void)FeedbackClick;
-    (void)FeedbackRelease;
-    InterlockedIncrement(&g_reloadCount);
-    return STATUS_SUCCESS;
-}
-
 NTSTATUS AmtPtpApplyHapticFeedback(_In_ PDEVICE_CONTEXT DeviceContext)
 {
-    PTP_SETTINGS settings;
-
-    AmtPtpGetSettings(DeviceContext, &settings);
-    return AmtPtpSetHapticFeedback(DeviceContext, settings.FeedbackClick, settings.FeedbackRelease);
+    (void)DeviceContext;
+    InterlockedIncrement(&g_reloadCount);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS AmtPtpActuate(_In_ PDEVICE_CONTEXT DeviceContext, _In_ ULONG Feedback)

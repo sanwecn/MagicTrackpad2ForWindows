@@ -582,9 +582,10 @@ AmtPtpReportFeatures(
 {
 
 	NTSTATUS status;
-	PDEVICE_CONTEXT deviceContext;
 	HID_XFER_PACKET packet;
 	size_t reportSize;
+
+	UNREFERENCED_PARAMETER(Device);
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION, 
@@ -593,7 +594,6 @@ AmtPtpReportFeatures(
 	);
 
 	status = STATUS_SUCCESS;
-	deviceContext = DeviceGetContext(Device);
 
 	status = RequestGetHidXferPacketToReadFromDevice(
 		Request, 
@@ -695,45 +695,6 @@ AmtPtpReportFeatures(
 
 			WdfRequestSetInformation(
 				Request, 
-				reportSize
-			);
-			break;
-		}
-		case REPORTID_UMAPP_CONF:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is requested"
-			);
-
-			// Size sanity check
-			reportSize = sizeof(PTP_USERMODEAPP_CONF_REPORT);
-			if (packet.reportBufferLen < reportSize) {
-				status = STATUS_INVALID_BUFFER_SIZE;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is too small."
-				);
-				goto exit;
-			}
-
-			PPTP_USERMODEAPP_CONF_REPORT confReport = (PPTP_USERMODEAPP_CONF_REPORT)packet.reportBuffer;
-			
-			confReport->ReportID = REPORTID_UMAPP_CONF;
-			confReport->MultipleContactSizeQualificationLevel = deviceContext->MuContactSizeQualLevel;
-			confReport->SingleContactSizeQualificationLevel = deviceContext->SgContactSizeQualLevel;
-			confReport->PressureQualificationLevel = deviceContext->PressureQualLevel;
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is fulfilled"
-			);
-
-			WdfRequestSetInformation(
-				Request,
 				reportSize
 			);
 			break;
@@ -1001,65 +962,6 @@ AmtPtpSetFeatures(
 				TRACE_DRIVER, 
 				"%!FUNC! Report REPORTID_FUNCSWITCH is fulfilled"
 			);
-			break;
-		}
-		case REPORTID_UMAPP_CONF:
-		{
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is requested"
-			);
-
-			if (packet.reportBuffer == NULL) {
-				status = STATUS_INVALID_PARAMETER;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is NULL"
-				);
-				goto exit;
-			}
-
-			reportSize = sizeof(PTP_USERMODEAPP_CONF_REPORT);
-			if (packet.reportBufferLen < reportSize) {
-				status = STATUS_INVALID_BUFFER_SIZE;
-				TraceEvents(
-					TRACE_LEVEL_ERROR,
-					TRACE_DRIVER,
-					"%!FUNC! Report buffer is too small"
-				);
-				goto exit;
-			}
-
-			PPTP_USERMODEAPP_CONF_REPORT umConfInput = (PPTP_USERMODEAPP_CONF_REPORT) packet.reportBuffer;
-
-			// Set value
-			deviceContext->SgContactSizeQualLevel = umConfInput->SingleContactSizeQualificationLevel;
-			deviceContext->MuContactSizeQualLevel = umConfInput->MultipleContactSizeQualificationLevel;
-			deviceContext->PressureQualLevel = umConfInput->PressureQualificationLevel;
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF requested PressureQual = %d, SgSize = %d, MuSize = %d",
-				umConfInput->PressureQualificationLevel,
-				umConfInput->SingleContactSizeQualificationLevel,
-				umConfInput->MultipleContactSizeQualificationLevel
-			);
-
-			// Report back
-			WdfRequestSetInformation(
-				Request,
-				reportSize
-			);
-
-			TraceEvents(
-				TRACE_LEVEL_INFORMATION,
-				TRACE_DRIVER,
-				"%!FUNC! Report REPORTID_UMAPP_CONF is fulfilled"
-			);
-
 			break;
 		}
 		default:

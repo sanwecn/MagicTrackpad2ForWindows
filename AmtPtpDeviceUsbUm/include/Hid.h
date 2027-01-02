@@ -38,10 +38,3 @@ typedef struct _PTP_REPORT {
 	UCHAR       ContactCount;
 	UCHAR       IsButtonClicked;
 } PTP_REPORT, *PPTP_REPORT;
-
-typedef struct _PTP_USERMODEAPP_CONF_REPORT {
-	UCHAR		ReportID;
-	UCHAR		PressureQualificationLevel;
-	UCHAR		SingleContactSizeQualificationLevel;
-	UCHAR		MultipleContactSizeQualificationLevel;
-} PTP_USERMODEAPP_CONF_REPORT, *PPTP_USERMODEAPP_CONF_REPORT;
