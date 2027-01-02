@@ -31,6 +31,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Bluetooth: immediate-success path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothImmediateSuccessBytesReturnedAsync),
                 ("Bluetooth: GetOverlappedResult path validates bytesReturned (0/1/3/4 bytes)", TestBluetoothOverlappedResultBytesReturnedAsync),
                 ("Bluetooth: prefers read-only battery device with GENERIC_READ and falls back to control device", TestBluetoothReadOnlyBatteryEndpointPreferenceAndFallbackAsync),
+                ("Bluetooth: guards battery control-device fallback to missing read-only endpoint only", TestBluetoothBatteryFallbackGuardAsync),
                 ("Bluetooth: prefers actuation-only haptic device (allowed, denied, and fallback) while keeping reload privileged and battery read-only", TestBluetoothHapticEndpointAllowedDeniedAndFallbackAsync),
                 ("USB: fake delayed stream times out on response and disposes stream", TestUsbDelayedStreamTimeoutAsync),
                 ("USB: uncooperative delayed stream still honors read deadline", TestUsbUncooperativeStreamTimeoutAsync),
@@ -335,6 +336,7 @@ namespace AmtPtpControlPanel.Shared.Tests
             private readonly uint _bytesReturned;
             private readonly uint _payloadValue;
             private readonly Func<string, uint, int>? _openErrorResolver;
+            private readonly Func<string, uint, int>? _ioctlErrorResolver;
             private ManualResetEvent? _waitEvent;
             private string _lastOpenedFileName = string.Empty;
 
@@ -345,12 +347,14 @@ namespace AmtPtpControlPanel.Shared.Tests
                 bool completePending,
                 uint bytesReturned,
                 uint payloadValue,
-                Func<string, uint, int>? openErrorResolver = null)
+                Func<string, uint, int>? openErrorResolver = null,
+                Func<string, uint, int>? ioctlErrorResolver = null)
             {
                 _completePending = completePending;
                 _bytesReturned = bytesReturned;
                 _payloadValue = payloadValue;
                 _openErrorResolver = openErrorResolver;
+                _ioctlErrorResolver = ioctlErrorResolver;
             }
 
             public SafeFileHandle CreateFile(
@@ -396,6 +400,16 @@ namespace AmtPtpControlPanel.Shared.Tests
                 out int win32Error)
             {
                 IoctlCalls.Add((_lastOpenedFileName, dwIoControlCode));
+                if (_ioctlErrorResolver != null)
+                {
+                    int err = _ioctlErrorResolver(_lastOpenedFileName, dwIoControlCode);
+                    if (err != 0)
+                    {
+                        lpBytesReturned = 0;
+                        win32Error = err;
+                        return false;
+                    }
+                }
                 if (_completePending)
                 {
                     lpBytesReturned = 0;
@@ -616,6 +630,132 @@ namespace AmtPtpControlPanel.Shared.Tests
                 $"Expected actuate never to open the read-only battery device, got {absentActuateApi.OpenCalls.Count} calls");
             Assert(absentActuateApi.IoctlCalls.Count == 0,
                 $"Expected no IOCTL dispatched when haptic and control devices are absent for actuate, got {absentActuateApi.IoctlCalls.Count}");
+        }
+
+        private static async Task TestBluetoothBatteryFallbackGuardAsync()
+        {
+            const uint GenericRead = 0x80000000u;
+            const uint GenericReadWrite = 0x80000000u | 0x40000000u;
+
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(200) };
+
+            // 1) Read-only battery endpoint opens successfully and returns IOCTL errors:
+            //    must NOT fall back to the privileged control device.
+            var nonFallbackIoctlErrors = new (int Win32Error, DeviceIpcFailureKind ExpectedKind, string Label)[]
+            {
+                (IoctlResult.ErrorDeviceNotConnected, DeviceIpcFailureKind.Disconnected, "ERROR_DEVICE_NOT_CONNECTED (1167)"),
+                (IoctlResult.ErrorNotReady, DeviceIpcFailureKind.Disconnected, "ERROR_NOT_READY (21)"),
+                (IoctlResult.ErrorInvalidData, DeviceIpcFailureKind.DeviceError, "ERROR_INVALID_DATA (13)")
+            };
+
+            foreach (var (win32Error, expectedKind, label) in nonFallbackIoctlErrors)
+            {
+                var api = new FakeNativeOverlappedIoctlApi(
+                    completePending: false,
+                    bytesReturned: 4u,
+                    payloadValue: 88u,
+                    ioctlErrorResolver: (path, _) =>
+                        string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                            ? win32Error
+                            : 0);
+                var client = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(api));
+                IoctlResult res = await client.GetBatteryAsync();
+
+                Assert(!res.Success && !res.OpenFailed && res.Win32Error == win32Error && res.FailureKind == expectedKind,
+                    $"Expected {label} failure ({expectedKind}) from battery device, got Success={res.Success}, OpenFailed={res.OpenFailed}, Win32={res.Win32Error}, Kind={res.FailureKind}");
+                Assert(api.OpenCalls.Count == 1,
+                    $"Expected 1 CreateFile call (no control-device fallback) for {label}, got {api.OpenCalls.Count}");
+                Assert(string.Equals(api.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                       api.OpenCalls[0].DesiredAccess == GenericRead,
+                    $"Expected only read-only battery device to be opened for {label}, got '{api.OpenCalls[0].FileName}' (0x{api.OpenCalls[0].DesiredAccess:X8})");
+                Assert(api.IoctlCalls.Count == 1 &&
+                       string.Equals(api.IoctlCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase),
+                    $"Expected only 1 IOCTL call on battery device for {label}, got {api.IoctlCalls.Count}");
+            }
+
+            // 2) Opening read-only battery endpoint fails with ERROR_ACCESS_DENIED (5):
+            //    must NOT fall back to the privileged control device.
+            var accessDeniedApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 4u,
+                payloadValue: 77u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorAccessDenied
+                        : 0);
+            var accessDeniedClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(accessDeniedApi));
+            IoctlResult accessDeniedRes = await accessDeniedClient.GetBatteryAsync();
+            Assert(!accessDeniedRes.Success && accessDeniedRes.OpenFailed && accessDeniedRes.IsAccessDenied &&
+                   accessDeniedRes.FailureKind == DeviceIpcFailureKind.DeviceError,
+                $"Expected OpenFailed AccessDenied (DeviceError), got Success={accessDeniedRes.Success}, OpenFailed={accessDeniedRes.OpenFailed}, Win32={accessDeniedRes.Win32Error}, Kind={accessDeniedRes.FailureKind}");
+            Assert(accessDeniedApi.OpenCalls.Count == 1,
+                $"Expected 1 CreateFile call (no control-device fallback) for ERROR_ACCESS_DENIED, got {accessDeniedApi.OpenCalls.Count}");
+            Assert(string.Equals(accessDeniedApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                   accessDeniedApi.OpenCalls[0].DesiredAccess == GenericRead,
+                $"Expected only read-only battery device to be opened on AccessDenied, got '{accessDeniedApi.OpenCalls[0].FileName}' (0x{accessDeniedApi.OpenCalls[0].DesiredAccess:X8})");
+            Assert(accessDeniedApi.IoctlCalls.Count == 0,
+                $"Expected no IOCTL calls when battery device open fails with AccessDenied, got {accessDeniedApi.IoctlCalls.Count}");
+
+            // 3) Missing read-only battery endpoint (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND):
+            //    must still fall back to the control device for compatibility with older drivers.
+            foreach (int missingError in new int[] { IoctlResult.ErrorFileNotFound, IoctlResult.ErrorPathNotFound })
+            {
+                var fallbackApi = new FakeNativeOverlappedIoctlApi(
+                    completePending: false,
+                    bytesReturned: 4u,
+                    payloadValue: 64u,
+                    openErrorResolver: (path, _) =>
+                        string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                            ? missingError
+                            : 0);
+                var fallbackClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fallbackApi));
+                IoctlResult fallbackRes = await fallbackClient.GetBatteryAsync();
+                Assert(fallbackRes.Success && fallbackRes.Value == 64u,
+                    $"Expected fallback battery 64 when battery device open returns Win32 {missingError}, got Success={fallbackRes.Success}, Value={fallbackRes.Value}, Win32={fallbackRes.Win32Error}");
+                Assert(fallbackApi.OpenCalls.Count == 2,
+                    $"Expected 2 CreateFile calls (primary + fallback) for Win32 {missingError}, got {fallbackApi.OpenCalls.Count}");
+                Assert(string.Equals(fallbackApi.OpenCalls[0].FileName, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                       fallbackApi.OpenCalls[0].DesiredAccess == GenericRead,
+                    $"Expected first open on battery device with GENERIC_READ for Win32 {missingError}");
+                Assert(string.Equals(fallbackApi.OpenCalls[1].FileName, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase) &&
+                       fallbackApi.OpenCalls[1].DesiredAccess == GenericReadWrite,
+                    $"Expected fallback open on control device with GENERIC_READ|GENERIC_WRITE for Win32 {missingError}");
+            }
+
+            // 4) Edge cases: when battery endpoint is missing and fallback control device fails with
+            //    ERROR_ACCESS_DENIED or times out, preserve and return the fallback error/timeout accurately.
+            var fallbackDeniedApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: 4u,
+                payloadValue: 0u,
+                openErrorResolver: (path, _) =>
+                    string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase)
+                        ? IoctlResult.ErrorFileNotFound
+                        : IoctlResult.ErrorAccessDenied);
+            var fallbackDeniedClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(fallbackDeniedApi));
+            IoctlResult fallbackDeniedRes = await fallbackDeniedClient.GetBatteryAsync();
+            Assert(!fallbackDeniedRes.Success && fallbackDeniedRes.OpenFailed && fallbackDeniedRes.IsAccessDenied &&
+                   fallbackDeniedRes.FailureKind == DeviceIpcFailureKind.DeviceError,
+                $"Expected fallback AccessDenied to be preserved, got Success={fallbackDeniedRes.Success}, OpenFailed={fallbackDeniedRes.OpenFailed}, Win32={fallbackDeniedRes.Win32Error}, Kind={fallbackDeniedRes.FailureKind}");
+            Assert(fallbackDeniedApi.OpenCalls.Count == 2,
+                $"Expected 2 CreateFile calls when battery device is absent and control device denies access, got {fallbackDeniedApi.OpenCalls.Count}");
+
+            var fallbackTimeoutExecutor = new FakeBluetoothExecutor(async (path, code, expectData, ct) =>
+            {
+                if (string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
+                    return new IoctlResult(false, 0u, IoctlResult.ErrorPathNotFound, true);
+
+                await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                return new IoctlResult(true, 50u, 0, false);
+            });
+            var fallbackTimeoutClient = new BluetoothDeviceClient(options, fallbackTimeoutExecutor);
+            IoctlResult fallbackTimeoutRes = await fallbackTimeoutClient.GetBatteryAsync();
+            Assert(!fallbackTimeoutRes.Success && fallbackTimeoutRes.TimedOut &&
+                   fallbackTimeoutRes.FailureKind == DeviceIpcFailureKind.TimedOut,
+                $"Expected fallback TimedOut to be preserved, got Success={fallbackTimeoutRes.Success}, TimedOut={fallbackTimeoutRes.TimedOut}, Kind={fallbackTimeoutRes.FailureKind}");
+            Assert(fallbackTimeoutExecutor.CallCount == 2 &&
+                   string.Equals(fallbackTimeoutExecutor.LastDevicePath, DeviceIpcOptions.DefaultBluetoothDevicePath, StringComparison.OrdinalIgnoreCase),
+                $"Expected fallback timeout on control device after missing battery device, got CallCount={fallbackTimeoutExecutor.CallCount}, LastDevicePath='{fallbackTimeoutExecutor.LastDevicePath}'");
         }
 
         private static async Task TestBluetoothHapticEndpointAllowedDeniedAndFallbackAsync()
