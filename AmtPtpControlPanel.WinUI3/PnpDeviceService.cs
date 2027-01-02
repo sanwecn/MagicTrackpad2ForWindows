@@ -162,7 +162,13 @@ namespace AmtPtpControlPanel.WinUI3
                 candidateDevices,
                 timeout,
                 effectiveOptions,
-                (target, progress, token) => PnpDeviceService.RestartSingleDevice(target, pnpBackend, effectiveOptions, progress, token),
+                (target, progress, token) => PnpDeviceService.RestartSingleDevice(
+                    target,
+                    pnpBackend,
+                    effectiveOptions,
+                    progress,
+                    token,
+                    cancellationToken),
                 cancellationToken);
         }
 
@@ -828,19 +834,23 @@ namespace AmtPtpControlPanel.WinUI3
             IPnpBackend backend,
             PnpRestartOptions options,
             TargetRestartProgress? progress,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            CancellationToken callerCancellationToken = default)
         {
-            if (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested || callerCancellationToken.IsCancellationRequested)
             {
+                bool timedOut = !callerCancellationToken.IsCancellationRequested;
                 return new PnpDeviceRestartOutcome
                 {
                     InstanceId = target.InstanceId,
                     Transport = target.Transport,
                     Succeeded = false,
-                    TimedOut = true,
+                    TimedOut = timedOut,
                     DisabledState = PnpDeviceDisabledState.NotDisabled,
                     EnableAttempts = 0,
-                    Message = "Cancelled or timed out before locating device node."
+                    Message = timedOut
+                        ? "Timed out before locating device node."
+                        : "Cancelled before locating device node."
                 };
             }
 
@@ -858,17 +868,20 @@ namespace AmtPtpControlPanel.WinUI3
                 };
             }
 
-            if (cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested || callerCancellationToken.IsCancellationRequested)
             {
+                bool timedOut = !callerCancellationToken.IsCancellationRequested;
                 return new PnpDeviceRestartOutcome
                 {
                     InstanceId = target.InstanceId,
                     Transport = target.Transport,
                     Succeeded = false,
-                    TimedOut = true,
+                    TimedOut = timedOut,
                     DisabledState = PnpDeviceDisabledState.NotDisabled,
                     EnableAttempts = 0,
-                    Message = "Cancelled or timed out before disabling device node."
+                    Message = timedOut
+                        ? "Timed out before disabling device node."
+                        : "Cancelled before disabling device node."
                 };
             }
 

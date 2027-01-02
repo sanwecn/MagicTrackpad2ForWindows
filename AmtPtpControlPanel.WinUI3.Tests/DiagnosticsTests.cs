@@ -1154,6 +1154,194 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public async Task TestFakePnpExternalCancellationBeforeStartDoesNotReportTimedOut()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 900u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS });
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        using CancellationTokenSource outerCts = new CancellationTokenSource();
+        outerCts.Cancel();
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(30),
+            fake,
+            options,
+            outerCts.Token);
+
+        AssertFalse(result.TimedOut, "Pre-cancelled external token must not report PnpRestartResult.TimedOut.");
+        AssertFalse(result.AllSucceeded, "Pre-cancelled restart must not report AllSucceeded.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        AssertFalse(result.Outcomes[0].TimedOut, "Pre-cancelled outcome must not report TimedOut.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, result.Outcomes[0].DisabledState, "Pre-cancelled outcome must remain NotDisabled.");
+        AssertEqual(0, fake.LocatedInstanceIds.Count, "Pre-cancelled restart must not call LocateDevNode.");
+        AssertEqual(0, fake.GetDisabledCount(), "Pre-cancelled restart must not call DisableDevNode.");
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released.");
+    }
+
+    [Fact]
+    public async Task TestFakePnpExternalCancellationDuringLocateDoesNotReportTimedOut()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        using CancellationTokenSource outerCts = new CancellationTokenSource();
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 910u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            onLocate: () => outerCts.Cancel());
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0
+        };
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromSeconds(30),
+            fake,
+            options,
+            outerCts.Token);
+
+        AssertFalse(result.TimedOut, "External cancellation during LocateDevNode must not report PnpRestartResult.TimedOut.");
+        AssertFalse(result.AllSucceeded, "Cancelled restart must not report AllSucceeded.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        AssertFalse(result.Outcomes[0].TimedOut, "Outcome cancelled during LocateDevNode must not report TimedOut.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, result.Outcomes[0].DisabledState, "Cancelled outcome before disable must remain NotDisabled.");
+        AssertEqual(1, fake.LocatedInstanceIds.Count, "LocateDevNode should have been called once.");
+        AssertEqual(0, fake.GetDisabledCount(), "DisableDevNode must not be called after external cancellation during locate.");
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released.");
+    }
+
+    [Fact]
+    public async Task TestFakePnpRealTimeoutDuringLocateReportsTimedOut()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 920u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            onLocate: () => Thread.Sleep(120));
+
+        var coordinator = new PnpRestartCoordinator();
+        var options = new PnpRestartOptions
+        {
+            MaxEnableRetries = 1,
+            PostDisableDelayMs = 0,
+            EnableRetryDelayMs = 0,
+            TimeoutGracePeriod = TimeSpan.FromSeconds(1)
+        };
+
+        PnpRestartResult result = await coordinator.RestartTrackpadDriversAsync(
+            new[] { target },
+            TimeSpan.FromMilliseconds(40),
+            fake,
+            options);
+
+        AssertTrue(result.TimedOut, "Real timeout during LocateDevNode must report PnpRestartResult.TimedOut.");
+        AssertFalse(result.AllSucceeded, "Timed out restart must not report AllSucceeded.");
+        AssertEqual(1, result.Outcomes.Count, "Expected single outcome.");
+        AssertTrue(result.Outcomes[0].TimedOut, "Outcome timed out during LocateDevNode must report TimedOut.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, result.Outcomes[0].DisabledState, "Timed out outcome before disable must remain NotDisabled.");
+        AssertEqual(1, fake.LocatedInstanceIds.Count, "LocateDevNode should have been called once.");
+        AssertEqual(0, fake.GetDisabledCount(), "DisableDevNode must not be called after timeout during locate.");
+        AssertFalse(coordinator.IsRestartInProgress, "Single-flight guard must be released.");
+    }
+
+    [Fact]
+    public void TestRestartSingleDeviceDistinguishesPreLocateCancellationFromTimeout()
+    {
+        var target = new PnpDeviceInfo
+        {
+            InstanceId = @"USB\VID_05AC&PID_0324&MI_01\6&22222222&0&0001",
+            FriendlyName = "Apple USB Precision Touchpad Device (User-mode)",
+            Transport = "USB",
+            Service = "WUDFRd",
+            IsPresent = true,
+            HardwareIds = new[] { @"USB\VID_05AC&PID_0324&MI_01" }
+        };
+
+        var fake = new FakePnpBackend(
+            locateResults: new[] { (PnpDeviceService.CR_SUCCESS, 930u) },
+            disableResults: new[] { PnpDeviceService.CR_SUCCESS },
+            enableResults: new[] { PnpDeviceService.CR_SUCCESS });
+
+        using CancellationTokenSource callerCts = new CancellationTokenSource();
+        callerCts.Cancel();
+        using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(callerCts.Token);
+
+        PnpDeviceRestartOutcome cancelledOutcome = PnpDeviceService.RestartSingleDevice(
+            target,
+            fake,
+            PnpRestartOptions.Default,
+            progress: null,
+            linkedCts.Token,
+            callerCts.Token);
+
+        AssertFalse(cancelledOutcome.Succeeded, "Pre-locate cancelled outcome must not succeed.");
+        AssertFalse(cancelledOutcome.TimedOut, "Pre-locate external cancellation must not report TimedOut.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, cancelledOutcome.DisabledState, "Pre-locate cancelled outcome must remain NotDisabled.");
+        AssertEqual(0, fake.LocatedInstanceIds.Count, "Pre-locate cancellation must not invoke LocateDevNode.");
+
+        using CancellationTokenSource timeoutOnlyCts = new CancellationTokenSource();
+        timeoutOnlyCts.Cancel();
+
+        PnpDeviceRestartOutcome timedOutOutcome = PnpDeviceService.RestartSingleDevice(
+            target,
+            fake,
+            PnpRestartOptions.Default,
+            progress: null,
+            timeoutOnlyCts.Token,
+            CancellationToken.None);
+
+        AssertFalse(timedOutOutcome.Succeeded, "Pre-locate timed out outcome must not succeed.");
+        AssertTrue(timedOutOutcome.TimedOut, "Pre-locate timeout without caller cancellation must report TimedOut.");
+        AssertEqual(PnpDeviceDisabledState.NotDisabled, timedOutOutcome.DisabledState, "Pre-locate timed out outcome must remain NotDisabled.");
+        AssertEqual(0, fake.LocatedInstanceIds.Count, "Pre-locate timeout must not invoke LocateDevNode.");
+    }
+
+    [Fact]
     public void TestDiagnosticRedactorSyntheticData()
     {
         string usbId = @"USB\VID_05AC&PID_0324&MI_01\DEMO123456";
@@ -1746,6 +1934,7 @@ public sealed class DiagnosticsTests
         private readonly Queue<uint> _disableQueue;
         private readonly Queue<uint> _enableQueue;
         private readonly (uint Cr, uint StatusFlags, uint ProblemCode) _statusResult;
+        private readonly Action? _onLocate;
         private readonly Action? _onDisable;
         private readonly Action? _onEnable;
         private readonly bool _respectSleepDelay;
@@ -1760,6 +1949,7 @@ public sealed class DiagnosticsTests
             IEnumerable<uint> disableResults,
             IEnumerable<uint> enableResults,
             (uint Cr, uint StatusFlags, uint ProblemCode)? statusResult = null,
+            Action? onLocate = null,
             Action? onDisable = null,
             Action? onEnable = null,
             bool respectSleepDelay = false)
@@ -1768,6 +1958,7 @@ public sealed class DiagnosticsTests
             _disableQueue = new Queue<uint>(disableResults);
             _enableQueue = new Queue<uint>(enableResults);
             _statusResult = statusResult ?? (PnpDeviceService.CR_NO_SUCH_DEVNODE, 0u, 0u);
+            _onLocate = onLocate;
             _onDisable = onDisable;
             _onEnable = onEnable;
             _respectSleepDelay = respectSleepDelay;
@@ -1791,6 +1982,7 @@ public sealed class DiagnosticsTests
 
         public uint LocateDevNode(string instanceId, uint flags, out uint devInst)
         {
+            uint result;
             lock (_sync)
             {
                 LocatedInstanceIds.Add(instanceId);
@@ -1798,12 +1990,17 @@ public sealed class DiagnosticsTests
                 {
                     (uint cr, uint inst) = _locateQueue.Dequeue();
                     devInst = inst;
-                    return cr;
+                    result = cr;
                 }
-
-                devInst = 0;
-                return PnpDeviceService.CR_NO_SUCH_DEVNODE;
+                else
+                {
+                    devInst = 0;
+                    result = PnpDeviceService.CR_NO_SUCH_DEVNODE;
+                }
             }
+
+            _onLocate?.Invoke();
+            return result;
         }
 
         public uint DisableDevNode(uint devInst, uint flags)
