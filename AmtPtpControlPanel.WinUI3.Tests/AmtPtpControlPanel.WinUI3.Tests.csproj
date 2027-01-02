@@ -19,7 +19,6 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../AmtPtpControlPanel.Shared/DeviceIpcClient.cs" Link="Shared/DeviceIpcClient.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ApplyOutcome.cs" Link="ApplyOutcome.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/ElevationHelper.cs" Link="ElevationHelper.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsService.cs" Link="SettingsService.cs" />
@@ -35,5 +34,7 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
   </ItemGroup>
+
+  <Import Project="..\AmtPtpControlPanel.Shared\AmtPtpControlPanel.Shared.projitems" Label="Shared" />
 
 </Project>

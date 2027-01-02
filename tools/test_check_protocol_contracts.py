@@ -27,7 +27,9 @@ CONTRACT_FILES = (
     "common/ThreeFingerDrag.h",
     "common/include/MagicTrackpad2Descriptor.h",
     "common/include/PtpProtocol.h",
-    "AmtPtpControlPanel.Shared/DeviceIpcClient.cs",
+    "AmtPtpControlPanel.Shared/DeviceIpcContracts.cs",
+    "AmtPtpControlPanel.Shared/UsbPipeClient.cs",
+    "AmtPtpControlPanel.Shared/BluetoothDeviceClient.cs",
     "AmtPtpControlPanel.WinUI3/SettingsService.cs",
     "AmtPtpControlPanel.WinUI3/TouchpadReader.cs",
 )
@@ -107,7 +109,7 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_detects_csharp_ctl_code_constant_mutation(self) -> None:
         self._mutate(
-            "AmtPtpControlPanel.Shared/DeviceIpcClient.cs",
+            "AmtPtpControlPanel.Shared/BluetoothDeviceClient.cs",
             "private const uint FILE_WRITE_ACCESS = 0x0002;",
             "private const uint FILE_WRITE_ACCESS = 0x0001;",
         )
@@ -140,7 +142,7 @@ class ProtocolContractVerifierTests(unittest.TestCase):
 
     def test_detects_usb_pipe_name_mutation(self) -> None:
         self._mutate(
-            "AmtPtpControlPanel.Shared/DeviceIpcClient.cs",
+            "AmtPtpControlPanel.Shared/DeviceIpcContracts.cs",
             'public const string DefaultBatteryPipeName = "AmtPtpBatteryUsbUmInterface";',
             'public const string DefaultBatteryPipeName = "AmtPtpBatteryUsbUmV2";',
         )

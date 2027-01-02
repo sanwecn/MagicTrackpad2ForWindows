@@ -46,7 +46,10 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync),
                 ("Actuate: sends BT IOCTL_PTPFILTER_ACTUATE with 4-byte strength and USB 4-byte CmdActuate frame", TestActuateWirePayloadsAsync),
                 ("Actuate: busy #11 Bluetooth target returns bounded Busy without USB fallback", TestActuateBluetoothBusyBoundedAsync),
-                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync)
+                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync),
+                ("Bluetooth & USB: unexpected non-cancellation exceptions classify as DeviceError (not Disconnected/OpenFailed)", TestUnexpectedExceptionReturnsDeviceErrorAsync),
+                ("Bluetooth & USB: endpoint fallback policy is consistent across AccessDenied, Busy, TimedOut, DeviceError, and Disconnected", TestConsistentEndpointFallbackPolicyAsync),
+                ("Bluetooth & USB: UsbPipeResult metadata and cancellation/timeout parity", TestCancellationTimeoutAndUsbPipeResultParityAsync)
             };
 
             int passed = 0;
@@ -1488,6 +1491,238 @@ namespace AmtPtpControlPanel.Shared.Tests
 
             Assert(bothMissing == HapticActuationStatus.NoDevice, $"Expected NoDevice when both targets missing, got {bothMissing}");
             Assert(sw.ElapsedMilliseconds < 300, $"Expected bounded NoDevice outcome, took {sw.ElapsedMilliseconds}ms");
+        }
+
+        private sealed class ThrowingNativeOverlappedIoctlApi : BluetoothDeviceClient.INativeOverlappedIoctlApi
+        {
+            private readonly string _failStage;
+
+            public ThrowingNativeOverlappedIoctlApi(string failStage)
+            {
+                _failStage = failStage;
+            }
+
+            public SafeFileHandle CreateFile(
+                string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes,
+                uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile, out int win32Error)
+            {
+                if (_failStage == "CreateFile")
+                    throw new InvalidOperationException("boom from CreateFile");
+                win32Error = 0;
+                return new SafeFileHandle(new IntPtr(1), ownsHandle: false);
+            }
+
+            public ManualResetEvent CreateWaitEvent()
+            {
+                if (_failStage == "CreateWaitEvent")
+                    throw new InvalidOperationException("boom from CreateWaitEvent");
+                return new ManualResetEvent(false);
+            }
+
+            public bool DeviceIoControl(
+                SafeFileHandle hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize,
+                IntPtr lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped, out int win32Error)
+            {
+                if (_failStage == "DeviceIoControl")
+                    throw new InvalidOperationException("boom from DeviceIoControl");
+                lpBytesReturned = 0;
+                win32Error = 0;
+                return true;
+            }
+
+            public bool GetOverlappedResult(
+                SafeFileHandle hFile, IntPtr lpOverlapped, out uint lpNumberOfBytesTransferred,
+                bool bWait, out int win32Error)
+            {
+                throw new InvalidOperationException("boom from GetOverlappedResult");
+            }
+
+            public bool CancelIoEx(SafeFileHandle hFile, IntPtr lpOverlapped)
+            {
+                return true;
+            }
+        }
+
+        private static async Task TestUnexpectedExceptionReturnsDeviceErrorAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(300)
+            };
+
+            // 1) BluetoothDeviceClient.SendIoctlAsync when IBluetoothIoctlExecutor throws InvalidOperationException.
+            var throwingExecutor = new FakeBluetoothExecutor((p, c, i, h, e, ct) =>
+                throw new InvalidOperationException("boom from executor"));
+            var btClient = new BluetoothDeviceClient(options, throwingExecutor);
+
+            IoctlResult btBattery = await btClient.GetBatteryAsync();
+            Assert(!btBattery.Success && btBattery.FailureKind == DeviceIpcFailureKind.DeviceError &&
+                   !btBattery.OpenFailed && !btBattery.IsDisconnected,
+                $"Expected BT executor exception to classify as DeviceError with OpenFailed=false, got Kind={btBattery.FailureKind}, OpenFailed={btBattery.OpenFailed}");
+            Assert(btBattery.GetErrorMessage().IndexOf("boom from executor", StringComparison.Ordinal) >= 0,
+                $"Expected diagnostic error text, got '{btBattery.GetErrorMessage()}'");
+            Assert(throwingExecutor.CallCount == 1,
+                $"Expected unexpected DeviceError not to fall back to control device, got {throwingExecutor.CallCount} calls");
+
+            IoctlResult btReload = await btClient.ReloadSettingsAsync();
+            Assert(!btReload.Success && btReload.FailureKind == DeviceIpcFailureKind.DeviceError &&
+                   !btReload.OpenFailed && !btReload.IsDisconnected,
+                $"Expected BT reload exception to classify as DeviceError with OpenFailed=false, got Kind={btReload.FailureKind}, OpenFailed={btReload.OpenFailed}");
+
+            // 2) Win32BluetoothIoctlExecutor when INativeOverlappedIoctlApi throws InvalidOperationException at each stage.
+            foreach (string stage in new[] { "CreateFile", "CreateWaitEvent", "DeviceIoControl" })
+            {
+                var nativeApi = new ThrowingNativeOverlappedIoctlApi(stage);
+                var execClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(nativeApi));
+                IoctlResult res = await execClient.ReloadSettingsAsync();
+                Assert(!res.Success && res.FailureKind == DeviceIpcFailureKind.DeviceError &&
+                       !res.OpenFailed && !res.IsDisconnected,
+                    $"Expected Win32 executor {stage} exception -> DeviceError (OpenFailed=false), got Kind={res.FailureKind}, OpenFailed={res.OpenFailed}");
+                Assert(res.GetErrorMessage().IndexOf("boom from " + stage, StringComparison.Ordinal) >= 0,
+                    $"Expected diagnostic text for {stage}, got '{res.GetErrorMessage()}'");
+            }
+
+            // 3) UsbPipeClient parity when connector throws InvalidOperationException.
+            var throwingUsb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                throw new InvalidOperationException("boom from usb connector")));
+            UsbPipeResult usbRes = await throwingUsb.GetBatteryAsync();
+            Assert(!usbRes.Success && usbRes.FailureKind == DeviceIpcFailureKind.DeviceError &&
+                   !usbRes.OpenFailed && !usbRes.IsDisconnected,
+                $"Expected USB unexpected exception -> DeviceError (OpenFailed=false), got Kind={usbRes.FailureKind}, OpenFailed={usbRes.OpenFailed}");
+            Assert(usbRes.ErrorMessage.IndexOf("boom from usb connector", StringComparison.Ordinal) >= 0,
+                $"Expected USB diagnostic text, got '{usbRes.ErrorMessage}'");
+        }
+
+        private static async Task TestConsistentEndpointFallbackPolicyAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            // Bluetooth GetBatteryAsync must NOT fall back on AccessDenied, Busy, TimedOut, or DeviceError.
+            var btNoFallbackCases = new (string Name, IoctlResult Primary, DeviceIpcFailureKind ExpectedKind)[]
+            {
+                ("AccessDenied", new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, true), DeviceIpcFailureKind.DeviceError),
+                ("Busy", new IoctlResult(false, 0u, IoctlResult.ErrorBusy, false), DeviceIpcFailureKind.DeviceError),
+                ("TimedOut", IoctlResult.CreateTimeout(), DeviceIpcFailureKind.TimedOut),
+                ("DeviceError", IoctlResult.CreateDeviceError("internal failure"), DeviceIpcFailureKind.DeviceError)
+            };
+
+            foreach (var testCase in btNoFallbackCases)
+            {
+                var visited = new List<string>();
+                var client = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((path, code, expectData, ct) =>
+                {
+                    visited.Add(path);
+                    if (string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
+                        return Task.FromResult(testCase.Primary);
+                    return Task.FromResult(new IoctlResult(true, 99u, 0, false));
+                }));
+
+                IoctlResult res = await client.GetBatteryAsync();
+                Assert(!res.Success && res.FailureKind == testCase.ExpectedKind,
+                    $"BT GetBatteryAsync ({testCase.Name}): expected {testCase.ExpectedKind}, got Success={res.Success}, Kind={res.FailureKind}");
+                Assert(visited.Count == 1 &&
+                       string.Equals(visited[0], DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase),
+                    $"BT GetBatteryAsync ({testCase.Name}): must not fall back to control device, visited [{string.Join(", ", visited)}]");
+            }
+
+            // Bluetooth GetBatteryAsync DOES fall back when primary is Disconnected.
+            var btFallbackVisited = new List<string>();
+            var btFallbackClient = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((path, code, expectData, ct) =>
+            {
+                btFallbackVisited.Add(path);
+                if (string.Equals(path, DeviceIpcOptions.DefaultBluetoothBatteryDevicePath, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromResult(new IoctlResult(false, 0u, IoctlResult.ErrorFileNotFound, true));
+                return Task.FromResult(new IoctlResult(true, 71u, 0, false));
+            }));
+            IoctlResult btFallbackRes = await btFallbackClient.GetBatteryAsync();
+            Assert(btFallbackRes.Success && btFallbackRes.Value == 71u, "BT GetBatteryAsync should succeed on fallback when primary is Disconnected");
+            Assert(btFallbackVisited.Count == 2, $"Expected 2 endpoints visited on BT Disconnected fallback, got {btFallbackVisited.Count}");
+
+            // USB GetBatteryAsync must NOT fall back on AccessDenied, DeviceError, or TimedOut, and DOES fall back on Disconnected.
+            var usbAccessVisited = new List<string>();
+            var usbAccessClient = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, t, ct) =>
+            {
+                usbAccessVisited.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new UnauthorizedAccessException("denied"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 88 }));
+            }));
+            UsbPipeResult usbAccessRes = await usbAccessClient.GetBatteryAsync();
+            Assert(!usbAccessRes.Success && usbAccessRes.IsAccessDenied && usbAccessRes.Win32Error == IoctlResult.ErrorAccessDenied,
+                $"Expected USB AccessDenied without fallback, got Kind={usbAccessRes.FailureKind}, Win32={usbAccessRes.Win32Error}");
+            Assert(usbAccessVisited.Count == 1, $"USB AccessDenied must not fall back, visited [{string.Join(", ", usbAccessVisited)}]");
+
+            var usbDisconnectedVisited = new List<string>();
+            var usbDisconnectedClient = new UsbPipeClient(options, new FakeUsbPipeConnector((pipeName, t, ct) =>
+            {
+                usbDisconnectedVisited.Add(pipeName);
+                if (string.Equals(pipeName, DeviceIpcOptions.DefaultBatteryPipeName, StringComparison.OrdinalIgnoreCase))
+                    return Task.FromException<Stream>(new FileNotFoundException("missing"));
+                return Task.FromResult<Stream>(new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 63 }));
+            }));
+            UsbPipeResult usbDisconnectedRes = await usbDisconnectedClient.GetBatteryAsync();
+            Assert(usbDisconnectedRes.Success && usbDisconnectedRes.Payload == 63u, "USB GetBatteryAsync should succeed on fallback when primary is Disconnected");
+            Assert(usbDisconnectedVisited.Count == 2, $"Expected 2 USB pipes visited on Disconnected fallback, got {usbDisconnectedVisited.Count}");
+        }
+
+        private static async Task TestCancellationTimeoutAndUsbPipeResultParityAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(120),
+                ReadTimeout = TimeSpan.FromMilliseconds(120),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(120)
+            };
+
+            // 1) Pre-cancelled token throws OperationCanceledException on both USB and Bluetooth.
+            using var canceledCts = new CancellationTokenSource();
+            canceledCts.Cancel();
+
+            bool usbCanceled = false;
+            try
+            {
+                var usb = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                    Task.FromException<Stream>(new InvalidOperationException("should not run"))));
+                await usb.GetBatteryAsync(canceledCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                usbCanceled = true;
+            }
+            Assert(usbCanceled, "Expected OperationCanceledException for pre-cancelled USB call");
+
+            bool btCanceled = false;
+            try
+            {
+                var bt = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                    Task.FromException<IoctlResult>(new InvalidOperationException("should not run"))));
+                await bt.GetBatteryAsync(canceledCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                btCanceled = true;
+            }
+            Assert(btCanceled, "Expected OperationCanceledException for pre-cancelled Bluetooth call");
+
+            // 2) UsbPipeResult extended properties preserve backward compatibility and expose Win32Error/IsBusy/OpenFailed.
+            var busyUsb = new UsbPipeResult(false, 0u, "busy", DeviceIpcFailureKind.DeviceError, false, IoctlResult.ErrorBusy);
+            Assert(busyUsb.IsBusy && busyUsb.Win32Error == IoctlResult.ErrorBusy && !busyUsb.OpenFailed,
+                "Expected UsbPipeResult with ErrorBusy to report IsBusy=true");
+            Assert(DeviceIpcClient.ClassifyUsbActuationResult(busyUsb) == HapticActuationStatus.Busy,
+                "Expected ClassifyUsbActuationResult to map IsBusy to HapticActuationStatus.Busy");
+
+            var missingUsbClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) =>
+                Task.FromException<Stream>(new FileNotFoundException("missing"))));
+            UsbPipeResult missingUsb = await missingUsbClient.ReloadSettingsAsync();
+            Assert(missingUsb.IsDisconnected && missingUsb.OpenFailed && missingUsb.Win32Error == IoctlResult.ErrorFileNotFound,
+                $"Expected FileNotFoundException to set OpenFailed=true and ErrorFileNotFound, got OpenFailed={missingUsb.OpenFailed}, Win32={missingUsb.Win32Error}");
         }
     }
 }
