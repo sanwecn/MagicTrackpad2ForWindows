@@ -1236,17 +1236,21 @@ static void Test9_DragResetPreservedOnMouseAndSurfaceOff(void)
 	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_WINDOWS)));
 
 	int dragResets = g_mock.resetThreeFingerDragCalls;
-	/* Enabling surface reporting does not trigger a drag reset */
-	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	/* Enabling both button and surface reporting does not trigger a drag reset */
+	assert(NT_SUCCESS(SendFuncSwitchFeature(1, 1)));
 	assert(g_mock.resetThreeFingerDragCalls == dragResets);
+
+	/* Disabling button reporting triggers a drag reset */
+	assert(NT_SUCCESS(SendFuncSwitchFeature(0, 1)));
+	assert(g_mock.resetThreeFingerDragCalls == dragResets + 1);
 
 	/* Disabling surface reporting triggers a drag reset (#55) */
 	assert(NT_SUCCESS(SendFuncSwitchFeature(1, 0)));
-	assert(g_mock.resetThreeFingerDragCalls == dragResets + 1);
+	assert(g_mock.resetThreeFingerDragCalls == dragResets + 2);
 
 	/* Switching to Mouse mode triggers a drag reset (#55) */
 	assert(NT_SUCCESS(SendReportModeFeature(PTP_COLLECTION_MOUSE)));
-	assert(g_mock.resetThreeFingerDragCalls == dragResets + 2);
+	assert(g_mock.resetThreeFingerDragCalls == dragResets + 3);
 	printf("PASS: Test9_DragResetPreservedOnMouseAndSurfaceOff\n");
 }
 

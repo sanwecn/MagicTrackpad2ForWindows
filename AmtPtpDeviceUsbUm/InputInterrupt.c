@@ -595,6 +595,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	WDFMEMORY  RequestMemory = NULL;
 	PTP_REPORT_MT2 PtpReport;
 	PTP_SETTINGS settings;
+	BOOLEAN buttonReportOn = TRUE;
 	BOOLEAN syntheticDownInFlight = FALSE;
 
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
@@ -697,7 +698,8 @@ AmtPtpServiceTouchInputInterruptType5(
 
 		AmtPtpGetSettings(DeviceContext, &settings);
 
-		if (!DeviceContext->IsButtonReportOn || settings.ButtonDisabled)
+		buttonReportOn = DeviceContext->IsButtonReportOn ? TRUE : FALSE;
+		if (!buttonReportOn || settings.ButtonDisabled)
 			PtpReport.IsButtonClicked = 0;
 
 		if ((LONGLONG)(settings.Generation - DeviceContext->InputSettingsGeneration) > 0)
@@ -795,7 +797,7 @@ AmtPtpServiceTouchInputInterruptType5(
 		TFD_ACTION tfdAction;
 		UCHAR c;
 
-		tfdConfig.Enabled = settings.ThreeFingerDrag ? TFD_TRUE : TFD_FALSE;
+		tfdConfig.Enabled = (settings.ThreeFingerDrag && buttonReportOn) ? TFD_TRUE : TFD_FALSE;
 		tfdConfig.ReleaseDelayMs = settings.ThreeFingerDragReleaseDelayMs;
 		tfdConfig.MaxX = (TFD_U16)(DeviceContext->DeviceInfo->x.max - DeviceContext->DeviceInfo->x.min);
 		tfdConfig.MaxY = (TFD_U16)(DeviceContext->DeviceInfo->y.max - DeviceContext->DeviceInfo->y.min);
@@ -833,6 +835,13 @@ AmtPtpServiceTouchInputInterruptType5(
 				TfdBeginPendingReleaseDelivery(&DeviceContext->ThreeFingerDragState, &pendingScanTime);
 				deliverPendingNow = TRUE;
 			} else {
+				if (!DeviceContext->IsButtonReportOn) {
+					buttonReportOn = FALSE;
+				}
+				if (!buttonReportOn) {
+					tfdConfig.Enabled = TFD_FALSE;
+					tfdInput.PhysicalButton = 0;
+				}
 				TfdProcessFrame(&DeviceContext->ThreeFingerDragState, &tfdConfig, &tfdInput, &tfdAction);
 				if (TfdActionIsSyntheticDown(&tfdAction)) {
 					TfdBeginSyntheticDown(&DeviceContext->ThreeFingerDragState);
@@ -873,7 +882,7 @@ AmtPtpServiceTouchInputInterruptType5(
 				if (tfdAction.ReportAction == TFD_ACTION_OVERRIDE_REPORT) {
 					RtlZeroMemory(PtpReport.Contacts, sizeof(PtpReport.Contacts));
 					PtpReport.ContactCount = tfdAction.Report.ContactCount;
-					PtpReport.IsButtonClicked = tfdAction.Report.IsButtonClicked;
+					PtpReport.IsButtonClicked = buttonReportOn ? tfdAction.Report.IsButtonClicked : 0;
 					PtpReport.MechanicalForce = tfdAction.Report.MechanicalForce;
 					if (tfdAction.Report.ContactCount == 1) {
 						PtpReport.Contacts[0].ContactID = tfdAction.Report.Contact.ContactId;
@@ -888,6 +897,10 @@ AmtPtpServiceTouchInputInterruptType5(
 				}
 			}
 		}
+	}
+
+	if (!buttonReportOn) {
+		PtpReport.IsButtonClicked = 0;
 	}
 
 	// Write output

@@ -1463,6 +1463,148 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 	}
 }
 
+static VOID TestButtonOffResetsAndGatesThreeFingerDrag(VOID)
+{
+	// Path A: ButtonReport = 0, SurfaceReport = 1 sent before 3-finger gesture.
+	// Moving 3 fingers past deadzone must keep IsButtonClicked == 0 and TFD IDLE,
+	// while preserving normal surface contact reporting.
+	{
+		SetupBluetoothDevice();
+		g_DriverCtx.ThreeFingerDrag = TRUE;
+		g_DriverCtx.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "BT Path A: SendFuncSwitch(0, 1)");
+		CHECK_EQ_U32(g_DeviceCtx.IsButtonReportOn, FALSE, "BT Path A: IsButtonReportOn == FALSE");
+		CHECK_EQ_U32(g_DeviceCtx.IsSurfaceReportOn, TRUE, "BT Path A: IsSurfaceReportOn == TRUE");
+
+		PTP_REPORT rep;
+		g_MockNowMs = 100ULL;
+		TRACKPAD_FINGER_TYPE5 f1[3] = {
+			MakeFinger(-2678, 1479, 1, 4, 80), // (1000, 1000)
+			MakeFinger(-2478, 1479, 2, 4, 80), // (1200, 1000)
+			MakeFinger(-2278, 1479, 3, 4, 80), // (1400, 1000)
+		};
+		CHECK(FeedBtMt2Frame(0x100, 0, f1, 3, &rep), "BT Path A: frame1 completed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "BT Path A: frame1 keeps TFD IDLE");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "BT Path A: frame1 IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 3, "BT Path A: frame1 passes through 3 surface contacts");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1000, "BT Path A: frame1 contact0 X");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "BT Path A: frame1 contact0 Y");
+
+		g_MockNowMs = 110ULL;
+		TRACKPAD_FINGER_TYPE5 f2[3] = {
+			MakeFinger(-2578, 1479, 1, 4, 80), // (1100, 1000)
+			MakeFinger(-2378, 1479, 2, 4, 80), // (1300, 1000)
+			MakeFinger(-2178, 1479, 3, 4, 80), // (1500, 1000)
+		};
+		CHECK(FeedBtMt2Frame(0x110, 0, f2, 3, &rep), "BT Path A: frame2 past deadzone completed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "BT Path A: frame2 keeps TFD IDLE");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "BT Path A: frame2 IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 3, "BT Path A: frame2 passes through 3 surface contacts");
+		CHECK_EQ_U32(rep.Contacts[0].X, 1100, "BT Path A: frame2 contact0 X");
+		CHECK_EQ_U32(rep.Contacts[0].Y, 1000, "BT Path A: frame2 contact0 Y");
+	}
+
+	// Path B: Active drag (TFD_STATE_DRAGGING) interrupted by ButtonReport = 0, SurfaceReport = 1.
+	// Must reset TFD to IDLE, stop timer, deliver synthetic button-up, keep subsequent 3-finger
+	// frames at IsButtonClicked == 0 with surface coordinates intact, and allow fresh 3-finger
+	// drag after ButtonReport returns to 1.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+
+		PTP_REPORT releaseRep;
+		struct _MOCK_OBJECT releaseReq;
+		memset(&releaseReq, 0, sizeof(releaseReq));
+		memset(&releaseRep, 0xCC, sizeof(releaseRep));
+		releaseReq.buffer = &releaseRep;
+		releaseReq.bufferSize = sizeof(releaseRep);
+		g_NextHidReadRequest = &releaseReq;
+
+		int stopsBefore = g_TimerStopCount;
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "BT Path B: SendFuncSwitch(0, 1)");
+		CHECK(g_TimerStopCount > stopsBefore, "BT Path B: WdfTimerStop called on ButtonReport=0");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "BT Path B: TFD reset to IDLE");
+		CHECK_EQ_U32(TfdHasPendingRelease(&g_DeviceCtx.ThreeFingerDragState), TFD_FALSE, "BT Path B: pending release delivered immediately");
+		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status) && releaseReq.info == sizeof(PTP_REPORT), "BT Path B: release request completed");
+		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "BT Path B: release IsButtonClicked == 0");
+		CHECK_EQ_U32(releaseRep.ContactCount, 0, "BT Path B: release ContactCount == 0");
+
+		// Subsequent 3-finger movement while ButtonReport=0 must NOT re-enter drag
+		PTP_REPORT rep;
+		g_MockNowMs = 150ULL;
+		TRACKPAD_FINGER_TYPE5 f3[3] = {
+			MakeFinger(-2478, 1479, 1, 4, 80), // (1200, 1000)
+			MakeFinger(-2278, 1479, 2, 4, 80), // (1400, 1000)
+			MakeFinger(-2078, 1479, 3, 4, 80), // (1600, 1000)
+		};
+		CHECK(FeedBtMt2Frame(0x150, 0, f3, 3, &rep), "BT Path B: post-switch frame completed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "BT Path B: TFD stays IDLE while ButtonReport=0");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "BT Path B: post-switch IsButtonClicked == 0");
+		CHECK_EQ_U32(rep.ContactCount, 3, "BT Path B: post-switch surface contacts reported");
+
+		// Re-enable ButtonReport=1 and verify a fresh 3-finger drag works cleanly
+		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "BT Path B: SendFuncSwitch(1, 1)");
+		g_MockNowMs = 300ULL;
+		CHECK(FeedBtMt2Frame(0x300, 0, f3, 3, &rep), "BT Path B: re-enabled frame1 armed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_ARMED, "BT Path B: re-enabled TFD enters ARMED");
+
+		g_MockNowMs = 310ULL;
+		TRACKPAD_FINGER_TYPE5 f4[3] = {
+			MakeFinger(-2378, 1479, 1, 4, 80), // (1300, 1000)
+			MakeFinger(-2178, 1479, 2, 4, 80), // (1500, 1000)
+			MakeFinger(-1978, 1479, 3, 4, 80), // (1700, 1000)
+		};
+		CHECK(FeedBtMt2Frame(0x310, 0, f4, 3, &rep), "BT Path B: re-enabled frame2 dragging");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_DRAGGING, "BT Path B: re-enabled TFD enters DRAGGING");
+		CHECK_EQ_U32(rep.IsButtonClicked, 1, "BT Path B: re-enabled TFD sets IsButtonClicked == 1");
+	}
+
+	// Edge case: LIFT_DELAY interrupted by ButtonReport = 0, SurfaceReport = 1
+	// must cancel release timer and reset state to IDLE cleanly.
+	{
+		SetupBluetoothDevice();
+		StartActiveBtThreeFingerDrag();
+
+		// Lift all fingers -> enters TFD_STATE_LIFT_DELAY
+		PTP_REPORT rep;
+		g_MockNowMs = 120ULL;
+		CHECK(FeedBtMt2Frame(0x120, 0, NULL, 0, &rep), "BT LiftDelay: lift frame completed");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_LIFT_DELAY, "BT LiftDelay: entered LIFT_DELAY");
+
+		PTP_REPORT releaseRep;
+		struct _MOCK_OBJECT releaseReq;
+		memset(&releaseReq, 0, sizeof(releaseReq));
+		memset(&releaseRep, 0xCC, sizeof(releaseRep));
+		releaseReq.buffer = &releaseRep;
+		releaseReq.bufferSize = sizeof(releaseRep);
+		g_NextHidReadRequest = &releaseReq;
+
+		int stopsBefore = g_TimerStopCount;
+		CHECK(NT_SUCCESS(SendFuncSwitch(0, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "BT LiftDelay: SendFuncSwitch(0, 1)");
+		CHECK(g_TimerStopCount > stopsBefore, "BT LiftDelay: WdfTimerStop called");
+		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "BT LiftDelay: reset to IDLE");
+		CHECK(releaseReq.completed && NT_SUCCESS(releaseReq.status), "BT LiftDelay: button-up delivered");
+		CHECK_EQ_U32(releaseRep.IsButtonClicked, 0, "BT LiftDelay: button-up IsButtonClicked == 0");
+	}
+
+	// Independent semantics: ButtonDisabled = 1 with ButtonReport = 1 must still
+	// allow three-finger drag to synthesize IsButtonClicked == 1 while suppressing physical click.
+	{
+		SetupBluetoothDevice();
+		PublishSettings(FALSE, 0xffffffffu, TRUE);
+		g_DriverCtx.ThreeFingerDrag = TRUE;
+		g_DriverCtx.ThreeFingerDragReleaseDelayMs = TFD_DEFAULT_RELEASE_DELAY_MS;
+
+		PTP_REPORT rep;
+		TRACKPAD_FINGER_TYPE5 oneFinger[1] = { MakeFinger(-2678, 1479, 1, 4, 80) };
+		CHECK(FeedBtMt2Frame(0x50, 1, oneFinger, 1, &rep), "BT ButtonDisabled: physical click frame");
+		CHECK_EQ_U32(rep.IsButtonClicked, 0, "BT ButtonDisabled: physical click suppressed");
+
+		StartActiveBtThreeFingerDrag();
+	}
+}
+
 int main(void)
 {
 	TestFuncSwitchSelectiveReporting();
@@ -1470,6 +1612,7 @@ int main(void)
 	TestHidFeaturePacketValidation();
 	TestSurfaceOffResetsActiveThreeFingerDrag();
 	TestPausedFrameSurfaceOffRace();
+	TestButtonOffResetsAndGatesThreeFingerDrag();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);
