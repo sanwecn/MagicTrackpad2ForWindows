@@ -4,26 +4,10 @@
 
 #define USB_VENDOR_ID_APPLE		0x05ac
 
-/* MacbookAir, aka wellspring */
-#define USB_DEVICE_ID_APPLE_WELLSPRING_ANSI	0x0223
-#define USB_DEVICE_ID_APPLE_WELLSPRING_ISO	0x0224
-#define USB_DEVICE_ID_APPLE_WELLSPRING_JIS	0x0225
-/* MacbookProPenryn, aka wellspring2 */
-#define USB_DEVICE_ID_APPLE_WELLSPRING2_ANSI	0x0230
-#define USB_DEVICE_ID_APPLE_WELLSPRING2_ISO	0x0231
-#define USB_DEVICE_ID_APPLE_WELLSPRING2_JIS	0x0232
 /* Macbook5,1 (unibody), aka wellspring3 */
 #define USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI	0x0236
 #define USB_DEVICE_ID_APPLE_WELLSPRING3_ISO	0x0237
 #define USB_DEVICE_ID_APPLE_WELLSPRING3_JIS	0x0238
-/* MacbookAir3,2 (unibody), aka wellspring5 */
-#define USB_DEVICE_ID_APPLE_WELLSPRING4_ANSI	0x023f
-#define USB_DEVICE_ID_APPLE_WELLSPRING4_ISO	0x0240
-#define USB_DEVICE_ID_APPLE_WELLSPRING4_JIS	0x0241
-/* MacbookAir3,1 (unibody), aka wellspring4 */
-#define USB_DEVICE_ID_APPLE_WELLSPRING4A_ANSI	0x0242
-#define USB_DEVICE_ID_APPLE_WELLSPRING4A_ISO	0x0243
-#define USB_DEVICE_ID_APPLE_WELLSPRING4A_JIS	0x0244
 /* Macbook8 (unibody, March 2011) */
 #define USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI	0x0245
 #define USB_DEVICE_ID_APPLE_WELLSPRING5_ISO	0x0246
@@ -60,16 +44,6 @@
 #define USB_DEVICE_ID_APPLE_MAGICTRACKPAD2	0x0265
 /* Magic Trackpad 2 USB C (2024) */
 #define USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC	0x0324
-/* Apple T2 USB trackpad */
-#define USB_DEVICE_ID_APPLE_T2 0x027d
-
-/* button data structure */
-struct TRACKPAD_BUTTON_DATA {
-	UCHAR unknown1;		/* constant */
-	UCHAR button;			/* left button */
-	UCHAR rel_x;			/* relative x coordinate */
-	UCHAR rel_y;			/* relative y coordinate */
-};
 
 /* trackpad header types */
 enum TRACKPAD_TYPE {
@@ -93,9 +67,6 @@ enum TRACKPAD_TYPE {
 #define BUTTON_TYPE3		23
 #define BUTTON_TYPE4		31
 #define BUTTON_TYPE5		1
-
-/* List of device capability bits */
-#define HAS_INTEGRATED_BUTTON	1
 
 /* Trackpad finger data block size */
 #define FSIZE_TYPE1		(14 * sizeof(USHORT))
@@ -124,9 +95,6 @@ enum TRACKPAD_TYPE {
 
 /* Trackpad finger data size, empirically at least ten fingers */
 #define MAX_FINGERS		16
-#define MAX_FINGER_ORIENTATION	16384
-
-#define BCM5974_MOUSE_SIZE 8
 
 /* trackpad finger structure, le16-aligned */
 __declspec(align(2)) struct TRACKPAD_FINGER {
@@ -161,7 +129,6 @@ struct TRACKPAD_COMBINED_REPORT_TYPE5
 
 /* device-specific parameters */
 struct BCM5974_PARAM {
-	int snratio;		/* signal-to-noise ratio */
 	int min;			/* device minimum reading */
 	int max;			/* device maximum reading */
 };
@@ -169,13 +136,8 @@ struct BCM5974_PARAM {
 /* device-specific configuration */
 struct BCM5974_CONFIG {
 	int ansi, iso, jis;				/* the product id of this device */
-	int caps;						/* device capability bitmask */
-	int bt_ep;						/* the endpoint of the button interface */
-	int bt_datalen;					/* data length of the button interface */
-	int tp_ep;						/* the endpoint of the trackpad interface */
 	enum TRACKPAD_TYPE tp_type;		/* type of trackpad interface */
 	int tp_header;					/* bytes in header block */
-	int tp_datalen;					/* data length of the trackpad interface */
 	int tp_button;					/* offset to button data */
 	int tp_fsize;					/* bytes in single finger block */
 	int tp_delta;					/* offset from header to finger struct */
@@ -185,244 +147,106 @@ struct BCM5974_CONFIG {
 	int um_switch_idx;				/* usb control message mode switch index */
 	int um_switch_on;				/* usb control message mode switch on */
 	int um_switch_off;				/* usb control message mode switch off */
-	struct BCM5974_PARAM p;			/* finger pressure limits */
-	struct BCM5974_PARAM w;			/* finger width limits */
 	struct BCM5974_PARAM x;			/* horizontal limits */
 	struct BCM5974_PARAM y;			/* vertical limits */
-	struct BCM5974_PARAM o;			/* orientation limits */
 };
 
 #define DATAFORMAT(type)				\
 	type,						\
 	HEADER_##type,					\
-	HEADER_##type + (MAX_FINGERS) * (FSIZE_##type),	\
 	BUTTON_##type,					\
 	FSIZE_##type,					\
 	DELTA_##type,					\
 	USBMSG_##type
 
-/* logical signal quality */
-#define SN_PRESSURE	45		/* pressure signal-to-noise ratio */
-#define SN_WIDTH	25		/* width signal-to-noise ratio */
-#define SN_COORD	250		/* coordinate signal-to-noise ratio */
-#define SN_ORIENT	10		/* orientation signal-to-noise ratio */
-
-#define PRESSURE_QUALIFICATION_THRESHOLD 2
-#define SIZE_QUALIFICATION_THRESHOLD 9
-#define SIZE_MU_LOWER_THRESHOLD 5
-
-#define PRESSURE_MU_QUALIFICATION_THRESHOLD_TOTAL 15
-#define SIZE_MU_QUALIFICATION_THRESHOLD_TOTAL 25
-
 /* device constants */
 static const struct BCM5974_CONFIG Bcm5974ConfigTable[] = {
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING_JIS,
-		0,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE1),
-		{ SN_PRESSURE, 0, 256 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4824, 5342 },
-		{ SN_COORD, -172, 5820 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING2_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING2_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING2_JIS,
-		0,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE1),
-		{ SN_PRESSURE, 0, 256 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4824, 4824 },
-		{ SN_COORD, -172, 4290 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING3_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING3_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING3_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4460, 5166 },
-		{ SN_COORD, -75, 6700 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING4_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING4_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING4_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4620, 5140 },
-		{ SN_COORD, -150, 6600 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-	},
-	{
-		USB_DEVICE_ID_APPLE_WELLSPRING4A_ANSI,
-		USB_DEVICE_ID_APPLE_WELLSPRING4A_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING4A_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4616, 5112 },
-		{ SN_COORD, -142, 5234 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4460, 5166 },
+		{ -75, 6700 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING5_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING5_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING5_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4415, 5050 },
-		{ SN_COORD, -55, 6680 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4415, 5050 },
+		{ -55, 6680 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING6_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING6_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING6_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4620, 5140 },
-		{ SN_COORD, -150, 6600 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4620, 5140 },
+		{ -150, 6600 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING5A_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING5A_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING5A_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4750, 5280 },
-		{ SN_COORD, -150, 6730 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4750, 5280 },
+		{ -150, 6730 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING6A_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING6A_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING6A_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4620, 5140 },
-		{ SN_COORD, -150, 6600 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4620, 5140 },
+		{ -150, 6600 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING7_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING7_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING7_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4750, 5280 },
-		{ SN_COORD, -150, 6730 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4750, 5280 },
+		{ -150, 6730 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING7A_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING7A_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING7A_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0x84, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x81, DATAFORMAT(TYPE2),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4750, 5280 },
-		{ SN_COORD, -150, 6730 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE2),
+		{ -4750, 5280 },
+		{ -150, 6730 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING8_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING8_ISO,
-		USB_DEVICE_ID_APPLE_WELLSPRING8_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x83, DATAFORMAT(TYPE3),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4620, 5140 },
-		{ SN_COORD, -150, 6600 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		0,
+		DATAFORMAT(TYPE3),
+		{ -4620, 5140 },
+		{ -150, 6600 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_WELLSPRING9_ANSI,
 		USB_DEVICE_ID_APPLE_WELLSPRING9_ISO,
 		USB_DEVICE_ID_APPLE_WELLSPRING9_JIS,
-		HAS_INTEGRATED_BUTTON,
-		0, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x83, DATAFORMAT(TYPE4),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4828, 5345 },
-		{ SN_COORD, -203, 6803 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE4),
+		{ -4828, 5345 },
+		{ -203, 6803 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2,
-		HAS_INTEGRATED_BUTTON,
-		0, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x83, DATAFORMAT(TYPE5),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -3678, 3934 },
-		{ SN_COORD, -2479, 2586 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE5),
+		{ -3678, 3934 },
+		{ -2479, 2586 }
 	},
 	{
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC,
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC,
 		USB_DEVICE_ID_APPLE_MAGICTRACKPAD2_USBC,
-		HAS_INTEGRATED_BUTTON,
-		0, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x83, DATAFORMAT(TYPE5),
-		{ SN_PRESSURE, 0, 300 },
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -3678, 3934 },
-		{ SN_COORD, -2479, 2586 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
-	},
-	{
-		USB_DEVICE_ID_APPLE_T2,
-		USB_DEVICE_ID_APPLE_T2,
-		USB_DEVICE_ID_APPLE_T2,
-		HAS_INTEGRATED_BUTTON,
-		0, sizeof(struct TRACKPAD_BUTTON_DATA),
-		0x83, DATAFORMAT(TYPE4),
-		{ SN_PRESSURE, 0, 300 },
-		/* This is incorrect; check actual data later */
-		{ SN_WIDTH, 0, 2048 },
-		{ SN_COORD, -4828, 5345 },
-		{ SN_COORD, -203, 6803 },
-		{ SN_ORIENT, -MAX_FINGER_ORIENTATION, MAX_FINGER_ORIENTATION }
+		DATAFORMAT(TYPE5),
+		{ -3678, 3934 },
+		{ -2479, 2586 }
 	},
 };

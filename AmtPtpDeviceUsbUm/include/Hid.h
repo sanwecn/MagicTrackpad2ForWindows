@@ -20,20 +20,6 @@ typedef UCHAR HID_REPORT_DESCRIPTOR, *PHID_REPORT_DESCRIPTOR;
 
 #define DEVICE_VERSION 0x01
 
-typedef struct _HID_AAPL_MOUSE_REPORT {
-	struct {
-		UCHAR  bButtons;
-		UCHAR  wXData;
-		UCHAR  wYData;
-		UINT   Padding;
-	} InputReport;
-} HID_AAPL_MOUSE_REPORT, *PHID_AAPL_MOUSE_REPORT;
-
-typedef struct _HID_INPUT_REPORT {
-	UCHAR ReportID;
-	HID_AAPL_MOUSE_REPORT MouseReport;
-} HID_INPUT_REPORT, *PHID_INPUT_REPORT;
-
 #pragma pack(1)
 typedef struct _PTP_CONTACT {
 	UCHAR		Confidence : 1;
