@@ -25,6 +25,7 @@ CONTRACT_FILES = (
     "AmtPtpDeviceUsbUm/ControlPanel.c",
     "AmtPtpDeviceUsbUm/Device.c",
     "common/ThreeFingerDrag.h",
+    "common/include/BatteryProtocol.h",
     "common/include/MagicTrackpad2Descriptor.h",
     "common/include/PtpProtocol.h",
     "AmtPtpControlPanel.Shared/DeviceIpcClient.cs",
@@ -158,6 +159,28 @@ class ProtocolContractVerifierTests(unittest.TestCase):
         exit_code, _, stderr = self._run_cli()
         self.assertNotEqual(exit_code, 0)
         self.assertIn("CONTROLPANEL_STATUS_FAIL", stderr)
+
+    def test_detects_battery_charging_state_enum_mutation(self) -> None:
+        self._mutate(
+            "common/include/BatteryProtocol.h",
+            "#define AMT_BATTERY_CHARGING_CHARGING       2",
+            "#define AMT_BATTERY_CHARGING_CHARGING       9",
+        )
+        exit_code, _, stderr = self._run_cli()
+        self.assertNotEqual(exit_code, 0)
+        self.assertIn("AMT_BATTERY_CHARGING_CHARGING", stderr)
+        self.assertIn("BatteryChargingState.Charging", stderr)
+
+    def test_detects_battery_protocol_version_mutation(self) -> None:
+        self._mutate(
+            "common/include/BatteryProtocol.h",
+            "#define AMT_BATTERY_PIPE_VERSION_1          1",
+            "#define AMT_BATTERY_PIPE_VERSION_1          2",
+        )
+        exit_code, _, stderr = self._run_cli()
+        self.assertNotEqual(exit_code, 0)
+        self.assertIn("AMT_BATTERY_PIPE_VERSION_1", stderr)
+        self.assertIn("BatteryProtocolVersion1", stderr)
 
     def test_detects_usb_registry_default_mutation(self) -> None:
         self._mutate(

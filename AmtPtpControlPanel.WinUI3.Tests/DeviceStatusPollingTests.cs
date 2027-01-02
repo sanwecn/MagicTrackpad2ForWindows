@@ -623,6 +623,165 @@ public sealed class DeviceStatusPollingTests
         AssertEqual(updates[1].State, DeviceConnectionState.Connected, "Real pipe recovered to Connected");
         AssertEqual(updates[1].Transport, DeviceBatterySource.Usb, "Recovered USB transport");
         AssertEqual(updates[1].BatteryLevel, (uint?)76, "Recovered USB battery level");
+        AssertEqual(updates[1].ChargingState, BatteryChargingState.Unknown, "Legacy 2-byte pipe resolves ChargingState to Unknown");
+        AssertEqual(updates[1].RawChargingFlags, (byte?)null, "Legacy 2-byte pipe leaves RawChargingFlags null");
+    }
+
+    [Fact]
+    public void VerifyDeviceStatusResolverPropagatesChargingStateAndRawFlags()
+    {
+        DateTime now = new DateTime(2026, 4, 15, 12, 0, 0, DateTimeKind.Utc);
+        UsbPipeResult usbDisconnected = new UsbPipeResult(false, 0u, "Disconnected", DeviceIpcFailureKind.Disconnected);
+        IoctlResult btDisconnected = IoctlResult.CreateDisconnected();
+
+        DeviceStatusSnapshot btDischarging = DeviceStatusResolver.Resolve(
+            new IoctlResult(true, 62u, 0, false, DeviceIpcFailureKind.None, BatteryChargingState.Discharging, 0x00),
+            usbDisconnected,
+            now);
+        AssertEqual(btDischarging.State, DeviceConnectionState.Connected, "BT discharging connected");
+        AssertEqual(btDischarging.ChargingState, BatteryChargingState.Discharging, "BT discharging state");
+        AssertEqual(btDischarging.RawChargingFlags, (byte?)0x00, "BT discharging raw flags");
+
+        DeviceStatusSnapshot btWallCharging = DeviceStatusResolver.Resolve(
+            new IoctlResult(true, 74u, 0, false, DeviceIpcFailureKind.None, BatteryChargingState.Charging, 0x01),
+            usbDisconnected,
+            now);
+        AssertEqual(btWallCharging.Transport, DeviceBatterySource.Bluetooth, "BT wall-charging transport");
+        AssertEqual(btWallCharging.ChargingState, BatteryChargingState.Charging, "BT wall-charging state");
+        AssertEqual(btWallCharging.RawChargingFlags, (byte?)0x01, "BT wall-charging raw flags");
+
+        DeviceStatusSnapshot usbCharged = DeviceStatusResolver.Resolve(
+            btDisconnected,
+            new UsbPipeResult(true, 100u, string.Empty, DeviceIpcFailureKind.None, false, BatteryChargingState.Charged, 0x02),
+            now);
+        AssertEqual(usbCharged.Transport, DeviceBatterySource.Usb, "USB charged transport");
+        AssertEqual(usbCharged.ChargingState, BatteryChargingState.Charged, "USB charged state");
+        AssertEqual(usbCharged.RawChargingFlags, (byte?)0x02, "USB charged raw flags");
+
+        DeviceStatusSnapshot fromQuery = DeviceStatusResolver.Resolve(
+            new BatteryQueryResult(
+                true,
+                DeviceBatterySource.Bluetooth,
+                85u,
+                DeviceIpcFailureKind.None,
+                DeviceIpcFailureKind.None,
+                DeviceIpcFailureKind.None,
+                false,
+                BatteryChargingState.Charging,
+                0x01),
+            now);
+        AssertEqual(fromQuery.ChargingState, BatteryChargingState.Charging, "BatteryQueryResult ChargingState propagated");
+        AssertEqual(fromQuery.RawChargingFlags, (byte?)0x01, "BatteryQueryResult RawChargingFlags propagated");
+    }
+
+    [Fact]
+    public async Task VerifyWindowsBatteryFallbackSetsChargingStateUnknown()
+    {
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(100),
+            ReadTimeout = TimeSpan.FromMilliseconds(100),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(100)
+        };
+        BluetoothDeviceClient btClient = new BluetoothDeviceClient(
+            options,
+            new FakeBluetoothExecutor((_, _, _, _) => Task.FromResult(IoctlResult.CreateDisconnected())));
+        UsbPipeClient usbClient = new UsbPipeClient(
+            options,
+            new FakeUsbPipeConnector((_, _, _) => Task.FromException<Stream>(new FileNotFoundException("No pipe"))));
+
+        List<DeviceStatusSnapshot> updates = new List<DeviceStatusSnapshot>();
+        using DeviceStatusPoller poller = new DeviceStatusPoller(
+            btClient,
+            usbClient,
+            snapshot => updates.Add(snapshot),
+            readWindowsBattery: _ => 55u);
+
+        await poller.RefreshAsync();
+        AssertEqual(updates.Count, 1, "Windows battery fallback emitted snapshot");
+        Assert(updates[0].UsesWindowsBattery, "UsesWindowsBattery is true");
+        AssertEqual(updates[0].BatteryLevel, (uint?)55, "Windows battery level propagated");
+        AssertEqual(updates[0].ChargingState, BatteryChargingState.Unknown, "Windows battery fallback sets ChargingState=Unknown");
+        AssertEqual(updates[0].RawChargingFlags, (byte?)null, "Windows battery fallback sets RawChargingFlags=null");
+    }
+
+    [Fact]
+    public void VerifyBatteryDisplayHelperGlyphsAndStatusKeys()
+    {
+        // BT discharging: standard non-charging glyph (0xF5F2 + 7 = 0xF5F9)
+        AssertEqual(
+            BatteryDisplayHelper.GetBatteryGlyph(70u, DeviceBatterySource.Bluetooth, BatteryChargingState.Discharging),
+            ((char)(0xF5F2 + 7)).ToString(),
+            "BT discharging uses non-charging glyph");
+        AssertEqual(BatteryDisplayHelper.GetChargingStatusLocalizationKey(BatteryChargingState.Discharging), null, "Discharging has no charging status key");
+
+        // BT wall-charging: charging glyph (0xF5FD + 7 = 0xF604) + Battery.Charging
+        AssertEqual(
+            BatteryDisplayHelper.GetBatteryGlyph(70u, DeviceBatterySource.Bluetooth, BatteryChargingState.Charging),
+            ((char)(0xF5FD + 7)).ToString(),
+            "BT wall-charging uses charging glyph");
+        AssertEqual(BatteryDisplayHelper.GetChargingStatusLocalizationKey(BatteryChargingState.Charging), "Battery.Charging", "Charging localization key");
+
+        // USB 100% charged: charging glyph (0xF5FD + 10) + Battery.Charged
+        AssertEqual(
+            BatteryDisplayHelper.GetBatteryGlyph(100u, DeviceBatterySource.Usb, BatteryChargingState.Charged),
+            ((char)(0xF5FD + 10)).ToString(),
+            "USB charged uses full plugged-in glyph");
+        AssertEqual(BatteryDisplayHelper.GetChargingStatusLocalizationKey(BatteryChargingState.Charged), "Battery.Charged", "Charged localization key");
+
+        // Legacy Unknown preserves transport-based glyph fallback
+        AssertEqual(
+            BatteryDisplayHelper.GetBatteryGlyph(50u, DeviceBatterySource.Usb, BatteryChargingState.Unknown),
+            ((char)(0xF5FD + 5)).ToString(),
+            "Legacy Unknown on USB falls back to charging glyph");
+        AssertEqual(
+            BatteryDisplayHelper.GetBatteryGlyph(50u, DeviceBatterySource.Bluetooth, BatteryChargingState.Unknown),
+            ((char)(0xF5F2 + 5)).ToString(),
+            "Legacy Unknown on Bluetooth falls back to non-charging glyph");
+        AssertEqual(BatteryDisplayHelper.GetChargingStatusLocalizationKey(BatteryChargingState.Unknown), null, "Unknown has no charging status key");
+    }
+
+    [Fact]
+    public async Task VerifyProbeAndDiagnosticsIncludeChargingStateAndRawFlags()
+    {
+        DeviceIpcOptions options = new DeviceIpcOptions
+        {
+            ConnectTimeout = TimeSpan.FromMilliseconds(100),
+            ReadTimeout = TimeSpan.FromMilliseconds(100),
+            BluetoothTimeout = TimeSpan.FromMilliseconds(100)
+        };
+        BluetoothDeviceClient btClient = new BluetoothDeviceClient(
+            options,
+            new FakeBluetoothExecutor((_, _, _, _) =>
+                Task.FromResult(new IoctlResult(true, 79u, 0, false, DeviceIpcFailureKind.None, BatteryChargingState.Charging, 0x01))));
+        UsbPipeClient usbClient = new UsbPipeClient(
+            options,
+            new FakeUsbPipeConnector((_, _, _) => Task.FromException<Stream>(new FileNotFoundException("No pipe"))));
+        DeviceIpcClient ipcClient = new DeviceIpcClient(usbClient, btClient);
+
+        BatteryProbeResult probe = await TrackpadDeviceProbe.ProbeConnectionAsync(CancellationToken.None, ipcClient);
+        AssertEqual(probe.State, ConnectionState.Connected, "Probe connected");
+        AssertEqual(probe.BatteryLevel, (uint?)79, "Probe level");
+        AssertEqual(probe.ChargingState, BatteryChargingState.Charging, "Probe charging state");
+        AssertEqual(probe.RawChargingFlags, (byte?)0x01, "Probe raw charging flags");
+
+        DiagnosticsBundle bundle = new DiagnosticsBundle
+        {
+            OsVersion = "Windows 11",
+            Architecture = "X64",
+            ControlPanelVersion = "1.0.0",
+            ConnectionProbe = probe
+        };
+
+        string summary = DiagnosticsService.FormatPlainTextSummary(bundle);
+        Assert(summary.Contains("ChargingState: Charging (rawFlags=0x01)", StringComparison.Ordinal),
+            $"Expected diagnostics summary to include ChargingState and rawFlags, got:\n{summary}");
+
+        string json = DiagnosticsService.FormatDevicesJson(bundle);
+        Assert(json.Contains("\"ChargingState\": \"Charging\"", StringComparison.Ordinal),
+            $"Expected devices.json to include ChargingState, got:\n{json}");
+        Assert(json.Contains("\"RawChargingFlags\": \"0x01\"", StringComparison.Ordinal),
+            $"Expected devices.json to include RawChargingFlags, got:\n{json}");
     }
 
     private sealed class FakeBluetoothExecutor : IBluetoothIoctlExecutor

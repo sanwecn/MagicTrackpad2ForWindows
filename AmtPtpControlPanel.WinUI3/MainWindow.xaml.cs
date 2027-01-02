@@ -1846,18 +1846,21 @@ namespace AmtPtpControlPanel.WinUI3
                         BatteryProgressBar.IsIndeterminate = false;
                         BatteryProgressBar.Value = level;
 
-                        int bucket = Math.Clamp((int)Math.Round(level / 10.0, MidpointRounding.AwayFromZero), 0, 10);
-                        int glyphCode = _deviceStatus.Transport == DeviceBatterySource.Usb
-                            ? 0xF5FD + bucket
-                            : 0xF5F2 + bucket;
-                        BatteryIcon.Glyph = ((char)glyphCode).ToString();
+                        BatteryIcon.Glyph = BatteryDisplayHelper.GetBatteryGlyph(
+                            level,
+                            _deviceStatus.Transport,
+                            _deviceStatus.ChargingState);
                         BatteryIcon.Opacity = 1.0;
 
                         string timestamp = (_deviceStatus.LastChecked ?? DateTime.Now)
                             .ToString("t", CultureInfo.CurrentCulture);
-                        BatteryStatusText.Text = string.Format(
+                        string lastCheckedText = string.Format(
                             T("Battery.LastChecked", "Last checked: {0} \u00B7 Auto-refresh active"),
                             timestamp);
+                        string? chargingKey = BatteryDisplayHelper.GetChargingStatusLocalizationKey(_deviceStatus.ChargingState);
+                        BatteryStatusText.Text = chargingKey != null
+                            ? $"{T(chargingKey, BatteryDisplayHelper.GetChargingStatusFallbackText(_deviceStatus.ChargingState))} \u00B7 {lastCheckedText}"
+                            : lastCheckedText;
                         BatteryDiagnosticsLink.Visibility = Visibility.Collapsed;
                         break;
                     }
@@ -1963,6 +1966,8 @@ namespace AmtPtpControlPanel.WinUI3
                         _ => null
                     },
                     BatteryLevel = level,
+                    ChargingState = snapshot.ChargingState,
+                    RawChargingFlags = snapshot.RawChargingFlags,
                     FailureKind = DeviceIpcFailureKind.None,
                     Timestamp = snapshot.LastChecked ?? DateTime.Now
                 },

@@ -145,11 +145,11 @@ static NTSTATUS
 PtpFilterControlGetBattery(
     _In_ PDRIVER_CONTEXT DriverContext,
     _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
     _Out_ size_t* BytesReturned
 )
 {
     NTSTATUS status;
-    PULONG pOutputBuffer = NULL;
 
     *BytesReturned = 0;
 
@@ -158,13 +158,32 @@ PtpFilterControlGetBattery(
     if (DriverContext->BatteryTrackpad != NULL) {
         BATTERY_CONTEXT* battery = &PtpFilterGetContext(DriverContext->BatteryTrackpad)->Battery;
         LONG64 sample = InterlockedCompareExchange64(&battery->Cached, 0, 0);
-        LONG epoch = battery->Epoch;
+        LONG epoch = InterlockedCompareExchange(&battery->Epoch, 0, 0);
+        UCHAR level = 0;
+        UCHAR rawFlags = 0;
+        BOOLEAN hasFlags = FALSE;
         status = STATUS_DEVICE_NOT_READY;
-        if ((epoch & 1) && (ULONG)(sample >> 8) == (ULONG)epoch) {
-            status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID*)&pOutputBuffer, NULL);
-            if (NT_SUCCESS(status)) {
-                *pOutputBuffer = (ULONG)(sample & 0xff);
-                *BytesReturned = sizeof(ULONG);
+        if (AmtUnpackBatteryCache(sample, epoch, &level, &rawFlags, &hasFlags)) {
+            if (OutputBufferLength >= sizeof(AMT_BATTERY_INFO_V1)) {
+                PAMT_BATTERY_INFO_V1 pBatteryInfo = NULL;
+                status = WdfRequestRetrieveOutputBuffer(Request, sizeof(AMT_BATTERY_INFO_V1), (PVOID*)&pBatteryInfo, NULL);
+                if (NT_SUCCESS(status)) {
+                    pBatteryInfo->Level = (ULONG)level;
+                    pBatteryInfo->ChargingState = hasFlags
+                        ? (UCHAR)AmtParseBatteryChargingState(rawFlags, level)
+                        : (UCHAR)AmtBatteryChargingUnknown;
+                    pBatteryInfo->RawFlags = hasFlags ? rawFlags : 0;
+                    pBatteryInfo->Version = AMT_BATTERY_IOCTL_VERSION_1;
+                    pBatteryInfo->Reserved = 0;
+                    *BytesReturned = sizeof(AMT_BATTERY_INFO_V1);
+                }
+            } else {
+                PULONG pOutputBuffer = NULL;
+                status = WdfRequestRetrieveOutputBuffer(Request, sizeof(ULONG), (PVOID*)&pOutputBuffer, NULL);
+                if (NT_SUCCESS(status)) {
+                    *pOutputBuffer = (ULONG)level;
+                    *BytesReturned = sizeof(ULONG);
+                }
             }
         }
     }
@@ -189,7 +208,6 @@ PtpFilterEvtIoDeviceControl(
 	PDRIVER_CONTEXT driverContext;
 
     UNREFERENCED_PARAMETER(Queue);
-    UNREFERENCED_PARAMETER(OutputBufferLength);
 	UNREFERENCED_PARAMETER(InputBufferLength);
 	
 	controlDevice = WdfIoQueueGetDevice(Queue);
@@ -203,7 +221,7 @@ PtpFilterEvtIoDeviceControl(
         break;
 		
     case IOCTL_PTPFILTER_GET_BATTERY:
-        status = PtpFilterControlGetBattery(driverContext, Request, &bytesReturned);
+        status = PtpFilterControlGetBattery(driverContext, Request, OutputBufferLength, &bytesReturned);
         break;
 
 	case IOCTL_PTPFILTER_ACTUATE:
@@ -235,13 +253,12 @@ PtpFilterEvtIoBatteryDeviceControl(
     size_t bytesReturned = 0;
     PDRIVER_CONTEXT driverContext;
 
-    UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
 
     driverContext = PtpFilterDriverGetContext(WdfDeviceGetDriver(WdfIoQueueGetDevice(Queue)));
 
     if (IoControlCode == IOCTL_PTPFILTER_GET_BATTERY) {
-        status = PtpFilterControlGetBattery(driverContext, Request, &bytesReturned);
+        status = PtpFilterControlGetBattery(driverContext, Request, OutputBufferLength, &bytesReturned);
     } else {
         TraceEvents(TRACE_LEVEL_WARNING, TRACE_DRIVER,
             "Unsupported IOCTL on the battery device: 0x%08lX", IoControlCode);

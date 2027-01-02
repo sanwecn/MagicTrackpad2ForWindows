@@ -46,7 +46,9 @@ namespace AmtPtpControlPanel.Shared.Tests
                 ("Combined GetBattery: prefers Bluetooth without waiting on USB", TestCombinedBatteryBluetoothPriorityAsync),
                 ("Actuate: sends BT IOCTL_PTPFILTER_ACTUATE with 4-byte strength and USB 4-byte CmdActuate frame", TestActuateWirePayloadsAsync),
                 ("Actuate: busy #11 Bluetooth target returns bounded Busy without USB fallback", TestActuateBluetoothBusyBoundedAsync),
-                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync)
+                ("Actuate: missing #11 Bluetooth target falls back to USB and returns bounded NoDevice when absent", TestActuateBluetoothMissingFallbackAsync),
+                ("Battery v1: Bluetooth 8-byte IOCTL vs 4-byte legacy fallback (immediate & overlapped)", TestBluetoothBatteryChargingStateIoctlAsync),
+                ("Battery v1: USB 4-byte pipe response vs 2-byte legacy fallback and combined propagation", TestUsbAndCombinedBatteryChargingStateAsync)
             };
 
             int passed = 0;
@@ -334,23 +336,27 @@ namespace AmtPtpControlPanel.Shared.Tests
             private readonly bool _completePending;
             private readonly uint _bytesReturned;
             private readonly uint _payloadValue;
+            private readonly byte[]? _extraOutBytes;
             private readonly Func<string, uint, int>? _openErrorResolver;
             private ManualResetEvent? _waitEvent;
             private string _lastOpenedFileName = string.Empty;
 
             public List<(string FileName, uint DesiredAccess)> OpenCalls { get; } = new List<(string FileName, uint DesiredAccess)>();
             public List<(string FileName, uint ControlCode)> IoctlCalls { get; } = new List<(string FileName, uint ControlCode)>();
+            public uint LastOutBufferSize { get; private set; }
 
             public FakeNativeOverlappedIoctlApi(
                 bool completePending,
                 uint bytesReturned,
                 uint payloadValue,
-                Func<string, uint, int>? openErrorResolver = null)
+                Func<string, uint, int>? openErrorResolver = null,
+                byte[]? extraOutBytes = null)
             {
                 _completePending = completePending;
                 _bytesReturned = bytesReturned;
                 _payloadValue = payloadValue;
                 _openErrorResolver = openErrorResolver;
+                _extraOutBytes = extraOutBytes;
             }
 
             public SafeFileHandle CreateFile(
@@ -396,6 +402,7 @@ namespace AmtPtpControlPanel.Shared.Tests
                 out int win32Error)
             {
                 IoctlCalls.Add((_lastOpenedFileName, dwIoControlCode));
+                LastOutBufferSize = nOutBufferSize;
                 if (_completePending)
                 {
                     lpBytesReturned = 0;
@@ -405,14 +412,28 @@ namespace AmtPtpControlPanel.Shared.Tests
                     {
                         Thread.Sleep(15);
                         if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                        {
                             Marshal.WriteInt32(lpOutBuffer, unchecked((int)_payloadValue));
+                            if (_extraOutBytes != null)
+                            {
+                                for (int i = 0; i < _extraOutBytes.Length && (uint)(sizeof(uint) + i) < nOutBufferSize; i++)
+                                    Marshal.WriteByte(lpOutBuffer, sizeof(uint) + i, _extraOutBytes[i]);
+                            }
+                        }
                         ev?.Set();
                     });
                     return false;
                 }
 
                 if (lpOutBuffer != IntPtr.Zero && nOutBufferSize >= sizeof(uint))
+                {
                     Marshal.WriteInt32(lpOutBuffer, unchecked((int)_payloadValue));
+                    if (_extraOutBytes != null)
+                    {
+                        for (int i = 0; i < _extraOutBytes.Length && (uint)(sizeof(uint) + i) < nOutBufferSize; i++)
+                            Marshal.WriteByte(lpOutBuffer, sizeof(uint) + i, _extraOutBytes[i]);
+                    }
+                }
 
                 lpBytesReturned = _bytesReturned;
                 win32Error = 0;
@@ -1024,12 +1045,14 @@ namespace AmtPtpControlPanel.Shared.Tests
                 Task serverTask = Task.Run(async () =>
                 {
                     await connected;
-                    byte[] cmd = new byte[1];
-                    int n = await server.ReadAsync(cmd, 0, 1);
-                    if (n == 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
+                    byte[] cmd = new byte[2];
+                    int n = await server.ReadAsync(cmd, 0, cmd.Length);
+                    if (n >= 1 && cmd[0] == UsbPipeClient.CmdGetBattery)
                     {
+                        // Simulate a legacy 2-byte server that disconnects after flushing.
                         await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 66 }, 0, 2);
                         await server.FlushAsync();
+                        server.Disconnect();
                     }
                 });
 
@@ -1042,7 +1065,45 @@ namespace AmtPtpControlPanel.Shared.Tests
 
                 UsbPipeResult res = await client.GetBatteryAsync();
                 await serverTask;
-                Assert(res.Success && res.Payload == 66u, $"Expected real pipe battery 66, got Success={res.Success}, Payload={res.Payload}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+                Assert(res.Success && res.Payload == 66u && res.ChargingState == BatteryChargingState.Unknown && res.RawChargingFlags == null,
+                    $"Expected real legacy pipe battery 66/Unknown, got Success={res.Success}, Payload={res.Payload}, State={res.ChargingState}, Flags={res.RawChargingFlags}, Kind={res.FailureKind}, Msg={res.ErrorMessage}");
+            }
+
+            string okV1Pipe = "AmtPtpTestOkV1_" + Guid.NewGuid().ToString("N");
+            using (var server = new NamedPipeServerStream(okV1Pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
+            {
+                Task connected = server.WaitForConnectionAsync();
+                Task serverTask = Task.Run(async () =>
+                {
+                    await connected;
+                    byte[] cmd = new byte[2];
+                    int total = 0;
+                    while (total < 2)
+                    {
+                        int n = await server.ReadAsync(cmd, total, 2 - total);
+                        if (n <= 0)
+                            break;
+                        total += n;
+                    }
+                    if (total == 2 && cmd[0] == UsbPipeClient.CmdGetBattery && cmd[1] == UsbPipeClient.BatteryProtocolVersion1)
+                    {
+                        await server.WriteAsync(new byte[] { UsbPipeClient.StatusOk, 84, (byte)BatteryChargingState.Charging, 0x01 }, 0, 4);
+                        await server.FlushAsync();
+                        server.Disconnect();
+                    }
+                });
+
+                var client = new UsbPipeClient(new DeviceIpcOptions
+                {
+                    PipeName = okV1Pipe,
+                    ConnectTimeout = TimeSpan.FromMilliseconds(500),
+                    ReadTimeout = TimeSpan.FromMilliseconds(500)
+                }, trustedConnector);
+
+                UsbPipeResult res = await client.GetBatteryAsync();
+                await serverTask;
+                Assert(res.Success && res.Payload == 84u && res.ChargingState == BatteryChargingState.Charging && res.RawChargingFlags == 0x01,
+                    $"Expected real v1 pipe battery 84/Charging/0x01, got Success={res.Success}, Payload={res.Payload}, State={res.ChargingState}, Flags={res.RawChargingFlags}");
             }
 
             string stallPipe = "AmtPtpTestStall_" + Guid.NewGuid().ToString("N");
@@ -1488,6 +1549,111 @@ namespace AmtPtpControlPanel.Shared.Tests
 
             Assert(bothMissing == HapticActuationStatus.NoDevice, $"Expected NoDevice when both targets missing, got {bothMissing}");
             Assert(sw.ElapsedMilliseconds < 300, $"Expected bounded NoDevice outcome, took {sw.ElapsedMilliseconds}ms");
+        }
+
+        private static async Task TestBluetoothBatteryChargingStateIoctlAsync()
+        {
+            var options = new DeviceIpcOptions { BluetoothTimeout = TimeSpan.FromMilliseconds(500) };
+
+            // 1) Immediate-success 8-byte v1 payload (Charging, rawFlags=0x01, version=1).
+            var immV1Api = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: BluetoothDeviceClient.BatteryIoctlV1ResponseSize,
+                payloadValue: 73u,
+                extraOutBytes: new byte[] { (byte)BatteryChargingState.Charging, 0x01, BluetoothDeviceClient.BatteryIoctlVersion1, 0x00 });
+            var immV1Client = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(immV1Api));
+            IoctlResult immV1 = await immV1Client.GetBatteryAsync();
+            Assert(immV1Api.LastOutBufferSize == BluetoothDeviceClient.BatteryIoctlV1ResponseSize,
+                $"Expected BT IOCTL_GET_BATTERY to allocate 8-byte buffer, got {immV1Api.LastOutBufferSize}");
+            Assert(immV1.Success && immV1.Value == 73u && immV1.ChargingState == BatteryChargingState.Charging && immV1.RawChargingFlags == 0x01,
+                $"Expected immediate v1 73/Charging/0x01, got Value={immV1.Value}, State={immV1.ChargingState}, Flags={immV1.RawChargingFlags}");
+
+            // 2) Pending/overlapped 8-byte v1 payload (Charged, rawFlags=0x02, version=1).
+            var ovlV1Api = new FakeNativeOverlappedIoctlApi(
+                completePending: true,
+                bytesReturned: BluetoothDeviceClient.BatteryIoctlV1ResponseSize,
+                payloadValue: 100u,
+                extraOutBytes: new byte[] { (byte)BatteryChargingState.Charged, 0x02, BluetoothDeviceClient.BatteryIoctlVersion1, 0x00 });
+            var ovlV1Client = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(ovlV1Api));
+            IoctlResult ovlV1 = await ovlV1Client.GetBatteryAsync();
+            Assert(ovlV1.Success && ovlV1.Value == 100u && ovlV1.ChargingState == BatteryChargingState.Charged && ovlV1.RawChargingFlags == 0x02,
+                $"Expected overlapped v1 100/Charged/0x02, got Value={ovlV1.Value}, State={ovlV1.ChargingState}, Flags={ovlV1.RawChargingFlags}");
+
+            // 3) Legacy 4-byte response falls back cleanly to Unknown / null flags.
+            var legacyApi = new FakeNativeOverlappedIoctlApi(completePending: false, bytesReturned: 4u, payloadValue: 61u);
+            var legacyClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(legacyApi));
+            IoctlResult legacyRes = await legacyClient.GetBatteryAsync();
+            Assert(legacyRes.Success && legacyRes.Value == 61u && legacyRes.ChargingState == BatteryChargingState.Unknown && legacyRes.RawChargingFlags == null,
+                $"Expected legacy 4-byte 61/Unknown/null, got Value={legacyRes.Value}, State={legacyRes.ChargingState}, Flags={legacyRes.RawChargingFlags}");
+
+            // 4) Unrecognized state byte degrades to Unknown while preserving RawChargingFlags.
+            var unknownStateApi = new FakeNativeOverlappedIoctlApi(
+                completePending: false,
+                bytesReturned: BluetoothDeviceClient.BatteryIoctlV1ResponseSize,
+                payloadValue: 50u,
+                extraOutBytes: new byte[] { 0x7F, 0x80, BluetoothDeviceClient.BatteryIoctlVersion1, 0x00 });
+            var unknownStateClient = new BluetoothDeviceClient(options, BluetoothDeviceClient.CreateOverlappedExecutor(unknownStateApi));
+            IoctlResult unknownStateRes = await unknownStateClient.GetBatteryAsync();
+            Assert(unknownStateRes.Success && unknownStateRes.Value == 50u && unknownStateRes.ChargingState == BatteryChargingState.Unknown && unknownStateRes.RawChargingFlags == 0x80,
+                $"Expected unrecognized state to degrade to Unknown with RawFlags=0x80, got State={unknownStateRes.ChargingState}, Flags={unknownStateRes.RawChargingFlags}");
+        }
+
+        private static async Task TestUsbAndCombinedBatteryChargingStateAsync()
+        {
+            var options = new DeviceIpcOptions
+            {
+                ConnectTimeout = TimeSpan.FromMilliseconds(150),
+                ReadTimeout = TimeSpan.FromMilliseconds(150),
+                BluetoothTimeout = TimeSpan.FromMilliseconds(150)
+            };
+
+            // 1) USB v1 4-byte chunked response + request wire format [0x01, 0x01].
+            var v1Stream = new FakeDelayedPipeStream(
+                TimeSpan.FromMilliseconds(5),
+                new byte[] { UsbPipeClient.StatusOk, 88, (byte)BatteryChargingState.Charging, 0x01 },
+                oneByteAtATime: true);
+            var usbV1Client = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) => Task.FromResult<Stream>(v1Stream)));
+            UsbPipeResult usbV1 = await usbV1Client.GetBatteryAsync();
+            Assert(v1Stream.LastWrittenBytes != null &&
+                   v1Stream.LastWrittenBytes.Length == 2 &&
+                   v1Stream.LastWrittenBytes[0] == UsbPipeClient.CmdGetBattery &&
+                   v1Stream.LastWrittenBytes[1] == UsbPipeClient.BatteryProtocolVersion1,
+                "Expected USB GetBatteryAsync to send 2-byte v1 request [0x01, 0x01]");
+            Assert(usbV1.Success && usbV1.Payload == 88u && usbV1.ChargingState == BatteryChargingState.Charging && usbV1.RawChargingFlags == 0x01,
+                $"Expected USB v1 88/Charging/0x01, got Payload={usbV1.Payload}, State={usbV1.ChargingState}, Flags={usbV1.RawChargingFlags}");
+
+            // 2) USB legacy 2-byte response degrades cleanly to Unknown / null flags.
+            var legacyStream = new FakeDelayedPipeStream(TimeSpan.Zero, new byte[] { UsbPipeClient.StatusOk, 47 });
+            var usbLegacyClient = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) => Task.FromResult<Stream>(legacyStream)));
+            UsbPipeResult usbLegacy = await usbLegacyClient.GetBatteryAsync();
+            Assert(usbLegacy.Success && usbLegacy.Payload == 47u && usbLegacy.ChargingState == BatteryChargingState.Unknown && usbLegacy.RawChargingFlags == null,
+                $"Expected USB legacy 47/Unknown/null, got Payload={usbLegacy.Payload}, State={usbLegacy.ChargingState}, Flags={usbLegacy.RawChargingFlags}");
+
+            // 3) Combined DeviceIpcClient propagates BT charging state when BT succeeds.
+            var btCharging = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(new IoctlResult(true, 64u, 0, false, DeviceIpcFailureKind.None, BatteryChargingState.Discharging, 0x00))));
+            BatteryQueryResult combinedBt = await new DeviceIpcClient(usbV1Client, btCharging).GetBatteryAsync();
+            Assert(combinedBt.Success &&
+                   combinedBt.Source == DeviceBatterySource.Bluetooth &&
+                   combinedBt.Level == 64u &&
+                   combinedBt.ChargingState == BatteryChargingState.Discharging &&
+                   combinedBt.RawChargingFlags == 0x00,
+                $"Expected combined BT 64/Discharging/0x00, got Source={combinedBt.Source}, Level={combinedBt.Level}, State={combinedBt.ChargingState}, Flags={combinedBt.RawChargingFlags}");
+
+            // 4) Combined DeviceIpcClient propagates USB charging state when BT is absent.
+            var btAbsent = new BluetoothDeviceClient(options, new FakeBluetoothExecutor((p, c, e, ct) =>
+                Task.FromResult(IoctlResult.CreateDisconnected())));
+            var usbChargedStream = new FakeDelayedPipeStream(
+                TimeSpan.Zero,
+                new byte[] { UsbPipeClient.StatusOk, 100, (byte)BatteryChargingState.Charged, 0x02 });
+            var usbCharged = new UsbPipeClient(options, new FakeUsbPipeConnector((n, t, ct) => Task.FromResult<Stream>(usbChargedStream)));
+            BatteryQueryResult combinedUsb = await new DeviceIpcClient(usbCharged, btAbsent).GetBatteryAsync();
+            Assert(combinedUsb.Success &&
+                   combinedUsb.Source == DeviceBatterySource.Usb &&
+                   combinedUsb.Level == 100u &&
+                   combinedUsb.ChargingState == BatteryChargingState.Charged &&
+                   combinedUsb.RawChargingFlags == 0x02,
+                $"Expected combined USB 100/Charged/0x02, got Source={combinedUsb.Source}, Level={combinedUsb.Level}, State={combinedUsb.ChargingState}, Flags={combinedUsb.RawChargingFlags}");
         }
     }
 }

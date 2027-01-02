@@ -105,6 +105,8 @@
     <String id="Device.Unavailable">Device status unavailable</String>
     <String id="Device.UnavailableHint">Could not read status from the trackpad driver. Retrying automatically…</String>
     <String id="Battery.LastChecked">Last checked: {0} · Auto-refresh active</String>
+    <String id="Battery.Charging">Charging</String>
+    <String id="Battery.Charged">Fully charged</String>
     <String id="Section.LiveView">Live view</String>
     <String id="LiveView.Hint">Touch the trackpad</String>
     <String id="LiveView.Error">Could not read the trackpad.</String>
@@ -324,6 +326,8 @@
     <String id="Device.Unavailable">Stato dispositivo non disponibile</String>
     <String id="Device.UnavailableHint">Impossibile leggere lo stato dal driver del trackpad. Nuovo tentativo automatico…</String>
     <String id="Battery.LastChecked">Ultimo controllo: {0} · Aggiornamento automatico attivo</String>
+    <String id="Battery.Charging">In carica</String>
+    <String id="Battery.Charged">Completamente carico</String>
     <String id="Section.LiveView">Vista in tempo reale</String>
     <String id="LiveView.Hint">Tocca il trackpad</String>
     <String id="LiveView.Error">Impossibile leggere il trackpad.</String>
@@ -543,6 +547,8 @@
     <String id="Device.Unavailable">Estado del dispositivo no disponible</String>
     <String id="Device.UnavailableHint">No se pudo leer el estado desde el controlador del trackpad. Reintentando automáticamente…</String>
     <String id="Battery.LastChecked">Última comprobación: {0} · Actualización automática activa</String>
+    <String id="Battery.Charging">Cargando</String>
+    <String id="Battery.Charged">Totalmente cargado</String>
     <String id="Section.LiveView">Vista en vivo</String>
     <String id="LiveView.Hint">Toca el trackpad</String>
     <String id="LiveView.Error">No se pudo leer el trackpad.</String>
@@ -762,6 +768,8 @@
     <String id="Device.Unavailable">État de l'appareil indisponible</String>
     <String id="Device.UnavailableHint">Impossible de lire l'état depuis le pilote du trackpad. Nouvelle tentative automatique…</String>
     <String id="Battery.LastChecked">Dernière vérification : {0} · Actualisation automatique active</String>
+    <String id="Battery.Charging">En charge</String>
+    <String id="Battery.Charged">Complètement chargé</String>
     <String id="Section.LiveView">Vue en direct</String>
     <String id="LiveView.Hint">Touchez le trackpad</String>
     <String id="LiveView.Error">Impossible de lire le trackpad.</String>
@@ -981,6 +989,8 @@
     <String id="Device.Unavailable">Gerätestatus nicht verfügbar</String>
     <String id="Device.UnavailableHint">Der Status konnte nicht vom Trackpad-Treiber gelesen werden. Automatischer Wiederholungsversuch…</String>
     <String id="Battery.LastChecked">Zuletzt geprüft: {0} · Automatische Aktualisierung aktiv</String>
+    <String id="Battery.Charging">Wird geladen</String>
+    <String id="Battery.Charged">Vollständig geladen</String>
     <String id="Section.LiveView">Live-Ansicht</String>
     <String id="LiveView.Hint">Berühren Sie das Trackpad</String>
     <String id="LiveView.Error">Das Trackpad konnte nicht gelesen werden.</String>
@@ -1200,6 +1210,8 @@
     <String id="Device.Unavailable">Status do dispositivo indisponível</String>
     <String id="Device.UnavailableHint">Não foi possível ler o status do driver do trackpad. Tentando novamente automaticamente…</String>
     <String id="Battery.LastChecked">Última verificação: {0} · Atualização automática ativa</String>
+    <String id="Battery.Charging">Carregando</String>
+    <String id="Battery.Charged">Totalmente carregado</String>
     <String id="Section.LiveView">Visualização ao vivo</String>
     <String id="LiveView.Hint">Toque no trackpad</String>
     <String id="LiveView.Error">Não foi possível ler o trackpad.</String>
@@ -1419,6 +1431,8 @@
     <String id="Device.Unavailable">Состояние устройства недоступно</String>
     <String id="Device.UnavailableHint">Не удалось получить состояние от драйвера трекпада. Автоматическая повторная попытка…</String>
     <String id="Battery.LastChecked">Последняя проверка: {0} · Автообновление активно</String>
+    <String id="Battery.Charging">Заряжается</String>
+    <String id="Battery.Charged">Полностью заряжен</String>
     <String id="Section.LiveView">Просмотр в реальном времени</String>
     <String id="LiveView.Hint">Коснитесь трекпада</String>
     <String id="LiveView.Error">Не удалось прочитать данные трекпада.</String>
@@ -1638,6 +1652,8 @@
     <String id="Device.Unavailable">无法获取设备状态</String>
     <String id="Device.UnavailableHint">无法从触控板驱动程序读取状态。正在自动重试…</String>
     <String id="Battery.LastChecked">上次检查：{0} · 自动刷新已启用</String>
+    <String id="Battery.Charging">正在充电</String>
+    <String id="Battery.Charged">已充满</String>
     <String id="Section.LiveView">实时视图</String>
     <String id="LiveView.Hint">触摸触控板</String>
     <String id="LiveView.Error">无法读取触控板。</String>
@@ -1857,6 +1873,8 @@
     <String id="Device.Unavailable">デバイスの状態を取得できません</String>
     <String id="Device.UnavailableHint">トラックパッドドライバーから状態を読み取れませんでした。自動的に再試行しています…</String>
     <String id="Battery.LastChecked">最終確認: {0} · 自動更新オン</String>
+    <String id="Battery.Charging">充電中</String>
+    <String id="Battery.Charged">フル充電</String>
     <String id="Section.LiveView">ライブビュー</String>
     <String id="LiveView.Hint">トラックパッドに触れてください</String>
     <String id="LiveView.Error">トラックパッドを読み取れませんでした。</String>
@@ -2076,6 +2094,8 @@
     <String id="Device.Unavailable">장치 상태를 확인할 수 없음</String>
     <String id="Device.UnavailableHint">트랙패드 드라이버에서 상태를 읽지 못했습니다. 자동으로 다시 시도하는 중…</String>
     <String id="Battery.LastChecked">마지막 확인: {0} · 자동 새로 고침 활성</String>
+    <String id="Battery.Charging">충전 중</String>
+    <String id="Battery.Charged">충전 완료</String>
     <String id="Section.LiveView">실시간 보기</String>
     <String id="LiveView.Hint">트랙패드를 터치하세요</String>
     <String id="LiveView.Error">트랙패드를 읽을 수 없습니다.</String>

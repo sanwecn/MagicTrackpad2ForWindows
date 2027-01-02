@@ -17,6 +17,32 @@ namespace AmtPtpControlPanel.Shared
         Usb = 2
     }
 
+    public enum BatteryChargingState
+    {
+        Unknown = 0,
+        Discharging = 1,
+        Charging = 2,
+        Charged = 3
+    }
+
+    internal static class BatteryProtocolHelper
+    {
+        public static BatteryChargingState NormalizeChargingState(byte rawState)
+        {
+            switch (rawState)
+            {
+                case (byte)BatteryChargingState.Discharging:
+                    return BatteryChargingState.Discharging;
+                case (byte)BatteryChargingState.Charging:
+                    return BatteryChargingState.Charging;
+                case (byte)BatteryChargingState.Charged:
+                    return BatteryChargingState.Charged;
+                default:
+                    return BatteryChargingState.Unknown;
+            }
+        }
+    }
+
     public enum DeviceIpcFailureKind
     {
         None = 0,
@@ -65,7 +91,9 @@ namespace AmtPtpControlPanel.Shared
             DeviceIpcFailureKind failureKind,
             DeviceIpcFailureKind bluetoothFailureKind,
             DeviceIpcFailureKind usbFailureKind,
-            bool bluetoothAccessDenied)
+            bool bluetoothAccessDenied,
+            BatteryChargingState chargingState = BatteryChargingState.Unknown,
+            byte? rawChargingFlags = null)
         {
             Success = success;
             Source = source;
@@ -74,11 +102,15 @@ namespace AmtPtpControlPanel.Shared
             BluetoothFailureKind = bluetoothFailureKind;
             UsbFailureKind = usbFailureKind;
             BluetoothAccessDenied = bluetoothAccessDenied;
+            ChargingState = success ? chargingState : BatteryChargingState.Unknown;
+            RawChargingFlags = success ? rawChargingFlags : (byte?)null;
         }
 
         public bool Success { get; }
         public DeviceBatterySource Source { get; }
         public uint Level { get; }
+        public BatteryChargingState ChargingState { get; }
+        public byte? RawChargingFlags { get; }
         public DeviceIpcFailureKind FailureKind { get; }
         public DeviceIpcFailureKind BluetoothFailureKind { get; }
         public DeviceIpcFailureKind UsbFailureKind { get; }
@@ -239,17 +271,28 @@ namespace AmtPtpControlPanel.Shared
         {
         }
 
-        public UsbPipeResult(bool success, uint payload, string errorMessage, DeviceIpcFailureKind failureKind, bool isAccessDenied)
+        public UsbPipeResult(
+            bool success,
+            uint payload,
+            string errorMessage,
+            DeviceIpcFailureKind failureKind,
+            bool isAccessDenied,
+            BatteryChargingState chargingState = BatteryChargingState.Unknown,
+            byte? rawChargingFlags = null)
         {
             Success = success;
             Payload = payload;
             ErrorMessage = errorMessage ?? string.Empty;
             FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
             IsAccessDenied = !success && isAccessDenied;
+            ChargingState = success ? chargingState : BatteryChargingState.Unknown;
+            RawChargingFlags = success ? rawChargingFlags : (byte?)null;
         }
 
         public bool Success { get; }
         public uint Payload { get; }
+        public BatteryChargingState ChargingState { get; }
+        public byte? RawChargingFlags { get; }
         public string ErrorMessage { get; }
         public DeviceIpcFailureKind FailureKind { get; }
         public bool IsAccessDenied { get; }
@@ -279,17 +322,28 @@ namespace AmtPtpControlPanel.Shared
         {
         }
 
-        public IoctlResult(bool success, uint value, int win32Error, bool openFailed, DeviceIpcFailureKind failureKind)
+        public IoctlResult(
+            bool success,
+            uint value,
+            int win32Error,
+            bool openFailed,
+            DeviceIpcFailureKind failureKind,
+            BatteryChargingState chargingState = BatteryChargingState.Unknown,
+            byte? rawChargingFlags = null)
         {
             Success = success;
             Value = value;
             Win32Error = win32Error;
             OpenFailed = openFailed;
             FailureKind = success ? DeviceIpcFailureKind.None : failureKind;
+            ChargingState = success ? chargingState : BatteryChargingState.Unknown;
+            RawChargingFlags = success ? rawChargingFlags : (byte?)null;
         }
 
         public bool Success { get; }
         public uint Value { get; }
+        public BatteryChargingState ChargingState { get; }
+        public byte? RawChargingFlags { get; }
         public int Win32Error { get; }
         public bool OpenFailed { get; }
         public DeviceIpcFailureKind FailureKind { get; }
@@ -502,6 +556,7 @@ namespace AmtPtpControlPanel.Shared
         public const byte CmdReloadSettings = 0x00;
         public const byte CmdGetBattery = 0x01;
         public const byte CmdActuate = 0x02;
+        public const byte BatteryProtocolVersion1 = 0x01;
 
         public const byte StatusOk = 0x00;
         public const byte StatusFail = 0xFF;
@@ -608,6 +663,26 @@ namespace AmtPtpControlPanel.Shared
                     if (_enforceTrustPolicy && !_isTrustedPipeServer(pipe.SafePipeHandle))
                         throw new UnauthorizedAccessException("Untrusted pipe server.");
 
+                    // Switch to message read mode on Windows when supported by the server (real UMDF
+                    // pipe uses PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE) so variable-length
+                    // battery responses (2-byte legacy vs 4-byte v1) complete without waiting for EOF.
+                    if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    {
+                        try
+                        {
+                            pipe.ReadMode = PipeTransmissionMode.Message;
+                        }
+                        catch (PlatformNotSupportedException)
+                        {
+                        }
+                        catch (NotSupportedException)
+                        {
+                        }
+                        catch (IOException)
+                        {
+                        }
+                    }
+
                     return pipe;
                 }
                 catch
@@ -672,15 +747,17 @@ namespace AmtPtpControlPanel.Shared
 
         public async Task<UsbPipeResult> GetBatteryAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
+            byte[] batteryRequest = new byte[] { CmdGetBattery, BatteryProtocolVersion1 };
+
             // Prefer the dedicated read-only interactive-user battery pipe so standard
             // users can read battery without elevation or AllowNonAdminAccess. Fall back
             // to the control pipe only when the battery pipe is disconnected (for example,
             // on older driver versions without the dedicated battery pipe).
-            UsbPipeResult primary = await SendCommandAsync(_batteryPipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
+            UsbPipeResult primary = await SendRequestAsync(_batteryPipeName, batteryRequest, cancellationToken).ConfigureAwait(false);
             if (!primary.IsDisconnected || string.Equals(_batteryPipeName, _pipeName, StringComparison.OrdinalIgnoreCase))
                 return primary;
 
-            UsbPipeResult fallback = await SendCommandAsync(_pipeName, CmdGetBattery, cancellationToken).ConfigureAwait(false);
+            UsbPipeResult fallback = await SendRequestAsync(_pipeName, batteryRequest, cancellationToken).ConfigureAwait(false);
             if (fallback.Success)
                 return fallback;
 
@@ -782,25 +859,81 @@ namespace AmtPtpControlPanel.Shared
                             pipe.FlushAsync(ioCts.Token),
                             ioCts.Token).ConfigureAwait(false);
 
-                        byte[] response = new byte[2];
+                        bool isExtendedBatteryRequest =
+                            request[0] == CmdGetBattery &&
+                            request.Length >= 2 &&
+                            request[1] >= BatteryProtocolVersion1;
+
+                        bool isMessageMode = false;
+                        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                            pipe is PipeStream pipeStreamForMode)
+                        {
+                            try
+                            {
+                                isMessageMode = pipeStreamForMode.ReadMode == PipeTransmissionMode.Message;
+                            }
+                            catch
+                            {
+                                isMessageMode = false;
+                            }
+                        }
+
+                        byte[] response = new byte[isExtendedBatteryRequest ? 4 : 2];
                         int read = 0;
                         while (read < response.Length)
                         {
-                            int n = await BoundedTaskHelper.AwaitBoundedAsync(
-                                pipe.ReadAsync(response, read, response.Length - read, ioCts.Token),
-                                ioCts.Token).ConfigureAwait(false);
+                            int n;
+                            try
+                            {
+                                n = await BoundedTaskHelper.AwaitBoundedAsync(
+                                    pipe.ReadAsync(response, read, response.Length - read, ioCts.Token),
+                                    ioCts.Token).ConfigureAwait(false);
+                            }
+                            catch (IOException) when (isExtendedBatteryRequest && read >= 2 && !ioTimedOut && !cancellationToken.IsCancellationRequested)
+                            {
+                                break;
+                            }
+
                             if (n <= 0)
+                            {
+                                if (isExtendedBatteryRequest && read >= 2)
+                                    break;
                                 throw new IOException("Pipe closed before full response.");
+                            }
+
                             read += n;
+
+                            if (isExtendedBatteryRequest &&
+                                isMessageMode &&
+                                read >= 2 &&
+                                pipe is PipeStream msgPipe &&
+                                msgPipe.IsMessageComplete)
+                            {
+                                break;
+                            }
                         }
 
                         byte status = response[0];
                         byte payload = response[1];
+                        BatteryChargingState chargingState = BatteryChargingState.Unknown;
+                        byte? rawChargingFlags = null;
+                        if (isExtendedBatteryRequest && status == StatusOk && read >= 4)
+                        {
+                            chargingState = BatteryProtocolHelper.NormalizeChargingState(response[2]);
+                            rawChargingFlags = response[3];
+                        }
 
                         switch (status)
                         {
                             case StatusOk:
-                                return new UsbPipeResult(true, request[0] == CmdGetBattery ? (uint)payload : 0u, string.Empty, DeviceIpcFailureKind.None);
+                                return new UsbPipeResult(
+                                    true,
+                                    request[0] == CmdGetBattery ? (uint)payload : 0u,
+                                    string.Empty,
+                                    DeviceIpcFailureKind.None,
+                                    false,
+                                    request[0] == CmdGetBattery ? chargingState : BatteryChargingState.Unknown,
+                                    request[0] == CmdGetBattery ? rawChargingFlags : (byte?)null);
                             case StatusFail:
                                 return new UsbPipeResult(false, 0u, "Driver reported failure.", DeviceIpcFailureKind.DeviceError);
                             case StatusUnknown:
@@ -902,6 +1035,9 @@ namespace AmtPtpControlPanel.Shared
 
         public static readonly uint IOCTL_PTPFILTER_ACTUATE =
             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+
+        public const byte BatteryIoctlVersion1 = 0x01;
+        public const uint BatteryIoctlV1ResponseSize = 8;
 
         private const uint GENERIC_READ = 0x80000000;
         private const uint GENERIC_WRITE = 0x40000000;
@@ -1037,6 +1173,11 @@ namespace AmtPtpControlPanel.Shared
 
         internal static IoctlResult CreateSuccessResult(bool expectData, IntPtr pOutBuffer, uint bytesReturned)
         {
+            return CreateSuccessResult(0u, expectData, pOutBuffer, bytesReturned);
+        }
+
+        internal static IoctlResult CreateSuccessResult(uint controlCode, bool expectData, IntPtr pOutBuffer, uint bytesReturned)
+        {
             if (!expectData)
                 return new IoctlResult(true, 0u, 0, false, DeviceIpcFailureKind.None);
 
@@ -1044,6 +1185,24 @@ namespace AmtPtpControlPanel.Shared
                 return new IoctlResult(false, 0u, IoctlResult.ErrorInvalidData, false, DeviceIpcFailureKind.DeviceError);
 
             uint value = (uint)Marshal.ReadInt32(pOutBuffer);
+            if (controlCode == IOCTL_GET_BATTERY && bytesReturned >= BatteryIoctlV1ResponseSize)
+            {
+                byte rawState = Marshal.ReadByte(pOutBuffer, 4);
+                byte rawFlags = Marshal.ReadByte(pOutBuffer, 5);
+                byte version = Marshal.ReadByte(pOutBuffer, 6);
+                if (version >= BatteryIoctlVersion1)
+                {
+                    return new IoctlResult(
+                        true,
+                        value,
+                        0,
+                        false,
+                        DeviceIpcFailureKind.None,
+                        BatteryProtocolHelper.NormalizeChargingState(rawState),
+                        rawFlags);
+                }
+            }
+
             return new IoctlResult(true, value, 0, false, DeviceIpcFailureKind.None);
         }
 
@@ -1064,6 +1223,7 @@ namespace AmtPtpControlPanel.Shared
             private readonly IntPtr _pOverlapped;
             private readonly IntPtr _pInBuffer;
             private readonly IntPtr _pOutBuffer;
+            private readonly uint _controlCode;
             private readonly bool _expectData;
             private readonly CancellationToken _cancellationToken;
             private readonly TaskCompletionSource<IoctlResult> _tcs;
@@ -1078,6 +1238,7 @@ namespace AmtPtpControlPanel.Shared
                 IntPtr pOverlapped,
                 IntPtr pInBuffer,
                 IntPtr pOutBuffer,
+                uint controlCode,
                 bool expectData,
                 CancellationToken cancellationToken)
             {
@@ -1087,6 +1248,7 @@ namespace AmtPtpControlPanel.Shared
                 _pOverlapped = pOverlapped;
                 _pInBuffer = pInBuffer;
                 _pOutBuffer = pOutBuffer;
+                _controlCode = controlCode;
                 _expectData = expectData;
                 _cancellationToken = cancellationToken;
                 _tcs = new TaskCompletionSource<IoctlResult>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1143,7 +1305,7 @@ namespace AmtPtpControlPanel.Shared
                         int win32Error;
                         if (_nativeApi.GetOverlappedResult(_hDevice, _pOverlapped, out bytesReturned, false, out win32Error))
                         {
-                            result = CreateSuccessResult(_expectData, _pOutBuffer, bytesReturned);
+                            result = CreateSuccessResult(_controlCode, _expectData, _pOutBuffer, bytesReturned);
                         }
                         else
                         {
@@ -1290,9 +1452,14 @@ namespace AmtPtpControlPanel.Shared
                     uint outBufferSize = 0;
                     if (expectData)
                     {
-                        outBufferSize = sizeof(uint);
+                        outBufferSize = controlCode == IOCTL_GET_BATTERY
+                            ? BatteryIoctlV1ResponseSize
+                            : (uint)sizeof(uint);
                         pOutBuffer = Marshal.AllocHGlobal((int)outBufferSize);
-                        Marshal.WriteInt32(pOutBuffer, 0);
+                        for (int offset = 0; offset < (int)outBufferSize; offset += sizeof(int))
+                        {
+                            Marshal.WriteInt32(pOutBuffer, offset, 0);
+                        }
                     }
 
                     uint bytesReturned;
@@ -1309,7 +1476,7 @@ namespace AmtPtpControlPanel.Shared
                         out win32Error);
 
                     if (success)
-                        return Task.FromResult(CreateSuccessResult(expectData, pOutBuffer, bytesReturned));
+                        return Task.FromResult(CreateSuccessResult(controlCode, expectData, pOutBuffer, bytesReturned));
 
                     if (win32Error == ERROR_IO_PENDING)
                     {
@@ -1320,6 +1487,7 @@ namespace AmtPtpControlPanel.Shared
                             pOverlapped,
                             pInBuffer,
                             pOutBuffer,
+                            controlCode,
                             expectData,
                             cancellationToken);
                         ownershipTransferred = true;
@@ -1662,7 +1830,10 @@ namespace AmtPtpControlPanel.Shared
                     btResult.Value,
                     DeviceIpcFailureKind.None,
                     DeviceIpcFailureKind.None,
-                    DeviceIpcFailureKind.None);
+                    DeviceIpcFailureKind.None,
+                    false,
+                    btResult.ChargingState,
+                    btResult.RawChargingFlags);
             }
 
             bool btAccessDenied = !btResult.Success && btResult.Win32Error == IoctlResult.ErrorAccessDenied;
@@ -1679,7 +1850,9 @@ namespace AmtPtpControlPanel.Shared
                     DeviceIpcFailureKind.None,
                     btResult.FailureKind,
                     DeviceIpcFailureKind.None,
-                    btAccessDenied);
+                    btAccessDenied,
+                    usbResult.ChargingState,
+                    usbResult.RawChargingFlags);
             }
 
             DeviceIpcFailureKind combinedFailure;

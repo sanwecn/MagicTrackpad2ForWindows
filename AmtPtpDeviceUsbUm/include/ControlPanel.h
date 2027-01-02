@@ -18,6 +18,15 @@ AmtPtpControlPanelPipeStop(
 
 _IRQL_requires_(PASSIVE_LEVEL)
 NTSTATUS
+AmtPtpReadBatteryStatus(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ UCHAR* BatteryLevel,
+	_Out_ UCHAR* ChargingState,
+	_Out_ UCHAR* RawFlags
+);
+
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
 AmtPtpReadBatteryLevel(
 	_In_  PDEVICE_CONTEXT DeviceContext,
 	_Out_ UCHAR* BatteryLevel

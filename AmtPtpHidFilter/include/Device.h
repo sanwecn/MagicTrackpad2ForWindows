@@ -3,6 +3,7 @@
 #pragma once
 
 #include <PtpProtocol.h>
+#include <BatteryProtocol.h>
 #include "../../common/ThreeFingerDrag.h"
 
 EXTERN_C_START
@@ -38,7 +39,7 @@ typedef struct _BATTERY_CONTEXT {
     volatile LONG Busy;
     LONG SampleEpoch;
     volatile LONG64 Cached;
-    LONG64 Published;
+    volatile LONG64 Published;
     HID_XFER_PACKET Packet;
     UCHAR Report[64];
     PIO_WORKITEM Work;
@@ -275,6 +276,11 @@ PtpFilterSendHidOutputReport(
 
 VOID PtpBatteryInitialize(WDFDEVICE Device);
 VOID PtpBatteryStart(WDFDEVICE Device);
+VOID PtpBatteryUpdateFromInputReport(
+    _In_ PDEVICE_CONTEXT DeviceContext,
+    _In_reads_bytes_(BufferLength) const UCHAR* Buffer,
+    _In_ SIZE_T BufferLength
+);
 EVT_WDF_DEVICE_SELF_MANAGED_IO_SUSPEND PtpBatterySuspend;
 VOID PtpBatteryCleanup(WDFDEVICE Device);
 

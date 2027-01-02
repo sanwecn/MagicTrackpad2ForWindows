@@ -18,6 +18,8 @@ namespace AmtPtpControlPanel.WinUI3
         public ConnectionState State { get; init; }
         public string? Transport { get; init; }
         public uint? BatteryLevel { get; init; }
+        public BatteryChargingState ChargingState { get; init; } = BatteryChargingState.Unknown;
+        public byte? RawChargingFlags { get; init; }
         public string? ErrorDetail { get; init; }
         public DeviceIpcFailureKind FailureKind { get; init; }
         public bool TimedOut => FailureKind == DeviceIpcFailureKind.TimedOut;
@@ -83,6 +85,8 @@ namespace AmtPtpControlPanel.WinUI3
                             State = ConnectionState.Connected,
                             Transport = result.SourceName,
                             BatteryLevel = result.Level,
+                            ChargingState = result.ChargingState,
+                            RawChargingFlags = result.RawChargingFlags,
                             FailureKind = DeviceIpcFailureKind.None,
                             Timestamp = DateTime.Now
                         };

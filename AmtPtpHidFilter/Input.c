@@ -932,10 +932,23 @@ PtpFilterInputParseReport(
 		PtpFilterInputParseMT2Report(Buffer, BufferLength, DeviceContext, PowerEpoch, TransportFailureGeneration);
 		break;
 
+	case 0x90: // Battery status
+		if (AmtIsValidBatteryReport(Buffer, BufferLength))
+		{
+			InterlockedExchange(&DeviceContext->ConsecutiveEmptyReads, 0);
+			PtpBatteryUpdateFromInputReport(DeviceContext, Buffer, BufferLength);
+		}
+		else
+		{
+			TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
+				"%!FUNC! Invalid battery report (len: %Iu)", BufferLength);
+			PtpFilterHandleSpuriousTransportRead(DeviceContext, PowerEpoch, TransportFailureGeneration);
+		}
+		break;
+
 	case 0xF7: // Two packets in one (0xF7, pkt 1 len, <pkt 1>, <pkt 2>)
 	case 0xFC: // Part one of large packet
 	case 0xFE: // Part two of large packet
-	case 0x90: // Battery status
 	default:
 		TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT,
 			"%!FUNC! Unhandled packet (Report ID: 0x%x)", reportId);
