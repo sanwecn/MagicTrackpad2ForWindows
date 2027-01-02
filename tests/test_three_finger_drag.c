@@ -237,11 +237,14 @@ TestLiftDelayAndTimerRelease(void)
     assert(act.Report.ContactCount == 0);
     assert(scanTime == 1310);
 
-    // Driver consumes pending release once a HID read request is retrieved
+    // Driver delivers pending release once a HID read request is retrieved
     scanTime = 0;
-    assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
+    assert(TfdBeginPendingReleaseDelivery(&state, &scanTime) == TFD_TRUE);
     assert(scanTime == 1310);
     assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+    assert(TfdIsReleaseInProgress(&state) == TFD_TRUE);
+    TfdFinishPendingReleaseDelivery(&state, TFD_TRUE, scanTime);
+    assert(TfdIsReleaseInProgress(&state) == TFD_FALSE);
 }
 
 static void
@@ -912,7 +915,7 @@ TestPendingReleaseOrderedAgainstNewContacts(void)
 
         // Also test physical button press while PendingRelease is set
         state.Phase = TFD_STATE_IDLE;
-        TfdRequeuePendingRelease(&state, 4410);
+        TfdFinishPendingReleaseDelivery(&state, TFD_FALSE, 4410);
         assert(TfdHasPendingRelease(&state) == TFD_TRUE);
         f = MakeFrame(450, 4500, 1, 1);
         f.Contacts[0] = MakeContact(7, 3000, 3000, 1, 1);
@@ -1501,9 +1504,12 @@ TestUsbModeSwitchAndSurfaceOffReset(void)
 
         // Deliver the queued synthetic button-up release
         scanTime = 0;
-        assert(TfdConsumePendingRelease(&state, &scanTime) == TFD_TRUE);
+        assert(TfdBeginPendingReleaseDelivery(&state, &scanTime) == TFD_TRUE);
         assert(scanTime == 1110);
         assert(TfdHasPendingRelease(&state) == TFD_FALSE);
+        assert(TfdIsReleaseInProgress(&state) == TFD_TRUE);
+        TfdFinishPendingReleaseDelivery(&state, TFD_TRUE, scanTime);
+        assert(TfdIsReleaseInProgress(&state) == TFD_FALSE);
 
         // Resume with 1-finger touch -> clean passthrough with button up
         f = MakeFrame(500, 5000, 0, 1);

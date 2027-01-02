@@ -1,6 +1,8 @@
 // Device.c: Device handling events for driver.
 
 #include <driver.h>
+#include <Mt2Haptic.h>
+#include <PtpSettingsDefaults.h>
 #include "device.tmh"
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -21,18 +23,6 @@ AmtPtpGetDeviceConfig(
 
 	return NULL;
 }
-
-#define PTP_DEFAULT_BUTTON_DISABLED       0UL
-#define PTP_DEFAULT_STOP_PRESSURE         0xffffffffUL
-#define PTP_DEFAULT_STOP_SIZE             0xffffffffUL
-#define PTP_DEFAULT_IGNORE_BUTTON_FINGER  0UL
-#define PTP_DEFAULT_IGNORE_NEAR_FINGERS   1UL
-#define PTP_DEFAULT_PALM_REJECTION        0UL
-#define PTP_DEFAULT_INVERT_MOVEMENT       0UL
-#define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL
-#define PTP_DEFAULT_FEEDBACK_RELEASE      0x020218UL
-#define PTP_DEFAULT_THREE_FINGER_DRAG     0UL
-#define PTP_DEFAULT_THREE_FINGER_DRAG_DELAY TFD_DEFAULT_RELEASE_DELAY_MS
 
 static VOID
 AmtPtpInitDefaultSettings(
@@ -386,69 +376,34 @@ AmtPtpEvtDevicePrepareHardware(
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
-NTSTATUS
-AmtPtpGetWellspringMode(
-	_In_  PDEVICE_CONTEXT DeviceContext,
-	_Out_ BOOL* IsWellspringModeOn
+static NTSTATUS
+AmtPtpSendClassControlTransfer(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ WDF_USB_BMREQUEST_DIRECTION Direction,
+	_In_ BYTE Request,
+	_In_ USHORT Value,
+	_In_ USHORT Index,
+	_Inout_ PVOID Buffer,
+	_In_ ULONG BufferLength,
+	_Out_opt_ PULONG BytesTransferred
 )
 {
+	WDF_MEMORY_DESCRIPTOR memoryDescriptor;
+	WDF_USB_CONTROL_SETUP_PACKET setupPacket;
+	WDF_REQUEST_SEND_OPTIONS sendOptions;
+	ULONG transferred = 0;
+	NTSTATUS status;
 
-	NTSTATUS						status;
-	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
-	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
-	WDF_REQUEST_SEND_OPTIONS		sendOptions;
-	ULONG							cbTransferred = 0;
-	WDFMEMORY						bufHandle = NULL;
-	unsigned char*					buffer;
-
-	status = STATUS_SUCCESS;
-
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! Entry"
-	);
-
-	// Type 3 does not need a mode switch.
-	if (DeviceContext->DeviceInfo->tp_type == TYPE3) {
-		*IsWellspringModeOn = TRUE;
-		return STATUS_SUCCESS;
-	}
-
-	status = WdfMemoryCreate(
-		WDF_NO_OBJECT_ATTRIBUTES,
-		PagedPool,
-		POOL_TAG_PTP_CONTROL,
-		DeviceContext->DeviceInfo->um_size,
-		&bufHandle,
-		&buffer
-	);
-
-	if (!NT_SUCCESS(status)) {
-		goto cleanup;
-	}
-
-	RtlZeroMemory(
-		buffer,
-		DeviceContext->DeviceInfo->um_size
-	);
-
-	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
-		&memoryDescriptor,
-		buffer,
-		(ULONG) DeviceContext->DeviceInfo->um_size
-	);
+	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(&memoryDescriptor, Buffer, BufferLength);
 
 	WDF_USB_CONTROL_SETUP_PACKET_INIT(
 		&setupPacket,
-		BmRequestDeviceToHost,
+		Direction,
 		BmRequestToInterface,
-		BCM5974_WELLSPRING_MODE_READ_REQUEST_ID,
-		(USHORT)DeviceContext->DeviceInfo->um_req_val,
-		(USHORT)DeviceContext->DeviceInfo->um_req_idx
+		Request,
+		Value,
+		Index
 	);
-
-	// Set stuffs right
 	setupPacket.Packet.bm.Request.Type = BmRequestClass;
 
 	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
@@ -460,9 +415,56 @@ AmtPtpGetWellspringMode(
 		&sendOptions,
 		&setupPacket,
 		&memoryDescriptor,
-		&cbTransferred
+		&transferred
 	);
 
+	if (BytesTransferred != NULL) {
+		*BytesTransferred = transferred;
+	}
+	return status;
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static NTSTATUS
+AmtPtpReadWellspringModeBuffer(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_Out_ WDFMEMORY* OutBufHandle,
+	_Out_ unsigned char** OutBuffer
+)
+{
+	NTSTATUS status;
+	ULONG cbTransferred = 0;
+	WDFMEMORY bufHandle = NULL;
+	unsigned char* buffer = NULL;
+	ULONG umSize = (ULONG)DeviceContext->DeviceInfo->um_size;
+
+	*OutBufHandle = NULL;
+	*OutBuffer = NULL;
+
+	status = WdfMemoryCreate(
+		WDF_NO_OBJECT_ATTRIBUTES,
+		PagedPool,
+		POOL_TAG_PTP_CONTROL,
+		umSize,
+		&bufHandle,
+		&buffer
+	);
+	if (!NT_SUCCESS(status)) {
+		return status;
+	}
+
+	RtlZeroMemory(buffer, umSize);
+
+	status = AmtPtpSendClassControlTransfer(
+		DeviceContext,
+		BmRequestDeviceToHost,
+		BCM5974_WELLSPRING_MODE_READ_REQUEST_ID,
+		(USHORT)DeviceContext->DeviceInfo->um_req_val,
+		(USHORT)DeviceContext->DeviceInfo->um_req_idx,
+		buffer,
+		umSize,
+		&cbTransferred
+	);
 	if (!NT_SUCCESS(status)) {
 		TraceEvents(
 			TRACE_LEVEL_ERROR,
@@ -472,12 +474,13 @@ AmtPtpGetWellspringMode(
 			cbTransferred,
 			DeviceContext->DeviceInfo->um_size
 		);
-		goto cleanup;
+		WdfObjectDelete(bufHandle);
+		return status;
 	}
 
 	// Linux bcm5974 treats a short transfer as an error. Only warn here: the earlier
 	// "behavior mismatch" note came from describing the buffer as sizeof(um_size) bytes.
-	if (cbTransferred != (ULONG) DeviceContext->DeviceInfo->um_size) {
+	if (cbTransferred != umSize) {
 		TraceEvents(
 			TRACE_LEVEL_WARNING,
 			TRACE_DEVICE,
@@ -487,22 +490,42 @@ AmtPtpGetWellspringMode(
 		);
 	}
 
-	// Check mode switch
-	unsigned char wellspringBit = buffer[DeviceContext->DeviceInfo->um_switch_idx];
-	*IsWellspringModeOn = wellspringBit == DeviceContext->DeviceInfo->um_switch_on ? TRUE : FALSE;
+	*OutBufHandle = bufHandle;
+	*OutBuffer = buffer;
+	return STATUS_SUCCESS;
+}
 
-cleanup:
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! Exit"
-	);
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS
+AmtPtpGetWellspringMode(
+	_In_  PDEVICE_CONTEXT DeviceContext,
+	_Out_ BOOL* IsWellspringModeOn
+)
+{
+	NTSTATUS status;
+	WDFMEMORY bufHandle = NULL;
+	unsigned char* buffer = NULL;
+
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
+
+	// Type 3 does not need a mode switch.
+	if (DeviceContext->DeviceInfo->tp_type == TYPE3) {
+		*IsWellspringModeOn = TRUE;
+		return STATUS_SUCCESS;
+	}
+
+	status = AmtPtpReadWellspringModeBuffer(DeviceContext, &bufHandle, &buffer);
+	if (NT_SUCCESS(status)) {
+		unsigned char wellspringBit = buffer[DeviceContext->DeviceInfo->um_switch_idx];
+		*IsWellspringModeOn = wellspringBit == DeviceContext->DeviceInfo->um_switch_on ? TRUE : FALSE;
+	}
+
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
 	if (bufHandle != NULL) {
 		WdfObjectDelete(bufHandle);
 	}
 	return status;
-
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -697,18 +720,11 @@ AmtPtpSetWellspringMode(
 {
 
 	NTSTATUS						status;
-	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
-	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
-	WDF_REQUEST_SEND_OPTIONS		sendOptions;
-	ULONG							cbTransferred = 0;
-	WDFMEMORY						bufHandle = NULL;
-	unsigned char*					buffer;
+	ULONG cbTransferred = 0;
+	WDFMEMORY bufHandle = NULL;
+	unsigned char* buffer = NULL;
 
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION, 
-		TRACE_DRIVER, 
-		"%!FUNC! Entry"
-	);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
 
 	// Push the cached haptic settings whenever the Magic Trackpad 2 enters multitouch mode.
 	// Other families have no haptics, so skip the transfers.
@@ -724,110 +740,31 @@ AmtPtpSetWellspringMode(
 		return STATUS_SUCCESS;
 	}
 
-	status = WdfMemoryCreate(
-		WDF_NO_OBJECT_ATTRIBUTES, 
-		PagedPool, 
-		POOL_TAG_PTP_CONTROL, 
-		DeviceContext->DeviceInfo->um_size, 
-		&bufHandle, 
-		&buffer
-	);
-
+	status = AmtPtpReadWellspringModeBuffer(DeviceContext, &bufHandle, &buffer);
 	if (!NT_SUCCESS(status)) {
 		goto cleanup;
-	}
-
-	RtlZeroMemory(
-		buffer, 
-		DeviceContext->DeviceInfo->um_size
-	);
-
-	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
-		&memoryDescriptor, 
-		buffer, 
-		(ULONG) DeviceContext->DeviceInfo->um_size
-	);
-
-	WDF_USB_CONTROL_SETUP_PACKET_INIT(
-		&setupPacket, 
-		BmRequestDeviceToHost, 
-		BmRequestToInterface,
-		BCM5974_WELLSPRING_MODE_READ_REQUEST_ID,
-		(USHORT) DeviceContext->DeviceInfo->um_req_val, 
-		(USHORT) DeviceContext->DeviceInfo->um_req_idx
-	);
-
-	// Set stuffs right
-	setupPacket.Packet.bm.Request.Type = BmRequestClass;
-
-	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
-
-	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-		DeviceContext->UsbDevice, 
-		WDF_NO_HANDLE, 
-		&sendOptions, 
-		&setupPacket, 
-		&memoryDescriptor, 
-		&cbTransferred
-	);
-
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(
-			TRACE_LEVEL_ERROR, 
-			TRACE_DEVICE, 
-			"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Read) failed with %!STATUS!, cbTransferred = %lu, um_size = %d", 
-			status,
-			cbTransferred,
-			DeviceContext->DeviceInfo->um_size
-		);
-		goto cleanup;
-	}
-
-	// Linux bcm5974 treats a short transfer as an error. Only warn here: the earlier
-	// "behavior mismatch" note came from describing the buffer as sizeof(um_size) bytes.
-	if (cbTransferred != (ULONG) DeviceContext->DeviceInfo->um_size) {
-		TraceEvents(
-			TRACE_LEVEL_WARNING,
-			TRACE_DEVICE,
-			"%!FUNC! Mode-switch read moved %lu bytes, expected %d",
-			cbTransferred,
-			DeviceContext->DeviceInfo->um_size
-		);
 	}
 
 	// Apply the mode switch
 	buffer[DeviceContext->DeviceInfo->um_switch_idx] = IsWellspringModeOn ?
-		(unsigned char) DeviceContext->DeviceInfo->um_switch_on : 
+		(unsigned char) DeviceContext->DeviceInfo->um_switch_on :
 		(unsigned char) DeviceContext->DeviceInfo->um_switch_off;
 
-	// Write configuration
-	WDF_USB_CONTROL_SETUP_PACKET_INIT(
-		&setupPacket, 
-		BmRequestHostToDevice, 
-		BmRequestToInterface,
+	status = AmtPtpSendClassControlTransfer(
+		DeviceContext,
+		BmRequestHostToDevice,
 		BCM5974_WELLSPRING_MODE_WRITE_REQUEST_ID,
-		(USHORT) DeviceContext->DeviceInfo->um_req_val, 
-		(USHORT) DeviceContext->DeviceInfo->um_req_idx
-	);
-
-	// Set stuffs right
-	setupPacket.Packet.bm.Request.Type = BmRequestClass;
-
-	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-		DeviceContext->UsbDevice, 
-		WDF_NO_HANDLE, 
-		&sendOptions, 
-		&setupPacket, 
-		&memoryDescriptor, 
+		(USHORT) DeviceContext->DeviceInfo->um_req_val,
+		(USHORT) DeviceContext->DeviceInfo->um_req_idx,
+		buffer,
+		(ULONG) DeviceContext->DeviceInfo->um_size,
 		&cbTransferred
 	);
-
 	if (!NT_SUCCESS(status)) {
 		TraceEvents(
-			TRACE_LEVEL_ERROR, 
-			TRACE_DEVICE, 
-			"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Write) failed with %!STATUS!", 
+			TRACE_LEVEL_ERROR,
+			TRACE_DEVICE,
+			"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Write) failed with %!STATUS!",
 			status
 		);
 		goto cleanup;
@@ -849,17 +786,12 @@ AmtPtpSetWellspringMode(
 	DeviceContext->IsWellspringModeOn = IsWellspringModeOn;
 
 cleanup:
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! Exit"
-	);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 
 	if (bufHandle != NULL) {
 		WdfObjectDelete(bufHandle);
 	}
 	return status;
-
 }
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -870,134 +802,45 @@ AmtPtpSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux-Ma
 	_In_ ULONG FeedbackRelease
 )
 {
-	NTSTATUS						status = STATUS_UNSUCCESSFUL;
-	WDFMEMORY						bufHandle = NULL;
-	PBYTE							buffer;
-	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
-	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
-	WDF_REQUEST_SEND_OPTIONS		sendOptions;
-	ULONG							cbTransferred = 0;
-	CONST BYTE						mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
-	CONST BYTE						mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 }; // WARNING: sizeof(mt2Release) MUST BE == TO sizeof(mt2Click)!
+	NTSTATUS status = STATUS_SUCCESS;
+	UCHAR report[MT2_HAPTIC_REPORT_SIZE];
+	struct {
+		UCHAR ReportId;
+		USHORT WValue;
+		ULONG Feedback;
+	} requests[2] = {
+		{ MT2_HAPTIC_REPORT_ID_CLICK,   0x0322, FeedbackClick },
+		{ MT2_HAPTIC_REPORT_ID_RELEASE, 0x0323, FeedbackRelease }
+	};
+	ULONG i;
 
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! Entry"
-	);
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry");
 
-	status = WdfMemoryCreate(
-		WDF_NO_OBJECT_ATTRIBUTES,
-		PagedPool,
-		POOL_TAG_PTP_CONTROL,
-		sizeof(mt2Click),
-		&bufHandle,
-		&buffer
-	);
+	for (i = 0; i < ARRAYSIZE(requests); i++) {
+		Mt2HapticPackConfigReport(report, requests[i].ReportId, requests[i].Feedback);
 
-	if (!NT_SUCCESS(status)) {
-		goto cleanup;
-	}
-
-	RtlCopyMemory(
-		buffer,
-		mt2Click,
-		sizeof(mt2Click)
-	);
-
-	buffer[2] = (BYTE)(FeedbackClick >> 0);
-	buffer[5] = (BYTE)(FeedbackClick >> 8);
-	buffer[10] = (BYTE)(FeedbackClick >> 16);
-
-	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
-		&memoryDescriptor,
-		buffer,
-		sizeof(mt2Click)
-	);
-
-	WDF_USB_CONTROL_SETUP_PACKET_INIT(
-		&setupPacket,
-		BmRequestHostToDevice,
-		BmRequestToInterface,
-		9,
-		0x0322,
-		2
-	);
-
-	setupPacket.Packet.bm.Request.Type = BmRequestClass;
-
-	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
-
-	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-		DeviceContext->UsbDevice,
-		WDF_NO_HANDLE,
-		&sendOptions,
-		&setupPacket,
-		&memoryDescriptor,
-		&cbTransferred
-	);
-
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(
-			TRACE_LEVEL_ERROR,
-			TRACE_DEVICE,
-			"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Write) failed with %!STATUS!",
-			status
+		status = AmtPtpSendClassControlTransfer(
+			DeviceContext,
+			BmRequestHostToDevice,
+			9,
+			requests[i].WValue,
+			2,
+			report,
+			sizeof(report),
+			NULL
 		);
-		goto cleanup;
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(
+				TRACE_LEVEL_ERROR,
+				TRACE_DEVICE,
+				"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Write) failed with %!STATUS!",
+				status
+			);
+			break;
+		}
 	}
 
-	RtlCopyMemory(
-		buffer,
-		mt2Release,
-		sizeof(mt2Release)
-	);
-
-	buffer[2] = (BYTE)(FeedbackRelease >> 0);
-	buffer[5] = (BYTE)(FeedbackRelease >> 8);
-	buffer[10] = (BYTE)(FeedbackRelease >> 16);
-
-	WDF_USB_CONTROL_SETUP_PACKET_INIT(
-		&setupPacket,
-		BmRequestHostToDevice,
-		BmRequestToInterface,
-		9,
-		0x0323,
-		2
-	);
-
-	setupPacket.Packet.bm.Request.Type = BmRequestClass;
-
-	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-		DeviceContext->UsbDevice,
-		WDF_NO_HANDLE,
-		&sendOptions,
-		&setupPacket,
-		&memoryDescriptor,
-		&cbTransferred
-	);
-
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(
-			TRACE_LEVEL_ERROR,
-			TRACE_DEVICE,
-			"%!FUNC! WdfUsbTargetDeviceSendControlTransferSynchronously (Write) failed with %!STATUS!",
-			status
-		);
-		goto cleanup;
-	}
-
-cleanup:
-	TraceEvents(
-		TRACE_LEVEL_INFORMATION,
-		TRACE_DRIVER,
-		"%!FUNC! Exit"
-	);
-
-	if (bufHandle != NULL) {
-		WdfObjectDelete(bufHandle);
-	}
+	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
 }
 
@@ -1715,14 +1558,8 @@ AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (hapt
 	_In_ ULONG Feedback
 )
 {
-	NTSTATUS						status;
-	WDF_MEMORY_DESCRIPTOR			memoryDescriptor;
-	WDF_USB_CONTROL_SETUP_PACKET	setupPacket;
-	WDF_REQUEST_SEND_OPTIONS		sendOptions;
-	ULONG							cbTransferred = 0;
-	// Over USB the haptic output report has its own ID, 0x53: the Bluetooth report 0xF2 0x53 ...
-	// without the 0xF2, and with byte 8 repeating byte 10 (as LinuxMagicForce sends it).
-	BYTE							mt2Actuate[] = { 0x53, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x00, 0x01, 0x00, 0x18, 0x48, 0x12 };
+	NTSTATUS status;
+	UCHAR mt2Actuate[MT2_HAPTIC_REPORT_SIZE];
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Entry: Feedback=0x%06lX", Feedback);
 
@@ -1731,43 +1568,20 @@ AmtPtpActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (hapt
 		return STATUS_NOT_SUPPORTED;
 	}
 
-	// Feedback uses the encoding of the FeedbackClick setting (e.g. 0x060617 = medium click).
-	// The second and third bytes are capped as in the Bluetooth filter: above 0x20 and 0x40
-	// LinuxMagicForce calls them experimental hardware-stress settings.
-	mt2Actuate[2] = (BYTE)(Feedback >> 0);
-	mt2Actuate[5] = (BYTE)min((Feedback >> 8) & 0xFF, 0x20UL);
-	mt2Actuate[10] = (BYTE)min((Feedback >> 16) & 0xFF, 0x40UL);
-	mt2Actuate[8] = mt2Actuate[10];
-
-	WDF_MEMORY_DESCRIPTOR_INIT_BUFFER(
-		&memoryDescriptor,
-		mt2Actuate,
-		sizeof(mt2Actuate)
-	);
+	// Over USB, keep mirroring byte 10 into byte 8 (as LinuxMagicForce sends it)
+	// until hardware testing confirms unified firmware semantics across USB and BT.
+	Mt2HapticPackActuateReport(mt2Actuate, Feedback, TRUE);
 
 	// SET_REPORT (Output, ID 0x53) to interface 2, like the 0x22/0x23 feature reports.
-	WDF_USB_CONTROL_SETUP_PACKET_INIT(
-		&setupPacket,
+	status = AmtPtpSendClassControlTransfer(
+		DeviceContext,
 		BmRequestHostToDevice,
-		BmRequestToInterface,
 		9,
 		0x0253,
-		2
-	);
-
-	setupPacket.Packet.bm.Request.Type = BmRequestClass;
-
-	// A click that comes seconds late is useless; don't let an unresponsive device hold the pipe.
-	WDF_REQUEST_SEND_OPTIONS_INIT(&sendOptions, WDF_REQUEST_SEND_OPTION_TIMEOUT);
-	WDF_REQUEST_SEND_OPTIONS_SET_TIMEOUT(&sendOptions, AMT_PTP_USB_CONTROL_TIMEOUT);
-
-	status = WdfUsbTargetDeviceSendControlTransferSynchronously(
-		DeviceContext->UsbDevice,
-		WDF_NO_HANDLE,
-		&sendOptions,
-		&setupPacket,
-		&memoryDescriptor,
-		&cbTransferred
+		2,
+		mt2Actuate,
+		sizeof(mt2Actuate),
+		NULL
 	);
 
 	if (!NT_SUCCESS(status)) {

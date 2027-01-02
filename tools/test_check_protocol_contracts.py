@@ -24,6 +24,7 @@ CONTRACT_FILES = (
     "AmtPtpHidFilter/Driver.c",
     "AmtPtpDeviceUsbUm/ControlPanel.c",
     "AmtPtpDeviceUsbUm/Device.c",
+    "common/include/PtpSettingsDefaults.h",
     "common/ThreeFingerDrag.h",
     "common/include/MagicTrackpad2Descriptor.h",
     "common/include/PtpProtocol.h",
@@ -159,11 +160,11 @@ class ProtocolContractVerifierTests(unittest.TestCase):
         self.assertNotEqual(exit_code, 0)
         self.assertIn("CONTROLPANEL_STATUS_FAIL", stderr)
 
-    def test_detects_usb_registry_default_mutation(self) -> None:
+    def test_detects_shared_registry_default_mutation(self) -> None:
         self._mutate(
-            "AmtPtpDeviceUsbUm/Device.c",
-            "#define PTP_DEFAULT_FEEDBACK_CLICK        0x08081EUL",
-            "#define PTP_DEFAULT_FEEDBACK_CLICK        0x010101UL",
+            "common/include/PtpSettingsDefaults.h",
+            "#define PTP_DEFAULT_FEEDBACK_CLICK          0x08081EUL",
+            "#define PTP_DEFAULT_FEEDBACK_CLICK          0x010101UL",
         )
         exit_code, _, stderr = self._run_cli()
         self.assertNotEqual(exit_code, 0)
@@ -171,11 +172,11 @@ class ProtocolContractVerifierTests(unittest.TestCase):
         self.assertIn("0x00010101", stderr)
         self.assertIn("0x0008081E", stderr)
 
-    def test_detects_bluetooth_header_registry_default_mutation(self) -> None:
+    def test_detects_bluetooth_driver_registry_default_mutation(self) -> None:
         self._mutate(
-            "AmtPtpHidFilter/include/Driver.h",
-            "#define PTP_DEFAULT_FEEDBACK_RELEASE 0x020218UL",
-            "#define PTP_DEFAULT_FEEDBACK_RELEASE 0x030318UL",
+            "AmtPtpHidFilter/Driver.c",
+            'PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE)',
+            'PtpFilterReadSettingValue(L"FeedbackRelease", 0x030318UL)',
         )
         exit_code, _, stderr = self._run_cli()
         self.assertNotEqual(exit_code, 0)

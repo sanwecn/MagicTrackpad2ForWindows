@@ -292,39 +292,6 @@ TfdFinishPendingReleaseDelivery(
     }
 }
 
-// Consumes a pending synthetic button-up release directly (for callers that
-// complete synchronously without a separate finish step).
-TFD_INLINE TFD_BOOL
-TfdConsumePendingRelease(
-    TFD_STATE* State,
-    TFD_U16* OutScanTime
-)
-{
-    if (!State->PendingRelease ||
-        State->PendingReleaseInProgress ||
-        State->SyntheticDownInFlight > 0) {
-        return TFD_FALSE;
-    }
-    State->PendingRelease = TFD_FALSE;
-    if (OutScanTime != 0) {
-        *OutScanTime = State->PendingReleaseScanTime;
-    }
-    return TFD_TRUE;
-}
-
-// Restores a pending release if completing the retrieved HID read request failed.
-TFD_INLINE void
-TfdRequeuePendingRelease(
-    TFD_STATE* State,
-    TFD_U16 ScanTime
-)
-{
-    if (State->Phase == TFD_STATE_IDLE) {
-        State->PendingRelease = TFD_TRUE;
-        State->PendingReleaseScanTime = ScanTime;
-    }
-}
-
 // Resets the state machine to IDLE (e.g., on D0Exit, disconnect, disable, or
 // malformed input recovery). If a synthetic left button was held down (or a
 // release was already pending), marks PendingRelease = TFD_TRUE so the release

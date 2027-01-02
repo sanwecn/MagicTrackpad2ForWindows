@@ -7,9 +7,9 @@ Checks four contract groups using only the Python standard library:
 2. USB Named-Pipe IPC: pipe names, command opcodes, and response status bytes
    (ControlPanel.c <-> DeviceIpcClient.cs).
 3. Registry Settings: value names and default fallback values across USB driver
-   (AmtPtpDeviceUsbUm/Device.c, ControlPanel.c), Bluetooth driver (AmtPtpHidFilter/include/Driver.h,
-   Driver.c, ControlDevice.c), shared header (common/ThreeFingerDrag.h), and C# Control Panel
-   (AmtPtpControlPanel.WinUI3/SettingsService.cs).
+   (AmtPtpDeviceUsbUm/Device.c, ControlPanel.c), Bluetooth driver (AmtPtpHidFilter/Driver.c,
+   ControlDevice.c), shared headers (common/include/PtpSettingsDefaults.h,
+   common/ThreeFingerDrag.h), and C# Control Panel (AmtPtpControlPanel.WinUI3/SettingsService.cs).
 4. HID Vendor Usages: vendor usage page and per-finger vendor usages
    (common/include/MagicTrackpad2Descriptor.h, common/include/PtpProtocol.h <->
    AmtPtpControlPanel.WinUI3/TouchpadReader.cs).
@@ -544,17 +544,35 @@ def check_registry_settings(repo_root: Path) -> GroupResult:
 
     usb_dev_rel = "AmtPtpDeviceUsbUm/Device.c"
     usb_cp_rel = "AmtPtpDeviceUsbUm/ControlPanel.c"
-    bt_hdr_rel = "AmtPtpHidFilter/include/Driver.h"
     bt_drv_rel = "AmtPtpHidFilter/Driver.c"
     bt_ctl_rel = "AmtPtpHidFilter/ControlDevice.c"
+    defaults_rel = "common/include/PtpSettingsDefaults.h"
     tfd_rel = "common/ThreeFingerDrag.h"
     cs_rel = "AmtPtpControlPanel.WinUI3/SettingsService.cs"
 
     tfd_macros = parse_c_defines(read_text(repo_root, tfd_rel), tfd_rel)
     require_c_define(tfd_macros, "TFD_DEFAULT_RELEASE_DELAY_MS", tfd_rel)
 
+    defaults_macros = parse_c_defines(read_text(repo_root, defaults_rel), defaults_rel)
+    for req_macro in (
+        "PTP_DEFAULT_BUTTON_DISABLED",
+        "PTP_DEFAULT_STOP_PRESSURE",
+        "PTP_DEFAULT_STOP_SIZE",
+        "PTP_DEFAULT_IGNORE_BUTTON_FINGER",
+        "PTP_DEFAULT_IGNORE_NEAR_FINGERS",
+        "PTP_DEFAULT_PALM_REJECTION",
+        "PTP_DEFAULT_INVERT_MOVEMENT",
+        "PTP_DEFAULT_FEEDBACK_CLICK",
+        "PTP_DEFAULT_FEEDBACK_RELEASE",
+        "PTP_DEFAULT_THREE_FINGER_DRAG",
+        "PTP_DEFAULT_THREE_FINGER_DRAG_DELAY",
+    ):
+        require_c_define(defaults_macros, req_macro, defaults_rel)
+
+    shared_macros = {**tfd_macros, **defaults_macros}
+
     usb_dev_src = read_text(repo_root, usb_dev_rel)
-    usb_macros = {**tfd_macros, **parse_c_defines(usb_dev_src, usb_dev_rel)}
+    usb_macros = {**shared_macros, **parse_c_defines(usb_dev_src, usb_dev_rel)}
     usb_defaults = _parse_c_setting_reads(
         strip_c_comments(usb_dev_src),
         re.compile(r"\bReadSettingValueFromKey\s*\(\s*[^,]+,\s*(L\"(?:\\.|[^\"\\])*\")\s*,\s*([^)]+)\)"),
@@ -569,10 +587,7 @@ def check_registry_settings(repo_root: Path) -> GroupResult:
     )
     usb_defaults.update(usb_cp_defaults)
 
-    bt_hdr_macros = parse_c_defines(read_text(repo_root, bt_hdr_rel), bt_hdr_rel)
-    for req_macro in ("PTP_DEFAULT_FEEDBACK_CLICK", "PTP_DEFAULT_FEEDBACK_RELEASE"):
-        require_c_define(bt_hdr_macros, req_macro, bt_hdr_rel)
-    bt_macros = {**tfd_macros, **bt_hdr_macros}
+    bt_macros = shared_macros
 
     bt_read_re = re.compile(r"\bPtpFilterReadSettingValue\s*\(\s*(L\"(?:\\.|[^\"\\])*\")\s*,\s*([^)]+)\)")
     bt_defaults = _parse_c_setting_reads(

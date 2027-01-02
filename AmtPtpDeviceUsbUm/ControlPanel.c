@@ -2,6 +2,7 @@
 
 #include <driver.h>
 #include <sddl.h>
+#include "include/MonotonicClock.h"
 #include "ControlPanel.tmh"
 
 //
@@ -142,18 +143,6 @@ AmtPtpReadBatteryLevel(
 	);
 
 	return STATUS_SUCCESS;
-}
-
-// Milliseconds on a precise monotonic clock (GetTickCount64 steps by ~16 ms).
-static
-ULONGLONG
-AmtPtpMilliseconds(VOID)
-{
-    LARGE_INTEGER counter, frequency;
-
-    QueryPerformanceCounter(&counter);
-    QueryPerformanceFrequency(&frequency);
-    return (ULONGLONG)(counter.QuadPart / (frequency.QuadPart / 1000));
 }
 
 //
@@ -556,7 +545,7 @@ AmtPtpRunPipeServer(
         {
             // One request at a time is served, so the gap needs no lock.
             ULONG       feedback;
-            ULONGLONG   elapsed = AmtPtpMilliseconds() - lastActuate;
+            ULONGLONG   elapsed = AmtPtpGetMonotonicMs() - lastActuate;
             NTSTATUS    st;
 
             if (bytesRead == 4) {
@@ -571,7 +560,7 @@ AmtPtpRunPipeServer(
             if (elapsed < ACTUATE_MIN_GAP_MS) {
                 Sleep((DWORD)(ACTUATE_MIN_GAP_MS - elapsed));
             }
-            lastActuate = AmtPtpMilliseconds();
+            lastActuate = AmtPtpGetMonotonicMs();
             st = AmtPtpActuate(devCtx, feedback);
 
             response[0] = NT_SUCCESS(st)

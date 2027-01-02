@@ -1,7 +1,6 @@
 // HidCommon.h: Shared HID report IDs, descriptor opcodes, and virtual vendor ID
 #pragma once
 
-#define REPORTID_STANDARDMOUSE 0x02
 #define REPORTID_MULTITOUCH 0x05
 #define REPORTID_REPORTMODE 0x04
 #define REPORTID_PTPHQA 0x08
@@ -16,13 +15,10 @@
 #define USAGE_PAGE_1 0x06
 #define USAGE      0x09
 #define USAGE_2    0x0a
-#define USAGE_MINIMUM 0x19
-#define USAGE_MAXIMUM 0x29
 #define LOGICAL_MINIMUM 0x15
 #define LOGICAL_MAXIMUM 0x25
 #define LOGICAL_MAXIMUM_2 0x26
 #define LOGICAL_MAXIMUM_3 0x27
-#define PHYSICAL_MINIMUM 0x35
 #define PHYSICAL_MAXIMUM 0x45
 #define PHYSICAL_MAXIMUM_2 0x46
 #define PHYSICAL_MAXIMUM_3 0x47

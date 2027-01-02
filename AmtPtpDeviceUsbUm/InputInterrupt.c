@@ -2,6 +2,7 @@
 
 #include <driver.h>
 #include <Mt2Decoder.h>
+#include "include/MonotonicClock.h"
 #include "InputInterrupt.tmh"
 
 _IRQL_requires_(PASSIVE_LEVEL)
@@ -417,17 +418,6 @@ exit:
 	);
 	return Status;
 
-}
-
-static TFD_U64
-AmtPtpGetMonotonicMs(VOID)
-{
-	LARGE_INTEGER counter, frequency;
-	if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart >= 1000) {
-		QueryPerformanceCounter(&counter);
-		return (TFD_U64)(counter.QuadPart / (frequency.QuadPart / 1000));
-	}
-	return (TFD_U64)GetTickCount64();
 }
 
 static BOOLEAN

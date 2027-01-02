@@ -12,6 +12,8 @@
 #include <MagicTrackpad2Descriptor.h>
 #include <PtpProtocol.h>
 #include <Mt2Decoder.h>
+#include <Mt2Haptic.h>
+#include <PtpSettingsDefaults.h>
 
 #include "golden_descriptors.h"
 
@@ -1140,6 +1142,110 @@ static VOID TestPointerLockProtectionOnThirdFinger(void)
 	}
 }
 
+static void TestMt2HapticPackingAndDefaults(void)
+{
+	UCHAR report[MT2_HAPTIC_REPORT_SIZE];
+
+	// 1. Default click report (0x08081E)
+	{
+		static const UCHAR expectedClick[MT2_HAPTIC_REPORT_SIZE] = {
+			0x22, 0x01, 0x1E, 0x78, 0x02, 0x08, 0x24,
+			0x30, 0x06, 0x01, 0x08, 0x18, 0x48, 0x13
+		};
+		memset(report, 0xAA, sizeof(report));
+		Mt2HapticPackClickReport(report, PTP_DEFAULT_FEEDBACK_CLICK);
+		CHECK(memcmp(report, expectedClick, sizeof(expectedClick)) == 0,
+			"Mt2HapticPackClickReport(default) matches golden 14 bytes");
+	}
+
+	// 2. Default release report (0x020218)
+	{
+		static const UCHAR expectedRelease[MT2_HAPTIC_REPORT_SIZE] = {
+			0x23, 0x01, 0x18, 0x78, 0x02, 0x02, 0x24,
+			0x30, 0x06, 0x01, 0x02, 0x18, 0x48, 0x13
+		};
+		memset(report, 0xAA, sizeof(report));
+		Mt2HapticPackReleaseReport(report, PTP_DEFAULT_FEEDBACK_RELEASE);
+		CHECK(memcmp(report, expectedRelease, sizeof(expectedRelease)) == 0,
+			"Mt2HapticPackReleaseReport(default) matches golden 14 bytes");
+	}
+
+	// 3. Config report does not cap bytes 2/5/10
+	{
+		Mt2HapticPackClickReport(report, 0xFF80FEUL);
+		CHECK_EQ_U32(report[0], 0x22, "Click report ID");
+		CHECK_EQ_U32(report[2], 0xFE, "Click byte 2 uncapped");
+		CHECK_EQ_U32(report[5], 0x80, "Click byte 5 uncapped");
+		CHECK_EQ_U32(report[8], 0x06, "Click byte 8 fixed 0x06");
+		CHECK_EQ_U32(report[10], 0xFF, "Click byte 10 uncapped");
+		CHECK_EQ_U32(report[13], 0x13, "Click byte 13 trailer");
+	}
+
+	// 4. Actuate report: normal value (0x060617) for USB (mirror=TRUE) vs BT (mirror=FALSE)
+	{
+		static const UCHAR expectedUsb[MT2_HAPTIC_REPORT_SIZE] = {
+			0x53, 0x01, 0x17, 0x78, 0x02, 0x06, 0x24,
+			0x30, 0x06, 0x01, 0x06, 0x18, 0x48, 0x12
+		};
+		Mt2HapticPackActuateReport(report, 0x060617UL, TRUE);
+		CHECK(memcmp(report, expectedUsb, sizeof(expectedUsb)) == 0,
+			"Actuate USB (0x060617) matches golden 14 bytes");
+
+		Mt2HapticPackActuateReport(report, 0x060617UL, FALSE);
+		CHECK(memcmp(report, expectedUsb, sizeof(expectedUsb)) == 0,
+			"Actuate BT (0x060617) matches golden 14 bytes");
+	}
+
+	// 5. Actuate report byte 8 semantics: USB mirrors clamped byte 10, BT stays 0x06
+	{
+		Mt2HapticPackActuateReport(report, 0x121533UL, TRUE);
+		CHECK_EQ_U32(report[2], 0x33, "Actuate USB byte 2");
+		CHECK_EQ_U32(report[5], 0x15, "Actuate USB byte 5 below cap");
+		CHECK_EQ_U32(report[8], 0x12, "Actuate USB byte 8 mirrors byte 10");
+		CHECK_EQ_U32(report[10], 0x12, "Actuate USB byte 10 below cap");
+
+		Mt2HapticPackActuateReport(report, 0x121533UL, FALSE);
+		CHECK_EQ_U32(report[2], 0x33, "Actuate BT byte 2");
+		CHECK_EQ_U32(report[5], 0x15, "Actuate BT byte 5 below cap");
+		CHECK_EQ_U32(report[8], 0x06, "Actuate BT byte 8 remains 0x06");
+		CHECK_EQ_U32(report[10], 0x12, "Actuate BT byte 10 below cap");
+	}
+
+	// 6. Actuate report clamping boundaries (byte 5 <= 0x20, byte 10 <= 0x40, byte 2 uncapped)
+	{
+		Mt2HapticPackActuateReport(report, 0x4020FFUL, TRUE);
+		CHECK_EQ_U32(report[2], 0xFF, "Actuate exact boundary byte 2");
+		CHECK_EQ_U32(report[5], 0x20, "Actuate exact boundary byte 5 == 0x20");
+		CHECK_EQ_U32(report[8], 0x40, "Actuate exact boundary USB byte 8 == 0x40");
+		CHECK_EQ_U32(report[10], 0x40, "Actuate exact boundary byte 10 == 0x40");
+
+		Mt2HapticPackActuateReport(report, 0xFF99ABUL, TRUE);
+		CHECK_EQ_U32(report[2], 0xAB, "Actuate over-cap byte 2 uncapped");
+		CHECK_EQ_U32(report[5], 0x20, "Actuate over-cap byte 5 clamped to 0x20");
+		CHECK_EQ_U32(report[8], 0x40, "Actuate over-cap USB byte 8 mirrors clamped 0x40");
+		CHECK_EQ_U32(report[10], 0x40, "Actuate over-cap byte 10 clamped to 0x40");
+
+		Mt2HapticPackActuateReport(report, 0x4121FFUL, FALSE);
+		CHECK_EQ_U32(report[2], 0xFF, "Actuate over-cap BT byte 2 uncapped");
+		CHECK_EQ_U32(report[5], 0x20, "Actuate over-cap BT byte 5 clamped to 0x20");
+		CHECK_EQ_U32(report[8], 0x06, "Actuate over-cap BT byte 8 stays 0x06");
+		CHECK_EQ_U32(report[10], 0x40, "Actuate over-cap BT byte 10 clamped to 0x40");
+	}
+
+	// 7. Shared settings defaults sanity checks
+	CHECK_EQ_U32(PTP_DEFAULT_BUTTON_DISABLED, 0UL, "PTP_DEFAULT_BUTTON_DISABLED");
+	CHECK_EQ_U32(PTP_DEFAULT_STOP_PRESSURE, 0xffffffffUL, "PTP_DEFAULT_STOP_PRESSURE");
+	CHECK_EQ_U32(PTP_DEFAULT_STOP_SIZE, 0xffffffffUL, "PTP_DEFAULT_STOP_SIZE");
+	CHECK_EQ_U32(PTP_DEFAULT_IGNORE_BUTTON_FINGER, 0UL, "PTP_DEFAULT_IGNORE_BUTTON_FINGER");
+	CHECK_EQ_U32(PTP_DEFAULT_IGNORE_NEAR_FINGERS, 1UL, "PTP_DEFAULT_IGNORE_NEAR_FINGERS");
+	CHECK_EQ_U32(PTP_DEFAULT_PALM_REJECTION, 0UL, "PTP_DEFAULT_PALM_REJECTION");
+	CHECK_EQ_U32(PTP_DEFAULT_INVERT_MOVEMENT, 0UL, "PTP_DEFAULT_INVERT_MOVEMENT");
+	CHECK_EQ_U32(PTP_DEFAULT_FEEDBACK_CLICK, 0x08081EUL, "PTP_DEFAULT_FEEDBACK_CLICK");
+	CHECK_EQ_U32(PTP_DEFAULT_FEEDBACK_RELEASE, 0x020218UL, "PTP_DEFAULT_FEEDBACK_RELEASE");
+	CHECK_EQ_U32(PTP_DEFAULT_THREE_FINGER_DRAG, 0UL, "PTP_DEFAULT_THREE_FINGER_DRAG");
+	CHECK_EQ_U32(PTP_DEFAULT_THREE_FINGER_DRAG_DELAY, 300UL, "PTP_DEFAULT_THREE_FINGER_DRAG_DELAY");
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -1151,6 +1257,7 @@ int main(void)
 	TestTransportSpecificsAndSettingsMatrix();
 	TestUpperCoordinateClamping();
 	TestPointerLockProtectionOnThirdFinger();
+	TestMt2HapticPackingAndDefaults();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

@@ -263,7 +263,6 @@
     <ClInclude Include="include\Device.h" />
     <ClInclude Include="include\Diagnostics.h" />
     <ClInclude Include="include\Hac.h" />
-    <ClInclude Include="include\HidCommon.h" />
     <ClInclude Include="include\HidDevice.h" />
     <ClInclude Include="include\HidMiniport.h" />
     <ClInclude Include="include\Input.h" />
@@ -276,6 +275,8 @@
     <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h" />
     <ClInclude Include="..\common\include\PtpProtocol.h" />
     <ClInclude Include="..\common\include\Mt2Decoder.h" />
+    <ClInclude Include="..\common\include\Mt2Haptic.h" />
+    <ClInclude Include="..\common\include\PtpSettingsDefaults.h" />
     <ClInclude Include="..\common\ThreeFingerDrag.h" />
   </ItemGroup>
   <ItemGroup>
