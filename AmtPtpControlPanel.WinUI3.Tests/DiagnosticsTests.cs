@@ -1631,6 +1631,74 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public async Task TestReloadSettingsBluetoothDisconnectedClearsWarningAsync()
+    {
+        var usbSuccess = new FakeUsbTransport(
+            battery: new UsbPipeResult(true, 100u, "", DeviceIpcFailureKind.None),
+            reload: new UsbPipeResult(true, 0u, "", DeviceIpcFailureKind.None));
+        var usbDisconnected = new FakeUsbTransport(
+            battery: new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected),
+            reload: new UsbPipeResult(false, 0u, "Not found", DeviceIpcFailureKind.Disconnected));
+
+        // 1. Pure-USB setup: BT control device opens (openFailed: false) but IOCTL returns ERROR_DEVICE_NOT_CONNECTED.
+        var btNotConnectedClient = new DeviceIpcClient(
+            usbSuccess,
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false),
+                reload: IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false)));
+
+        DeviceReloadResult usbOnlyResult = await btNotConnectedClient.ReloadSettingsAsync();
+        AssertTrue(usbOnlyResult.UsbSucceeded, "Expected USB reload to succeed.");
+        AssertTrue(usbOnlyResult.BluetoothDeviceNotPresent, "Expected BluetoothDeviceNotPresent == true for Disconnected IOCTL.");
+        AssertFalse(usbOnlyResult.BluetoothFailed, "Expected BluetoothFailed == false for Disconnected IOCTL.");
+        AssertFalse(usbOnlyResult.AnyFailed, "Expected AnyFailed == false when USB succeeds and Bluetooth is Disconnected.");
+        AssertFalse(TrackpadDeviceProbe.ShouldShowReloadWarning(usbOnlyResult),
+            "Reload warning must not be shown when USB succeeds and Bluetooth returns Disconnected (ERROR_DEVICE_NOT_CONNECTED, openFailed: false).");
+
+        // 2. Both transports disconnected: warning must still be shown because neither driver reloaded.
+        var bothDisconnectedClient = new DeviceIpcClient(
+            usbDisconnected,
+            new FakeBluetoothTransport(
+                battery: IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false),
+                reload: IoctlResult.CreateDisconnected(IoctlResult.ErrorDeviceNotConnected, openFailed: false)));
+
+        DeviceReloadResult bothDisconnectedResult = await bothDisconnectedClient.ReloadSettingsAsync();
+        AssertFalse(bothDisconnectedResult.AnySucceeded, "Expected AnySucceeded == false when both transports are disconnected.");
+        AssertTrue(bothDisconnectedResult.BluetoothDeviceNotPresent, "Expected BluetoothDeviceNotPresent == true when both are disconnected.");
+        AssertFalse(bothDisconnectedResult.BluetoothFailed, "Expected BluetoothFailed == false when both are disconnected.");
+        AssertFalse(bothDisconnectedResult.AnyFailed, "Expected AnyFailed == false when both are disconnected.");
+        AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(bothDisconnectedResult),
+            "Reload warning must still be shown when neither USB nor Bluetooth is connected.");
+
+        // 3. Real Bluetooth errors (AccessDenied, TimedOut, Protocol/DeviceError) must keep BluetoothFailed == true and show warning.
+        IoctlResult[] bluetoothFailures =
+        {
+            new IoctlResult(false, 0u, IoctlResult.ErrorAccessDenied, openFailed: true),
+            IoctlResult.CreateTimeout(),
+            new IoctlResult(false, 0u, IoctlResult.ErrorInvalidData, openFailed: false)
+        };
+
+        foreach (IoctlResult failure in bluetoothFailures)
+        {
+            var client = new DeviceIpcClient(
+                usbSuccess,
+                new FakeBluetoothTransport(
+                    battery: failure,
+                    reload: failure));
+
+            DeviceReloadResult failureResult = await client.ReloadSettingsAsync();
+            AssertFalse(failureResult.BluetoothDeviceNotPresent,
+                $"Expected BluetoothDeviceNotPresent == false for Win32={failure.Win32Error}, Kind={failure.FailureKind}.");
+            AssertTrue(failureResult.BluetoothFailed,
+                $"Expected BluetoothFailed == true for Win32={failure.Win32Error}, Kind={failure.FailureKind}.");
+            AssertTrue(failureResult.AnyFailed,
+                $"Expected AnyFailed == true for Win32={failure.Win32Error}, Kind={failure.FailureKind}.");
+            AssertTrue(TrackpadDeviceProbe.ShouldShowReloadWarning(failureResult),
+                $"Expected ShouldShowReloadWarning == true for Win32={failure.Win32Error}, Kind={failure.FailureKind}.");
+        }
+    }
+
+    [Fact]
     public async Task TestTrackpadDeviceProbeUsesSharedIpcClient()
     {
         // 1. Bluetooth connected (preferred over USB)
