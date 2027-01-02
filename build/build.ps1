@@ -451,7 +451,6 @@ function Assert-SafeOutputDirectory {
     $protectedRepoDirs = @(
         '.git',
         '.github',
-        'AmtPtpControlPanel',
         'AmtPtpControlPanel.WinUI3',
         'AmtPtpControlPanel.WinUI3.Tests',
         'AmtPtpDeviceUsbUm',

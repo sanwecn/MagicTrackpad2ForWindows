@@ -1,7 +1,6 @@
 # Magic Trackpad 2 Control Panel (WinUI 3)
 
-A modern WinUI 3 re-implementation of the WinForms `AmtPtpControlPanel`.
-It keeps the exact same driver/registry behavior but replaces the UI with a
+The WinUI 3 Control Panel for Magic Trackpad 2 on Windows, featuring a
 clean, theme-aware Windows 11 style layout (Mica backdrop, cards, modern
 controls).
 
@@ -78,8 +77,5 @@ dotnet publish AmtPtpControlPanel.WinUI3.csproj -p:PublishProfile=win-arm64
 
 ## Notes
 
-- The legacy WinForms project in `../AmtPtpControlPanel` also uses an
-  `asInvoker` manifest and on-demand UAC elevation on Apply (see `Program.cs`,
-  `app.manifest`, and `Main.cs`).
 - Translations are embedded; to change them, edit
   `AmtPtpControlPanel.Localization.xml` and rebuild.

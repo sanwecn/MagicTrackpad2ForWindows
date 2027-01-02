@@ -4,21 +4,12 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <TestTarget Condition="'$(TestTarget)' == ''">Modern</TestTarget>
-    <DefaultItemExcludes>$(DefaultItemExcludes);LegacyTarget\**;ModernTarget\**</DefaultItemExcludes>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(TestTarget)' == 'Legacy'">
-    <DefineConstants>$(DefineConstants);TEST_LEGACY</DefineConstants>
-  </PropertyGroup>
-
-  <ItemGroup Condition="'$(TestTarget)' == 'Legacy'">
-    <ProjectReference Include="LegacyTarget\AmtPtpControlPanel.Shared.LegacyTarget.csproj" />
-  </ItemGroup>
-
-  <ItemGroup Condition="'$(TestTarget)' != 'Legacy'">
-    <ProjectReference Include="ModernTarget\AmtPtpControlPanel.Shared.ModernTarget.csproj" />
+  <ItemGroup>
+    <Compile Include="..\AmtPtpControlPanel.Shared\DeviceIpcClient.cs" Link="Shared\DeviceIpcClient.cs" />
   </ItemGroup>
 
 </Project>
