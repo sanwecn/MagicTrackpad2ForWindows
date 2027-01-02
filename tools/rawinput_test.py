@@ -11,8 +11,12 @@ length — using bRawData[:n] would silently truncate every report to 1 byte.
 """
 
 import ctypes
-from ctypes import wintypes as wt
-import tkinter as tk
+import sys
+
+try:
+    import tkinter as tk
+except ImportError:
+    tk = None
 
 # ---------------------------------------------------------------------------
 # Protocol constants
@@ -33,12 +37,8 @@ CANVAS_W = int(CANVAS_H * (X_RANGE / Y_RANGE))
 COLOR_TOUCH, COLOR_HOVER, COLOR_BTN = "#2563eb", "#93b4f5", "#dc2626"
 
 # ---------------------------------------------------------------------------
-# Win32 types
+# Win32 types & Raw Input structures
 # ---------------------------------------------------------------------------
-LRESULT  = ctypes.c_ssize_t
-LONG_PTR = ctypes.c_ssize_t
-WNDPROC  = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
-
 GWLP_WNDPROC = -4
 
 RIDEV_INPUTSINK = 0x00000100
@@ -46,58 +46,69 @@ RIDEV_DEVNOTIFY = 0x00002000
 RID_INPUT       = 0x10000003
 WM_INPUT        = 0x00FF
 
-# ---------------------------------------------------------------------------
-# Raw Input structures
-# ---------------------------------------------------------------------------
-class RAWINPUTDEVICE(ctypes.Structure):
-    _fields_ = [
-        ("usUsagePage", wt.USHORT),
-        ("usUsage",     wt.USHORT),
-        ("dwFlags",     wt.DWORD),
-        ("hwndTarget",  wt.HWND),
+if sys.platform == "win32":
+    from ctypes import wintypes as wt
+
+    LRESULT  = ctypes.c_ssize_t
+    LONG_PTR = ctypes.c_ssize_t
+    WNDPROC  = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+    class RAWINPUTDEVICE(ctypes.Structure):
+        _fields_ = [
+            ("usUsagePage", wt.USHORT),
+            ("usUsage",     wt.USHORT),
+            ("dwFlags",     wt.DWORD),
+            ("hwndTarget",  wt.HWND),
+        ]
+
+    class RAWINPUTHEADER(ctypes.Structure):
+        _fields_ = [
+            ("dwType",  wt.DWORD),
+            ("dwSize",  wt.DWORD),
+            ("hDevice", wt.HANDLE),
+            ("wParam",  wt.WPARAM),
+        ]
+
+    class RAWHID(ctypes.Structure):
+        _fields_ = [
+            ("dwSizeHid", wt.DWORD),
+            ("dwCount",   wt.DWORD),
+            ("bRawData",  ctypes.c_ubyte * 1),   # variable-length, do NOT slice
+        ]
+
+    class RAWINPUT(ctypes.Structure):
+        _fields_ = [
+            ("header", RAWINPUTHEADER),
+            ("hid",    RAWHID),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+    user32.RegisterRawInputDevices.argtypes = [
+        ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT
     ]
+    user32.RegisterRawInputDevices.restype = wt.BOOL
 
-class RAWINPUTHEADER(ctypes.Structure):
-    _fields_ = [
-        ("dwType",  wt.DWORD),
-        ("dwSize",  wt.DWORD),
-        ("hDevice", wt.HANDLE),
-        ("wParam",  wt.WPARAM),
+    user32.GetRawInputData.argtypes = [
+        wt.HANDLE, wt.UINT, ctypes.c_void_p,
+        ctypes.POINTER(wt.UINT), wt.UINT
     ]
+    user32.GetRawInputData.restype = wt.UINT
 
-class RAWHID(ctypes.Structure):
-    _fields_ = [
-        ("dwSizeHid", wt.DWORD),
-        ("dwCount",   wt.DWORD),
-        ("bRawData",  ctypes.c_ubyte * 1),   # variable-length, do NOT slice
-    ]
-
-class RAWINPUT(ctypes.Structure):
-    _fields_ = [
-        ("header", RAWINPUTHEADER),
-        ("hid",    RAWHID),
-    ]
-
-# ---------------------------------------------------------------------------
-# Win32 functions
-# ---------------------------------------------------------------------------
-user32 = ctypes.WinDLL("user32", use_last_error=True)
-
-user32.RegisterRawInputDevices.argtypes = [
-    ctypes.POINTER(RAWINPUTDEVICE), wt.UINT, wt.UINT
-]
-user32.RegisterRawInputDevices.restype = wt.BOOL
-
-user32.GetRawInputData.argtypes = [
-    wt.HANDLE, wt.UINT, ctypes.c_void_p,
-    ctypes.POINTER(wt.UINT), wt.UINT
-]
-user32.GetRawInputData.restype = wt.UINT
-
-user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
-user32.GetWindowLongPtrW.restype  = LONG_PTR
-user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, LONG_PTR]
-user32.SetWindowLongPtrW.restype  = LONG_PTR
+    user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+    user32.GetWindowLongPtrW.restype  = LONG_PTR
+    user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, LONG_PTR]
+    user32.SetWindowLongPtrW.restype  = LONG_PTR
+else:
+    wt = None
+    LRESULT = ctypes.c_ssize_t
+    LONG_PTR = ctypes.c_ssize_t
+    WNDPROC = None
+    RAWINPUTDEVICE = None
+    RAWINPUTHEADER = None
+    RAWHID = None
+    RAWINPUT = None
+    user32 = None
 
 # ---------------------------------------------------------------------------
 # Parsing
@@ -139,6 +150,10 @@ def parse_ptp(buf):
         source     = "0x05",
     )
 
+def _sign_extend_13(v):
+    return v - 8192 if (v & 0x1000) else v
+
+
 def parse_raw_bt(buf):
     if not buf or buf[0] != RID_RAW_BT or len(buf) < 4:
         return None
@@ -149,14 +164,15 @@ def parse_raw_bt(buf):
         y_raw  = (v >> 13) & 0x1FFF
         finger = (v >> 26) & 0x07
         state  = (v >> 29) & 0x07
-        x = (x_raw << 19) >> 19
-        y = (y_raw << 19) >> 19
+        x = _sign_extend_13(x_raw)
+        y = _sign_extend_13(y_raw)
         x -= X_MIN
         y = -y - Y_MIN
+        extra = buf[off + 8]
         contacts.append(dict(
             confidence = 1,
             tipswitch  = 1 if 3 <= state <= 5 else 0,
-            id         = len(contacts),
+            id         = extra & 0x0F,
             x          = max(0, x),
             y          = max(0, y),
             width      = 0, height = 0,
@@ -164,7 +180,7 @@ def parse_raw_bt(buf):
             size       = buf[off + 6],
             touch_maj  = buf[off + 4],
             touch_min  = buf[off + 5],
-            orient     = buf[off + 8] & 0x07,
+            orient     = (extra >> 5) & 0x07,
             finger     = finger,
             state      = state,
         ))
