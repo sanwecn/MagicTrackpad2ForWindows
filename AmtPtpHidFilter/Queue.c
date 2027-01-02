@@ -12,11 +12,8 @@ PtpFilterIoQueueInitialize(
     _In_ WDFDEVICE Device
 )
 {
-    WDFQUEUE queue;
     WDF_IO_QUEUE_CONFIG queueConfig;
-    WDF_OBJECT_ATTRIBUTES queueAttributes;
     PDEVICE_CONTEXT deviceContext;
-    PQUEUE_CONTEXT queueContext;
     NTSTATUS status;
 
     PAGED_CODE();
@@ -26,18 +23,14 @@ PtpFilterIoQueueInitialize(
 
     // First queue for system-wide HID controls
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueConfig, WdfIoQueueDispatchParallel);
-    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&queueAttributes, QUEUE_CONTEXT);
     queueConfig.EvtIoInternalDeviceControl = FilterEvtIoIntDeviceControl;
     queueConfig.EvtIoStop = FilterEvtIoStop;
-    status = WdfIoQueueCreate(Device, &queueConfig, &queueAttributes, &queue);
+    status = WdfIoQueueCreate(Device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status))
     {
         TraceEvents(TRACE_LEVEL_ERROR, TRACE_QUEUE, "%!FUNC! WdfIoQueueCreate failed %!STATUS!", status);
         goto exit;
     }
-
-    queueContext = PtpFilterQueueGetContext(queue);
-    queueContext->Device = deviceContext->Device;
 
     // Second queue for HID read requests
     WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchManual);
@@ -61,44 +54,40 @@ FilterEvtIoIntDeviceControl(
     _In_ ULONG IoControlCode
 )
 {
-    PQUEUE_CONTEXT queueContext;
-    PDEVICE_CONTEXT deviceContext;
+    WDFDEVICE device;
     BOOLEAN requestPending = FALSE;
 	NTSTATUS status = STATUS_UNSUCCESSFUL;
     
     UNREFERENCED_PARAMETER(InputBufferLength);
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
-    queueContext = PtpFilterQueueGetContext(Queue);
-    deviceContext = PtpFilterGetContext(queueContext->Device);
+    device = WdfIoQueueGetDevice(Queue);
 
 	switch (IoControlCode)
 	{
 	case IOCTL_HID_GET_DEVICE_DESCRIPTOR:
-		status = PtpFilterGetHidDescriptor(queueContext->Device, Request);
+		status = PtpFilterGetHidDescriptor(device, Request);
 		break;
 	case IOCTL_HID_GET_DEVICE_ATTRIBUTES:
-		status = PtpFilterGetDeviceAttribs(queueContext->Device, Request);
+		status = PtpFilterGetDeviceAttribs(device, Request);
 		break;
 	case IOCTL_HID_GET_REPORT_DESCRIPTOR:
-		status = PtpFilterGetReportDescriptor(queueContext->Device, Request);
+		status = PtpFilterGetReportDescriptor(device, Request);
 		break;
 	case IOCTL_HID_GET_STRING:
-		status = PtpFilterGetStrings(queueContext->Device, Request, &requestPending);
+		status = PtpFilterGetStrings(device, Request, &requestPending);
 		break;
 	case IOCTL_HID_READ_REPORT:
-        PtpFilterInputProcessRequest(queueContext->Device, Request);
+        PtpFilterInputProcessRequest(device, Request);
 		requestPending = TRUE;
 		break;
 	case IOCTL_HID_GET_FEATURE:
-		status = PtpFilterGetHidFeatures(queueContext->Device, Request);
+		status = PtpFilterGetHidFeatures(device, Request);
 		break;
 	case IOCTL_HID_SET_FEATURE:
-		status = PtpFilterSetHidFeatures(queueContext->Device, Request);
+		status = PtpFilterSetHidFeatures(device, Request);
 		break;
 	case IOCTL_HID_WRITE_REPORT:
-	case IOCTL_UMDF_HID_SET_OUTPUT_REPORT:
-	case IOCTL_UMDF_HID_GET_INPUT_REPORT:
 	case IOCTL_HID_ACTIVATE_DEVICE:
 	case IOCTL_HID_DEACTIVATE_DEVICE:
 	case IOCTL_HID_SEND_IDLE_NOTIFICATION_REQUEST:

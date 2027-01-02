@@ -171,7 +171,6 @@ PtpFilterCreateDevice(
     // Initialize Power Callback
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
     pnpPowerCallbacks.EvtDevicePrepareHardware = PtpFilterPrepareHardware;
-    pnpPowerCallbacks.EvtDeviceD0Entry = PtpFilterDeviceD0Entry;
     pnpPowerCallbacks.EvtDeviceD0Exit = PtpFilterDeviceD0Exit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoInit = PtpFilterSelfManagedIoInit;
     pnpPowerCallbacks.EvtDeviceSelfManagedIoRestart = PtpFilterSelfManagedIoRestart;
@@ -316,7 +315,6 @@ PtpFilterCreateDevice(
     // Set initial state
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
-    deviceContext->VersionNumber = 0;
     InterlockedExchange(&deviceContext->PowerEpoch, 0);
     InterlockedExchange(&deviceContext->DeviceConfigured, FALSE);
     InterlockedExchange(&deviceContext->ConsecutiveEmptyReads, 0);
@@ -378,7 +376,6 @@ PtpFilterPrepareHardware(
     // Initialize IDs, set to zero
     deviceContext->VendorID = 0;
     deviceContext->ProductID = 0;
-    deviceContext->VersionNumber = 0;
     WdfSpinLockAcquire(deviceContext->RecoveryLock);
     if ((deviceContext->PowerEpoch & 1) != 0) {
         InterlockedIncrement(&deviceContext->PowerEpoch);
@@ -389,23 +386,6 @@ PtpFilterPrepareHardware(
     deviceContext->RecoveryDragResetGeneration = deviceContext->TransportFailureGeneration;
     PtpFilterAdvanceHapticGeneration(deviceContext);
     WdfSpinLockRelease(deviceContext->RecoveryLock);
-
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
-    return status;
-}
-
-NTSTATUS
-PtpFilterDeviceD0Entry(
-    _In_ WDFDEVICE Device,
-    _In_ WDF_POWER_DEVICE_STATE PreviousState
-)
-{
-    NTSTATUS status = STATUS_SUCCESS;
-
-    PAGED_CODE();
-    UNREFERENCED_PARAMETER(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
-    TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry");
 
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit, Status = %!STATUS!", status);
     return status;
@@ -590,9 +570,8 @@ PtpFilterSelfManagedIoInit(
 
     deviceContext->VendorID = deviceAttributes.VendorID;
     deviceContext->ProductID = deviceAttributes.ProductID;
-    deviceContext->VersionNumber = deviceAttributes.VersionNumber;
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Device %x:%x, Version 0x%x", deviceContext->VendorID,
-        deviceContext->ProductID, deviceContext->VersionNumber);
+        deviceContext->ProductID, deviceAttributes.VersionNumber);
 
     // Coordinate ranges (the same over USB and Bluetooth). Set here, not in
     // PtpFilterConfigureMultiTouch, because input is parsed before that has run.
@@ -857,22 +836,6 @@ Exit:
 }
 
 NTSTATUS
-PtpFilterSendHidFeatureReport(
-    _In_ WDFDEVICE Device,
-    _In_ UCHAR ReportId,
-    _In_ PUCHAR pReportData,
-    _In_ ULONG ReportDataSize
-    )
-{
-    PAGED_CODE();
-    if (Device == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    // Bounded, because the pad may never acknowledge a SET_FEATURE: see PTP_FEATURE_REPORT_TIMEOUT_SEC.
-    return PtpFilterSendHidReport(PtpFilterGetContext(Device)->HidIoTarget, IOCTL_HID_SET_FEATURE, ReportId, pReportData, ReportDataSize, WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
-}
-
-NTSTATUS
 PtpFilterSendHidOutputReport(
     _In_ WDFDEVICE Device,
     _In_ UCHAR ReportId,
@@ -1018,19 +981,6 @@ PtpFilterApplyHapticFeedbackOnTarget(
 Exit:
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Exit: %!STATUS!", status);
     return status;
-}
-
-NTSTATUS
-PtpFilterApplyHapticFeedback(
-    _In_ WDFDEVICE Device
-)
-{
-    PAGED_CODE();
-    if (Device == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    return PtpFilterApplyHapticFeedbackOnTarget(Device, PtpFilterGetContext(Device)->HidIoTarget);
 }
 
 NTSTATUS

@@ -3,9 +3,6 @@
 
 #include <ntddk.h>
 #include <wdf.h>
-#include <usb.h>
-#include <usbdlib.h>
-#include <wdfusb.h>
 #include <initguid.h>
 #include <hidport.h>
 
@@ -195,7 +192,6 @@ EVT_WDF_OBJECT_CONTEXT_CLEANUP PtpFilterEvtDriverContextCleanup;
 #include "Diagnostics.h"
 #include "Metadata/StaticHidRegistry.h"
 #include "HidMiniport.h"
-#include "HidDevice.h"
 #include "Input.h"
 #include "ControlDevice.h"
 

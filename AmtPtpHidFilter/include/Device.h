@@ -75,7 +75,6 @@ typedef struct _DEVICE_CONTEXT
     // Device identification
     USHORT VendorID;
     USHORT ProductID;
-    USHORT VersionNumber;
     BCM5974_PARAM X;
     BCM5974_PARAM Y;
 
@@ -200,7 +199,6 @@ PtpFilterCreateDevice(
 
 // Power Management Handlers
 EVT_WDF_DEVICE_PREPARE_HARDWARE PtpFilterPrepareHardware;
-EVT_WDF_DEVICE_D0_ENTRY PtpFilterDeviceD0Entry;
 EVT_WDF_DEVICE_D0_EXIT PtpFilterDeviceD0Exit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT PtpFilterSelfManagedIoInit;
 EVT_WDF_DEVICE_SELF_MANAGED_IO_RESTART PtpFilterSelfManagedIoRestart;
@@ -240,11 +238,6 @@ PtpFilterApplyHapticFeedbackOnTarget(
 );
 
 NTSTATUS
-PtpFilterApplyHapticFeedback(
-    _In_ WDFDEVICE Device
-);
-
-NTSTATUS
 PtpFilterSetHapticFeedback(
     _In_ WDFDEVICE Device,
     _In_ ULONG FeedbackClick,
@@ -255,14 +248,6 @@ NTSTATUS
 PtpFilterActuate(
     _In_ WDFDEVICE Device,
     _In_ ULONG Feedback
-);
-
-NTSTATUS
-PtpFilterSendHidFeatureReport(
-    _In_ WDFDEVICE Device,
-    _In_ UCHAR ReportId,
-    _In_ PUCHAR pReportData,
-    _In_ ULONG ReportDataSize
 );
 
 NTSTATUS
