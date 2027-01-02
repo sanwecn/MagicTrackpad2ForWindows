@@ -247,13 +247,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run Shared Device IPC Tests (Modern)
+      - name: Run Shared Device IPC Tests
         shell: cmd
-        run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release -p:TestTarget=Modern
-
-      - name: Run Shared Device IPC Tests (Legacy)
-        shell: cmd
-        run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release -p:TestTarget=Legacy
+        run: dotnet run --project AmtPtpControlPanel.Shared.Tests\AmtPtpControlPanel.Shared.Tests.csproj -c Release
 
   test-winui3-unit:
     name: Test WinUI 3 Control Panel Unit Tests

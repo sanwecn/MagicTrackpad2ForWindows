@@ -15,11 +15,7 @@ namespace AmtPtpControlPanel.Shared.Tests
     {
         private static async Task<int> Main()
         {
-#if TEST_LEGACY
-            const string targetLabel = "Legacy (netstandard2.0 / C# 7.3)";
-#else
-            const string targetLabel = "Modern (net8.0 / C# 12 Nullable)";
-#endif
+            const string targetLabel = "net8.0 / C# 12 Nullable";
             Console.WriteLine($"=== DeviceIpcClient Tests [{targetLabel}] ===");
 
             var tests = new List<(string Name, Func<Task> Run)>

@@ -142,7 +142,7 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 
 - **Python (`tools/*.py`)**: Validated by `ruff-check` using `ruff.toml` (`E`, `F`, `W` rules). To inspect or auto-fix locally, run `ruff check tools`.
 - **WinUI 3 C# (`AmtPtpControlPanel.WinUI3`)**: Use `dotnet format whitespace --folder` on Linux rather than a full MSBuild-backed `dotnet format`, because the project targets `net8.0-windows10.0.19041.0` with WinUI 3 build tools that require Windows.
-- **Legacy C driver and WinForms files**: `trailing-whitespace` and `end-of-file-fixer` exclude `AmtPtpDeviceUsbUm/`, `AmtPtpHidFilter/`, and `AmtPtpControlPanel/` to avoid bulk reformatting that would obscure `git blame` on upstream C code and designer-generated files. XML syntax validation (`check-xml`) still applies to all XML/project files across the repository.
+- **Legacy C driver files**: `trailing-whitespace` and `end-of-file-fixer` exclude `AmtPtpDeviceUsbUm/` and `AmtPtpHidFilter/` to avoid bulk reformatting that would obscure `git blame` on upstream C code. XML syntax validation (`check-xml`) still applies to all XML/project files across the repository.
 
 ## CI Workflow Behavior
 
@@ -163,7 +163,7 @@ dotnet format whitespace --folder AmtPtpControlPanel.WinUI3 --verify-no-changes
 
 - Keep `build/build.ps1` compatible with both Windows PowerShell 5.1 and PowerShell 7+.
 - Never hardcode certificate thumbprints, signing secrets, or dated local folder names in scripts.
-- Never reference or package the legacy WinForms `AmtPtpControlPanel.exe`; always publish and stage `AmtPtpControlPanel.WinUI3`.
+- Always publish and stage `AmtPtpControlPanel.WinUI3` as the sole Control Panel application (the legacy WinForms `AmtPtpControlPanel` directory has been retired).
 - Keep WDK `ApiValidator` enabled (`ApiValidator_Enable` default) in both local and CI driver builds using 64-bit MSBuild (`MSBuild\Current\Bin\amd64`); do not disable it in CI or modify `.vcxproj` files on disk.
 - Never recursively delete `-OutputDir` in `build/build.ps1`; always reject unsafe destinations (filesystem roots, repository root/ancestors, protected repo directories, overlapping inputs) and stage into a fresh owned temporary directory before publishing artifacts.
 - Edit driver INF changes only in `build/AmtPtpDevice.inf.in` and keep the checked-in flat manifests (`build/AmtPtpDevice_AMD64.inf`, `build/AmtPtpDevice_ARM64.inf`) synchronized via `build/generate_inf.ps1 -Flat`.

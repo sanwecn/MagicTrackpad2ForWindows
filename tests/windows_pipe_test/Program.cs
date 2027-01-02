@@ -88,8 +88,8 @@ namespace WindowsPipeContractTests
 
             if (isPrivileged)
             {
-                // Elevated process: the shared Identification client (used by both WinUI 3 and
-                // WinForms) must pass IsTrustedPipeServer (owner is Administrators/SYSTEM) and
+                // Elevated process: the shared Identification client (used by WinUI 3)
+                // must pass IsTrustedPipeServer (owner is Administrators/SYSTEM) and
                 // pass the server's real ImpersonateNamedPipeClient + CheckTokenMembership check.
                 UsbPipeResult reloadResult = client.ReloadSettingsAsync().GetAwaiter().GetResult();
                 Assert(reloadResult.Success, $"Shared UsbPipeClient.ReloadSettingsAsync() should succeed when elevated (error: {reloadResult.ErrorMessage})");
