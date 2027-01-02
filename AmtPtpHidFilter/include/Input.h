@@ -43,3 +43,16 @@ VOID
 PtpFilterResetThreeFingerDrag(
 	_In_ WDFDEVICE Device
 );
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID
+PtpFilterReopenThreeFingerDragTimer(
+	_In_ PDEVICE_CONTEXT DeviceContext
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID
+PtpFilterStopThreeFingerDragTimer(
+	_In_ PDEVICE_CONTEXT DeviceContext,
+	_In_ BOOLEAN WaitForCallbacks
+);

@@ -31,6 +31,12 @@
     <ClCompile Include="Device.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="Haptics.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="Recovery.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="Queue.c">
       <Filter>Source Files</Filter>
     </ClCompile>
