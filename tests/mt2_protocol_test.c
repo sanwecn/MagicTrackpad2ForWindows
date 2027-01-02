@@ -227,7 +227,9 @@ typedef struct _TRANSPORT_STATE {
 	PTP_REPORT_AUX PrevAux2;
 	UCHAR          PrevIsButtonClicked;
 	BOOLEAN        ButtonDisabled;
-	BOOLEAN        IsSurfaceReportOn; // Used by USB transport
+	BOOLEAN        IsSurfaceReportOn;
+	LONG           SurfaceReportGeneration;
+	LONG           InputSurfaceReportGeneration;
 	AMT_MT2_DECODER_SETTINGS Settings;
 } TRANSPORT_STATE;
 
@@ -237,9 +239,19 @@ static VOID TransportStateInit(TRANSPORT_STATE* s)
 	s->PrevAux1.Id = (UINT32)-1;
 	s->PrevAux2.Id = (UINT32)-1;
 	s->IsSurfaceReportOn = TRUE;
+	s->SurfaceReportGeneration = 0;
+	s->InputSurfaceReportGeneration = 0;
 	s->Settings.StopPressure = 0xffffffffu;
 	s->Settings.StopSize = 0xffffffffu;
 	s->Settings.IgnoreNearFingers = TRUE;
+}
+
+static VOID TransportSetSurfaceReport(TRANSPORT_STATE* s, BOOLEAN on)
+{
+	s->IsSurfaceReportOn = on ? TRUE : FALSE;
+	if (!on) {
+		s->SurfaceReportGeneration++;
+	}
 }
 
 static TRACKPAD_FINGER_TYPE5 MakeFinger(
@@ -352,6 +364,11 @@ static VOID RunUsbTransport(
 		outReleased->ReleasedIds[1] = (UINT32)-1;
 	}
 
+	if (state->InputSurfaceReportGeneration != state->SurfaceReportGeneration || !state->IsSurfaceReportOn) {
+		AmtPtpMt2ResetPointerLockState(&state->PrevAux1, &state->PrevAux2, &state->PrevIsButtonClicked);
+		state->InputSurfaceReportGeneration = state->SurfaceReportGeneration;
+	}
+
 	if (state->IsSurfaceReportOn) {
 		if (useReference) {
 			RefDecodeMt2Contacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
@@ -360,9 +377,8 @@ static VOID RunUsbTransport(
 			AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
 				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
 		}
+		state->PrevIsButtonClicked = outReport->IsButtonClicked;
 	}
-
-	state->PrevIsButtonClicked = outReport->IsButtonClicked;
 }
 
 // Run Bluetooth filter wrapper (AmtPtpHidFilter/Input.c: PtpFilterInputParseReport / PtpFilterInputParseMT2Report)
@@ -398,15 +414,27 @@ static BOOLEAN RunBtTransport(
 	outReport->ScanTime = (USHORT)((USHORT)timestamp * 10);
 	outReport->IsButtonClicked = state->ButtonDisabled ? 0 : (UCHAR)mt->Button;
 
-	if (useReference) {
-		RefDecodeMt2Contacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
-	} else {
-		AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
-			&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+	if (outReleased != NULL) {
+		outReleased->Count = 0;
+		outReleased->ReleasedIds[0] = (UINT32)-1;
+		outReleased->ReleasedIds[1] = (UINT32)-1;
 	}
 
-	state->PrevIsButtonClicked = outReport->IsButtonClicked;
+	if (state->InputSurfaceReportGeneration != state->SurfaceReportGeneration || !state->IsSurfaceReportOn) {
+		AmtPtpMt2ResetPointerLockState(&state->PrevAux1, &state->PrevAux2, &state->PrevIsButtonClicked);
+		state->InputSurfaceReportGeneration = state->SurfaceReportGeneration;
+	}
+
+	if (state->IsSurfaceReportOn) {
+		if (useReference) {
+			RefDecodeMt2Contacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
+				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+		} else {
+			AmtPtpMt2DecodeContacts(fingers, raw_n, &MT2_BOUNDS, &state->Settings,
+				&state->PrevAux1, &state->PrevAux2, state->PrevIsButtonClicked, outReport, outReleased);
+		}
+		state->PrevIsButtonClicked = outReport->IsButtonClicked;
+	}
 	return TRUE;
 }
 
@@ -1140,6 +1168,99 @@ static VOID TestPointerLockProtectionOnThirdFinger(void)
 	}
 }
 
+// ============================================================================
+// Test 10: SurfaceReport off->on resets pointer lock across USB & Bluetooth
+// ============================================================================
+
+static VOID TestSurfaceOffResetsPointerLock(void)
+{
+	// Branch 0: Surface=0 with Frame 3 (0-contact lift frame)
+	// Branch 1: Surface=0 with NO intervening frames before Surface=1
+	// Branch 2: Button=1, Surface=0 with physical button click frame before Surface=1
+	for (int branch = 0; branch < 3; branch++) {
+		TRANSPORT_STATE uS, bS;
+		TransportStateInit(&uS);
+		TransportStateInit(&bS);
+		uS.Settings.StopPressure = 30;
+		bS.Settings.StopPressure = 30;
+
+		UCHAR usbPkt[sizeof(MOUSE_REPORT) + sizeof(TRACKPAD_REPORT_TYPE5) + 2 * sizeof(TRACKPAD_FINGER_TYPE5)];
+		UCHAR btPkt[sizeof(TRACKPAD_REPORT_TYPE5) + 2 * sizeof(TRACKPAD_FINGER_TYPE5)];
+		PTP_REPORT_MT2 repU, repB;
+		AMT_MT2_RELEASED_SLOTS relU, relB;
+		size_t uLen, bLen;
+
+		// Frame 1 (Surface=1): Id=1, State=4, Pressure=80, logical (1000, 1000)
+		TRACKPAD_FINGER_TYPE5 f1 = MakeFinger(-2678, 1479, 1, 4, 2, 80, 20, 30, 15, 4);
+		uLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 100, 0, &f1, 1);
+		bLen = BuildBtPacket(btPkt, sizeof(btPkt), 100, 0, &f1, 1);
+		RunUsbTransport(usbPkt, uLen, &uS, &repU, &relU, FALSE);
+		CHECK(RunBtTransport(btPkt, bLen, &bS, &repB, &relB, FALSE), "SurfaceOff frame1 BT");
+		CHECK(memcmp(&repU, &repB, sizeof(PTP_REPORT_MT2)) == 0, "SurfaceOff frame1 USB==BT");
+		CHECK_EQ_U32(repU.Contacts[0].X, 1000, "SurfaceOff frame1 X == 1000");
+		CHECK_EQ_U32(repU.Contacts[0].Y, 1000, "SurfaceOff frame1 Y == 1000");
+
+		// Frame 2 (Surface=1): Id=1, State=4, Pressure=10, logical (1050, 1050) -> locks pointer
+		TRACKPAD_FINGER_TYPE5 f2 = MakeFinger(-2628, 1429, 1, 4, 2, 10, 20, 30, 15, 4);
+		uLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 110, 0, &f2, 1);
+		bLen = BuildBtPacket(btPkt, sizeof(btPkt), 110, 0, &f2, 1);
+		RunUsbTransport(usbPkt, uLen, &uS, &repU, &relU, FALSE);
+		CHECK(RunBtTransport(btPkt, bLen, &bS, &repB, &relB, FALSE), "SurfaceOff frame2 BT");
+		CHECK(memcmp(&repU, &repB, sizeof(PTP_REPORT_MT2)) == 0, "SurfaceOff frame2 USB==BT");
+		CHECK_EQ_U32(repU.Contacts[0].X, 1000, "SurfaceOff frame2 locked X == 1000");
+		CHECK_EQ_U32(repU.Contacts[0].Y, 1000, "SurfaceOff frame2 locked Y == 1000");
+		CHECK_EQ_U32(uS.PrevAux1.Id, 1u | 0x80000000u, "SurfaceOff frame2 USB PrevAux1 MSB set");
+		CHECK_EQ_U32(bS.PrevAux1.Id, 1u | 0x80000000u, "SurfaceOff frame2 BT PrevAux1 MSB set");
+
+		// SurfaceReport = 0
+		TransportSetSurfaceReport(&uS, FALSE);
+		TransportSetSurfaceReport(&bS, FALSE);
+
+		if (branch == 0) {
+			// Branch A: 0-contact lift frame arrives while SurfaceReport = 0
+			uLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 120, 0, NULL, 0);
+			bLen = BuildBtPacket(btPkt, sizeof(btPkt), 120, 0, NULL, 0);
+			RunUsbTransport(usbPkt, uLen, &uS, &repU, &relU, FALSE);
+			CHECK(RunBtTransport(btPkt, bLen, &bS, &repB, &relB, FALSE), "SurfaceOff branch A frame3 BT");
+			CHECK(memcmp(&repU, &repB, sizeof(PTP_REPORT_MT2)) == 0, "SurfaceOff branch A frame3 USB==BT");
+			CHECK_EQ_U32(repU.ContactCount, 0, "SurfaceOff branch A frame3 ContactCount == 0");
+			CHECK_EQ_U32(relU.Count, 0, "SurfaceOff branch A frame3 USB no releasedSlots");
+			CHECK_EQ_U32(relB.Count, 0, "SurfaceOff branch A frame3 BT no releasedSlots");
+			CHECK_EQ_U32(uS.PrevAux1.Id, (UINT32)-1, "SurfaceOff branch A frame3 USB PrevAux1 cleared");
+			CHECK_EQ_U32(bS.PrevAux1.Id, (UINT32)-1, "SurfaceOff branch A frame3 BT PrevAux1 cleared");
+		} else if (branch == 2) {
+			// Branch C: physical button click while SurfaceReport = 0
+			TRACKPAD_FINGER_TYPE5 f3 = MakeFinger(-2628, 1429, 1, 4, 2, 80, 20, 30, 15, 4);
+			uLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 120, 1, &f3, 1);
+			bLen = BuildBtPacket(btPkt, sizeof(btPkt), 120, 1, &f3, 1);
+			RunUsbTransport(usbPkt, uLen, &uS, &repU, &relU, FALSE);
+			CHECK(RunBtTransport(btPkt, bLen, &bS, &repB, &relB, FALSE), "SurfaceOff branch C frame3 BT");
+			CHECK(memcmp(&repU, &repB, sizeof(PTP_REPORT_MT2)) == 0, "SurfaceOff branch C frame3 USB==BT");
+			CHECK_EQ_U32(repU.ContactCount, 0, "SurfaceOff branch C frame3 ContactCount == 0");
+			CHECK_EQ_U32(repU.IsButtonClicked, 1, "SurfaceOff branch C frame3 IsButtonClicked == 1");
+			CHECK_EQ_U32(uS.PrevIsButtonClicked, 0, "SurfaceOff branch C frame3 USB PrevIsButtonClicked cleared");
+			CHECK_EQ_U32(bS.PrevIsButtonClicked, 0, "SurfaceOff branch C frame3 BT PrevIsButtonClicked cleared");
+		}
+
+		// SurfaceReport = 1
+		TransportSetSurfaceReport(&uS, TRUE);
+		TransportSetSurfaceReport(&bS, TRUE);
+
+		// Frame 4 (Surface=1): Id=1, State=4, Pressure=90, logical (5000, 3000)
+		TRACKPAD_FINGER_TYPE5 f4 = MakeFinger(1322, -521, 1, 4, 2, 90, 20, 30, 15, 4);
+		uLen = BuildUsbPacket(usbPkt, sizeof(usbPkt), 130, 0, &f4, 1);
+		bLen = BuildBtPacket(btPkt, sizeof(btPkt), 130, 0, &f4, 1);
+		RunUsbTransport(usbPkt, uLen, &uS, &repU, &relU, FALSE);
+		CHECK(RunBtTransport(btPkt, bLen, &bS, &repB, &relB, FALSE), "SurfaceOff frame4 BT");
+		CHECK(memcmp(&repU, &repB, sizeof(PTP_REPORT_MT2)) == 0, "SurfaceOff frame4 USB==BT");
+		CHECK_EQ_U32(repU.ContactCount, 1, "SurfaceOff frame4 ContactCount == 1");
+		CHECK_EQ_U32(repU.Contacts[0].X, 5000, "SurfaceOff frame4 X == 5000");
+		CHECK_EQ_U32(repU.Contacts[0].Y, 3000, "SurfaceOff frame4 Y == 3000");
+		CHECK_EQ_U32(uS.PrevAux1.Id, 1u, "SurfaceOff frame4 USB PrevAux1 unlocked");
+		CHECK_EQ_U32(bS.PrevAux1.Id, 1u, "SurfaceOff frame4 BT PrevAux1 unlocked");
+	}
+}
+
 int main(void)
 {
 	TestDescriptorsAndPacking();
@@ -1151,6 +1272,7 @@ int main(void)
 	TestTransportSpecificsAndSettingsMatrix();
 	TestUpperCoordinateClamping();
 	TestPointerLockProtectionOnThirdFinger();
+	TestSurfaceOffResetsPointerLock();
 
 	if (g_Failures != 0) {
 		fprintf(stderr, "FAILED: %d failure(s) out of %d checks.\n", g_Failures, g_Checks);

@@ -166,6 +166,7 @@ typedef struct _DEVICE_CONTEXT
 	PTP_REPORT_AUX  PrevPtpReportAux1, PrevPtpReportAux2;
 	UCHAR           PrevIsButtonClicked;
 	LONG            InputSettingsGeneration;
+	LONG            InputSurfaceReportGeneration;
 
 	// Three-finger drag state machine (non-paged, dispatch-safe)
 	TFD_STATE       ThreeFingerDragState;

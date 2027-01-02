@@ -310,7 +310,7 @@ AmtPtpServiceTouchInputInterrupt(
 	}
 
 	// Type 2 touchpad surface report
-	if (DeviceContext->IsSurfaceReportOn) {
+	if (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE) {
 		// Handles trackpad surface report here.
 		raw_n = (NumBytesTransferred - headerSize) / fingerprintSize;
 		if (raw_n >= PTP_MAX_CONTACT_POINTS) raw_n = PTP_MAX_CONTACT_POINTS;
@@ -596,6 +596,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	PTP_REPORT_MT2 PtpReport;
 	PTP_SETTINGS settings;
 	BOOLEAN syntheticDownInFlight = FALSE;
+	BOOLEAN isSurfaceReportOn = FALSE;
 
 	const struct TRACKPAD_REPORT_TYPE5* mt_report;
 	const struct TRACKPAD_COMBINED_REPORT_TYPE5* full_report;
@@ -685,6 +686,7 @@ AmtPtpServiceTouchInputInterruptType5(
 
 	{
 		AMT_MT2_RELEASED_SLOTS releasedSlots;
+		LONG surfaceReportGeneration;
 		size_t k;
 
 		releasedSlots.Count = 0;
@@ -702,16 +704,32 @@ AmtPtpServiceTouchInputInterruptType5(
 
 		if ((LONGLONG)(settings.Generation - DeviceContext->InputSettingsGeneration) > 0)
 		{
-			DeviceContext->PrevPtpReportAux1.Id = (UINT32)-1;
-			DeviceContext->PrevPtpReportAux1.TipSwitch = 0;
-			DeviceContext->PrevPtpReportAux2.Id = (UINT32)-1;
-			DeviceContext->PrevPtpReportAux2.TipSwitch = 0;
-			DeviceContext->PrevIsButtonClicked = 0;
+			AmtPtpMt2ResetPointerLockState(
+				&DeviceContext->PrevPtpReportAux1,
+				&DeviceContext->PrevPtpReportAux2,
+				&DeviceContext->PrevIsButtonClicked
+			);
 			DeviceContext->InputSettingsGeneration = settings.Generation;
 		}
 
+		// Touch: sample SurfaceReportGeneration before IsSurfaceReportOn so a
+		// concurrent surface-off (which clears IsSurfaceReportOn before
+		// incrementing SurfaceReportGeneration) cannot be paired with a pre-off
+		// TRUE flag.
+		surfaceReportGeneration = InterlockedCompareExchange(&DeviceContext->SurfaceReportGeneration, 0, 0);
+		isSurfaceReportOn = (InterlockedCompareExchange(&DeviceContext->IsSurfaceReportOn, 0, 0) != FALSE);
+		if (DeviceContext->InputSurfaceReportGeneration != surfaceReportGeneration || !isSurfaceReportOn)
+		{
+			AmtPtpMt2ResetPointerLockState(
+				&DeviceContext->PrevPtpReportAux1,
+				&DeviceContext->PrevPtpReportAux2,
+				&DeviceContext->PrevIsButtonClicked
+			);
+			DeviceContext->InputSurfaceReportGeneration = surfaceReportGeneration;
+		}
+
 		// Type 5 finger report
-		if (DeviceContext->IsSurfaceReportOn) {
+		if (isSurfaceReportOn) {
 			AMT_MT2_AXIS_BOUNDS bounds;
 			AMT_MT2_DECODER_SETTINGS decoderSettings;
 
@@ -740,14 +758,14 @@ AmtPtpServiceTouchInputInterruptType5(
 				&PtpReport,
 				&releasedSlots
 			);
-		}
 
-		// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
-		DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+			// Track physical button state for IgnoreButtonFinger before three-finger drag synthesis.
+			DeviceContext->PrevIsButtonClicked = PtpReport.IsButtonClicked;
+		}
 
 		WdfWaitLockRelease(DeviceContext->InputStateLock);
 
-		if (DeviceContext->IsSurfaceReportOn) {
+		if (isSurfaceReportOn) {
 			for (k = 0; k < releasedSlots.Count; k++) {
 				UINT32 releasedId = releasedSlots.ReleasedIds[k];
 				TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_INPUT, "%!FUNC! Slot %lu absent from frame, releasing pointer-lock entry (Id 0x%08lx)", (ULONG)(releasedId & 0xF), (ULONG)releasedId);
@@ -789,7 +807,7 @@ AmtPtpServiceTouchInputInterruptType5(
 	}
 
 	// Run shared three-finger drag state machine.
-	if (DeviceContext->IsSurfaceReportOn) {
+	if (isSurfaceReportOn) {
 		TFD_CONFIG tfdConfig;
 		TFD_INPUT_FRAME tfdInput;
 		TFD_ACTION tfdAction;

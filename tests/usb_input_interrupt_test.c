@@ -161,6 +161,11 @@ LONG InterlockedExchange(volatile LONG* Target, LONG Value)
 	return prev;
 }
 
+LONG InterlockedIncrement(volatile LONG* Addend)
+{
+	return ++(*Addend);
+}
+
 VOID WdfWorkItemEnqueue(WDFWORKITEM WorkItem)
 {
 	UNREFERENCED_PARAMETER(WorkItem);
@@ -789,6 +794,136 @@ static void TestType5ButtonReportGating(void)
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Test 6: Type 5 SurfaceReport off->on resets pointer lock (with and without Frame 3)
+// ---------------------------------------------------------------------------
+
+static void SimulateUsbSurfaceSwitch(DEVICE_CONTEXT* ctx, BOOL buttonReportOn, BOOL surfaceReportOn)
+{
+	ctx->IsButtonReportOn = buttonReportOn ? TRUE : FALSE;
+	InterlockedExchange(&ctx->IsSurfaceReportOn, surfaceReportOn ? TRUE : FALSE);
+	if (!surfaceReportOn) {
+		InterlockedIncrement(&ctx->SurfaceReportGeneration);
+	}
+}
+
+static void TestType5SurfaceOffResetsPointerLock(void)
+{
+	// Branch 0: Surface=0 with Frame 3 (0-contact lift frame)
+	// Branch 1: Surface=0 with NO intervening frames before Surface=1
+	// Branch 2: Button=1, Surface=0 with physical button click frame before Surface=1
+	for (int branch = 0; branch < 3; branch++) {
+		DEVICE_CONTEXT ctx;
+		MOCK_REQUEST req;
+		NTSTATUS st;
+		const PTP_REPORT_MT2* report;
+		UCHAR* pkt;
+		size_t pktLen;
+
+		ResetMockState();
+		InitDeviceContext(&ctx, &g_type5Config);
+		ctx.Settings.ThreeFingerDrag = FALSE;
+		ctx.Settings.StopPressure = 30;
+		ctx.Settings.IgnoreNearFingers = TRUE;
+
+		// Frame 1 (Surface=1): Id=1, State=4, Pressure=80, logical (1000, 1000)
+		// (rawX = -2678, rawY = -1479 so AbsoluteY = 1479)
+		{
+			TRACKPAD_FINGER_TYPE5 f1 = MakeFinger(-2678, -1479, 1, 4, 80, 20);
+			InitMockRequest(&req, 100 + branch * 10 + 1);
+			EnqueueMockRequest(&req);
+			pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5);
+			pkt = AllocType5Packet(pktLen, 0x31, 0, 100, &f1, 1);
+			st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, pktLen);
+			free(pkt);
+
+			CHECK_EQ_INT(st, STATUS_SUCCESS, "surface-off lock frame1: status");
+			CHECK_EQ_INT(req.CompletedCount, 1, "surface-off lock frame1: completed");
+			report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+			CHECK_EQ_INT(report->ContactCount, 1, "surface-off lock frame1: ContactCount");
+			CHECK_EQ_INT(report->Contacts[0].X, 1000, "surface-off lock frame1: X == 1000");
+			CHECK_EQ_INT(report->Contacts[0].Y, 1000, "surface-off lock frame1: Y == 1000");
+			CHECK_EQ_INT((int)ctx.PrevPtpReportAux1.Id, 1, "surface-off lock frame1: PrevAux1 established");
+		}
+
+		// Frame 2 (Surface=1): Id=1, State=4, Pressure=10, logical (1050, 1050) -> locks pointer
+		{
+			TRACKPAD_FINGER_TYPE5 f2 = MakeFinger(-2628, -1429, 1, 4, 10, 20);
+			InitMockRequest(&req, 100 + branch * 10 + 2);
+			EnqueueMockRequest(&req);
+			pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5);
+			pkt = AllocType5Packet(pktLen, 0x31, 0, 110, &f2, 1);
+			st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, pktLen);
+			free(pkt);
+
+			CHECK_EQ_INT(st, STATUS_SUCCESS, "surface-off lock frame2: status");
+			report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+			CHECK_EQ_INT(report->Contacts[0].X, 1000, "surface-off lock frame2: locked X == 1000");
+			CHECK_EQ_INT(report->Contacts[0].Y, 1000, "surface-off lock frame2: locked Y == 1000");
+			CHECK_EQ_INT(ctx.PrevPtpReportAux1.Id == (1u | 0x80000000u), 1, "surface-off lock frame2: PrevAux1 MSB set");
+		}
+
+		// SurfaceReport = 0 (ButtonReport = 1)
+		SimulateUsbSurfaceSwitch(&ctx, TRUE, FALSE);
+
+		if (branch == 0) {
+			// Branch A: 0-contact lift frame arrives while SurfaceReport = 0
+			InitMockRequest(&req, 100 + branch * 10 + 3);
+			EnqueueMockRequest(&req);
+			pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5);
+			pkt = AllocType5Packet(pktLen, 0x31, 0, 120, NULL, 0);
+			st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, pktLen);
+			free(pkt);
+
+			CHECK_EQ_INT(st, STATUS_SUCCESS, "surface-off branch A frame3: status");
+			report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+			CHECK_EQ_INT(report->ContactCount, 0, "surface-off branch A frame3: ContactCount == 0");
+			CHECK_EQ_INT(ctx.PrevPtpReportAux1.Id == (UINT32)-1, 1, "surface-off branch A frame3: PrevAux1 cleared");
+			CHECK_EQ_INT(ctx.PrevPtpReportAux2.Id == (UINT32)-1, 1, "surface-off branch A frame3: PrevAux2 cleared");
+			CHECK_EQ_INT(ctx.PrevIsButtonClicked, 0, "surface-off branch A frame3: PrevIsButtonClicked cleared");
+		} else if (branch == 2) {
+			// Branch C: Button=1, Surface=0 physical click frame arrives while SurfaceReport = 0
+			TRACKPAD_FINGER_TYPE5 f3 = MakeFinger(-2628, -1429, 1, 4, 80, 20);
+			InitMockRequest(&req, 100 + branch * 10 + 3);
+			EnqueueMockRequest(&req);
+			pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5);
+			pkt = AllocType5Packet(pktLen, 0x31, 1, 120, &f3, 1);
+			st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, pktLen);
+			free(pkt);
+
+			CHECK_EQ_INT(st, STATUS_SUCCESS, "surface-off branch C frame3: status");
+			report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+			CHECK_EQ_INT(report->ContactCount, 0, "surface-off branch C frame3: ContactCount == 0");
+			CHECK_EQ_INT(report->IsButtonClicked, 1, "surface-off branch C frame3: button click reported");
+			CHECK_EQ_INT(ctx.PrevPtpReportAux1.Id == (UINT32)-1, 1, "surface-off branch C frame3: PrevAux1 cleared");
+			CHECK_EQ_INT(ctx.PrevPtpReportAux2.Id == (UINT32)-1, 1, "surface-off branch C frame3: PrevAux2 cleared");
+			CHECK_EQ_INT(ctx.PrevIsButtonClicked, 0, "surface-off branch C frame3: PrevIsButtonClicked not left set");
+		}
+
+		// SurfaceReport = 1 (ButtonReport = 1)
+		SimulateUsbSurfaceSwitch(&ctx, TRUE, TRUE);
+
+		// Frame 4 (Surface=1): Id=1, State=4, Pressure=90, logical (5000, 3000)
+		// (rawX = 1322, rawY = 521 so AbsoluteY = -521)
+		{
+			TRACKPAD_FINGER_TYPE5 f4 = MakeFinger(1322, 521, 1, 4, 90, 20);
+			InitMockRequest(&req, 100 + branch * 10 + 4);
+			EnqueueMockRequest(&req);
+			pktLen = sizeof(struct TRACKPAD_COMBINED_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5);
+			pkt = AllocType5Packet(pktLen, 0x31, 0, 130, &f4, 1);
+			st = AmtPtpServiceTouchInputInterruptType5(&ctx, pkt, pktLen);
+			free(pkt);
+
+			CHECK_EQ_INT(st, STATUS_SUCCESS, "surface-off lock frame4: status");
+			report = (const PTP_REPORT_MT2*)req.OutputMemory.Data;
+			CHECK_EQ_INT(report->ContactCount, 1, "surface-off lock frame4: ContactCount == 1");
+			CHECK_EQ_INT(report->Contacts[0].X, 5000, "surface-off lock frame4: X == 5000");
+			CHECK_EQ_INT(report->Contacts[0].Y, 3000, "surface-off lock frame4: Y == 3000");
+			CHECK_EQ_INT((int)ctx.PrevPtpReportAux1.Id, 1, "surface-off lock frame4: PrevAux1 unlocked");
+		}
+	}
+}
+
 int main(void)
 {
 	TestLegacyRequestCompletionPaths();
@@ -796,6 +931,7 @@ int main(void)
 	TestType5PreDequeueValidation();
 	TestType5RawNBoundsAndAsan();
 	TestType5ButtonReportGating();
+	TestType5SurfaceOffResetsPointerLock();
 
 	if (g_failures > 0) {
 		fprintf(stderr, "FAILED: %d of %d checks failed.\n", g_failures, g_checks);
