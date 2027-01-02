@@ -12,6 +12,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using AmtPtpControlPanel.Shared;
 using Microsoft.Win32;
 
 namespace AmtPtpControlPanel.WinUI3
@@ -22,7 +23,7 @@ namespace AmtPtpControlPanel.WinUI3
         public string OsVersion { get; init; } = "";
         public string Architecture { get; init; } = "";
         public string ControlPanelVersion { get; init; } = "";
-        public BatteryProbeResult? ConnectionProbe { get; init; }
+        public DeviceStatusSnapshot? ConnectionProbe { get; init; }
         public IReadOnlyList<PnpDeviceInfo> Devices { get; init; } = Array.Empty<PnpDeviceInfo>();
         public DriverSettingsSnapshot Settings { get; init; } = new DriverSettingsSnapshot();
         public string SystemEventsExcerpt { get; init; } = "";
@@ -676,14 +677,24 @@ namespace AmtPtpControlPanel.WinUI3
         };
 
         public static Task<DiagnosticsBundle> CollectAsync(
-            BatteryProbeResult? lastProbe,
+            DeviceStatusSnapshot? lastProbe,
             IReadOnlyList<PnpDeviceInfo>? devices,
             string? recoveryLog,
             CancellationToken cancellationToken = default)
         {
+            return CollectAsync(lastProbe, devices, recoveryLog, ipcClient: null, cancellationToken);
+        }
+
+        internal static Task<DiagnosticsBundle> CollectAsync(
+            DeviceStatusSnapshot? lastProbe,
+            IReadOnlyList<PnpDeviceInfo>? devices,
+            string? recoveryLog,
+            DeviceIpcClient? ipcClient,
+            CancellationToken cancellationToken = default)
+        {
             return Task.Run(async () =>
             {
-                BatteryProbeResult probe = lastProbe ?? await TrackpadDeviceProbe.ProbeConnectionAsync(cancellationToken);
+                DeviceStatusSnapshot probe = lastProbe ?? await ProbeConnectionStatusAsync(cancellationToken, ipcClient);
                 IReadOnlyList<PnpDeviceInfo> pnpDevices = devices ?? await PnpDeviceService.EnumerateTrackpadDevicesAsync(cancellationToken);
                 DriverSettingsSnapshot settings = SettingsService.LoadDiagnosticSnapshot();
                 string systemEvents = CollectRelevantSystemEvents(cancellationToken);
@@ -705,6 +716,48 @@ namespace AmtPtpControlPanel.WinUI3
             }, cancellationToken);
         }
 
+        internal static async Task<DeviceStatusSnapshot> ProbeConnectionStatusAsync(
+            CancellationToken cancellationToken = default,
+            DeviceIpcClient? client = null)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            try
+            {
+                DeviceIpcClient ipcClient = client ?? DeviceIpcClient.Default;
+                BatteryQueryResult result = await ipcClient.GetBatteryAsync(cancellationToken).ConfigureAwait(false);
+                return DeviceStatusResolver.Resolve(result, DateTime.Now);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch
+            {
+                return DeviceStatusSnapshot.Unavailable;
+            }
+        }
+
+        private static string? FormatTransport(DeviceStatusSnapshot snapshot)
+        {
+            return snapshot.Transport switch
+            {
+                DeviceBatterySource.Bluetooth => snapshot.UsesWindowsBattery ? "Bluetooth (Windows)" : "Bluetooth",
+                DeviceBatterySource.Usb => "USB",
+                _ => null
+            };
+        }
+
+        private static string? FormatConnectionDetail(DeviceStatusSnapshot snapshot)
+        {
+            if (snapshot.State != DeviceConnectionState.Unavailable)
+                return null;
+
+            return snapshot.BluetoothAccessDenied
+                ? "Bluetooth status requires administrator privileges or AllowNonAdminAccess."
+                : "Device status unavailable.";
+        }
+
         public static string FormatPlainTextSummary(DiagnosticsBundle bundle)
         {
             StringBuilder sb = new StringBuilder();
@@ -715,19 +768,21 @@ namespace AmtPtpControlPanel.WinUI3
             sb.AppendLine();
 
             sb.AppendLine("--- Live Connection Probe ---");
-            if (bundle.ConnectionProbe == null)
+            if (bundle.ConnectionProbe is not DeviceStatusSnapshot probe)
             {
                 sb.AppendLine("State: Not probed");
             }
             else
             {
-                sb.AppendLine($"State: {bundle.ConnectionProbe.State}");
-                if (!string.IsNullOrEmpty(bundle.ConnectionProbe.Transport))
-                    sb.AppendLine($"Transport: {bundle.ConnectionProbe.Transport}");
-                if (bundle.ConnectionProbe.BatteryLevel is uint level)
+                sb.AppendLine($"State: {probe.State}");
+                string? transport = FormatTransport(probe);
+                if (!string.IsNullOrEmpty(transport))
+                    sb.AppendLine($"Transport: {transport}");
+                if (probe.BatteryLevel is uint level)
                     sb.AppendLine($"Battery: {level}%");
-                if (!string.IsNullOrEmpty(bundle.ConnectionProbe.ErrorDetail))
-                    sb.AppendLine($"Error: {DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)}");
+                string? detail = FormatConnectionDetail(probe);
+                if (!string.IsNullOrEmpty(detail))
+                    sb.AppendLine($"Error: {DiagnosticRedactor.Redact(detail)}");
             }
             sb.AppendLine();
 
@@ -846,12 +901,12 @@ namespace AmtPtpControlPanel.WinUI3
                 OsVersion = DiagnosticRedactor.Redact(bundle.OsVersion),
                 bundle.Architecture,
                 bundle.ControlPanelVersion,
-                ConnectionProbe = bundle.ConnectionProbe == null ? null : new
+                ConnectionProbe = bundle.ConnectionProbe is not DeviceStatusSnapshot probe ? null : new
                 {
-                    State = bundle.ConnectionProbe.State.ToString(),
-                    bundle.ConnectionProbe.Transport,
-                    bundle.ConnectionProbe.BatteryLevel,
-                    ErrorDetail = DiagnosticRedactor.Redact(bundle.ConnectionProbe.ErrorDetail)
+                    State = probe.State.ToString(),
+                    Transport = FormatTransport(probe),
+                    probe.BatteryLevel,
+                    ErrorDetail = DiagnosticRedactor.Redact(FormatConnectionDetail(probe))
                 },
                 Devices = bundle.Devices.Select(d => new
                 {

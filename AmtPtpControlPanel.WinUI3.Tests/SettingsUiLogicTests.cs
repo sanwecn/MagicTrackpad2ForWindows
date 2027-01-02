@@ -177,22 +177,22 @@ public sealed class SettingsUiLogicTests
     public void VerifyAdvancedOptionsSummaries()
     {
         AssertEqual(
-            SettingsUiLogic.FormatAdvancedOptionsSummary(true, false, false, false, false, Fallback),
+            SettingsUiLogic.FormatAdvancedOptionsSummary(true, false, false, false, false, false, Fallback),
             "Ignore hovering fingers - Palm rejection off",
             "Default advanced options summary");
 
         AssertEqual(
-            SettingsUiLogic.FormatAdvancedOptionsSummary(false, false, false, false, false, Fallback),
+            SettingsUiLogic.FormatAdvancedOptionsSummary(false, false, false, false, false, false, Fallback),
             "Palm rejection off",
             "All advanced options off summary");
 
         AssertEqual(
-            SettingsUiLogic.FormatAdvancedOptionsSummary(true, true, true, true, true, Fallback),
+            SettingsUiLogic.FormatAdvancedOptionsSummary(true, true, true, true, false, true, Fallback),
             "Ignore hovering fingers - Palm rejection on - Ignore click finger - Inverted - Non-admin access on",
             "All advanced options on summary");
 
         AssertEqual(
-            SettingsUiLogic.FormatAdvancedOptionsSummary(false, true, false, true, false, Fallback),
+            SettingsUiLogic.FormatAdvancedOptionsSummary(false, true, false, true, false, false, Fallback),
             "Palm rejection on - Inverted",
             "Subset advanced options summary");
 
@@ -234,7 +234,7 @@ public sealed class SettingsUiLogicTests
             "Localized lift pressure summary");
 
         AssertEqual(
-            SettingsUiLogic.FormatAdvancedOptionsSummary(false, true, false, false, false, t),
+            SettingsUiLogic.FormatAdvancedOptionsSummary(false, true, false, false, false, false, t),
             "Paume active",
             "Localized advanced summary");
     }

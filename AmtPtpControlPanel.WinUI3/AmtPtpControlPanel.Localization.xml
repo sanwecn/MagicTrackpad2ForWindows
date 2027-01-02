@@ -43,7 +43,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Three-finger drag release delay in milliseconds (0 to 5000)</String>
     <String id="ctlAllowNonAdminAccess">ADVANCED: Let non-admin apps communicate with the drivers</String>
     <String id="ctlAllowNonAdminAccessDesc">Allows standard-user utilities to read trackpad status. Reconnect the trackpad or restart the driver after applying.</String>
-    <String id="Section.Battery">Battery</String>
     <String id="ctlBatteryUpdate">Update Battery</String>
     <String id="ctlResetDefaults">Reset to defaults</String>
     <String id="ctlTouchpadSettings">Windows Touchpad Settings</String>
@@ -57,11 +56,9 @@
     <String id="Message.Cancel">Cancel</String>
     <String id="Message.Error">Error</String>
     <String id="Message.Warning">Warning</String>
-    <String id="Message.NoDevice">No Magic Trackpad 2 connected via USB or Bluetooth found.</String>
     <String id="Message.PressureInvalid">Pressure must be between 0 and 255.</String>
     <String id="Message.SizeInvalid">Touch area size must be between 0 and 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Release delay must be between 0 and 5000 ms.</String>
-    <String id="Message.RegistryWriteError">Error writing to the registry: {0}</String>
     <String id="Message.RegistryReadError">Error reading settings from the registry. Default values may be shown:
 {0}</String>
     <String id="Message.RegistrySyncError">Error synchronizing USB and Bluetooth settings:
@@ -70,8 +67,6 @@
     <String id="Message.ApplyAfterLoadError">Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?</String>
     <String id="Message.ReloadError">Failed to reload settings on the connected trackpad:
 {0}</String>
-    <String id="Message.BtReloadFailed">Settings were saved, but applying them to the Bluetooth trackpad failed (error {0}). Click Apply to retry.</String>
-    <String id="Message.AllowNonAdminReconnect">Changes to non-admin driver access take effect after you reconnect the trackpad or restart the driver.</String>
     <String id="Message.ResetDefaultsTitle">Reset to defaults</String>
     <String id="Message.ResetDefaultsMessage">Restore all trackpad settings to their default values? Click Apply afterwards to save the changes.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -87,12 +82,10 @@
     <String id="Summary.Inverted">Inverted</String>
     <String id="Summary.ThreeFingerDragOn">Three-finger drag on</String>
     <String id="Summary.NonAdminOn">Non-admin access on</String>
-    <String id="Battery.LastUpdated">Battery ({0}) --- LAST UPDATED: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Bluetooth battery status is available in Windows Settings or when running as administrator</String>
     <String id="Elevation.StandardUserBanner">Running in standard user mode. Live view and UI preferences work now. Saving driver settings will ask for administrator approval.</String>
     <String id="Elevation.ApplyCancelled">Administrator approval was canceled. Your changes were not applied.</String>
     <String id="Elevation.ApplyFailed">Failed to apply driver settings with administrator privileges.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Settings were saved, but live reload failed for {0}. Reconnect your trackpad or restart to apply them.</String>
     <String id="Section.DeviceBattery">Device &amp; Battery</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -118,7 +111,6 @@
     <String id="LiveView.Palm">Palm</String>
     <String id="LiveView.Pressure">pressure</String>
     <String id="LiveView.Hovering">hovering</String>
-    <String id="ctlAllowNonAdminAccessHint">Requires reconnecting the trackpad to take effect.</String>
     <String id="Status.AllChangesSaved">All changes saved</String>
     <String id="Status.UnsavedChanges">Unsaved changes</String>
     <String id="Status.Retry">Retry</String>
@@ -145,14 +137,6 @@
     <String id="Diagnostics.OpenLink">Open Diagnostics and Recovery</String>
     <String id="Warning.ReloadFailedTitle">Settings saved, but no active driver confirmed reload</String>
     <String id="Warning.ReloadFailedMessage">Your settings were written to the registry, but neither the USB nor Bluetooth trackpad driver responded. Open Diagnostics and Recovery to inspect or restart the driver.</String>
-    <String id="Connection.Probing">Probing...</String>
-    <String id="Connection.ProbingDetail">Checking trackpad connection over Bluetooth and USB...</String>
-    <String id="Connection.Disconnected">Disconnected</String>
-    <String id="Connection.DisconnectedDetail">No Magic Trackpad 2 responded over Bluetooth or USB.</String>
-    <String id="Connection.Error">Error</String>
-    <String id="Connection.ErrorDetail">Driver communication error: {0}</String>
-    <String id="Connection.ErrorGeneric">Unable to communicate with the Magic Trackpad 2 driver.</String>
-    <String id="Message.ConnectionError">Error communicating with Magic Trackpad 2 driver: {0}</String>
     <String id="Diagnostics.DevicesTitle">Detected Magic Trackpad 2 Devices</String>
     <String id="Diagnostics.Refresh">Refresh</String>
     <String id="Diagnostics.NoDevices">No Apple Magic Trackpad 2 PnP device instances were detected.</String>
@@ -262,7 +246,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Ritardo di rilascio del trascinamento con tre dita in millisecondi (da 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANZATO: Consenti alle app non amministratore di comunicare con i driver</String>
     <String id="ctlAllowNonAdminAccessDesc">Consente alle utilità utente standard di leggere lo stato del trackpad. Riconnetti il trackpad o riavvia il driver dopo l'applicazione.</String>
-    <String id="Section.Battery">Batteria</String>
     <String id="ctlBatteryUpdate">Aggiorna batteria</String>
     <String id="ctlResetDefaults">Ripristina predefiniti</String>
     <String id="ctlTouchpadSettings">Impostazioni touchpad di Windows</String>
@@ -275,11 +258,9 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Annulla</String>
     <String id="Message.Error">Errore</String>
-    <String id="Message.NoDevice">Nessun Magic Trackpad 2 connesso via USB o Bluetooth trovato.</String>
     <String id="Message.PressureInvalid">La pressione deve essere compresa tra 0 e 255.</String>
     <String id="Message.SizeInvalid">La dimensione dell'area di contatto deve essere compresa tra 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Il ritardo di rilascio deve essere compreso tra 0 e 5000 ms.</String>
-    <String id="Message.RegistryWriteError">Errore durante la scrittura nel registro: {0}</String>
     <String id="Message.Warning">Avviso</String>
     <String id="Message.RegistryReadError">Errore di lettura del registro. Potrebbero essere mostrati i valori predefiniti.
 {0}</String>
@@ -289,8 +270,6 @@
     <String id="Message.ApplyAfterLoadError">Lettura del registro incompleta all’avvio. L’applicazione potrebbe sostituire le impostazioni esistenti con i valori predefiniti. Continuare?</String>
     <String id="Message.ReloadError">Impossibile ricaricare le impostazioni sul trackpad connesso.
 {0}</String>
-    <String id="Message.BtReloadFailed">Le impostazioni sono state salvate, ma l'applicazione al trackpad Bluetooth non è riuscita (errore {0}). Fai clic su Applica per riprovare.</String>
-    <String id="Message.AllowNonAdminReconnect">Le modifiche all'accesso driver non amministratore hanno effetto dopo aver riconnesso il trackpad o riavviato il driver.</String>
     <String id="Message.ResetDefaultsTitle">Ripristina predefiniti</String>
     <String id="Message.ResetDefaultsMessage">Ripristinare tutte le impostazioni del trackpad ai valori predefiniti? Fai clic su Applica per salvare le modifiche.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -306,12 +285,10 @@
     <String id="Summary.Inverted">Invertito</String>
     <String id="Summary.ThreeFingerDragOn">Trascinamento con tre dita attivo</String>
     <String id="Summary.NonAdminOn">Accesso non amministratore attivo</String>
-    <String id="Battery.LastUpdated">Batteria ({0}) --- ULTIMO AGGIORNAMENTO: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Lo stato della batteria Bluetooth è disponibile nelle Impostazioni di Windows o eseguendo come amministratore</String>
     <String id="Elevation.StandardUserBanner">In esecuzione in modalità utente standard. La vista in tempo reale e le preferenze dell'interfaccia funzionano subito. Il salvataggio delle impostazioni del driver richiederà l'approvazione dell'amministratore.</String>
     <String id="Elevation.ApplyCancelled">L'approvazione dell'amministratore è stata annullata. Le modifiche non sono state applicate.</String>
     <String id="Elevation.ApplyFailed">Impossibile applicare le impostazioni del driver con i privilegi di amministratore.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Le impostazioni sono state salvate, ma il ricaricamento immediato non è riuscito per {0}. Ricollega il trackpad o riavvia per applicarle.</String>
     <String id="Section.DeviceBattery">Dispositivo e batteria</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -337,7 +314,6 @@
     <String id="LiveView.Palm">Palmo</String>
     <String id="LiveView.Pressure">pressione</String>
     <String id="LiveView.Hovering">sospeso</String>
-    <String id="ctlAllowNonAdminAccessHint">Richiede la riconnessione del trackpad per avere effetto.</String>
     <String id="Status.AllChangesSaved">Tutte le modifiche salvate</String>
     <String id="Status.UnsavedChanges">Modifiche non salvate</String>
     <String id="Status.Retry">Riprova</String>
@@ -364,14 +340,6 @@
     <String id="Diagnostics.OpenLink">Apri Diagnostica e ripristino</String>
     <String id="Warning.ReloadFailedTitle">Impostazioni salvate, ma nessun driver attivo ha confermato il ricaricamento</String>
     <String id="Warning.ReloadFailedMessage">Le impostazioni sono state scritte nel registro, ma né il driver USB né quello Bluetooth hanno risposto. Apri Diagnostica e ripristino per controllare o riavviare il driver.</String>
-    <String id="Connection.Probing">Verifica in corso...</String>
-    <String id="Connection.ProbingDetail">Controllo della connessione del trackpad via Bluetooth e USB...</String>
-    <String id="Connection.Disconnected">Disconnesso</String>
-    <String id="Connection.DisconnectedDetail">Nessun Magic Trackpad 2 ha risposto via Bluetooth o USB.</String>
-    <String id="Connection.Error">Errore</String>
-    <String id="Connection.ErrorDetail">Errore di comunicazione con il driver: {0}</String>
-    <String id="Connection.ErrorGeneric">Impossibile comunicare con il driver di Magic Trackpad 2.</String>
-    <String id="Message.ConnectionError">Errore di comunicazione con il driver di Magic Trackpad 2: {0}</String>
     <String id="Diagnostics.DevicesTitle">Dispositivi Magic Trackpad 2 rilevati</String>
     <String id="Diagnostics.Refresh">Aggiorna</String>
     <String id="Diagnostics.NoDevices">Nessuna istanza PnP di Apple Magic Trackpad 2 rilevata.</String>
@@ -481,7 +449,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Retraso de liberación del arrastre con tres dedos en milisegundos (de 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANZADO: Permitir que aplicaciones no administrador se comuniquen con los controladores</String>
     <String id="ctlAllowNonAdminAccessDesc">Permite que utilidades sin privilegios de administrador lean el estado del trackpad. Vuelve a conectar el trackpad o reinicia el controlador tras aplicar.</String>
-    <String id="Section.Battery">Batería</String>
     <String id="ctlBatteryUpdate">Actualizar batería</String>
     <String id="ctlResetDefaults">Restablecer valores predeterminados</String>
     <String id="ctlTouchpadSettings">Configuración del panel táctil de Windows</String>
@@ -494,11 +461,9 @@
     <String id="Message.OK">Aceptar</String>
     <String id="Message.Cancel">Cancelar</String>
     <String id="Message.Error">Error</String>
-    <String id="Message.NoDevice">No se encontró ningún Magic Trackpad 2 conectado por USB o Bluetooth.</String>
     <String id="Message.PressureInvalid">La presión debe estar entre 0 y 255.</String>
     <String id="Message.SizeInvalid">El tamaño del área táctil debe estar entre 0 y 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">El retardo de liberación debe estar entre 0 y 5000 ms.</String>
-    <String id="Message.RegistryWriteError">Error al escribir en el registro: {0}</String>
     <String id="Message.Warning">Advertencia</String>
     <String id="Message.RegistryReadError">Error al leer el registro. Es posible que se muestren valores predeterminados.
 {0}</String>
@@ -508,8 +473,6 @@
     <String id="Message.ApplyAfterLoadError">No se pudieron leer todos los ajustes del registro al iniciar. Aplicar podría sobrescribirlos con los valores predeterminados. ¿Continuar?</String>
     <String id="Message.ReloadError">No se pudo volver a cargar la configuración en el trackpad conectado.
 {0}</String>
-    <String id="Message.BtReloadFailed">Se guardó la configuración, pero no se pudo aplicar al trackpad Bluetooth (error {0}). Haz clic en Aplicar para reintentar.</String>
-    <String id="Message.AllowNonAdminReconnect">Los cambios en el acceso no administrador al controlador surten efecto después de volver a conectar el trackpad o reiniciar el controlador.</String>
     <String id="Message.ResetDefaultsTitle">Restablecer valores predeterminados</String>
     <String id="Message.ResetDefaultsMessage">¿Restaurar todos los ajustes del trackpad a sus valores predeterminados? Haz clic en Aplicar después para guardar los cambios.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -525,12 +488,10 @@
     <String id="Summary.Inverted">Invertido</String>
     <String id="Summary.ThreeFingerDragOn">Arrastre con tres dedos activado</String>
     <String id="Summary.NonAdminOn">Acceso no administrador activado</String>
-    <String id="Battery.LastUpdated">Batería ({0}) --- ÚLTIMA ACTUALIZACIÓN: {1}</String>
     <String id="Battery.BluetoothAdminNotice">El estado de la batería Bluetooth está disponible en la Configuración de Windows o al ejecutar como administrador</String>
     <String id="Elevation.StandardUserBanner">Ejecutando en modo de usuario estándar. La vista en vivo y las preferencias de interfaz funcionan ahora. Guardar la configuración del controlador solicitará aprobación de administrador.</String>
     <String id="Elevation.ApplyCancelled">Se canceló la aprobación de administrador. No se aplicaron los cambios.</String>
     <String id="Elevation.ApplyFailed">No se pudo aplicar la configuración del controlador con privilegios de administrador.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">La configuración se guardó, pero la recarga en vivo falló para {0}. Reconecta el trackpad o reinicia para aplicarla.</String>
     <String id="Section.DeviceBattery">Dispositivo y batería</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -556,7 +517,6 @@
     <String id="LiveView.Palm">Palma</String>
     <String id="LiveView.Pressure">presión</String>
     <String id="LiveView.Hovering">flotando</String>
-    <String id="ctlAllowNonAdminAccessHint">Requiere volver a conectar el trackpad para que surta efecto.</String>
     <String id="Status.AllChangesSaved">Todos los cambios guardados</String>
     <String id="Status.UnsavedChanges">Cambios sin guardar</String>
     <String id="Status.Retry">Reintentar</String>
@@ -583,14 +543,6 @@
     <String id="Diagnostics.OpenLink">Abrir Diagnóstico y recuperación</String>
     <String id="Warning.ReloadFailedTitle">Configuración guardada, pero ningún controlador activo confirmó la recarga</String>
     <String id="Warning.ReloadFailedMessage">La configuración se guardó en el registro, pero ni el controlador USB ni el de Bluetooth respondieron. Abre Diagnóstico y recuperación para inspeccionar o reiniciar el controlador.</String>
-    <String id="Connection.Probing">Comprobando...</String>
-    <String id="Connection.ProbingDetail">Comprobando la conexión del trackpad por Bluetooth y USB...</String>
-    <String id="Connection.Disconnected">Desconectado</String>
-    <String id="Connection.DisconnectedDetail">Ningún Magic Trackpad 2 respondió por Bluetooth ni USB.</String>
-    <String id="Connection.Error">Error</String>
-    <String id="Connection.ErrorDetail">Error de comunicación con el controlador: {0}</String>
-    <String id="Connection.ErrorGeneric">No se pudo comunicar con el controlador del Magic Trackpad 2.</String>
-    <String id="Message.ConnectionError">Error al comunicar con el controlador del Magic Trackpad 2: {0}</String>
     <String id="Diagnostics.DevicesTitle">Dispositivos Magic Trackpad 2 detectados</String>
     <String id="Diagnostics.Refresh">Actualizar</String>
     <String id="Diagnostics.NoDevices">No se detectaron instancias PnP de Apple Magic Trackpad 2.</String>
@@ -700,7 +652,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Délai de relâchement du glisser à trois doigts en millisecondes (de 0 à 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANCÉ : Autoriser les applications non administrateur à communiquer avec les pilotes</String>
     <String id="ctlAllowNonAdminAccessDesc">Autorise les utilitaires utilisateur standard à lire l'état du trackpad. Reconnectez le trackpad ou redémarrez le pilote après application.</String>
-    <String id="Section.Battery">Batterie</String>
     <String id="ctlBatteryUpdate">Mettre à jour la batterie</String>
     <String id="ctlResetDefaults">Rétablir les valeurs par défaut</String>
     <String id="ctlTouchpadSettings">Paramètres du pavé tactile de Windows</String>
@@ -713,11 +664,9 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Annuler</String>
     <String id="Message.Error">Erreur</String>
-    <String id="Message.NoDevice">Aucun Magic Trackpad 2 connecté par USB ou Bluetooth n'a été trouvé.</String>
     <String id="Message.PressureInvalid">La pression doit être comprise entre 0 et 255.</String>
     <String id="Message.SizeInvalid">La taille de la zone tactile doit être comprise entre 0 et 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Le délai de relâchement doit être compris entre 0 et 5000 ms.</String>
-    <String id="Message.RegistryWriteError">Erreur lors de l'écriture dans le registre : {0}</String>
     <String id="Message.Warning">Avertissement</String>
     <String id="Message.RegistryReadError">Erreur de lecture du registre. Les valeurs par défaut peuvent s’afficher.
 {0}</String>
@@ -727,8 +676,6 @@
     <String id="Message.ApplyAfterLoadError">La lecture du registre au démarrage est incomplète. Les valeurs par défaut risquent de remplacer les paramètres existants. Continuer ?</String>
     <String id="Message.ReloadError">Impossible de recharger les paramètres sur le trackpad connecté.
 {0}</String>
-    <String id="Message.BtReloadFailed">Les paramètres ont été enregistrés, mais leur application au trackpad Bluetooth a échoué (erreur {0}). Cliquez sur Appliquer pour réessayer.</String>
-    <String id="Message.AllowNonAdminReconnect">Les modifications d'accès pilote non administrateur prennent effet après reconnexion du trackpad ou redémarrage du pilote.</String>
     <String id="Message.ResetDefaultsTitle">Rétablir les valeurs par défaut</String>
     <String id="Message.ResetDefaultsMessage">Rétablir tous les paramètres du trackpad par défaut ? Cliquez ensuite sur Appliquer pour enregistrer les modifications.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -744,12 +691,10 @@
     <String id="Summary.Inverted">Inversé</String>
     <String id="Summary.ThreeFingerDragOn">Glisser à trois doigts activé</String>
     <String id="Summary.NonAdminOn">Accès non administrateur activé</String>
-    <String id="Battery.LastUpdated">Batterie ({0}) --- DERNIÈRE MISE À JOUR : {1}</String>
     <String id="Battery.BluetoothAdminNotice">L'état de la batterie Bluetooth est disponible dans les Paramètres Windows ou en exécutant en tant qu'administrateur</String>
     <String id="Elevation.StandardUserBanner">Exécution en mode utilisateur standard. La vue en direct et les préférences d'interface fonctionnent dès maintenant. L'enregistrement des paramètres du pilote demandera l'approbation d'un administrateur.</String>
     <String id="Elevation.ApplyCancelled">L'approbation d'administrateur a été annulée. Vos modifications n'ont pas été appliquées.</String>
     <String id="Elevation.ApplyFailed">Échec de l'application des paramètres du pilote avec les privilèges d'administrateur.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Les paramètres ont été enregistrés, mais le rechargement en direct a échoué pour {0}. Reconnectez votre trackpad ou redémarrez pour les appliquer.</String>
     <String id="Section.DeviceBattery">Appareil et batterie</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -775,7 +720,6 @@
     <String id="LiveView.Palm">Paume</String>
     <String id="LiveView.Pressure">pression</String>
     <String id="LiveView.Hovering">au-dessus</String>
-    <String id="ctlAllowNonAdminAccessHint">Nécessite de reconnecter le trackpad pour prendre effet.</String>
     <String id="Status.AllChangesSaved">Toutes les modifications sont enregistrées</String>
     <String id="Status.UnsavedChanges">Modifications non enregistrées</String>
     <String id="Status.Retry">Réessayer</String>
@@ -802,14 +746,6 @@
     <String id="Diagnostics.OpenLink">Ouvrir Diagnostic et récupération</String>
     <String id="Warning.ReloadFailedTitle">Paramètres enregistrés, mais aucun pilote actif n'a confirmé le rechargement</String>
     <String id="Warning.ReloadFailedMessage">Vos paramètres ont été écrits dans le registre, mais aucun pilote USB ou Bluetooth n'a répondu. Ouvrez Diagnostic et récupération pour inspecter ou redémarrer le pilote.</String>
-    <String id="Connection.Probing">Vérification...</String>
-    <String id="Connection.ProbingDetail">Vérification de la connexion du trackpad en Bluetooth et USB...</String>
-    <String id="Connection.Disconnected">Déconnecté</String>
-    <String id="Connection.DisconnectedDetail">Aucun Magic Trackpad 2 n'a répondu en Bluetooth ou USB.</String>
-    <String id="Connection.Error">Erreur</String>
-    <String id="Connection.ErrorDetail">Erreur de communication avec le pilote : {0}</String>
-    <String id="Connection.ErrorGeneric">Impossible de communiquer avec le pilote Magic Trackpad 2.</String>
-    <String id="Message.ConnectionError">Erreur de communication avec le pilote Magic Trackpad 2 : {0}</String>
     <String id="Diagnostics.DevicesTitle">Appareils Magic Trackpad 2 détectés</String>
     <String id="Diagnostics.Refresh">Actualiser</String>
     <String id="Diagnostics.NoDevices">Aucune instance PnP Apple Magic Trackpad 2 détectée.</String>
@@ -919,7 +855,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Verzögerung beim Loslassen des Ziehens mit drei Fingern in Millisekunden (0 bis 5000)</String>
     <String id="ctlAllowNonAdminAccess">ERWEITERT: Nicht-Administrator-Apps die Kommunikation mit den Treibern erlauben</String>
     <String id="ctlAllowNonAdminAccessDesc">Erlaubt Standardbenutzer-Tools das Lesen des Trackpad-Status. Trackpad nach dem Übernehmen neu verbinden oder Treiber neu starten.</String>
-    <String id="Section.Battery">Batterie</String>
     <String id="ctlBatteryUpdate">Batterie aktualisieren</String>
     <String id="ctlResetDefaults">Standardwerte wiederherstellen</String>
     <String id="ctlTouchpadSettings">Windows-Touchpad-Einstellungen</String>
@@ -932,11 +867,9 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Abbrechen</String>
     <String id="Message.Error">Fehler</String>
-    <String id="Message.NoDevice">Kein Magic Trackpad 2 über USB oder Bluetooth gefunden.</String>
     <String id="Message.PressureInvalid">Der Druck muss zwischen 0 und 255 liegen.</String>
     <String id="Message.SizeInvalid">Die Größe der Berührungsfläche muss zwischen 0 und 255 liegen.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Die Freigabeverzögerung muss zwischen 0 und 5000 ms liegen.</String>
-    <String id="Message.RegistryWriteError">Fehler beim Schreiben in die Registrierung: {0}</String>
     <String id="Message.Warning">Warnung</String>
     <String id="Message.RegistryReadError">Fehler beim Lesen der Registrierung. Möglicherweise werden Standardwerte angezeigt.
 {0}</String>
@@ -946,8 +879,6 @@
     <String id="Message.ApplyAfterLoadError">Die Registrierung konnte beim Start nur teilweise gelesen werden. Beim Übernehmen könnten Standardwerte Ihre Einstellungen überschreiben. Fortfahren?</String>
     <String id="Message.ReloadError">Die Einstellungen konnten auf dem verbundenen Trackpad nicht neu geladen werden.
 {0}</String>
-    <String id="Message.BtReloadFailed">Die Einstellungen wurden gespeichert, konnten aber nicht auf das Bluetooth-Trackpad angewendet werden (Fehler {0}). Klicken Sie auf Übernehmen, um es erneut zu versuchen.</String>
-    <String id="Message.AllowNonAdminReconnect">Änderungen am Nicht-Admin-Treiberzugriff werden wirksam, nachdem Sie das Trackpad neu verbunden oder den Treiber neu gestartet haben.</String>
     <String id="Message.ResetDefaultsTitle">Standardwerte wiederherstellen</String>
     <String id="Message.ResetDefaultsMessage">Alle Trackpad-Einstellungen auf die Standardwerte zurücksetzen? Klicken Sie anschließend auf Übernehmen, um die Änderungen zu speichern.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -963,12 +894,10 @@
     <String id="Summary.Inverted">Umgekehrt</String>
     <String id="Summary.ThreeFingerDragOn">Ziehen mit drei Fingern ein</String>
     <String id="Summary.NonAdminOn">Nicht-Admin-Zugriff ein</String>
-    <String id="Battery.LastUpdated">Batterie ({0}) --- LETZTES UPDATE: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Der Bluetooth-Akkustand ist in den Windows-Einstellungen oder beim Ausführen als Administrator verfügbar</String>
     <String id="Elevation.StandardUserBanner">Wird im Standardbenutzermodus ausgeführt. Live-Ansicht und Oberflächeneinstellungen funktionieren sofort. Beim Speichern von Treibereinstellungen wird eine Administratorgenehmigung angefordert.</String>
     <String id="Elevation.ApplyCancelled">Die Administratorgenehmigung wurde abgebrochen. Ihre Änderungen wurden nicht übernommen.</String>
     <String id="Elevation.ApplyFailed">Die Treibereinstellungen konnten nicht mit Administratorrechten übernommen werden.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Die Einstellungen wurden gespeichert, aber das sofortige Neuladen ist für {0} fehlgeschlagen. Verbinden Sie das Trackpad erneut oder starten Sie neu, um sie anzuwenden.</String>
     <String id="Section.DeviceBattery">Gerät &amp; Batterie</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -994,7 +923,6 @@
     <String id="LiveView.Palm">Handballen</String>
     <String id="LiveView.Pressure">Druck</String>
     <String id="LiveView.Hovering">schwebend</String>
-    <String id="ctlAllowNonAdminAccessHint">Erfordert ein erneutes Verbinden des Trackpads, um wirksam zu werden.</String>
     <String id="Status.AllChangesSaved">Alle Änderungen gespeichert</String>
     <String id="Status.UnsavedChanges">Ungespeicherte Änderungen</String>
     <String id="Status.Retry">Wiederholen</String>
@@ -1021,14 +949,6 @@
     <String id="Diagnostics.OpenLink">Diagnose und Wiederherstellung öffnen</String>
     <String id="Warning.ReloadFailedTitle">Einstellungen gespeichert, aber kein aktiver Treiber hat das Neuladen bestätigt</String>
     <String id="Warning.ReloadFailedMessage">Ihre Einstellungen wurden in die Registrierung geschrieben, aber weder der USB- noch der Bluetooth-Treiber hat geantwortet. Öffnen Sie Diagnose und Wiederherstellung, um den Treiber zu prüfen oder neu zu starten.</String>
-    <String id="Connection.Probing">Prüfung...</String>
-    <String id="Connection.ProbingDetail">Trackpad-Verbindung über Bluetooth und USB wird geprüft...</String>
-    <String id="Connection.Disconnected">Getrennt</String>
-    <String id="Connection.DisconnectedDetail">Kein Magic Trackpad 2 hat über Bluetooth oder USB geantwortet.</String>
-    <String id="Connection.Error">Fehler</String>
-    <String id="Connection.ErrorDetail">Treiberkommunikationsfehler: {0}</String>
-    <String id="Connection.ErrorGeneric">Kommunikation mit dem Magic Trackpad 2-Treiber nicht möglich.</String>
-    <String id="Message.ConnectionError">Fehler bei der Kommunikation mit dem Magic Trackpad 2-Treiber: {0}</String>
     <String id="Diagnostics.DevicesTitle">Erkannte Magic Trackpad 2-Geräte</String>
     <String id="Diagnostics.Refresh">Aktualisieren</String>
     <String id="Diagnostics.NoDevices">Keine Apple Magic Trackpad 2 PnP-Geräteinstanzen gefunden.</String>
@@ -1138,7 +1058,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Atraso de liberação do arrasto com três dedos em milissegundos (de 0 a 5000)</String>
     <String id="ctlAllowNonAdminAccess">AVANÇADO: Permitir que aplicativos não administradores se comuniquem com os drivers</String>
     <String id="ctlAllowNonAdminAccessDesc">Permite que utilitários de usuário padrão leiam o status do trackpad. Reconecte o trackpad ou reinicie o driver após aplicar.</String>
-    <String id="Section.Battery">Bateria</String>
     <String id="ctlBatteryUpdate">Atualizar bateria</String>
     <String id="ctlResetDefaults">Restaurar padrões</String>
     <String id="ctlTouchpadSettings">Configurações do touchpad do Windows</String>
@@ -1151,11 +1070,9 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">Cancelar</String>
     <String id="Message.Error">Erro</String>
-    <String id="Message.NoDevice">Nenhum Magic Trackpad 2 conectado via USB ou Bluetooth foi encontrado.</String>
     <String id="Message.PressureInvalid">A pressão deve estar entre 0 e 255.</String>
     <String id="Message.SizeInvalid">O tamanho da área de toque deve estar entre 0 e 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">O atraso de liberação deve estar entre 0 e 5000 ms.</String>
-    <String id="Message.RegistryWriteError">Erro ao gravar no registro: {0}</String>
     <String id="Message.Warning">Aviso</String>
     <String id="Message.RegistryReadError">Erro ao ler o registro. Os valores padrão podem ser exibidos.
 {0}</String>
@@ -1165,8 +1082,6 @@
     <String id="Message.ApplyAfterLoadError">A leitura do registro na inicialização foi incompleta. Aplicar pode substituir as configurações atuais pelos valores padrão. Continuar?</String>
     <String id="Message.ReloadError">Não foi possível recarregar as configurações no trackpad conectado.
 {0}</String>
-    <String id="Message.BtReloadFailed">As configurações foram salvas, mas não foi possível aplicá-las ao trackpad Bluetooth (erro {0}). Clique em Aplicar para tentar novamente.</String>
-    <String id="Message.AllowNonAdminReconnect">As alterações no acesso não administrador ao driver entram em vigor após reconectar o trackpad ou reiniciar o driver.</String>
     <String id="Message.ResetDefaultsTitle">Restaurar padrões</String>
     <String id="Message.ResetDefaultsMessage">Restaurar todas as configurações do trackpad para os valores padrão? Clique em Aplicar depois para salvar as alterações.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -1182,12 +1097,10 @@
     <String id="Summary.Inverted">Invertido</String>
     <String id="Summary.ThreeFingerDragOn">Arrasto com três dedos ativado</String>
     <String id="Summary.NonAdminOn">Acesso não admin ativado</String>
-    <String id="Battery.LastUpdated">Bateria ({0}) --- ÚLTIMA ATUALIZAÇÃO: {1}</String>
     <String id="Battery.BluetoothAdminNotice">O status da bateria Bluetooth está disponível nas Configurações do Windows ou ao executar como administrador</String>
     <String id="Elevation.StandardUserBanner">Executando no modo de usuário padrão. A visualização ao vivo e as preferências de interface funcionam agora. Salvar as configurações do driver solicitará aprovação de administrador.</String>
     <String id="Elevation.ApplyCancelled">A aprovação de administrador foi cancelada. Suas alterações não foram aplicadas.</String>
     <String id="Elevation.ApplyFailed">Falha ao aplicar as configurações do driver com privilégios de administrador.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">As configurações foram salvas, mas a recarga imediata falhou para {0}. Reconecte o trackpad ou reinicie para aplicá-las.</String>
     <String id="Section.DeviceBattery">Dispositivo e bateria</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -1213,7 +1126,6 @@
     <String id="LiveView.Palm">Palma</String>
     <String id="LiveView.Pressure">pressão</String>
     <String id="LiveView.Hovering">pairando</String>
-    <String id="ctlAllowNonAdminAccessHint">Requer reconectar o trackpad para entrar em vigor.</String>
     <String id="Status.AllChangesSaved">Todas as alterações salvas</String>
     <String id="Status.UnsavedChanges">Alterações não salvas</String>
     <String id="Status.Retry">Tentar novamente</String>
@@ -1240,14 +1152,6 @@
     <String id="Diagnostics.OpenLink">Abrir Diagnóstico e recuperação</String>
     <String id="Warning.ReloadFailedTitle">Configurações salvas, mas nenhum driver ativo confirmou o recarregamento</String>
     <String id="Warning.ReloadFailedMessage">Suas configurações foram gravadas no registro, mas nem o driver USB nem o Bluetooth respondeu. Abra Diagnóstico e recuperação para verificar ou reiniciar o driver.</String>
-    <String id="Connection.Probing">Verificando...</String>
-    <String id="Connection.ProbingDetail">Verificando a conexão do trackpad via Bluetooth e USB...</String>
-    <String id="Connection.Disconnected">Desconectado</String>
-    <String id="Connection.DisconnectedDetail">Nenhum Magic Trackpad 2 respondeu via Bluetooth ou USB.</String>
-    <String id="Connection.Error">Erro</String>
-    <String id="Connection.ErrorDetail">Erro de comunicação com o driver: {0}</String>
-    <String id="Connection.ErrorGeneric">Não foi possível comunicar com o driver do Magic Trackpad 2.</String>
-    <String id="Message.ConnectionError">Erro ao comunicar com o driver do Magic Trackpad 2: {0}</String>
     <String id="Diagnostics.DevicesTitle">Dispositivos Magic Trackpad 2 detectados</String>
     <String id="Diagnostics.Refresh">Atualizar</String>
     <String id="Diagnostics.NoDevices">Nenhuma instância PnP do Apple Magic Trackpad 2 foi detectada.</String>
@@ -1357,7 +1261,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">Задержка отпускания при перетаскивании тремя пальцами в миллисекундах (от 0 до 5000)</String>
     <String id="ctlAllowNonAdminAccess">РАСШИРЕННО: Разрешить приложениям без прав администратора общаться с драйверами</String>
     <String id="ctlAllowNonAdminAccessDesc">Позволяет обычным утилитам читать состояние трекпада. Переподключите трекпад или перезапустите драйвер после применения.</String>
-    <String id="Section.Battery">Батарея</String>
     <String id="ctlBatteryUpdate">Обновить батарею</String>
     <String id="ctlResetDefaults">Сбросить по умолчанию</String>
     <String id="ctlTouchpadSettings">Настройки сенсорной панели Windows</String>
@@ -1370,11 +1273,9 @@
     <String id="Message.OK">ОК</String>
     <String id="Message.Cancel">Отмена</String>
     <String id="Message.Error">Ошибка</String>
-    <String id="Message.NoDevice">Magic Trackpad 2 не найден через USB или Bluetooth.</String>
     <String id="Message.PressureInvalid">Давление должно быть от 0 до 255.</String>
     <String id="Message.SizeInvalid">Размер области касания должен быть от 0 до 255.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">Задержка отпускания должна быть от 0 до 5000 мс.</String>
-    <String id="Message.RegistryWriteError">Ошибка записи в реестр: {0}</String>
     <String id="Message.Warning">Предупреждение</String>
     <String id="Message.RegistryReadError">Ошибка чтения реестра. Могут отображаться значения по умолчанию.
 {0}</String>
@@ -1384,8 +1285,6 @@
     <String id="Message.ApplyAfterLoadError">При запуске удалось прочитать не все настройки из реестра. Применение может заменить текущие значения стандартными. Продолжить?</String>
     <String id="Message.ReloadError">Не удалось повторно загрузить настройки на подключённом трекпаде.
 {0}</String>
-    <String id="Message.BtReloadFailed">Настройки сохранены, но применить их к Bluetooth-трекпаду не удалось (ошибка {0}). Нажмите «Применить», чтобы повторить попытку.</String>
-    <String id="Message.AllowNonAdminReconnect">Изменения доступа к драйверу без прав администратора вступят в силу после переподключения трекпада или перезапуска драйвера.</String>
     <String id="Message.ResetDefaultsTitle">Сбросить по умолчанию</String>
     <String id="Message.ResetDefaultsMessage">Восстановить все настройки трекпада по умолчанию? Затем нажмите «Применить», чтобы сохранить изменения.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -1401,12 +1300,10 @@
     <String id="Summary.Inverted">Инвертировано</String>
     <String id="Summary.ThreeFingerDragOn">Перетаскивание тремя пальцами вкл.</String>
     <String id="Summary.NonAdminOn">Доступ без прав админа вкл.</String>
-    <String id="Battery.LastUpdated">Батарея ({0}) --- ПОСЛЕДНЕЕ ОБНОВЛЕНИЕ: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Уровень заряда Bluetooth доступен в параметрах Windows или при запуске от имени администратора</String>
     <String id="Elevation.StandardUserBanner">Запущено в режиме обычного пользователя. Просмотр в реальном времени и настройки интерфейса работают сразу. Сохранение настроек драйвера запросит подтверждение администратора.</String>
     <String id="Elevation.ApplyCancelled">Подтверждение администратора отменено. Ваши изменения не были применены.</String>
     <String id="Elevation.ApplyFailed">Не удалось применить настройки драйвера с правами администратора.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">Настройки сохранены, но немедленная перезагрузка для {0} не удалась. Переподключите трекпад или перезагрузите компьютер, чтобы применить их.</String>
     <String id="Section.DeviceBattery">Устройство и батарея</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -1432,7 +1329,6 @@
     <String id="LiveView.Palm">Ладонь</String>
     <String id="LiveView.Pressure">давление</String>
     <String id="LiveView.Hovering">над поверхностью</String>
-    <String id="ctlAllowNonAdminAccessHint">Для вступления в силу требуется переподключить трекпад.</String>
     <String id="Status.AllChangesSaved">Все изменения сохранены</String>
     <String id="Status.UnsavedChanges">Есть несохранённые изменения</String>
     <String id="Status.Retry">Повторить</String>
@@ -1459,14 +1355,6 @@
     <String id="Diagnostics.OpenLink">Открыть «Диагностика и восстановление»</String>
     <String id="Warning.ReloadFailedTitle">Настройки сохранены, но активный драйвер не подтвердил перезагрузку</String>
     <String id="Warning.ReloadFailedMessage">Настройки записаны в реестр, но ни USB-, ни Bluetooth-драйвер трекпада не ответил. Откройте «Диагностика и восстановление», чтобы проверить или перезапустить драйвер.</String>
-    <String id="Connection.Probing">Проверка...</String>
-    <String id="Connection.ProbingDetail">Проверка подключения трекпада по Bluetooth и USB...</String>
-    <String id="Connection.Disconnected">Отключено</String>
-    <String id="Connection.DisconnectedDetail">Magic Trackpad 2 не ответил по Bluetooth или USB.</String>
-    <String id="Connection.Error">Ошибка</String>
-    <String id="Connection.ErrorDetail">Ошибка связи с драйвером: {0}</String>
-    <String id="Connection.ErrorGeneric">Не удалось связаться с драйвером Magic Trackpad 2.</String>
-    <String id="Message.ConnectionError">Ошибка связи с драйвером Magic Trackpad 2: {0}</String>
     <String id="Diagnostics.DevicesTitle">Обнаруженные устройства Magic Trackpad 2</String>
     <String id="Diagnostics.Refresh">Обновить</String>
     <String id="Diagnostics.NoDevices">PnP-устройства Apple Magic Trackpad 2 не обнаружены.</String>
@@ -1576,7 +1464,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">三指拖动抬起后的释放延迟（毫秒，0 至 5000）</String>
     <String id="ctlAllowNonAdminAccess">高级：允许非管理员应用与驱动程序通信</String>
     <String id="ctlAllowNonAdminAccessDesc">允许普通用户工具读取触控板状态。应用后需要重新连接触控板或重启驱动程序。</String>
-    <String id="Section.Battery">电池</String>
     <String id="ctlBatteryUpdate">更新电池</String>
     <String id="ctlResetDefaults">恢复默认设置</String>
     <String id="ctlTouchpadSettings">Windows 触控板设置</String>
@@ -1589,11 +1476,9 @@
     <String id="Message.OK">确定</String>
     <String id="Message.Cancel">取消</String>
     <String id="Message.Error">错误</String>
-    <String id="Message.NoDevice">未找到通过 USB 或蓝牙连接的 Magic Trackpad 2。</String>
     <String id="Message.PressureInvalid">压力必须在 0 到 255 之间。</String>
     <String id="Message.SizeInvalid">触摸区域大小必须在 0 到 255 之间。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">释放延迟必须在 0 到 5000 毫秒之间。</String>
-    <String id="Message.RegistryWriteError">写入注册表时出错：{0}</String>
     <String id="Message.Warning">警告</String>
     <String id="Message.RegistryReadError">读取注册表出错，部分设置可能显示为默认值。
 {0}</String>
@@ -1603,8 +1488,6 @@
     <String id="Message.ApplyAfterLoadError">启动时未能完整读取注册表。现在应用可能会用默认值覆盖现有设置。是否继续？</String>
     <String id="Message.ReloadError">已连接的触控板无法重新加载设置。
 {0}</String>
-    <String id="Message.BtReloadFailed">设置已保存，但应用到蓝牙触控板失败（错误 {0}）。请点击“应用”重试。</String>
-    <String id="Message.AllowNonAdminReconnect">非管理员驱动程序访问更改将在重新连接触控板或重启驱动程序后生效。</String>
     <String id="Message.ResetDefaultsTitle">恢复默认设置</String>
     <String id="Message.ResetDefaultsMessage">要将所有触控板设置恢复为默认值吗？恢复后请点击“应用”以保存更改。</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -1620,12 +1503,10 @@
     <String id="Summary.Inverted">已反转</String>
     <String id="Summary.ThreeFingerDragOn">三指拖动已开启</String>
     <String id="Summary.NonAdminOn">已允许非管理员访问</String>
-    <String id="Battery.LastUpdated">电池 ({0}) --- 上次更新：{1}</String>
     <String id="Battery.BluetoothAdminNotice">蓝牙电池电量可在 Windows 设置中查看，或以管理员身份运行时查看</String>
     <String id="Elevation.StandardUserBanner">当前以标准用户模式运行。实时视图和界面偏好设置可立即使用。保存驱动程序设置时将请求管理员批准。</String>
     <String id="Elevation.ApplyCancelled">已取消管理员批准。您的更改未应用。</String>
     <String id="Elevation.ApplyFailed">无法使用管理员权限应用驱动程序设置。</String>
-    <String id="Elevation.ApplyPartialReloadFailed">设置已保存，但 {0} 的实时重载失败。请重新连接触控板或重启以使设置生效。</String>
     <String id="Section.DeviceBattery">设备与电池</String>
     <String id="Transport.Bluetooth">蓝牙</String>
     <String id="Transport.USB">USB</String>
@@ -1651,7 +1532,6 @@
     <String id="LiveView.Palm">手掌</String>
     <String id="LiveView.Pressure">压力</String>
     <String id="LiveView.Hovering">悬停</String>
-    <String id="ctlAllowNonAdminAccessHint">需要重新连接触控板才能生效。</String>
     <String id="Status.AllChangesSaved">所有更改已保存</String>
     <String id="Status.UnsavedChanges">有未保存的更改</String>
     <String id="Status.Retry">重试</String>
@@ -1678,14 +1558,6 @@
     <String id="Diagnostics.OpenLink">打开诊断与恢复</String>
     <String id="Warning.ReloadFailedTitle">设置已保存，但没有活动驱动程序确认重新加载</String>
     <String id="Warning.ReloadFailedMessage">设置已写入注册表，但 USB 和蓝牙触控板驱动程序均未响应。请打开“诊断与恢复”检查或重启驱动程序。</String>
-    <String id="Connection.Probing">正在检测...</String>
-    <String id="Connection.ProbingDetail">正在通过蓝牙和 USB 检查触控板连接...</String>
-    <String id="Connection.Disconnected">未连接</String>
-    <String id="Connection.DisconnectedDetail">未通过蓝牙或 USB 检测到响应的 Magic Trackpad 2。</String>
-    <String id="Connection.Error">错误</String>
-    <String id="Connection.ErrorDetail">驱动程序通信错误：{0}</String>
-    <String id="Connection.ErrorGeneric">无法与 Magic Trackpad 2 驱动程序通信。</String>
-    <String id="Message.ConnectionError">与 Magic Trackpad 2 驱动程序通信时出错：{0}</String>
     <String id="Diagnostics.DevicesTitle">检测到的 Magic Trackpad 2 设备</String>
     <String id="Diagnostics.Refresh">刷新</String>
     <String id="Diagnostics.NoDevices">未检测到 Apple Magic Trackpad 2 PnP 设备实例。</String>
@@ -1795,7 +1667,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">3本指ドラッグの離した後の解除遅延（ミリ秒、0～5000）</String>
     <String id="ctlAllowNonAdminAccess">詳細設定: 管理者以外のアプリがドライバーと通信できるようにする</String>
     <String id="ctlAllowNonAdminAccessDesc">一般ユーザーのツールがトラックパッドの状態を読み取れるようにします。適用後、再接続またはドライバーの再起動が必要です。</String>
-    <String id="Section.Battery">バッテリー</String>
     <String id="ctlBatteryUpdate">バッテリーを更新</String>
     <String id="ctlResetDefaults">デフォルトに戻す</String>
     <String id="ctlTouchpadSettings">Windows タッチパッド設定</String>
@@ -1808,11 +1679,9 @@
     <String id="Message.OK">OK</String>
     <String id="Message.Cancel">キャンセル</String>
     <String id="Message.Error">エラー</String>
-    <String id="Message.NoDevice">USB または Bluetooth で接続された Magic Trackpad 2 が見つかりません。</String>
     <String id="Message.PressureInvalid">圧力は 0 から 255 の間である必要があります。</String>
     <String id="Message.SizeInvalid">タッチ領域のサイズは 0 から 255 の間である必要があります。</String>
     <String id="Message.ThreeFingerDragDelayInvalid">解除遅延は 0 ～ 5000 ミリ秒の間である必要があります。</String>
-    <String id="Message.RegistryWriteError">レジストリへの書き込みエラー: {0}</String>
     <String id="Message.Warning">警告</String>
     <String id="Message.RegistryReadError">レジストリの読み取りに失敗しました。既定値が表示される場合があります。
 {0}</String>
@@ -1822,8 +1691,6 @@
     <String id="Message.ApplyAfterLoadError">起動時に一部の設定をレジストリから読み取れませんでした。適用すると既存の設定が既定値で上書きされる可能性があります。続行しますか？</String>
     <String id="Message.ReloadError">接続中のトラックパッドで設定を再読み込みできませんでした。
 {0}</String>
-    <String id="Message.BtReloadFailed">設定は保存されましたが、Bluetooth トラックパッドへの適用に失敗しました（エラー {0}）。「適用」をクリックして再試行してください。</String>
-    <String id="Message.AllowNonAdminReconnect">管理者以外のドライバーアクセス設定の変更は、トラックパッドを再接続するかドライバーを再起動すると有効になります。</String>
     <String id="Message.ResetDefaultsTitle">デフォルトに戻す</String>
     <String id="Message.ResetDefaultsMessage">すべてのトラックパッド設定をデフォルト値に戻しますか？変更を保存するには後で「適用」をクリックしてください。</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -1839,12 +1706,10 @@
     <String id="Summary.Inverted">反転</String>
     <String id="Summary.ThreeFingerDragOn">3本指ドラッグオン</String>
     <String id="Summary.NonAdminOn">非管理者アクセス有効</String>
-    <String id="Battery.LastUpdated">バッテリー ({0}) --- 最終更新: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Bluetooth バッテリー残量は Windows の設定、または管理者として実行時に確認できます</String>
     <String id="Elevation.StandardUserBanner">標準ユーザーモードで実行中です。ライブビューと UI 設定はそのまま利用できます。ドライバー設定を保存するときに管理者の承認を求めます。</String>
     <String id="Elevation.ApplyCancelled">管理者の承認がキャンセルされました。変更は適用されませんでした。</String>
     <String id="Elevation.ApplyFailed">管理者権限でドライバー設定を適用できませんでした。</String>
-    <String id="Elevation.ApplyPartialReloadFailed">設定は保存されましたが、{0} のライブ再読み込みに失敗しました。トラックパッドを再接続するか再起動して適用してください。</String>
     <String id="Section.DeviceBattery">デバイスとバッテリー</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -1870,7 +1735,6 @@
     <String id="LiveView.Palm">手のひら</String>
     <String id="LiveView.Pressure">圧力</String>
     <String id="LiveView.Hovering">ホバー中</String>
-    <String id="ctlAllowNonAdminAccessHint">反映するにはトラックパッドの再接続が必要です。</String>
     <String id="Status.AllChangesSaved">すべての変更を保存しました</String>
     <String id="Status.UnsavedChanges">未保存の変更があります</String>
     <String id="Status.Retry">再試行</String>
@@ -1897,14 +1761,6 @@
     <String id="Diagnostics.OpenLink">診断と回復を開く</String>
     <String id="Warning.ReloadFailedTitle">設定は保存されましたが、有効なドライバーが再読み込みを確認できませんでした</String>
     <String id="Warning.ReloadFailedMessage">設定はレジストリに書き込まれましたが、USB および Bluetooth トラックパッドドライバーのどちらも応答しませんでした。「診断と回復」を開いてドライバーを確認または再起動してください。</String>
-    <String id="Connection.Probing">確認中...</String>
-    <String id="Connection.ProbingDetail">Bluetooth および USB でトラックパッドの接続を確認しています...</String>
-    <String id="Connection.Disconnected">未接続</String>
-    <String id="Connection.DisconnectedDetail">Bluetooth または USB で Magic Trackpad 2 からの応答がありませんでした。</String>
-    <String id="Connection.Error">エラー</String>
-    <String id="Connection.ErrorDetail">ドライバー通信エラー: {0}</String>
-    <String id="Connection.ErrorGeneric">Magic Trackpad 2 ドライバーと通信できません。</String>
-    <String id="Message.ConnectionError">Magic Trackpad 2 ドライバーとの通信エラー: {0}</String>
     <String id="Diagnostics.DevicesTitle">検出された Magic Trackpad 2 デバイス</String>
     <String id="Diagnostics.Refresh">更新</String>
     <String id="Diagnostics.NoDevices">Apple Magic Trackpad 2 の PnP デバイスインスタンスは検出されませんでした。</String>
@@ -2014,7 +1870,6 @@
     <String id="Accessible.ThreeFingerDragDelayValue">세 손가락 드래그 해제 지연 시간(밀리초, 0~5000)</String>
     <String id="ctlAllowNonAdminAccess">고급: 관리자가 아닌 앱이 드라이버와 통신하도록 허용</String>
     <String id="ctlAllowNonAdminAccessDesc">일반 사용자 유틸리티가 트랙패드 상태를 읽을 수 있도록 허용합니다. 적용 후 트랙패드를 다시 연결하거나 드라이버를 재시작하세요.</String>
-    <String id="Section.Battery">배터리</String>
     <String id="ctlBatteryUpdate">배터리 업데이트</String>
     <String id="ctlResetDefaults">기본값으로 재설정</String>
     <String id="ctlTouchpadSettings">Windows 터치패드 설정</String>
@@ -2027,11 +1882,9 @@
     <String id="Message.OK">확인</String>
     <String id="Message.Cancel">취소</String>
     <String id="Message.Error">오류</String>
-    <String id="Message.NoDevice">USB 또는 Bluetooth로 연결된 Magic Trackpad 2를 찾을 수 없습니다.</String>
     <String id="Message.PressureInvalid">압력은 0에서 255 사이여야 합니다.</String>
     <String id="Message.SizeInvalid">터치 영역 크기는 0에서 255 사이여야 합니다.</String>
     <String id="Message.ThreeFingerDragDelayInvalid">해제 지연 시간은 0에서 5000 ms 사이여야 합니다.</String>
-    <String id="Message.RegistryWriteError">레지스트리 쓰기 오류: {0}</String>
     <String id="Message.Warning">경고</String>
     <String id="Message.RegistryReadError">레지스트리를 읽지 못했습니다. 기본값이 표시될 수 있습니다.
 {0}</String>
@@ -2041,8 +1894,6 @@
     <String id="Message.ApplyAfterLoadError">시작할 때 레지스트리에서 일부 설정을 읽지 못했습니다. 지금 적용하면 기존 설정이 기본값으로 바뀔 수 있습니다. 계속하시겠습니까?</String>
     <String id="Message.ReloadError">연결된 트랙패드에서 설정을 다시 불러오지 못했습니다.
 {0}</String>
-    <String id="Message.BtReloadFailed">설정이 저장되었지만 Bluetooth 트랙패드에 적용하지 못했습니다(오류 {0}). 다시 시도하려면 적용을 클릭하세요.</String>
-    <String id="Message.AllowNonAdminReconnect">비관리자 드라이버 액세스 변경 사항은 트랙패드를 다시 연결하거나 드라이버를 재시작한 후 적용됩니다.</String>
     <String id="Message.ResetDefaultsTitle">기본값으로 재설정</String>
     <String id="Message.ResetDefaultsMessage">모든 트랙패드 설정을 기본값으로 복원하시겠습니까? 변경 사항을 저장하려면 나중에 적용을 클릭하세요.</String>
     <String id="Summary.ClickStandard">{0} - {1}</String>
@@ -2058,12 +1909,10 @@
     <String id="Summary.Inverted">반전됨</String>
     <String id="Summary.ThreeFingerDragOn">세 손가락 드래그 켜짐</String>
     <String id="Summary.NonAdminOn">비관리자 액세스 켜짐</String>
-    <String id="Battery.LastUpdated">배터리 ({0}) --- 마지막 업데이트: {1}</String>
     <String id="Battery.BluetoothAdminNotice">Bluetooth 배터리 상태는 Windows 설정에서 확인하거나 관리자 권한으로 실행할 때 표시됩니다</String>
     <String id="Elevation.StandardUserBanner">표준 사용자 모드로 실행 중입니다. 실시간 보기와 UI 기본 설정은 바로 사용할 수 있습니다. 드라이버 설정을 저장할 때 관리자 승인을 요청합니다.</String>
     <String id="Elevation.ApplyCancelled">관리자 승인이 취소되었습니다. 변경 사항이 적용되지 않았습니다.</String>
     <String id="Elevation.ApplyFailed">관리자 권한으로 드라이버 설정을 적용하지 못했습니다.</String>
-    <String id="Elevation.ApplyPartialReloadFailed">설정은 저장되었지만 {0}의 실시간 다시 로드에 실패했습니다. 트랙패드를 다시 연결하거나 다시 시작하여 적용하세요.</String>
     <String id="Section.DeviceBattery">장치 및 배터리</String>
     <String id="Transport.Bluetooth">Bluetooth</String>
     <String id="Transport.USB">USB</String>
@@ -2089,7 +1938,6 @@
     <String id="LiveView.Palm">손바닥</String>
     <String id="LiveView.Pressure">압력</String>
     <String id="LiveView.Hovering">떠 있음</String>
-    <String id="ctlAllowNonAdminAccessHint">적용하려면 트랙패드를 다시 연결해야 합니다.</String>
     <String id="Status.AllChangesSaved">모든 변경 사항이 저장됨</String>
     <String id="Status.UnsavedChanges">저장되지 않은 변경 사항</String>
     <String id="Status.Retry">다시 시도</String>
@@ -2116,14 +1964,6 @@
     <String id="Diagnostics.OpenLink">진단 및 복구 열기</String>
     <String id="Warning.ReloadFailedTitle">설정이 저장되었지만 활성 드라이버가 다시 로드를 확인하지 못했습니다</String>
     <String id="Warning.ReloadFailedMessage">설정이 레지스트리에 기록되었지만 USB 또는 Bluetooth 트랙패드 드라이버가 응답하지 않았습니다. 진단 및 복구를 열어 드라이버를 확인하거나 다시 시작하세요.</String>
-    <String id="Connection.Probing">확인 중...</String>
-    <String id="Connection.ProbingDetail">Bluetooth 및 USB를 통해 트랙패드 연결을 확인하는 중...</String>
-    <String id="Connection.Disconnected">연결 끊김</String>
-    <String id="Connection.DisconnectedDetail">Bluetooth 또는 USB로 응답하는 Magic Trackpad 2가 없습니다.</String>
-    <String id="Connection.Error">오류</String>
-    <String id="Connection.ErrorDetail">드라이버 통신 오류: {0}</String>
-    <String id="Connection.ErrorGeneric">Magic Trackpad 2 드라이버와 통신할 수 없습니다.</String>
-    <String id="Message.ConnectionError">Magic Trackpad 2 드라이버 통신 오류: {0}</String>
     <String id="Diagnostics.DevicesTitle">감지된 Magic Trackpad 2 장치</String>
     <String id="Diagnostics.Refresh">새로 고침</String>
     <String id="Diagnostics.NoDevices">감지된 Apple Magic Trackpad 2 PnP 장치 인스턴스가 없습니다.</String>

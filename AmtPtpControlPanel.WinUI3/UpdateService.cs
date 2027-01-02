@@ -309,7 +309,6 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public const string DefaultRepositoryOwner = "sanwecn";
         public const string DefaultRepositoryName = "MagicTrackpad2ForWindows";
-        public const string DefaultRepositorySlug = DefaultRepositoryOwner + "/" + DefaultRepositoryName;
         public const string MetadataKey = "UpdateChannelRepository";
 
         public static UpdateChannel Default { get; } =

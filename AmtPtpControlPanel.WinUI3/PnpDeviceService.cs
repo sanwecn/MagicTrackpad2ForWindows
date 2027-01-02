@@ -399,14 +399,6 @@ namespace AmtPtpControlPanel.WinUI3
     /// </summary>
     public static class PnpHardwareIdMatcher
     {
-        public static readonly IReadOnlyList<string> SupportedHardwareIds = new[]
-        {
-            @"USB\VID_05AC&PID_0265&MI_01",
-            @"USB\VID_05AC&PID_0324&MI_01",
-            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0265&COL01",
-            @"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0001004C_PID&0324&COL01"
-        };
-
         // Exact supported USB Precision Touchpad interface (MI_01) for Lightning (0265) and USB-C (0324).
         // Accepts optional &REV_xxxx revision segment and optional \<instance> suffix on PnP instance IDs.
         private static readonly Regex SupportedUsbInterfaceRegex = new Regex(
@@ -534,7 +526,6 @@ namespace AmtPtpControlPanel.WinUI3
     {
         public const uint DN_STARTED = 0x00000008;
         public const uint DN_HAS_PROBLEM = 0x00000400;
-        public const uint DN_DISABLEABLE = 0x00002000;
 
         public static string FormatStatus(bool isPresent, uint statusFlags, uint problemCode)
         {

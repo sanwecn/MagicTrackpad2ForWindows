@@ -42,20 +42,6 @@ namespace AmtPtpControlPanel.WinUI3
             ReloadResult = reloadResult;
         }
 
-        public string GetFailedTransportsDisplay()
-        {
-            bool usbFailed = Usb.Status == TransportReloadStatus.Failed;
-            bool btFailed = Bluetooth.Status == TransportReloadStatus.Failed;
-
-            if (usbFailed && btFailed)
-                return "USB, Bluetooth";
-            if (usbFailed)
-                return "USB";
-            if (btFailed)
-                return "Bluetooth";
-            return "";
-        }
-
         public static ApplyResult FromReloadResult(DeviceReloadResult reloadResult, bool settingsSaved = true)
         {
             TransportReloadResult usb = TransportReloadResult.FromIpc(
@@ -96,7 +82,7 @@ namespace AmtPtpControlPanel.WinUI3
                 reloadResult);
         }
 
-        private static DeviceIpcFailureKind ToIpcFailureKind(TransportReloadResult result)
+        internal static DeviceIpcFailureKind ToIpcFailureKind(TransportReloadResult result)
         {
             switch (result.Status)
             {
@@ -441,26 +427,9 @@ namespace AmtPtpControlPanel.WinUI3
             if (result.ReloadResult is DeviceReloadResult reloadResult)
                 return EncodeReloadExitCode(reloadResult);
 
-            int usbBits = ((int)TransportStatusToFailureKind(result.Usb)) & 0x03;
-            int btBits = ((int)TransportStatusToFailureKind(result.Bluetooth)) & 0x03;
+            int usbBits = ((int)ApplyResult.ToIpcFailureKind(result.Usb)) & 0x03;
+            int btBits = ((int)ApplyResult.ToIpcFailureKind(result.Bluetooth)) & 0x03;
             return ExitCodeSavedMask | (usbBits << 2) | btBits;
-        }
-
-        private static DeviceIpcFailureKind TransportStatusToFailureKind(TransportReloadResult result)
-        {
-            switch (result.Status)
-            {
-                case TransportReloadStatus.Succeeded:
-                    return DeviceIpcFailureKind.None;
-                case TransportReloadStatus.NotPresent:
-                    return DeviceIpcFailureKind.Disconnected;
-                case TransportReloadStatus.Failed:
-                    return result.ErrorCode == 1460
-                        ? DeviceIpcFailureKind.TimedOut
-                        : DeviceIpcFailureKind.DeviceError;
-                default:
-                    return DeviceIpcFailureKind.Disconnected;
-            }
         }
 
         internal static ApplyResult DecodeExitCode(int exitCode)
@@ -497,35 +466,6 @@ namespace AmtPtpControlPanel.WinUI3
                 return decoded;
 
             return ApplyResult.FromReloadResult(decoded.ReloadResult.Value, settingsSaved: false);
-        }
-
-        internal static ApplyFeedback BuildApplyFeedback(
-            ApplyResult result,
-            bool allowNonAdminChanged,
-            Func<string, string, string> localize,
-            ApplyRetryAction failureRetryAction = ApplyRetryAction.RetryApply)
-        {
-            if (result.SettingsSaved && result.ReloadResult is DeviceReloadResult reloadResult)
-            {
-                return ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-                    reloadResult,
-                    allowNonAdminChanged,
-                    localize);
-            }
-
-            if (result.Outcome == ApplyOutcome.Cancelled)
-            {
-                return ApplyOutcomeEvaluator.EvaluateElevationCancelled(
-                    localize,
-                    failureRetryAction == ApplyRetryAction.RetryReload
-                        ? ApplyRetryAction.RetryReload
-                        : ApplyRetryAction.None);
-            }
-
-            return ApplyOutcomeEvaluator.EvaluateElevationFailed(
-                result.ErrorMessage,
-                localize,
-                failureRetryAction);
         }
 
         public static Task<ApplyResult> ApplySettingsElevatedAsync(TrackpadSettings settings)
