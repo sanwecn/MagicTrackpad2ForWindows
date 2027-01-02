@@ -34,6 +34,10 @@
     <Compile Include="../AmtPtpControlPanel.WinUI3/TrackpadDeviceProbe.cs" Link="TrackpadDeviceProbe.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/DiagnosticsService.cs" Link="DiagnosticsService.cs" />
     <Compile Include="../AmtPtpControlPanel.WinUI3/UpdateService.cs" Link="UpdateService.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/HapticFeedbackCodec.cs" Link="HapticFeedbackCodec.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/SettingsApplyCoordinator.cs" Link="SettingsApplyCoordinator.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/DriverRestartEvaluator.cs" Link="DriverRestartEvaluator.cs" />
+    <Compile Include="../AmtPtpControlPanel.WinUI3/StartupIssueAggregator.cs" Link="StartupIssueAggregator.cs" />
   </ItemGroup>
 
 </Project>

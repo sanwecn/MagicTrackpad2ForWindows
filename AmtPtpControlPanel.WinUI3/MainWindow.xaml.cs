@@ -29,23 +29,8 @@ namespace AmtPtpControlPanel.WinUI3
 
         private readonly bool _isAdmin;
 
-        private enum SettingsValidationError
-        {
-            None,
-            PressureInvalid,
-            SizeInvalid,
-            ThreeFingerDragDelayInvalid
-        }
-
-        private sealed record LastApplyContext(
-            DeviceReloadResult? ReloadResult,
-            bool AllowNonAdminChanged,
-            string? RegistryError,
-            bool ElevationCancelled = false,
-            string? ElevationError = null,
-            ApplyRetryAction ElevationRetryAction = ApplyRetryAction.None);
-
         private readonly CancellationTokenSource _closeCts = new CancellationTokenSource();
+        private readonly SettingsApplyCoordinator _applyCoordinator;
         private bool _isClosed;
         private bool _startupStarted;
         private bool _updatingLanguageCombo;
@@ -59,7 +44,7 @@ namespace AmtPtpControlPanel.WinUI3
         private bool _isDirty;
         private bool _isApplying;
         private TrackpadSettings? _savedSettings;
-        private LastApplyContext? _lastApplyContext;
+        private SettingsApplyContext? _lastApplyContext;
         private ApplyRetryAction _currentRetryAction = ApplyRetryAction.None;
         private bool _isWindowVisible = true;
         private bool _isRefreshingDiagnostics;
@@ -93,6 +78,7 @@ namespace AmtPtpControlPanel.WinUI3
             InitializeComponent();
 
             _isAdmin = ElevationHelper.IsRunningAsAdministrator();
+            _applyCoordinator = new SettingsApplyCoordinator(_isAdmin, msg => Debug.WriteLine(msg));
             ApplyShieldIcon.Visibility = _isAdmin ? Visibility.Collapsed : Visibility.Visible;
             StandardUserInfoBar.IsOpen = !_isAdmin;
             RestartDriverButton.IsEnabled = _isAdmin;
@@ -273,43 +259,34 @@ namespace AmtPtpControlPanel.WinUI3
             LoadLiveViewOptions();
 
             CancellationToken ct = _closeCts.Token;
-            bool syncedMissingValues = false;
-            DeviceReloadResult reloadResult = default;
             try
             {
                 // Installing or updating the driver empties the USB driver's settings, so it
                 // falls back to its defaults while Bluetooth keeps the user's settings. Copy
                 // anything missing across and let the drivers pick it up off the UI thread.
-                SettingsSyncResult syncResult = _isAdmin
-                    ? await SettingsService.SyncMissingValuesAsync(ct)
-                    : new SettingsSyncResult(false, Array.Empty<string>(), Array.Empty<string>());
-                syncedMissingValues = syncResult.Changed;
-                List<string> reloadFailures = new List<string>();
-                if (syncResult.Changed)
-                {
-                    reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
-                    CollectReloadFailures(reloadResult, reloadFailures);
-                }
-
-                SettingsLoadResult loadResult = await SettingsService.LoadAsync(ct);
+                StartupLoadOutcome startup = await StartupIssueAggregator.RunStartupLoadAsync(
+                    _isAdmin,
+                    SettingsService.SyncMissingValuesAsync,
+                    DeviceIpcClient.Default.ReloadSettingsAsync,
+                    SettingsService.LoadAsync,
+                    T,
+                    ct);
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                _conflicts = new SettingsConflictState(loadResult.HasConflicts || syncResult.HasConflicts);
-                ApplySettingsToControls(loadResult.Settings);
-                _settingsLoadFailed = loadResult.HasErrors;
+                _conflicts = new SettingsConflictState(startup.HasConflicts);
+                ApplySettingsToControls(startup.Settings);
+                _settingsLoadFailed = startup.SettingsLoadFailed;
 
-                await ShowStartupIssuesAsync(syncResult, loadResult, reloadFailures);
+                if (startup.Issues.HasIssues)
+                    await ShowErrorAsync(startup.Issues.Title, startup.Issues.Message);
 
                 if (_isClosed || ct.IsCancellationRequested)
                     return;
 
-                if (syncedMissingValues && reloadResult.BluetoothFailed && !_isClosed && !ct.IsCancellationRequested)
+                if (startup.StartupReloadFeedbackContext != null)
                 {
-                    _lastApplyContext = new LastApplyContext(
-                        reloadResult,
-                        AllowNonAdminChanged: false,
-                        RegistryError: null);
+                    _lastApplyContext = startup.StartupReloadFeedbackContext;
                     RenderApplyFeedback(_lastApplyContext);
                 }
 
@@ -872,29 +849,16 @@ namespace AmtPtpControlPanel.WinUI3
             _loadingSettings = true;
             try
             {
-                if (s.ButtonDisabled != 0)
+                HapticFeedbackSelection haptic = HapticFeedbackCodec.Decode(s);
+                ClickModeRadioButtons.SelectedItem = haptic.Mode switch
                 {
-                    ClickModeRadioButtons.SelectedItem = DisableFeedback;
-                    SilentClicking.IsChecked = false;
-                }
-                else if (s.FeedbackClick == 0xffffff && s.FeedbackRelease == 0xffffff)
-                {
-                    ClickModeRadioButtons.SelectedItem = MaximumFeedback;
-                    SilentClicking.IsChecked = false;
-                }
-                else
-                {
-                    ClickModeRadioButtons.SelectedItem = MacOSClickOptions;
-
-                    SilentClicking.IsChecked = (s.FeedbackClick & 0xffff00) == 0 && (s.FeedbackRelease & 0xffff00) == 0;
-
-                    if ((s.FeedbackClick & 0x0000ff) == 0x15 && (s.FeedbackRelease & 0x0000ff) == 0x10)
-                        FeedbackSlider.Value = 0;
-                    else if ((s.FeedbackClick & 0x0000ff) == 0x1e && (s.FeedbackRelease & 0x0000ff) == 0x18)
-                        FeedbackSlider.Value = 2;
-                    else
-                        FeedbackSlider.Value = 1;
-                }
+                    ClickMode.Disabled => DisableFeedback,
+                    ClickMode.MaximumFeedback => MaximumFeedback,
+                    _ => MacOSClickOptions
+                };
+                SilentClicking.IsChecked = haptic.SilentClicking;
+                if (haptic.Mode == ClickMode.StandardMacOS)
+                    FeedbackSlider.Value = haptic.StrengthIndex;
 
                 if (s.StopPressure == -1 && s.StopSize == -1)
                 {
@@ -1241,31 +1205,20 @@ namespace AmtPtpControlPanel.WinUI3
             };
         }
 
-        private int GetSelectedFeedbackClick()
-        {
-            ClickMode mode = GetSelectedClickMode();
-            return ComputeFeedbackClick(
-                disableFeedback: mode == ClickMode.Disabled,
-                maximumFeedback: mode == ClickMode.MaximumFeedback,
-                sliderValue: FeedbackSlider.Value,
-                silentClicking: SilentClicking.IsChecked == true);
-        }
+        private int GetSelectedFeedbackClick() =>
+            HapticFeedbackCodec.EncodeClick(
+                GetSelectedClickMode(),
+                FeedbackSlider.Value,
+                SilentClicking.IsChecked == true);
 
         internal static int ComputeFeedbackClick(bool disableFeedback, bool maximumFeedback, double sliderValue, bool silentClicking)
         {
-            if (disableFeedback)
-                return 0;
-
-            if (maximumFeedback)
-                return 0xffffff;
-
-            int strength = (int)Math.Round(sliderValue);
-            int feedbackClick = strength == 0 ? 0x040415 : strength == 1 ? 0x060617 : 0x08081e;
-
-            if (silentClicking)
-                feedbackClick &= 0x0000ff;
-
-            return feedbackClick;
+            ClickMode mode = disableFeedback
+                ? ClickMode.Disabled
+                : maximumFeedback
+                    ? ClickMode.MaximumFeedback
+                    : ClickMode.StandardMacOS;
+            return HapticFeedbackCodec.EncodeClick(mode, sliderValue, silentClicking);
         }
 
         private void StopOptions_Checked(object sender, RoutedEventArgs e)
@@ -1477,130 +1430,74 @@ namespace AmtPtpControlPanel.WinUI3
 
             if (!TryBuildSettingsFromControls(out TrackpadSettings current, out SettingsValidationError validationError))
             {
-                string errorMessage = validationError switch
-                {
-                    SettingsValidationError.PressureInvalid =>
-                        T("Message.PressureInvalid", "Pressure must be between 0 and 255."),
-                    SettingsValidationError.SizeInvalid =>
-                        T("Message.SizeInvalid", "Touch area size must be between 0 and 255."),
-                    SettingsValidationError.ThreeFingerDragDelayInvalid =>
-                        T("Message.ThreeFingerDragDelayInvalid", "Release delay must be between 0 and 5000 ms."),
-                    _ => T("Message.Error", "Error")
-                };
-
-                await ShowErrorAsync(T("Message.Error", "Error"), errorMessage);
+                await ShowErrorAsync(T("Message.Error", "Error"), SettingsApplyCoordinator.FormatValidationError(validationError, T));
                 return;
             }
 
-            bool allowNonAdminChanged = _savedSettings != null
-                && SettingsUiLogic.ShouldShowReconnectNotice(_savedSettings.AllowNonAdminAccess, current.AllowNonAdminAccess);
-
+            bool allowNonAdminChanged = SettingsApplyCoordinator.DidAllowNonAdminAccessChange(_savedSettings, current);
             CancellationToken ct = _closeCts.Token;
             SetApplyingState(true);
             try
             {
-                if (_settingsLoadFailed)
-                {
-                    bool proceed = await ConfirmAsync(
-                        T("Message.Warning", "Warning"),
-                        T("Message.ApplyAfterLoadError", "Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?"));
-                    if (!proceed || _isClosed || ct.IsCancellationRequested)
-                        return;
-                }
+                if (!await ConfirmApplyIfNeededAsync(ct))
+                    return;
 
-                if (_isAdmin)
-                {
-                    try
-                    {
-                        await SettingsService.SaveAsync(current, ct);
-                    }
-                    catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        if (_isClosed)
-                            return;
+                SettingsApplyOutcome outcome = await _applyCoordinator.ApplyAsync(
+                    current,
+                    allowNonAdminChanged,
+                    CommitSavedSettings,
+                    ct);
 
-                        _lastApplyContext = new LastApplyContext(null, allowNonAdminChanged, ex.Message);
-                        RenderApplyFeedback(_lastApplyContext);
-                        return;
-                    }
+                if (ShouldSkipFeedback(outcome, ct))
+                    return;
 
-                    if (_isClosed || ct.IsCancellationRequested)
-                        return;
-
-                    _settingsLoadFailed = false;
-                    _conflicts.MarkSaved();
-                    _savedSettings = current.Clone();
-                    UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
-                    UpdateDirtyState();
-
-                    DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
-
-                    if (_isClosed || ct.IsCancellationRequested)
-                        return;
-
-                    _lastApplyContext = new LastApplyContext(
-                        reloadResult,
-                        allowNonAdminChanged,
-                        null);
-                    RenderApplyFeedback(_lastApplyContext);
-                }
-                else
-                {
-                    ApplyResult result = await ElevationHelper.ApplySettingsElevatedAsync(current);
-                    if (_isClosed || ct.IsCancellationRequested)
-                        return;
-
-                    if (result.SettingsSaved)
-                    {
-                        _settingsLoadFailed = false;
-                        _conflicts.MarkSaved();
-                        _savedSettings = current.Clone();
-                        UpdateLiveViewStopWarning(current.StopPressure != -1 || current.StopSize != -1);
-                        UpdateDirtyState();
-
-                        _lastApplyContext = new LastApplyContext(
-                            result.ReloadResult ?? new DeviceReloadResult(false, false),
-                            allowNonAdminChanged,
-                            null);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                    else if (result.Outcome == ApplyOutcome.Cancelled)
-                    {
-                        _lastApplyContext = new LastApplyContext(
-                            null,
-                            allowNonAdminChanged,
-                            null,
-                            ElevationCancelled: true,
-                            ElevationRetryAction: ApplyRetryAction.None);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                    else
-                    {
-                        _lastApplyContext = new LastApplyContext(
-                            null,
-                            allowNonAdminChanged,
-                            null,
-                            ElevationError: result.ErrorMessage ?? "",
-                            ElevationRetryAction: ApplyRetryAction.RetryApply);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                }
+                _lastApplyContext = outcome.FeedbackContext;
+                RenderApplyFeedback(_lastApplyContext!);
             }
-            catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
+            catch (OperationCanceledException) when (IsWindowClosing(ct))
             {
                 // Window closed while Apply was in flight.
             }
             finally
             {
-                if (!_isClosed)
-                    SetApplyingState(false);
-                else
-                    _isApplying = false;
+                FinishApplyingState();
             }
+        }
+
+        private bool IsWindowClosing(CancellationToken ct) => _isClosed || ct.IsCancellationRequested;
+
+        private bool ShouldSkipFeedback(SettingsApplyOutcome outcome, CancellationToken ct) =>
+            outcome.Cancelled || IsWindowClosing(ct) || outcome.FeedbackContext == null;
+
+        private async Task<bool> ConfirmApplyIfNeededAsync(CancellationToken ct)
+        {
+            if (!_settingsLoadFailed)
+                return true;
+
+            bool proceed = await ConfirmAsync(
+                T("Message.Warning", "Warning"),
+                T("Message.ApplyAfterLoadError", "Settings could not be fully read from the registry at startup. Applying now may overwrite existing settings with defaults. Continue anyway?"));
+            return proceed && !IsWindowClosing(ct);
+        }
+
+        private void CommitSavedSettings(TrackpadSettings saved)
+        {
+            if (_isClosed)
+                return;
+
+            _settingsLoadFailed = false;
+            _conflicts.MarkSaved();
+            _savedSettings = saved;
+            UpdateLiveViewStopWarning(saved.StopPressure != -1 || saved.StopSize != -1);
+            UpdateDirtyState();
+        }
+
+        private void FinishApplyingState()
+        {
+            if (!_isClosed)
+                SetApplyingState(false);
+            else
+                _isApplying = false;
         }
 
         private async Task ReloadDriversAndShowStatusAsync(bool allowNonAdminChanged)
@@ -1612,54 +1509,12 @@ namespace AmtPtpControlPanel.WinUI3
             SetApplyingState(true);
             try
             {
-                if (_isAdmin)
-                {
-                    DeviceReloadResult reloadResult = await DeviceIpcClient.Default.ReloadSettingsAsync(ct);
+                SettingsApplyOutcome outcome = await _applyCoordinator.ReloadAsync(allowNonAdminChanged, ct);
+                if (outcome.Cancelled || _isClosed || ct.IsCancellationRequested || outcome.FeedbackContext == null)
+                    return;
 
-                    if (_isClosed || ct.IsCancellationRequested)
-                        return;
-
-                    _lastApplyContext = new LastApplyContext(
-                        reloadResult,
-                        allowNonAdminChanged,
-                        null);
-                    RenderApplyFeedback(_lastApplyContext);
-                }
-                else
-                {
-                    ApplyResult result = await ElevationHelper.ReloadSettingsElevatedAsync();
-                    if (_isClosed || ct.IsCancellationRequested)
-                        return;
-
-                    if (result.ReloadResult is DeviceReloadResult reloadResult)
-                    {
-                        _lastApplyContext = new LastApplyContext(
-                            reloadResult,
-                            allowNonAdminChanged,
-                            null);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                    else if (result.Outcome == ApplyOutcome.Cancelled)
-                    {
-                        _lastApplyContext = new LastApplyContext(
-                            null,
-                            allowNonAdminChanged,
-                            null,
-                            ElevationCancelled: true,
-                            ElevationRetryAction: ApplyRetryAction.RetryReload);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                    else
-                    {
-                        _lastApplyContext = new LastApplyContext(
-                            null,
-                            allowNonAdminChanged,
-                            null,
-                            ElevationError: result.ErrorMessage ?? "",
-                            ElevationRetryAction: ApplyRetryAction.RetryReload);
-                        RenderApplyFeedback(_lastApplyContext);
-                    }
-                }
+                _lastApplyContext = outcome.FeedbackContext;
+                RenderApplyFeedback(_lastApplyContext);
             }
             catch (OperationCanceledException) when (_isClosed || ct.IsCancellationRequested)
             {
@@ -1667,41 +1522,16 @@ namespace AmtPtpControlPanel.WinUI3
             }
             finally
             {
-                if (!_isClosed)
-                    SetApplyingState(false);
-                else
-                    _isApplying = false;
+                FinishApplyingState();
             }
         }
 
-        private void RenderApplyFeedback(LastApplyContext context)
+        private void RenderApplyFeedback(SettingsApplyContext context)
         {
-            ApplyFeedback feedback;
-            if (context.ElevationCancelled)
-            {
-                feedback = ApplyOutcomeEvaluator.EvaluateElevationCancelled(T, context.ElevationRetryAction);
-            }
-            else if (context.ElevationError != null)
-            {
-                feedback = ApplyOutcomeEvaluator.EvaluateElevationFailed(
-                    context.ElevationError,
-                    T,
-                    context.ElevationRetryAction);
-            }
-            else if (context.RegistryError != null)
-            {
-                feedback = ApplyOutcomeEvaluator.EvaluateRegistrySaveError(context.RegistryError, T);
-            }
-            else
-            {
-                feedback = ApplyOutcomeEvaluator.EvaluateReloadOutcome(
-                    context.ReloadResult!.Value,
-                    context.AllowNonAdminChanged,
-                    T);
-            }
+            ApplyFeedbackPresentation presentation = SettingsApplyCoordinator.BuildFeedbackPresentation(context, T);
+            ApplyFeedback feedback = presentation.Feedback;
 
             _currentRetryAction = feedback.RetryAction;
-
             StatusInfoBar.Severity = feedback.Severity switch
             {
                 ApplyStatusSeverity.Success => InfoBarSeverity.Success,
@@ -1709,60 +1539,25 @@ namespace AmtPtpControlPanel.WinUI3
                 ApplyStatusSeverity.Error => InfoBarSeverity.Error,
                 _ => InfoBarSeverity.Informational
             };
-
             StatusInfoBar.Message = feedback.Message;
 
-            if (!string.IsNullOrWhiteSpace(feedback.Detail))
-            {
-                StatusInfoBarDetailText.Text = feedback.Detail;
-                StatusInfoBarDetailText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                StatusInfoBarDetailText.Text = "";
-                StatusInfoBarDetailText.Visibility = Visibility.Collapsed;
-            }
+            bool hasDetail = !string.IsNullOrWhiteSpace(feedback.Detail);
+            StatusInfoBarDetailText.Text = hasDetail ? feedback.Detail! : "";
+            StatusInfoBarDetailText.Visibility = hasDetail ? Visibility.Visible : Visibility.Collapsed;
 
-            if (feedback.RetryAction == ApplyRetryAction.RetryApply)
-            {
-                StatusInfoBarRetryButton.Content = T("Status.Retry", "Retry");
-                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
-            }
-            else if (feedback.RetryAction == ApplyRetryAction.RetryReload)
-            {
-                StatusInfoBarRetryButton.Content = T("Status.RetryReload", "Retry reload");
-                StatusInfoBarRetryButton.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                StatusInfoBarRetryButton.Visibility = Visibility.Collapsed;
-            }
-
+            bool hasRetry = presentation.RetryButtonText != null;
+            if (hasRetry)
+                StatusInfoBarRetryButton.Content = presentation.RetryButtonText;
+            StatusInfoBarRetryButton.Visibility = hasRetry ? Visibility.Visible : Visibility.Collapsed;
             StatusInfoBar.IsOpen = true;
 
-            if (context.RegistryError == null &&
-                context.ElevationError == null &&
-                !context.ElevationCancelled &&
-                context.ReloadResult is DeviceReloadResult reloadResult)
+            if (presentation.WarningBanner.IsOpen)
             {
-                bool showWarning = TrackpadDeviceProbe.ShouldShowReloadWarning(reloadResult);
-                if (showWarning)
-                {
-                    bool anyReloaded = reloadResult.UsbSucceeded || reloadResult.BluetoothSucceeded;
-                    ApplyWarningInfoBar.Title = anyReloaded
-                        ? feedback.Message
-                        : T("Warning.ReloadFailedTitle", "Settings saved, but no active driver confirmed reload");
-                    ApplyWarningInfoBar.Message = anyReloaded && !string.IsNullOrWhiteSpace(feedback.Detail)
-                        ? feedback.Detail
-                        : T("Warning.ReloadFailedMessage", "Your settings were written to the registry, but neither the USB nor Bluetooth trackpad driver responded. Open Diagnostics and Recovery to inspect or restart the driver.");
-                }
+                ApplyWarningInfoBar.Title = presentation.WarningBanner.Title;
+                ApplyWarningInfoBar.Message = presentation.WarningBanner.Message;
+            }
 
-                ApplyWarningInfoBar.IsOpen = showWarning;
-            }
-            else
-            {
-                ApplyWarningInfoBar.IsOpen = false;
-            }
+            ApplyWarningInfoBar.IsOpen = presentation.WarningBanner.IsOpen;
         }
 
         private void TouchpadSettingsButton_Click(object sender, RoutedEventArgs e)
@@ -1949,42 +1744,6 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private static BatteryProbeResult? ToBatteryProbeResult(DeviceStatusSnapshot snapshot)
-        {
-            return snapshot.State switch
-            {
-                DeviceConnectionState.Connected when snapshot.BatteryLevel is uint level => new BatteryProbeResult
-                {
-                    State = ConnectionState.Connected,
-                    Transport = snapshot.Transport switch
-                    {
-                        DeviceBatterySource.Bluetooth => snapshot.UsesWindowsBattery ? "Bluetooth (Windows)" : "Bluetooth",
-                        DeviceBatterySource.Usb => "USB",
-                        _ => null
-                    },
-                    BatteryLevel = level,
-                    FailureKind = DeviceIpcFailureKind.None,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                DeviceConnectionState.Unavailable => new BatteryProbeResult
-                {
-                    State = ConnectionState.Error,
-                    ErrorDetail = snapshot.BluetoothAccessDenied
-                        ? "Bluetooth status requires administrator privileges or AllowNonAdminAccess."
-                        : "Device status unavailable.",
-                    FailureKind = DeviceIpcFailureKind.DeviceError,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                DeviceConnectionState.Disconnected => new BatteryProbeResult
-                {
-                    State = ConnectionState.Disconnected,
-                    FailureKind = DeviceIpcFailureKind.Disconnected,
-                    Timestamp = snapshot.LastChecked ?? DateTime.Now
-                },
-                _ => null
-            };
-        }
-
         private async void RefreshDiagnosticsButton_Click(object sender, RoutedEventArgs e)
         {
             await RefreshDiagnosticsAsync();
@@ -2024,33 +1783,8 @@ namespace AmtPtpControlPanel.WinUI3
             }
         }
 
-        private void UpdateDiagnosticsConnectionSummary()
-        {
-            string summary = _deviceStatus.State switch
-            {
-                DeviceConnectionState.Checking => T("Device.Checking", "Checking device status\u2026"),
-                DeviceConnectionState.Connected when _deviceStatus.UsesWindowsBattery =>
-                    $"Windows · {GetTransportDisplayName(_deviceStatus.Transport)} · {_deviceStatus.BatteryLevel}%",
-                DeviceConnectionState.Connected when _deviceStatus.BatteryLevel is uint level =>
-                    string.Format(
-                        T("Diagnostics.ConnectionConnected", "Live driver probe: Connected via {0} ({1}% battery)."),
-                        GetTransportDisplayName(_deviceStatus.Transport),
-                        level),
-                DeviceConnectionState.WarmingUp =>
-                    string.Format(
-                        T("Device.WarmingUp", "Connected via {0} \u00B7 Reading battery\u2026"),
-                        GetTransportDisplayName(_deviceStatus.Transport)),
-                DeviceConnectionState.Unavailable =>
-                    string.Format(
-                        T("Diagnostics.ConnectionError", "Live driver probe: Error ({0})."),
-                        _deviceStatus.BluetoothAccessDenied
-                            ? T("Battery.BluetoothAdminNotice", "Bluetooth battery status is available in Windows Settings or when running as administrator")
-                            : T("Device.Unavailable", "Device status unavailable")),
-                _ => T("Diagnostics.ConnectionDisconnected", "Live driver probe: Disconnected (no USB or Bluetooth driver responded).")
-            };
-
-            DiagnosticsConnectionSummary.Text = summary;
-        }
+        private void UpdateDiagnosticsConnectionSummary() =>
+            DiagnosticsConnectionSummary.Text = DriverRestartEvaluator.FormatDiagnosticsConnectionSummary(_deviceStatus, T);
 
         private void RenderDiagnosticsDevices(IReadOnlyList<PnpDeviceInfo> devices)
         {
@@ -2095,14 +1829,7 @@ namespace AmtPtpControlPanel.WinUI3
                     TextWrapping = TextWrapping.Wrap
                 });
 
-                string driverInfo = string.IsNullOrWhiteSpace(device.DriverVersion)
-                    ? unknownText
-                    : string.IsNullOrWhiteSpace(device.DriverProvider)
-                        ? device.DriverVersion
-                        : $"{device.DriverVersion} ({device.DriverProvider})";
-
-                if (!string.IsNullOrWhiteSpace(device.Service))
-                    driverInfo = $"{driverInfo} — {device.Service}";
+                string driverInfo = DriverRestartEvaluator.FormatDeviceDriverInfo(device, unknownText);
 
                 stack.Children.Add(new TextBlock
                 {
@@ -2158,41 +1885,29 @@ namespace AmtPtpControlPanel.WinUI3
 
         private async void RestartDriverButton_Click(object sender, RoutedEventArgs e)
         {
-            if (!_isAdmin)
+            DriverRestartPrecheckResult precheck = DriverRestartEvaluator.EvaluatePrecheck(
+                _isAdmin,
+                _isRestartingDriver,
+                PnpDeviceService.IsRestartInProgress,
+                T);
+            if (precheck.Status != DriverRestartPrecheckStatus.Ready)
             {
-                RestartDriverButton.IsEnabled = false;
-                RestartDriverAdminInfoBar.IsOpen = true;
-                RestartDriverStatusText.Text = T(
-                    "Diagnostics.RestartRequiresAdmin",
-                    "Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.");
+                if (precheck.DisableRestartButton)
+                    RestartDriverButton.IsEnabled = false;
+                if (precheck.OpenAdminInfoBar)
+                    RestartDriverAdminInfoBar.IsOpen = true;
+                RestartDriverStatusText.Text = precheck.StatusMessage ?? "";
                 RestartDriverStatusText.Visibility = Visibility.Visible;
                 return;
             }
 
-            if (_isRestartingDriver || PnpDeviceService.IsRestartInProgress)
-            {
-                RestartDriverStatusText.Text = T(
-                    "Diagnostics.RestartAlreadyInProgress",
-                    "A previous driver restart is still finishing in the background. Please wait before trying again.");
-                RestartDriverStatusText.Visibility = Visibility.Visible;
-                return;
-            }
-
-            _isRestartingDriver = true;
-            RestartDriverButton.IsEnabled = false;
-            RefreshDiagnosticsButton.IsEnabled = false;
-            RestartDriverProgressRing.IsActive = true;
-            RestartDriverProgressRing.Visibility = Visibility.Visible;
-            RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
-            RestartDriverStatusText.Visibility = Visibility.Visible;
-
+            SetRestartDriverBusyState(isBusy: true);
             try
             {
-                IReadOnlyList<PnpDeviceInfo> currentDevices = await PnpDeviceService.EnumerateTrackpadDevicesAsync();
-                _lastPnpDevices = currentDevices;
+                _lastPnpDevices = await PnpDeviceService.EnumerateTrackpadDevicesAsync();
                 RenderDiagnosticsDevices(_lastPnpDevices);
 
-                IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(currentDevices);
+                IReadOnlyList<PnpDeviceInfo> targets = PnpHardwareIdMatcher.SelectRestartTargets(_lastPnpDevices);
                 if (targets.Count == 0)
                 {
                     string msg = T("Diagnostics.RestartNoTargets", "No present Apple Magic Trackpad 2 PnP devices found to restart.");
@@ -2201,218 +1916,128 @@ namespace AmtPtpControlPanel.WinUI3
                     return;
                 }
 
-                string targetsPreview = PnpHardwareIdMatcher.FormatRestartTargetsPreview(targets);
-                ContentDialog confirmDialog = new ContentDialog
-                {
-                    XamlRoot = RootGrid.XamlRoot,
-                    Title = T("Diagnostics.RestartConfirmTitle", "Restart Trackpad Driver"),
-                    Content = new TextBlock
-                    {
-                        Text = string.Format(
-                            T("Diagnostics.RestartConfirmMessage", "The following matched Magic Trackpad 2 driver instance(s) will be restarted:\n\n{0}\n\nContinue?"),
-                            targetsPreview),
-                        TextWrapping = TextWrapping.Wrap,
-                        IsTextSelectionEnabled = true
-                    },
-                    PrimaryButtonText = T("Diagnostics.RestartConfirmAction", "Restart"),
-                    CloseButtonText = T("Message.Cancel", "Cancel"),
-                    DefaultButton = ContentDialogButton.Close
-                };
-
-                RestartDriverProgressRing.IsActive = false;
-                RestartDriverProgressRing.Visibility = Visibility.Collapsed;
-
-                ContentDialogResult confirmResult = await confirmDialog.ShowAsync();
-                if (confirmResult != ContentDialogResult.Primary)
+                if (!await ConfirmDriverRestartAsync(targets))
                 {
                     RestartDriverStatusText.Visibility = Visibility.Collapsed;
                     return;
                 }
 
-                RestartDriverProgressRing.IsActive = true;
-                RestartDriverProgressRing.Visibility = Visibility.Visible;
-                RestartRecoveryInfoBar.IsOpen = false;
-                RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
-                RestartDriverStatusText.Visibility = Visibility.Visible;
-
-                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Starting PnP driver restart for {targets.Count} target(s)...");
-                foreach (PnpDeviceInfo target in targets)
-                {
-                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Target: [{target.Transport}] {target.InstanceId}");
-                }
-
-                PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(targets, DriverRestartTimeout);
-
-                if (result.RequiresElevation)
-                {
-                    string msg = T(
-                        "Diagnostics.RestartRequiresAdmin",
-                        "Restarting the trackpad driver requires running the Control Panel as administrator. Read-only diagnostics and log export remain available without elevation.");
-                    RestartDriverAdminInfoBar.IsOpen = true;
-                    RestartDriverStatusText.Text = msg;
-                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
-                }
-                else if (result.AlreadyInProgress)
-                {
-                    string msg = T(
-                        "Diagnostics.RestartAlreadyInProgress",
-                        "A previous driver restart is still finishing in the background. Please wait before trying again.");
-                    RestartDriverStatusText.Text = msg;
-                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
-                }
-                else if (result.MatchedCount == 0)
-                {
-                    string msg = T("Diagnostics.RestartNoTargets", "No present Apple Magic Trackpad 2 PnP devices found to restart.");
-                    RestartDriverStatusText.Text = msg;
-                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] {msg}");
-                }
-                else
-                {
-                    List<PnpDeviceRestartOutcome> disabledOutcomes = new List<PnpDeviceRestartOutcome>();
-                    List<PnpDeviceRestartOutcome> unknownOutcomes = new List<PnpDeviceRestartOutcome>();
-                    List<PnpDeviceRestartOutcome> rebootRequiredOutcomes = new List<PnpDeviceRestartOutcome>();
-                    foreach (PnpDeviceRestartOutcome outcome in result.Outcomes)
-                    {
-                        string prefix = outcome.RequiresReboot
-                            ? "REBOOT"
-                            : outcome.Succeeded
-                                ? "OK"
-                                : outcome.RemainsDisabled
-                                    ? "DISABLED"
-                                    : outcome.DisabledStateUnknown
-                                        ? "UNKNOWN"
-                                        : outcome.TimedOut
-                                            ? "TIMEOUT"
-                                            : "FAILED";
-                        AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [{prefix}] [{outcome.Transport}] {outcome.InstanceId}: {outcome.Message}");
-                        if (outcome.RemainsDisabled)
-                        {
-                            disabledOutcomes.Add(outcome);
-                            if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
-                            {
-                                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [RECOVERY] {outcome.RecoveryGuidance}");
-                            }
-                        }
-                        else if (outcome.DisabledStateUnknown)
-                        {
-                            unknownOutcomes.Add(outcome);
-                            if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
-                            {
-                                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [RECOVERY] {outcome.RecoveryGuidance}");
-                            }
-                        }
-                        else if (outcome.RequiresReboot)
-                        {
-                            rebootRequiredOutcomes.Add(outcome);
-                            if (!string.IsNullOrWhiteSpace(outcome.RecoveryGuidance))
-                            {
-                                AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] [REBOOT] {outcome.RecoveryGuidance}");
-                            }
-                        }
-                    }
-
-                    // Give Windows a brief moment to finish starting the re-enabled driver before probing.
-                    await Task.Delay(1200);
-
-                    await RefreshDiagnosticsAsync();
-
-                    if (disabledOutcomes.Count > 0)
-                    {
-                        RestartDriverStatusText.Text = T(
-                            "Diagnostics.RestartRemainsDisabled",
-                            "Trackpad driver could not be re-enabled and may remain disabled. Follow the recovery steps below.");
-                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Error;
-                        RestartRecoveryInfoBar.Title = T(
-                            "Diagnostics.RestartRemainsDisabledTitle",
-                            "Trackpad driver remains disabled");
-                        RestartRecoveryInfoBar.Message = string.Join(
-                            "\n\n",
-                            disabledOutcomes.Select(o =>
-                                string.IsNullOrWhiteSpace(o.RecoveryGuidance)
-                                    ? $"{o.InstanceId}: {o.Message}"
-                                    : $"{o.Message}\n{o.RecoveryGuidance}"));
-                        RestartRecoveryInfoBar.IsOpen = true;
-                    }
-                    else if (unknownOutcomes.Count > 0)
-                    {
-                        RestartDriverStatusText.Text = T(
-                            "Diagnostics.RestartUnknownState",
-                            "The driver restart timed out before confirming whether the device was disabled. Wait for the background operation to finish or check Device Manager.");
-                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
-                        RestartRecoveryInfoBar.Title = T(
-                            "Diagnostics.RestartUnknownStateTitle",
-                            "Trackpad driver restart timed out");
-                        RestartRecoveryInfoBar.Message = string.Join(
-                            "\n\n",
-                            unknownOutcomes.Select(o =>
-                                string.IsNullOrWhiteSpace(o.RecoveryGuidance)
-                                    ? $"{o.InstanceId}: {o.Message}"
-                                    : $"{o.Message}\n{o.RecoveryGuidance}"));
-                        RestartRecoveryInfoBar.IsOpen = true;
-                    }
-                    else if (rebootRequiredOutcomes.Count > 0)
-                    {
-                        RestartDriverStatusText.Text = T(
-                            "Diagnostics.RestartRebootRequired",
-                            "Windows requires a reboot to finish restarting the trackpad driver. Save your work and restart Windows.");
-                        RestartRecoveryInfoBar.Severity = InfoBarSeverity.Warning;
-                        RestartRecoveryInfoBar.Title = T(
-                            "Diagnostics.RestartRebootRequiredTitle",
-                            "Windows restart required");
-                        RestartRecoveryInfoBar.Message = string.Join(
-                            "\n\n",
-                            rebootRequiredOutcomes.Select(o =>
-                                string.IsNullOrWhiteSpace(o.RecoveryGuidance)
-                                    ? $"{o.InstanceId}: {o.Message}"
-                                    : $"{o.Message}\n{o.RecoveryGuidance}"));
-                        RestartRecoveryInfoBar.IsOpen = true;
-                    }
-                    else if (result.TimedOut)
-                    {
-                        RestartDriverStatusText.Text = T("Diagnostics.RestartTimeout", "Driver restart timed out. Check the recovery log below.");
-                    }
-                    else if (result.AllSucceeded)
-                    {
-                        RestartDriverStatusText.Text = string.Format(
-                            T("Diagnostics.RestartSucceeded", "Restarted {0} trackpad driver instance(s) and refreshed connection status."),
-                            result.SucceededCount);
-                    }
-                    else
-                    {
-                        RestartDriverStatusText.Text = string.Format(
-                            T("Diagnostics.RestartPartial", "Restarted {0} of {1} trackpad driver instance(s). See log for details."),
-                            result.SucceededCount,
-                            result.MatchedCount);
-                    }
-
-                    AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] Post-restart probe: {_deviceStatus.State}" +
-                        (_deviceStatus.BatteryLevel is uint level ? $" ({_deviceStatus.Transport}, {level}%)" : ""));
-                }
+                await ExecuteDriverRestartAsync(targets);
             }
             catch (Exception ex)
             {
-                string err = string.Format(T("Diagnostics.RestartError", "Driver restart failed: {0}"), ex.Message);
-                RestartDriverStatusText.Text = err;
+                RestartDriverStatusText.Text = string.Format(T("Diagnostics.RestartError", "Driver restart failed: {0}"), ex.Message);
                 AppendRecoveryLog($"[{DateTime.Now:HH:mm:ss}] ERROR: {ex.Message}");
             }
             finally
             {
-                RestartDriverProgressRing.IsActive = false;
-                RestartDriverProgressRing.Visibility = Visibility.Collapsed;
-                RefreshDiagnosticsButton.IsEnabled = true;
-
-                if (PnpDeviceService.IsRestartInProgress)
-                {
-                    // Keep the restart button disabled until the lingering PnP worker actually exits.
-                    RestartDriverButton.IsEnabled = false;
-                    MonitorBackgroundRestartCompletionAsync();
-                }
-                else
-                {
-                    RestartDriverButton.IsEnabled = _isAdmin;
-                    _isRestartingDriver = false;
-                }
+                CompleteDriverRestartUiState();
             }
+        }
+
+        private void SetRestartDriverBusyState(bool isBusy)
+        {
+            _isRestartingDriver = isBusy;
+            RestartDriverButton.IsEnabled = !isBusy && _isAdmin;
+            RefreshDiagnosticsButton.IsEnabled = !isBusy;
+            RestartDriverProgressRing.IsActive = isBusy;
+            RestartDriverProgressRing.Visibility = isBusy ? Visibility.Visible : Visibility.Collapsed;
+            if (isBusy)
+            {
+                RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
+                RestartDriverStatusText.Visibility = Visibility.Visible;
+            }
+        }
+
+        private async Task<bool> ConfirmDriverRestartAsync(IReadOnlyList<PnpDeviceInfo> targets)
+        {
+            ContentDialog confirmDialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = T("Diagnostics.RestartConfirmTitle", "Restart Trackpad Driver"),
+                Content = new TextBlock
+                {
+                    Text = DriverRestartEvaluator.FormatRestartConfirmMessage(targets, T),
+                    TextWrapping = TextWrapping.Wrap,
+                    IsTextSelectionEnabled = true
+                },
+                PrimaryButtonText = T("Diagnostics.RestartConfirmAction", "Restart"),
+                CloseButtonText = T("Message.Cancel", "Cancel"),
+                DefaultButton = ContentDialogButton.Close
+            };
+
+            RestartDriverProgressRing.IsActive = false;
+            RestartDriverProgressRing.Visibility = Visibility.Collapsed;
+            return await confirmDialog.ShowAsync() == ContentDialogResult.Primary;
+        }
+
+        private async Task ExecuteDriverRestartAsync(IReadOnlyList<PnpDeviceInfo> targets)
+        {
+            RestartDriverProgressRing.IsActive = true;
+            RestartDriverProgressRing.Visibility = Visibility.Visible;
+            RestartRecoveryInfoBar.IsOpen = false;
+            RestartDriverStatusText.Text = T("Diagnostics.Restarting", "Restarting matched Magic Trackpad 2 PnP driver instance(s)...");
+            RestartDriverStatusText.Visibility = Visibility.Visible;
+
+            AppendRecoveryLogs(DriverRestartEvaluator.FormatStartLogEntries(targets, static () => DateTime.Now.ToString("HH:mm:ss")));
+
+            PnpRestartResult result = await PnpDeviceService.RestartTrackpadDriversAsync(targets, DriverRestartTimeout);
+            DriverRestartEvaluation evaluation = DriverRestartEvaluator.EvaluateResult(
+                result,
+                T,
+                static () => DateTime.Now.ToString("HH:mm:ss"));
+
+            AppendRecoveryLogs(evaluation.LogEntries);
+            if (evaluation.OpenAdminInfoBar)
+                RestartDriverAdminInfoBar.IsOpen = true;
+
+            if (evaluation.ShouldRefreshDiagnostics)
+            {
+                // Give Windows a brief moment to finish starting the re-enabled driver before probing.
+                await Task.Delay(1200);
+                await RefreshDiagnosticsAsync();
+            }
+
+            RestartDriverStatusText.Text = evaluation.StatusMessage;
+            if (evaluation.RecoveryBanner.IsOpen)
+            {
+                RestartRecoveryInfoBar.Severity = evaluation.RecoveryBanner.Severity == DriverRestartBannerSeverity.Error
+                    ? InfoBarSeverity.Error
+                    : InfoBarSeverity.Warning;
+                RestartRecoveryInfoBar.Title = evaluation.RecoveryBanner.Title;
+                RestartRecoveryInfoBar.Message = evaluation.RecoveryBanner.Message;
+                RestartRecoveryInfoBar.IsOpen = true;
+            }
+
+            if (evaluation.ShouldRefreshDiagnostics)
+            {
+                AppendRecoveryLog(DriverRestartEvaluator.FormatPostRestartProbeLog(_deviceStatus, DateTime.Now.ToString("HH:mm:ss")));
+            }
+        }
+
+        private void CompleteDriverRestartUiState()
+        {
+            RestartDriverProgressRing.IsActive = false;
+            RestartDriverProgressRing.Visibility = Visibility.Collapsed;
+            RefreshDiagnosticsButton.IsEnabled = true;
+
+            if (PnpDeviceService.IsRestartInProgress)
+            {
+                // Keep the restart button disabled until the lingering PnP worker actually exits.
+                RestartDriverButton.IsEnabled = false;
+                MonitorBackgroundRestartCompletionAsync();
+            }
+            else
+            {
+                RestartDriverButton.IsEnabled = _isAdmin;
+                _isRestartingDriver = false;
+            }
+        }
+
+        private void AppendRecoveryLogs(IReadOnlyList<string> lines)
+        {
+            foreach (string line in lines)
+                AppendRecoveryLog(line);
         }
 
         private async void MonitorBackgroundRestartCompletionAsync()
@@ -2421,9 +2046,10 @@ namespace AmtPtpControlPanel.WinUI3
             {
                 await PnpDeviceService.WaitForActiveRestartToExitAsync();
             }
-            catch
+            catch (Exception ex)
             {
-                // Best-effort wait; re-check live guard state on the UI thread.
+                // Best-effort wait; log diagnostics and re-check live guard state on the UI thread.
+                Debug.WriteLine($"Background PnP restart wait failed: {ex}");
             }
 
             DispatcherQueue.TryEnqueue(async () =>
@@ -2492,7 +2118,7 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
-                    ToBatteryProbeResult(_deviceStatus),
+                    DriverRestartEvaluator.ToBatteryProbeResult(_deviceStatus),
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
                     _recoveryLog.ToString());
 
@@ -2534,7 +2160,7 @@ namespace AmtPtpControlPanel.WinUI3
             try
             {
                 DiagnosticsBundle bundle = await DiagnosticsService.CollectAsync(
-                    ToBatteryProbeResult(_deviceStatus),
+                    DriverRestartEvaluator.ToBatteryProbeResult(_deviceStatus),
                     _lastPnpDevices.Count > 0 ? _lastPnpDevices : null,
                     _recoveryLog.ToString());
 
@@ -2568,76 +2194,29 @@ namespace AmtPtpControlPanel.WinUI3
 
         private bool TryBuildSettingsFromControls(out TrackpadSettings s, out SettingsValidationError validationError)
         {
-            s = new TrackpadSettings();
-            validationError = SettingsValidationError.None;
+            LiftFingerMode liftMode = StopDoNothing.IsChecked == true
+                ? LiftFingerMode.DoNothing
+                : StopPressure.IsChecked == true
+                    ? LiftFingerMode.StopPressure
+                    : LiftFingerMode.StopSize;
 
-            ClickMode clickMode = GetSelectedClickMode();
-            s.FeedbackClick = GetSelectedFeedbackClick();
+            SettingsFormInput input = new SettingsFormInput(
+                ClickMode: GetSelectedClickMode(),
+                FeedbackSliderValue: FeedbackSlider.Value,
+                SilentClicking: SilentClicking.IsChecked == true,
+                LiftFingerMode: liftMode,
+                StopPressureRawValue: StopPressureValue.Value,
+                StopSizeRawValue: StopSizeValue.Value,
+                IgnoreButtonFinger: IgnoreButtonFinger.IsChecked == true,
+                IgnoreNearFingers: IgnoreNearFingers.IsChecked == true,
+                PalmRejection: PalmRejection.IsChecked == true,
+                InvertMovement: InvertMovement.IsChecked == true,
+                ThreeFingerDrag: ThreeFingerDrag.IsChecked == true,
+                ThreeFingerDragDelayRawValue: ThreeFingerDragDelayValue.Value,
+                AllowNonAdminAccess: AllowNonAdminAccess.IsChecked == true);
 
-            if (clickMode == ClickMode.Disabled)
-            {
-                s.ButtonDisabled = 1;
-                s.FeedbackRelease = 0;
-            }
-            else if (clickMode == ClickMode.MaximumFeedback)
-            {
-                s.ButtonDisabled = 0;
-                s.FeedbackRelease = 0xffffff;
-            }
-            else
-            {
-                s.ButtonDisabled = 0;
-
-                int strength = (int)Math.Round(FeedbackSlider.Value);
-                s.FeedbackRelease = strength == 0 ? 0x000010 : strength == 1 ? 0x000014 : 0x020218;
-
-                if (SilentClicking.IsChecked == true)
-                    s.FeedbackRelease &= 0x0000ff;
-            }
-
-            if (StopDoNothing.IsChecked == true)
-            {
-                s.StopPressure = -1;
-                s.StopSize = -1;
-            }
-            else if (StopPressure.IsChecked == true)
-            {
-                s.StopSize = -1;
-
-                if (!TryReadInt(StopPressureValue, out s.StopPressure) || !SettingsUiLogic.IsValidThreshold(s.StopPressure))
-                {
-                    validationError = SettingsValidationError.PressureInvalid;
-                    return false;
-                }
-            }
-            else
-            {
-                s.StopPressure = -1;
-
-                if (!TryReadInt(StopSizeValue, out s.StopSize) || !SettingsUiLogic.IsValidThreshold(s.StopSize))
-                {
-                    validationError = SettingsValidationError.SizeInvalid;
-                    return false;
-                }
-            }
-
-            s.IgnoreButtonFinger = IgnoreButtonFinger.IsChecked == true ? 1 : 0;
-            s.IgnoreNearFingers = IgnoreNearFingers.IsChecked == true ? 1 : 0;
-            s.PalmRejection = PalmRejection.IsChecked == true ? 1 : 0;
-            s.InvertMovement = InvertMovement.IsChecked == true ? 1 : 0;
-            s.ThreeFingerDrag = ThreeFingerDrag.IsChecked == true ? 1 : 0;
-            int fallbackThreeFingerDragDelayMs = _savedSettings?.ThreeFingerDragReleaseDelayMs ?? s.ThreeFingerDragReleaseDelayMs;
-            if (!SettingsUiLogic.TryResolveThreeFingerDragDelay(
-                s.ThreeFingerDrag != 0,
-                ThreeFingerDragDelayValue.Value,
-                fallbackThreeFingerDragDelayMs,
-                out s.ThreeFingerDragReleaseDelayMs))
-            {
-                validationError = SettingsValidationError.ThreeFingerDragDelayInvalid;
-                return false;
-            }
-            s.AllowNonAdminAccess = AllowNonAdminAccess.IsChecked == true ? 1 : 0;
-            return true;
+            int fallbackDelayMs = _savedSettings?.ThreeFingerDragReleaseDelayMs ?? new TrackpadSettings().ThreeFingerDragReleaseDelayMs;
+            return SettingsApplyCoordinator.TryBuildSettings(input, fallbackDelayMs, out s, out validationError);
         }
 
         private static bool TryReadInt(NumberBox box, out int value)
@@ -2650,88 +2229,6 @@ namespace AmtPtpControlPanel.WinUI3
 
             value = (int)Math.Round(v);
             return true;
-        }
-
-        private static void CollectReloadFailures(
-            DeviceReloadResult reloadResult,
-            List<string> failures)
-        {
-            if (reloadResult.UsbFailed)
-            {
-                string detail = !string.IsNullOrWhiteSpace(reloadResult.UsbErrorMessage)
-                    ? reloadResult.UsbErrorMessage
-                    : reloadResult.UsbFailureKind == DeviceIpcFailureKind.TimedOut
-                        ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
-                        : "Driver reported failure.";
-                failures.Add($"USB: {detail}");
-            }
-
-            if (reloadResult.BluetoothFailed)
-            {
-                string detail = !string.IsNullOrWhiteSpace(reloadResult.BluetoothErrorMessage)
-                    ? reloadResult.BluetoothErrorMessage
-                    : reloadResult.BluetoothFailureKind == DeviceIpcFailureKind.TimedOut
-                        ? T("Message.DeviceTimeout", "Timed out waiting for a response from the Magic Trackpad 2 driver.")
-                        : "Driver reported failure.";
-                failures.Add($"Bluetooth: {detail}");
-            }
-        }
-
-        private async Task ShowStartupIssuesAsync(
-            SettingsSyncResult syncResult,
-            SettingsLoadResult loadResult,
-            List<string> reloadFailures)
-        {
-            List<string> messages = new List<string>();
-
-            if (loadResult.HasErrors)
-            {
-                messages.Add(string.Format(
-                    T("Message.RegistryReadError", "Error reading settings from the registry. Default values may be shown:\n{0}"),
-                    string.Join("\n", loadResult.Errors)));
-            }
-            else if (syncResult.HasErrors)
-            {
-                messages.Add(string.Format(
-                    T("Message.RegistrySyncError", "Error synchronizing USB and Bluetooth settings:\n{0}"),
-                    string.Join("\n", syncResult.Errors)));
-            }
-
-            List<string> conflictingKeys = new List<string>();
-            HashSet<string> seenConflicts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string key in syncResult.ConflictingKeys)
-            {
-                if (seenConflicts.Add(key))
-                    conflictingKeys.Add(key);
-            }
-            foreach (string key in loadResult.ConflictingKeys)
-            {
-                if (seenConflicts.Add(key))
-                    conflictingKeys.Add(key);
-            }
-
-            if (conflictingKeys.Count > 0)
-            {
-                messages.Add(string.Format(
-                    T("Message.SettingsConflict", "USB and Bluetooth settings differ for: {0}. USB values are currently shown; click Apply to write the same settings to both drivers."),
-                    string.Join(", ", conflictingKeys)));
-            }
-
-            if (reloadFailures.Count > 0)
-            {
-                messages.Add(string.Format(
-                    T("Message.ReloadError", "Failed to reload settings on the connected trackpad:\n{0}"),
-                    string.Join("\n", reloadFailures)));
-            }
-
-            if (messages.Count == 0)
-                return;
-
-            string title = (loadResult.HasErrors || syncResult.HasErrors || reloadFailures.Count > 0)
-                ? T("Message.Error", "Error")
-                : T("Message.Warning", "Warning");
-
-            await ShowErrorAsync(title, string.Join("\n\n", messages));
         }
 
         private async Task<bool> ConfirmAsync(string title, string message)
