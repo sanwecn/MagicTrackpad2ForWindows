@@ -71,9 +71,6 @@
     <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h">
       <Filter>Device Specific Metadata Files</Filter>
     </ClInclude>
-    <ClInclude Include="include\HidCommon.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
     <ClInclude Include="..\common\include\HidCommon.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -81,6 +78,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="..\common\include\Mt2Decoder.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\Mt2Haptic.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\PtpSettingsDefaults.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\Metadata\StaticHidRegistry.h">

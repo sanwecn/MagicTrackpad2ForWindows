@@ -167,18 +167,18 @@ PtpFilterReadSettings(
 
 	readSequence = PtpFilterBeginSettingsRead(DriverContext);
 
-	snapshot.ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", 0) ? TRUE : FALSE;
-	snapshot.StopPressure = PtpFilterReadSettingValue(L"StopPressure", 0xffffffff);
-	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", 0xffffffff);
-	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", 0) ? TRUE : FALSE;
-	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", 1) ? TRUE : FALSE;
-	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", 0) ? TRUE : FALSE;
-	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", 0) ? TRUE : FALSE;
+	snapshot.ButtonDisabled = PtpFilterReadSettingValue(L"ButtonDisabled", PTP_DEFAULT_BUTTON_DISABLED) ? TRUE : FALSE;
+	snapshot.StopPressure = PtpFilterReadSettingValue(L"StopPressure", PTP_DEFAULT_STOP_PRESSURE);
+	snapshot.StopSize = PtpFilterReadSettingValue(L"StopSize", PTP_DEFAULT_STOP_SIZE);
+	snapshot.IgnoreButtonFinger = PtpFilterReadSettingValue(L"IgnoreButtonFinger", PTP_DEFAULT_IGNORE_BUTTON_FINGER) ? TRUE : FALSE;
+	snapshot.IgnoreNearFingers = PtpFilterReadSettingValue(L"IgnoreNearFingers", PTP_DEFAULT_IGNORE_NEAR_FINGERS) ? TRUE : FALSE;
+	snapshot.PalmRejection = PtpFilterReadSettingValue(L"PalmRejection", PTP_DEFAULT_PALM_REJECTION) ? TRUE : FALSE;
+	snapshot.InvertMovement = PtpFilterReadSettingValue(L"InvertMovement", PTP_DEFAULT_INVERT_MOVEMENT) ? TRUE : FALSE;
 	snapshot.FeedbackClick = PtpFilterReadSettingValue(L"FeedbackClick", PTP_DEFAULT_FEEDBACK_CLICK);
 	snapshot.FeedbackRelease = PtpFilterReadSettingValue(L"FeedbackRelease", PTP_DEFAULT_FEEDBACK_RELEASE);
-	snapshot.ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", 0) ? TRUE : FALSE;
+	snapshot.ThreeFingerDrag = PtpFilterReadSettingValue(L"ThreeFingerDrag", PTP_DEFAULT_THREE_FINGER_DRAG) ? TRUE : FALSE;
 	snapshot.ThreeFingerDragReleaseDelayMs = TfdClampReleaseDelay(
-		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", TFD_DEFAULT_RELEASE_DELAY_MS)
+		PtpFilterReadSettingValue(L"ThreeFingerDragReleaseDelayMs", PTP_DEFAULT_THREE_FINGER_DRAG_DELAY)
 	);
 
 	(void)PtpFilterPublishSettingsSnapshot(DriverContext, readSequence, &snapshot);

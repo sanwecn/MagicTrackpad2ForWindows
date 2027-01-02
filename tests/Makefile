@@ -60,7 +60,7 @@ usb_descriptor_tu.o: usb_descriptor_tu.c win_shims/win_compat.h win_shims/hidpor
 	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) $(USB_INC) -c usb_descriptor_tu.c -o $@
 
 bt_descriptor_tu.o: bt_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.h \
-	../AmtPtpHidFilter/include/HidCommon.h ../AmtPtpHidFilter/include/Metadata/StaticHidRegistry.h \
+	../AmtPtpHidFilter/include/Metadata/StaticHidRegistry.h \
 	../common/include/HidCommon.h ../common/include/WindowsHidCommon.h \
 	../common/include/MagicTrackpad2Descriptor.h ../common/include/PtpProtocol.h
 	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) $(BT_INC) -c bt_descriptor_tu.c -o $@
@@ -68,7 +68,8 @@ bt_descriptor_tu.o: bt_descriptor_tu.c win_shims/win_compat.h win_shims/hidport.
 mt2_protocol_test.o: mt2_protocol_test.c golden_descriptors.h win_shims/win_compat.h \
 	../common/include/HidCommon.h ../common/include/WindowsHidCommon.h \
 	../common/include/MagicTrackpad2Descriptor.h ../common/include/PtpProtocol.h \
-	../common/include/Mt2Decoder.h
+	../common/include/Mt2Decoder.h ../common/include/Mt2Haptic.h \
+	../common/include/PtpSettingsDefaults.h
 	$(CC) $(CFLAGS) $(WDK_HDR_FLAGS) $(COMMON_INC) -c mt2_protocol_test.c -o $@
 
 $(TARGET): $(OBJS)
@@ -139,8 +140,8 @@ $(HID_FEATURE_TARGET): $(HID_FEATURE_OBJS)
 
 usb_input_interrupt.o: ../AmtPtpDeviceUsbUm/InputInterrupt.c \
 	../AmtPtpDeviceUsbUm/include/AppleDefinition.h ../AmtPtpDeviceUsbUm/include/Hid.h \
-	../AmtPtpDeviceUsbUm/include/Device.h ../common/include/Mt2Decoder.h \
-	../common/ThreeFingerDrag.h $(USB_INT_SHIMS)
+	../AmtPtpDeviceUsbUm/include/Device.h ../AmtPtpDeviceUsbUm/include/MonotonicClock.h \
+	../common/include/Mt2Decoder.h ../common/ThreeFingerDrag.h $(USB_INT_SHIMS)
 	$(CC) $(CFLAGS) $(POOL_WDK_FLAGS) -Wno-unused-but-set-variable $(USB_INT_INC) -c ../AmtPtpDeviceUsbUm/InputInterrupt.c -o $@
 
 usb_input_interrupt_test.o: usb_input_interrupt_test.c \
@@ -174,7 +175,8 @@ $(USB_CONCURRENCY_TARGET): usb_input_concurrency_test.c ../AmtPtpDeviceUsbUm/Inp
 $(TFD_TARGET): test_three_finger_drag.c ../common/ThreeFingerDrag.h
 	$(CC) $(CFLAGS) -I../common test_three_finger_drag.c -o $@
 
-$(PIPE_TARGET): test_control_panel_pipe.c ../AmtPtpDeviceUsbUm/ControlPanel.c $(PIPE_MOCKS)
+$(PIPE_TARGET): test_control_panel_pipe.c ../AmtPtpDeviceUsbUm/ControlPanel.c \
+	../AmtPtpDeviceUsbUm/include/MonotonicClock.h $(PIPE_MOCKS)
 	$(CC) $(CFLAGS) -pthread -Imock_win32 test_control_panel_pipe.c -o $@
 
 test: $(TARGET) $(POOL_TARGET) $(RELOAD_TARGET) $(BT_PARITY_TARGET) $(TIMER_TARGET) $(HID_FEATURE_TARGET) $(USB_INT_TARGET) $(USB_POWER_TARGET) $(CONCURRENCY_TARGET) $(USB_CONCURRENCY_TARGET) $(TFD_TARGET) $(PIPE_TARGET)

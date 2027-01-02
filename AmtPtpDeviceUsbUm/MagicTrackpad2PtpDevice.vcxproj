@@ -51,6 +51,7 @@
     <ClInclude Include="include\Driver.h" />
     <ClInclude Include="include\Hid.h" />
     <ClInclude Include="include\ModernTrace.h" />
+    <ClInclude Include="include\MonotonicClock.h" />
     <ClInclude Include="include\Queue.h" />
     <ClInclude Include="include\StaticHidRegistry.h" />
     <ClInclude Include="include\Trace.h" />
@@ -60,6 +61,8 @@
     <ClInclude Include="..\common\include\MagicTrackpad2Descriptor.h" />
     <ClInclude Include="..\common\include\PtpProtocol.h" />
     <ClInclude Include="..\common\include\Mt2Decoder.h" />
+    <ClInclude Include="..\common\include\Mt2Haptic.h" />
+    <ClInclude Include="..\common\include\PtpSettingsDefaults.h" />
     <ClInclude Include="..\common\ThreeFingerDrag.h" />
   </ItemGroup>
   <ItemGroup>

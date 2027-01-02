@@ -1,6 +1,7 @@
 // Device.c: Device-specific D0<->D3 handler and other misc procedures
 
 #include <Driver.h>
+#include <Mt2Haptic.h>
 #include "Device.tmh"
 
 #ifdef ALLOC_PRAGMA
@@ -903,8 +904,7 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
     LONG generation;
     BOOLEAN updateClick;
     BOOLEAN updateRelease;
-    BYTE mt2Click[] = { 0x22, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
-    BYTE mt2Release[] = { 0x23, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x13 };
+    UCHAR mt2Report[MT2_HAPTIC_REPORT_SIZE];
 
     PAGED_CODE();
 
@@ -926,16 +926,14 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
                      DeviceContext->AppliedFeedbackRelease != FeedbackRelease);
 
     if (updateClick) {
-        mt2Click[2] = (BYTE)(FeedbackClick >> 0);
-        mt2Click[5] = (BYTE)(FeedbackClick >> 8);
-        mt2Click[10] = (BYTE)(FeedbackClick >> 16);
+        Mt2HapticPackClickReport(mt2Report, FeedbackClick);
 
         status = PtpFilterSendHidReport(
             IoTarget,
             IOCTL_HID_SET_FEATURE,
             0xF2,
-            mt2Click,
-            sizeof(mt2Click),
+            mt2Report,
+            sizeof(mt2Report),
             WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
         if (!NT_SUCCESS(status)) {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (click) failed: %!STATUS!", status);
@@ -957,16 +955,14 @@ PtpFilterSetHapticFeedbackLocked( // --> Based on: https://github.com/dos1/Linux
             return STATUS_DEVICE_NOT_READY;
         }
 
-        mt2Release[2] = (BYTE)(FeedbackRelease >> 0);
-        mt2Release[5] = (BYTE)(FeedbackRelease >> 8);
-        mt2Release[10] = (BYTE)(FeedbackRelease >> 16);
+        Mt2HapticPackReleaseReport(mt2Report, FeedbackRelease);
 
         status = PtpFilterSendHidReport(
             IoTarget,
             IOCTL_HID_SET_FEATURE,
             0xF2,
-            mt2Release,
-            sizeof(mt2Release),
+            mt2Report,
+            sizeof(mt2Report),
             WDF_REL_TIMEOUT_IN_SEC(PTP_FEATURE_REPORT_TIMEOUT_SEC));
         if (!NT_SUCCESS(status)) {
             TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! PtpFilterSendHidReport (release) failed: %!STATUS!", status);
@@ -1069,9 +1065,7 @@ PtpFilterActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (h
 {
     NTSTATUS status = STATUS_SUCCESS;
     PDEVICE_CONTEXT deviceContext;
-    // Same layout as the 0x22/0x23 feature reports of PtpFilterSetHapticFeedback, but sent as an
-    // output report: the MT2 fires the actuator once, immediately, instead of storing a setting.
-    BYTE mt2Actuate[] = { 0x53, 0x01, 0x00, 0x78, 0x02, 0x00, 0x24, 0x30, 0x06, 0x01, 0x00, 0x18, 0x48, 0x12 };
+    UCHAR mt2Actuate[MT2_HAPTIC_REPORT_SIZE];
 
     PAGED_CODE();
     TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DEVICE, "%!FUNC! Entry: Feedback=0x%06lX", Feedback);
@@ -1085,13 +1079,9 @@ PtpFilterActuate( // --> Based on: https://github.com/Eriskii/LinuxMagicForce (h
         goto Exit;
     }
 
-    // Feedback uses the encoding of the FeedbackClick setting (e.g. 0x060617 = medium click).
-    // Report bytes 6 and 11 are capped where LinuxMagicForce's tuning notes stop: above
-    // 0x20 and 0x40 it calls them experimental hardware-stress settings. Byte 3 is the main
-    // strength field and is usable across its full range.
-    mt2Actuate[2] = (BYTE)(Feedback >> 0);
-    mt2Actuate[5] = (BYTE)min((Feedback >> 8) & 0xFF, 0x20UL);
-    mt2Actuate[10] = (BYTE)min((Feedback >> 16) & 0xFF, 0x40UL);
+    // Keep Bluetooth byte 8 fixed at 0x06 (MirrorByte10ToByte8 = FALSE) until
+    // hardware testing confirms unified firmware semantics across USB and BT.
+    Mt2HapticPackActuateReport(mt2Actuate, Feedback, FALSE);
 
     status = PtpFilterSendHidOutputReport(Device, 0xF2, mt2Actuate, sizeof(mt2Actuate));
     if (!NT_SUCCESS(status)) {

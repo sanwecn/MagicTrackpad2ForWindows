@@ -7,6 +7,8 @@
 #include <WindowsHidCommon.h>
 #include <MagicTrackpad2Descriptor.h>
 
+#define DEVICE_VERSION 0x100
+
 typedef UCHAR HID_REPORT_DESCRIPTOR, *PHID_REPORT_DESCRIPTOR;
 
 #ifndef _STATIC_HID_REGISTRY_H_

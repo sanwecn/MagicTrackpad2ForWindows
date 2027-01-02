@@ -46,7 +46,16 @@
     <ClInclude Include="..\common\include\Mt2Decoder.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="..\common\include\Mt2Haptic.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\common\include\PtpSettingsDefaults.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="include\ModernTrace.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="include\MonotonicClock.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\Queue.h">

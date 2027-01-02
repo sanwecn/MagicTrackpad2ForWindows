@@ -383,6 +383,10 @@ static __thread DWORD g_tlsLastError = 0;
 static DWORD GetLastError(void) { return g_tlsLastError; }
 static void SetMockLastError(DWORD err) { g_tlsLastError = err; }
 
+static LONGLONG g_mockQpfOverride = 0;
+static BOOL g_mockQpfShouldFail = FALSE;
+static ULONGLONG g_mockTickCount64 = 0;
+
 static BOOL QueryPerformanceCounter(LARGE_INTEGER* out)
 {
     g_mock.fakeClockMs += 25;
@@ -392,8 +396,16 @@ static BOOL QueryPerformanceCounter(LARGE_INTEGER* out)
 
 static BOOL QueryPerformanceFrequency(LARGE_INTEGER* out)
 {
-    out->QuadPart = 1000000;
+    if (g_mockQpfShouldFail) {
+        return FALSE;
+    }
+    out->QuadPart = g_mockQpfOverride > 0 ? g_mockQpfOverride : 1000000;
     return TRUE;
+}
+
+static ULONGLONG GetTickCount64(void)
+{
+    return g_mockTickCount64 != 0 ? g_mockTickCount64 : g_mock.fakeClockMs;
 }
 
 static void Sleep(DWORD ms)
@@ -1927,6 +1939,27 @@ static void test_concurrent_wellspring_reset_and_reload(void)
     printf("PASS: test_concurrent_wellspring_reset_and_reload\n");
 }
 
+static void test_monotonic_clock_low_freq_fallback(void)
+{
+    g_mockTickCount64 = 123456ULL;
+
+    /* Frequency < 1000 Hz must fall back to GetTickCount64 without divide-by-zero */
+    g_mockQpfShouldFail = FALSE;
+    g_mockQpfOverride = 500;
+    assert(AmtPtpGetMonotonicMs() == 123456ULL);
+
+    /* QueryPerformanceFrequency failure must also fall back to GetTickCount64 */
+    g_mockQpfShouldFail = TRUE;
+    g_mockQpfOverride = 0;
+    assert(AmtPtpGetMonotonicMs() == 123456ULL);
+
+    /* Restore default high-resolution frequency */
+    g_mockQpfShouldFail = FALSE;
+    g_mockQpfOverride = 0;
+    g_mockTickCount64 = 0;
+    printf("PASS: test_monotonic_clock_low_freq_fallback\n");
+}
+
 int main(void)
 {
     test_elevated_reload();
@@ -1938,6 +1971,7 @@ int main(void)
     test_orderly_stop();
     test_battery_pipe_unprivileged_access();
     test_concurrent_wellspring_reset_and_reload();
-    printf("ALL 9 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
+    test_monotonic_clock_low_freq_fallback();
+    printf("ALL 10 CONTROL PANEL PIPE TEST SUITES PASSED!\n");
     return 0;
 }
