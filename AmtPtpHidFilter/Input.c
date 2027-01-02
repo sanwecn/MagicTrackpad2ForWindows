@@ -842,6 +842,7 @@ PtpFilterInputParseMT2Report(
 			// nor re-arms three-finger drag.
 			RtlZeroMemory(ptpOutputReport.Contacts, sizeof(ptpOutputReport.Contacts));
 			ptpOutputReport.ContactCount = 0;
+			ptpOutputReport.MechanicalForce = 0;
 			if (buttonSuppressed) {
 				ptpOutputReport.IsButtonClicked = 0;
 			}

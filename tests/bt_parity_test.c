@@ -1166,6 +1166,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 1: pre-switch frame did NOT re-arm TFD");
 		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 1: pre-switch frame contacts suppressed");
 		CHECK_EQ_U32(args.OutReport.IsButtonClicked, 0, "Paused race 1: pre-switch frame button == 0");
+		CHECK_EQ_U32(args.OutReport.MechanicalForce, 0, "Paused race 1: pre-switch frame MechanicalForce == 0");
 
 		// Re-enable surface and verify the first frame after re-enable
 		CHECK(NT_SUCCESS(SendFuncSwitch(1, 1, sizeof(PTP_DEVICE_SELECTIVE_REPORT_MODE_REPORT))), "Paused race 1: SendFuncSwitch(1, 1)");
@@ -1216,6 +1217,7 @@ static VOID TestPausedFrameSurfaceOffRace(VOID)
 		CHECK(args.Completed, "Paused race 2: pre-switch frame completed");
 		CHECK_EQ_U32(g_DeviceCtx.ThreeFingerDragState.Phase, TFD_STATE_IDLE, "Paused race 2: pre-switch frame did NOT re-arm after OFF->ON");
 		CHECK_EQ_U32(args.OutReport.ContactCount, 0, "Paused race 2: pre-switch frame contacts suppressed after OFF->ON");
+		CHECK_EQ_U32(args.OutReport.MechanicalForce, 0, "Paused race 2: pre-switch frame MechanicalForce == 0 after OFF->ON");
 
 		// First frame after re-enable (3-finger down -> ARMED, then move -> DRAGGING)
 		g_MockNowMs = 200ULL;
