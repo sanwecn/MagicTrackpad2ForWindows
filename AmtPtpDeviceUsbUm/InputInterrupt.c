@@ -21,6 +21,16 @@ AmtPtpConfigContReaderForInterruptEndPoint(
 		"%!FUNC! Entry"
 	);
 
+	if (DeviceContext->InterruptPipe != NULL &&
+		DeviceContext->ConfiguredInterruptPipe == DeviceContext->InterruptPipe) {
+		TraceEvents(
+			TRACE_LEVEL_INFORMATION,
+			TRACE_DRIVER,
+			"%!FUNC! Continuous reader already configured for interrupt pipe"
+		);
+		return STATUS_SUCCESS;
+	}
+
 	switch (DeviceContext->DeviceInfo->tp_type)
 	{
 		case TYPE1:
@@ -69,6 +79,8 @@ AmtPtpConfigContReaderForInterruptEndPoint(
 		);
 		return status;
 	}
+
+	DeviceContext->ConfiguredInterruptPipe = DeviceContext->InterruptPipe;
 
 	TraceEvents(
 		TRACE_LEVEL_INFORMATION,

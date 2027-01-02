@@ -117,6 +117,9 @@ AmtPtpCreateDevice(
 	InitializeSRWLock(&deviceContext->SettingsLock);
 	AmtPtpInitDefaultSettings(&deviceContext->Settings);
 	deviceContext->Settings.Generation = 1;
+	deviceContext->IsButtonReportOn = TRUE;
+	deviceContext->IsSurfaceReportOn = TRUE;
+	InterlockedExchange(&deviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 
 	//
 	// Create work item to handle emergency device resets off the interrupt callback.
@@ -370,16 +373,14 @@ AmtPtpEvtDevicePrepareHardware(
 	}
 
 	// Set up interrupt
-	status = AmtPtpConfigContReaderForInterruptEndPoint(pDeviceContext);
-	if (!NT_SUCCESS(status)) {
-		TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! AmtPtpConfigContReaderForInterruptEndPoint failed with %!STATUS!", status);
-		return status;
+	if (pDeviceContext->ConfiguredInterruptPipe != pDeviceContext->InterruptPipe) {
+		status = AmtPtpConfigContReaderForInterruptEndPoint(pDeviceContext);
+		if (!NT_SUCCESS(status)) {
+			TraceEvents(TRACE_LEVEL_ERROR, TRACE_DEVICE, "%!FUNC! AmtPtpConfigContReaderForInterruptEndPoint failed with %!STATUS!", status);
+			return status;
+		}
+		pDeviceContext->ConfiguredInterruptPipe = pDeviceContext->InterruptPipe;
 	}
-
-	// Set default settings
-	pDeviceContext->IsButtonReportOn = TRUE;
-	pDeviceContext->IsSurfaceReportOn = TRUE;
-	InterlockedExchange(&pDeviceContext->RequestedCollection, PTP_COLLECTION_MOUSE);
 
 	TraceEvents(TRACE_LEVEL_INFORMATION, TRACE_DRIVER, "%!FUNC! Exit");
 	return status;
@@ -1355,6 +1356,7 @@ SelectInterruptInterface(
 
 	pDeviceContext->UsbInterface = configParams.Types.SingleInterface.ConfiguredUsbInterface;
 	numberConfiguredPipes = configParams.Types.SingleInterface.NumberConfiguredPipes;
+	pDeviceContext->InterruptPipe = NULL;
 
 	//
 	// Get pipe handles
