@@ -154,6 +154,8 @@ static struct {
     LONG TargetPurgeCalls;
     LONG HapticSendCalls;
     LONG PropertyWriteCalls;
+    LONG GetDeviceAttributesCalls;
+    NTSTATUS GetDeviceAttributesStatus;
     LONG LiveRequests;
     LONG LiveMemories;
 
@@ -247,6 +249,8 @@ static VOID ResetMockCounters(VOID)
     gMock.TargetPurgeCalls = 0;
     gMock.HapticSendCalls = 0;
     gMock.PropertyWriteCalls = 0;
+    gMock.GetDeviceAttributesCalls = 0;
+    gMock.GetDeviceAttributesStatus = STATUS_SUCCESS;
     gMock.FailRequestCreateAfter = -1;
     gMock.FailMemoryCreateAfter = -1;
     gMock.FailRequestReuse = FALSE;
@@ -938,11 +942,17 @@ NTSTATUS WdfIoTargetSendInternalIoctlSynchronously(
     UNREFERENCED_PARAMETER(inDesc);
     UNREFERENCED_PARAMETER(opts);
     UNREFERENCED_PARAMETER(bytes);
-    if (ioctl == IOCTL_HID_GET_DEVICE_ATTRIBUTES && outDesc && outDesc->Buffer) {
-        PHID_DEVICE_ATTRIBUTES attr = (PHID_DEVICE_ATTRIBUTES)outDesc->Buffer;
-        attr->VendorID = HID_VID_APPLE_BT;
-        attr->ProductID = HID_PID_MAGIC_TRACKPAD_2;
-        attr->VersionNumber = 1;
+    if (ioctl == IOCTL_HID_GET_DEVICE_ATTRIBUTES) {
+        InterlockedIncrement(&gMock.GetDeviceAttributesCalls);
+        if (!NT_SUCCESS(gMock.GetDeviceAttributesStatus)) {
+            return gMock.GetDeviceAttributesStatus;
+        }
+        if (outDesc && outDesc->Buffer) {
+            PHID_DEVICE_ATTRIBUTES attr = (PHID_DEVICE_ATTRIBUTES)outDesc->Buffer;
+            attr->VendorID = HID_VID_APPLE_BT;
+            attr->ProductID = HID_PID_MAGIC_TRACKPAD_2;
+            attr->VersionNumber = 1;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -4308,6 +4318,143 @@ static VOID TestThreeFingerDragTimerLockSerialization(VOID)
     printf("PASS: TestThreeFingerDragTimerLockSerialization\n");
 }
 
+/* Test 17: PnP resource rebalance clears VendorID/ProductID/VersionNumber in
+ * PtpFilterPrepareHardware, and KMDF invokes PtpFilterSelfManagedIoRestart (not Init)
+ * on rebalance recovery. Verify that:
+ *   1. Normal sleep/wake (without PrepareHardware) does NOT re-query device attributes.
+ *   2. PnP rebalance recovery re-queries attributes, restores VendorID/ProductID/VersionNumber,
+ *      parses the first valid 0x31 report without triggering WdfDeviceSetFailed, and succeeds
+ *      in PtpFilterConfigureMultiTouch. */
+static VOID TestPnpRebalanceRequeriesDeviceAttributes(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    /* Initial PnP start sequence: PrepareHardware -> D0Entry -> SelfManagedIoInit */
+    CHECK(NT_SUCCESS(PtpFilterPrepareHardware(dev, NULL, NULL)));
+    CHECK(ctx->VendorID == 0 && ctx->ProductID == 0 && ctx->VersionNumber == 0);
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(gMock.GetDeviceAttributesCalls == 1);
+    CHECK(ctx->VendorID == HID_VID_APPLE_BT);
+    CHECK(ctx->ProductID == HID_PID_MAGIC_TRACKPAD_2);
+    CHECK(ctx->VersionNumber == 1);
+    CHECK(drvCtx->HapticTrackpad == dev);
+    CHECK((InterlockedCompareExchange(&ctx->Battery.Epoch, 0, 0) & 1) == 1);
+
+    /* Normal D3 -> D0 sleep/wake (no PrepareHardware): IDs remain non-zero, so
+     * SelfManagedIoRestart must NOT issue an extra IOCTL_HID_GET_DEVICE_ATTRIBUTES. */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+    CHECK(gMock.GetDeviceAttributesCalls == 1);
+    CHECK(ctx->VendorID == HID_VID_APPLE_BT);
+    CHECK(ctx->ProductID == HID_PID_MAGIC_TRACKPAD_2);
+    CHECK(ctx->VersionNumber == 1);
+
+    /* PnP resource rebalance sequence:
+     * SelfManagedIoSuspend -> D0Exit -> PrepareHardware -> D0Entry -> SelfManagedIoRestart */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterPrepareHardware(dev, NULL, NULL)));
+    CHECK(ctx->VendorID == 0 && ctx->ProductID == 0 && ctx->VersionNumber == 0);
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoRestart(dev)));
+
+    /* Attributes must be re-queried and restored before any transport read completes. */
+    CHECK(gMock.GetDeviceAttributesCalls == 2);
+    CHECK(ctx->VendorID == HID_VID_APPLE_BT);
+    CHECK(ctx->ProductID == HID_PID_MAGIC_TRACKPAD_2);
+    CHECK(ctx->VersionNumber == 1);
+    CHECK(InterlockedCompareExchange(&ctx->DeviceConfigured, 0, 0) == TRUE);
+    CHECK((InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0) & 1) == 1);
+    CHECK(drvCtx->HapticTrackpad == dev);
+    CHECK((InterlockedCompareExchange(&ctx->Battery.Epoch, 0, 0) & 1) == 1);
+
+    /* First valid 0x31 BT multitouch report after rebalance must parse normally and
+     * must NOT trigger WdfDeviceSetFailed(..., WdfDeviceFailedNoRestart). */
+    gMock.CapturePtpReports = TRUE;
+    gMock.CapturedPtpReportCount = 0;
+    UCHAR report[sizeof(TRACKPAD_REPORT_TYPE5) + sizeof(TRACKPAD_FINGER_TYPE5)];
+    size_t len = BuildMt2BtReport(report, sizeof(report), 100, 1, 100, 100);
+    SubmitMt2BtFrame(dev, report, len);
+    CHECK(gMock.DeviceSetFailedCalls == 0);
+    CHECK(gMock.CapturedPtpReportCount == 1);
+
+    /* Multitouch reconfiguration must not reject the device with STATUS_NOT_SUPPORTED. */
+    NTSTATUS cfgStatus = PtpFilterConfigureMultiTouch(dev);
+    CHECK(cfgStatus != STATUS_NOT_SUPPORTED);
+    CHECK(NT_SUCCESS(cfgStatus));
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestPnpRebalanceRequeriesDeviceAttributes\n");
+}
+
+/* Test 18: If IOCTL_HID_GET_DEVICE_ATTRIBUTES fails during PnP rebalance restart
+ * (or if HidIoTarget is NULL), PtpFilterSelfManagedIoRestart must fail cleanly
+ * without activating PowerEpoch, setting DeviceConfigured, starting the recovery
+ * timer, or restarting haptic/battery targets. */
+static VOID TestPnpRebalanceAttributeQueryFailure(VOID)
+{
+    ResetMockCounters();
+    WDFDEVICE dev = CreateTestDevice();
+    PDEVICE_CONTEXT ctx = PtpFilterGetContext(dev);
+    PDRIVER_CONTEXT drvCtx = PtpFilterDriverGetContext(gMock.ActiveDriver);
+
+    CHECK(NT_SUCCESS(PtpFilterPrepareHardware(dev, NULL, NULL)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoInit(dev)));
+    CHECK(gMock.GetDeviceAttributesCalls == 1);
+
+    /* Suspend -> D0Exit -> PrepareHardware (clears IDs) -> D0Entry */
+    CHECK(NT_SUCCESS(PtpFilterSelfManagedIoSuspend(dev)));
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Exit(dev, WdfPowerDeviceD3Final)));
+    CHECK(NT_SUCCESS(PtpFilterPrepareHardware(dev, NULL, NULL)));
+    CHECK(ctx->VendorID == 0 && ctx->ProductID == 0 && ctx->VersionNumber == 0);
+    CHECK(NT_SUCCESS(PtpFilterDeviceD0Entry(dev, WdfPowerDeviceD3Final)));
+
+    LONG epochBefore = InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0);
+    CHECK((epochBefore & 1) == 0);
+    CHECK(InterlockedCompareExchange(&ctx->DeviceConfigured, 0, 0) == FALSE);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+    CHECK((InterlockedCompareExchange(&ctx->Battery.Epoch, 0, 0) & 1) == 0);
+
+    LONG timerStartsBefore = gMock.TimerStartCalls;
+    gMock.GetDeviceAttributesStatus = STATUS_DEVICE_NOT_CONNECTED;
+
+    NTSTATUS restartStatus = PtpFilterSelfManagedIoRestart(dev);
+    CHECK(restartStatus == STATUS_DEVICE_NOT_CONNECTED);
+    CHECK(gMock.GetDeviceAttributesCalls == 2);
+    CHECK(ctx->VendorID == 0 && ctx->ProductID == 0 && ctx->VersionNumber == 0);
+    CHECK(InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0) == epochBefore);
+    CHECK(InterlockedCompareExchange(&ctx->DeviceConfigured, 0, 0) == FALSE);
+    CHECK(gMock.TimerStartCalls == timerStartsBefore);
+    CHECK(drvCtx->HapticTrackpad == NULL);
+    CHECK((InterlockedCompareExchange(&ctx->Battery.Epoch, 0, 0) & 1) == 0);
+
+    /* Boundary check: HidIoTarget == NULL must return STATUS_INVALID_DEVICE_STATE
+     * without invoking WdfIoTargetSendInternalIoctlSynchronously. */
+    WDFIOTARGET savedTarget = ctx->HidIoTarget;
+    ctx->HidIoTarget = NULL;
+    gMock.GetDeviceAttributesStatus = STATUS_SUCCESS;
+    CHECK(PtpFilterSelfManagedIoRestart(dev) == STATUS_INVALID_DEVICE_STATE);
+    CHECK(gMock.GetDeviceAttributesCalls == 2);
+    CHECK(InterlockedCompareExchange(&ctx->PowerEpoch, 0, 0) == epochBefore);
+    CHECK(InterlockedCompareExchange(&ctx->DeviceConfigured, 0, 0) == FALSE);
+    CHECK(gMock.TimerStartCalls == timerStartsBefore);
+    ctx->HidIoTarget = savedTarget;
+
+    PtpFilterSelfManagedIoCleanup(dev);
+    DestroyTestDevice(dev);
+    CHECK(gMock.LiveRequests == 0 && gMock.LiveMemories == 0);
+    printf("PASS: TestPnpRebalanceAttributeQueryFailure\n");
+}
+
 int main(void)
 {
     TestDelayedCompletionSteadyState();
@@ -4329,6 +4476,8 @@ int main(void)
     TestConsecutiveSpuriousBackoffResetsThreeFingerDrag();
     TestThreeFingerDragSurvivesStartupConfigTimer();
     TestThreeFingerDragTimerLockSerialization();
+    TestPnpRebalanceRequeriesDeviceAttributes();
+    TestPnpRebalanceAttributeQueryFailure();
     printf("PASSED: %ld checks across all HID read pool, haptic, and lifecycle scenarios.\n",
            (long)__atomic_load_n(&gChecksPassed, __ATOMIC_RELAXED));
     return 0;
