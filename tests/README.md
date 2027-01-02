@@ -75,6 +75,6 @@ Compiles the real `AmtPtpDeviceUsbUm/ControlPanel.c` against real Windows `kerne
 Run from an x64 Native Tools Command Prompt for VS 2022 at the repository root:
 ```cmd
 dotnet build tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release
-cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib
+cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim /Icommon\include tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib
 dotnet run --project tests\windows_pipe_test\WindowsPipeContractTests.csproj -c Release --no-build
 ```

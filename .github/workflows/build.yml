@@ -223,7 +223,7 @@ jobs:
           @(
             "@echo off"
             "call `"$vcvars`" || exit /b 1"
-            "cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib || exit /b 1"
+            "cl /nologo /LD /W4 /WX /Itests\windows_pipe_test\wdf_shim /Icommon\include tests\windows_pipe_test\control_panel_pipe_server.c /Fo:tests\windows_pipe_test\control_panel_pipe_server.obj /Fe:tests\windows_pipe_test\bin\Release\net8.0-windows\control_panel_pipe_server.dll /link kernel32.lib advapi32.lib || exit /b 1"
           ) | Set-Content -Path $bat -Encoding Ascii
           $output = & cmd /c "`"$bat`"" 2>&1
           $exitCode = $LASTEXITCODE
